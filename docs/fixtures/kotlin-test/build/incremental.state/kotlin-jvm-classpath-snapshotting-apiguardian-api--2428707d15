@@ -1,0 +1,19 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {},
+    "inputFiles": [
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\apiguardian\\apiguardian-api\\1.1.2\\apiguardian-api-1.1.2.jar"
+    ],
+    "inputFilesState": {
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\apiguardian\\apiguardian-api\\1.1.2\\apiguardian-api-1.1.2.jar": "size 6806 mtime 2026-12-03T02:48:39.2036594Z"
+    },
+    "outputValues": {},
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\apiguardian-api-1.1.2.jar-8f137750ccd9e943bf7cd41559257047f9beac2b5e3af2fe47a129abaecf1d7e-2.4.20.abi"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\apiguardian-api-1.1.2.jar-8f137750ccd9e943bf7cd41559257047f9beac2b5e3af2fe47a129abaecf1d7e-2.4.20.abi": "size 426 mtime 2026-12-15T11:20:19.3796105Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}

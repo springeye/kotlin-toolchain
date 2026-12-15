@@ -1,0 +1,7 @@
+Kotlin Toolchain version 0.14.1 (f53674b, 2026-11-20)
+running on Windows 11 10.0 jvm arch amd64
+
+00:02.238 INFO  :app:compileJvmTest       Slf4jExtensionsKt         Compiling module 'app' for platform 'jvm'...
+00:06.434 INFO  :app:compileJvmTest       MessagesKt                Compilation successful for 'app' [jvm tests]
+00:06.460 INFO  :app:testJvm              Slf4jExtensionsKt         Testing module 'app' for platform 'jvm'...
+00:07.578 ERROR                           MainKt                    JVM tests failed for module 'app' with exit code 1 (see errors above)

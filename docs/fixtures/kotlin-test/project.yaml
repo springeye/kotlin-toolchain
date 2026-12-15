@@ -1,0 +1,3 @@
+# 最小 Kotlin Toolchain 项目，用于 Task 6 的 `kotlin test` 输出采样
+modules:
+  - app

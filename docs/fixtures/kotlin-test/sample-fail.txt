@@ -1,0 +1,73 @@
+# 采集命令：kotlin test 1> stdout.txt 2> stderr.txt（在 docs/fixtures/kotlin-test 目录执行；提交的 fixture 源码即本次运行的源码，含 2 个故意失败用例）
+# 采集环境：Windows 10 + Kotlin Toolchain CLI 0.14.1 (f53674b, 2026-11-20)，全局 `kotlin` 命令，无本地 wrapper（stderr 首行为其 WARNING）
+# 文件结构：下面 === STDOUT === 与 === STDERR === 分隔段为两条流的完整原样字节（UTF-8，未裁剪）。测试事件在 stdout，WARNING/ERROR 在 stderr。
+# 退出码：1
+=== STDOUT ===
+Started AdderTest
+Started intentionallyFailing()
+Failed intentionallyFailing()
+           => Exception: org.opentest4j.AssertionFailedError: 此用例故意失败，用于采集失败输出样本
+                at org.junit.jupiter.api.Assertions.fail(Assertions.java:142)
+                at kotlin.test.junit5.JUnit5Asserter.fail(JUnitSupport.kt:56)
+                at kotlin.test.AssertionsKt__AssertionsKt.fail(Assertions.kt:1343)
+                at kotlin.test.AssertionsKt.fail(Unknown Source)
+                at com.example.fixture.AdderTest.intentionallyFailing(AdderTest.kt:21)
+Started assertionFailure()
+Failed assertionFailure()
+           => Exception: org.opentest4j.AssertionFailedError: expected true but was false
+                at org.junit.jupiter.api.Assertions.fail(Assertions.java:142)
+                at kotlin.test.junit5.JUnit5Asserter.fail(JUnitSupport.kt:56)
+                at kotlin.test.Asserter.assertTrue(Assertions.kt:1545)
+                at kotlin.test.junit5.JUnit5Asserter.assertTrue(JUnitSupport.kt:30)
+                at kotlin.test.Asserter.assertTrue(Assertions.kt:1555)
+                at kotlin.test.junit5.JUnit5Asserter.assertTrue(JUnitSupport.kt:30)
+                at kotlin.test.AssertionsKt__AssertionsKt.assertTrue(Assertions.kt:44)
+                at kotlin.test.AssertionsKt.assertTrue(Unknown Source)
+                at com.example.fixture.AdderTest.assertionFailure(AdderTest.kt:26)
+Started addWithNegative()
+Passed addWithNegative()
+Started addReturnsSum()
+Passed addReturnsSum()
+Completed AdderTest
+
+Failures (2):
+  JUnit Jupiter:AdderTest:intentionallyFailing()
+    MethodSource [className = 'com.example.fixture.AdderTest', methodName = 'intentionallyFailing', methodParameterTypes = '']
+    => org.opentest4j.AssertionFailedError: 此用例故意失败，用于采集失败输出样本
+       org.junit.jupiter.api.Assertions.fail(Assertions.java:142)
+       kotlin.test.junit5.JUnit5Asserter.fail(JUnitSupport.kt:56)
+       kotlin.test.AssertionsKt__AssertionsKt.fail(Assertions.kt:1343)
+       kotlin.test.AssertionsKt.fail(Unknown Source)
+       com.example.fixture.AdderTest.intentionallyFailing(AdderTest.kt:21)
+  JUnit Jupiter:AdderTest:assertionFailure()
+    MethodSource [className = 'com.example.fixture.AdderTest', methodName = 'assertionFailure', methodParameterTypes = '']
+    => org.opentest4j.AssertionFailedError: expected true but was false
+       org.junit.jupiter.api.Assertions.fail(Assertions.java:142)
+       kotlin.test.junit5.JUnit5Asserter.fail(JUnitSupport.kt:56)
+       kotlin.test.Asserter.assertTrue(Assertions.kt:1545)
+       kotlin.test.junit5.JUnit5Asserter.assertTrue(JUnitSupport.kt:30)
+       kotlin.test.Asserter.assertTrue(Assertions.kt:1555)
+       kotlin.test.junit5.JUnit5Asserter.assertTrue(JUnitSupport.kt:30)
+       kotlin.test.AssertionsKt__AssertionsKt.assertTrue(Assertions.kt:44)
+       kotlin.test.AssertionsKt.assertTrue(Unknown Source)
+       com.example.fixture.AdderTest.assertionFailure(AdderTest.kt:26)
+
+Test run finished after 238 ms
+[         4 containers found      ]
+[         0 containers skipped    ]
+[         4 containers started    ]
+[         0 containers aborted    ]
+[         4 containers successful ]
+[         0 containers failed     ]
+[         4 tests found           ]
+[         0 tests skipped         ]
+[         4 tests started         ]
+[         0 tests aborted         ]
+[         2 tests successful      ]
+[         2 tests failed          ]
+
+
+=== STDERR ===
+WARNING: Found a project.yaml in 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test', but the wrapper script is missing; using Kotlin Toolchain v0.14.1. 
+
+ERROR: JVM tests failed for module 'app' with exit code 1 (see errors above)

@@ -1,0 +1,24 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {
+        "inputDirsDestPaths": "[.]",
+        "jarConfig": "{\"mainClassFqn\":\"com.example.fixture.MainKt\"}",
+        "outputJarPath": "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\tasks\\_app_jarJvm\\app-jvm.jar"
+    },
+    "inputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output"
+    ],
+    "inputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output\\META-INF\\app.kotlin_module": "size 55 mtime 2026-12-15T11:20:18.9887647Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output\\com\\example\\fixture\\MainKt.class": "size 1144 mtime 2026-12-15T11:20:18.9877424Z"
+    },
+    "outputValues": {},
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\tasks\\_app_jarJvm\\app-jvm.jar"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\tasks\\_app_jarJvm\\app-jvm.jar": "size 1917 mtime 2026-12-15T11:20:19.396135Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}

@@ -1,0 +1,19 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {},
+    "inputFiles": [
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test\\2.4.20\\kotlin-test-2.4.20.jar"
+    ],
+    "inputFilesState": {
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test\\2.4.20\\kotlin-test-2.4.20.jar": "size 183223 mtime 2026-12-15T11:17:45.8440429Z"
+    },
+    "outputValues": {},
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\kotlin-test-2.4.20.jar-29d0ae91ffc17d7a73a4d274e77a05d3316a3f83a6cb2ee619eb852aed6606d1-2.4.20.abi"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\kotlin-test-2.4.20.jar-29d0ae91ffc17d7a73a4d274e77a05d3316a3f83a6cb2ee619eb852aed6606d1-2.4.20.abi": "size 23055 mtime 2026-12-15T11:20:19.4026406Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}

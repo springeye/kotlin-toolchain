@@ -1,0 +1,47 @@
+Kotlin Toolchain version 0.14.1 (f53674b, 2026-11-20)
+running on Windows 11 10.0 jvm arch amd64
+
+00:02.044 DEBUG                           MockProjectInitializer$DebugLogger Loaded text for file C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\app\module.yaml
+00:02.317 DEBUG :app:resolveDependenciesJvm ResolveExternalDependenciesTask$Companion resolve dependencies app -- main -- org.jetbrains.kotlin:kotlin-stdlib:2.4.20 -- resolvePlatform=jvm nativeTarget=null wasmTarget=null
+00:02.317 DEBUG :app:resolveDependenciesJvmTest ResolveExternalDependenciesTask$Companion resolve dependencies app -- test -- org.jetbrains.kotlin:kotlin-stdlib:2.4.20 org.jetbrains.kotlin:kotlin-test-junit5:2.4.20 -- resolvePlatform=jvm nativeTarget=null wasmTarget=null
+00:02.350 DEBUG :app:resolveDependenciesJvm IncrementalCache          [inc] 'app:jvm:main' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\app_jvm_main-964e471961'
+00:02.351 DEBUG :app:resolveDependenciesJvmTest IncrementalCache          [inc] 'app:jvm:test' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\app_jvm_test-838218e195'
+00:02.351 DEBUG provideKotlinToolchains2.4.20 IncrementalCache          [inc] 'resolve-org.jetbrains.kotlin-kotlin-build-tools-impl-2.4.20' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\resolve-org.jetbrains.kotlin-kotlin-build-tools-im-c158279dfa'
+00:02.385 DEBUG :app:resolveDependenciesJvmTest ResolveExternalDependenciesTask$Companion resolve dependencies app -- test -- org.jetbrains.kotlin:kotlin-stdlib:2.4.20 org.jetbrains.kotlin:kotlin-test-junit5:2.4.20 -- resolvePlatform=JVM nativeTarget=null
+wasmTarget=null
+https://repo1.maven.org/maven2 https://maven.google.com resolved to:
+  .m2.cache\org\jetbrains\kotlin\kotlin-stdlib\2.4.20\kotlin-stdlib-2.4.20.jar
+  .m2.cache\org\jetbrains\kotlin\kotlin-test-junit5\2.4.20\kotlin-test-junit5-2.4.20.jar
+  .m2.cache\org\jetbrains\annotations\13.0\annotations-13.0.jar
+  .m2.cache\org\jetbrains\kotlin\kotlin-test\2.4.20\kotlin-test-2.4.20.jar
+  .m2.cache\org\junit\jupiter\junit-jupiter-api\5.10.1\junit-jupiter-api-5.10.1.jar
+  .m2.cache\org\opentest4j\opentest4j\1.3.0\opentest4j-1.3.0.jar
+  .m2.cache\org\junit\platform\junit-platform-commons\1.10.1\junit-platform-commons-1.10.1.jar
+  .m2.cache\org\apiguardian\apiguardian-api\1.1.2\apiguardian-api-1.1.2.jar
+00:02.385 DEBUG :app:resolveDependenciesJvm ResolveExternalDependenciesTask$Companion resolve dependencies app -- main -- org.jetbrains.kotlin:kotlin-stdlib:2.4.20 -- resolvePlatform=JVM nativeTarget=null
+wasmTarget=null
+https://repo1.maven.org/maven2 https://maven.google.com resolved to:
+  .m2.cache\org\jetbrains\kotlin\kotlin-stdlib\2.4.20\kotlin-stdlib-2.4.20.jar
+  .m2.cache\org\jetbrains\annotations\13.0\annotations-13.0.jar
+00:02.393 DEBUG :app:compileJvm           JvmCompileTask            compile app -- main
+00:02.425 DEBUG :app:compileJvm           IncrementalCache          [inc] ':app:compileJvm' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\_app_compileJvm-5edb7e1a1f'
+00:02.432 DEBUG :app:compileJvmTest       JvmCompileTask            compile app -- test
+00:02.441 DEBUG :app:compileJvmTest       IncrementalCache          [inc] ':app:compileJvmTest' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\_app_compileJvmTest-def913b17d'
+00:02.445 DEBUG :app:jarJvm               IncrementalCache          [inc] ':app:jarJvm' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\_app_jarJvm-f704c3a011'
+00:02.461 DEBUG :app:testJvm              IncrementalCache          [inc] 'extract-junit-listeners-classpath' is up-to-date according to state file at 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\incremental.state\extract-junit-listeners-classpath-8605e841e1'
+00:02.468 INFO  :app:testJvm              Slf4jExtensionsKt         Testing module 'app' for platform 'jvm'...
+00:02.477 DEBUG :app:testJvm              ProcessRunner             [cmd] 'C:\Program Files\Android\Android Studio\jbr\bin\java.exe' @C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test\build\temp\java-args-3523984280197253820.txt
+00:03.388 DEBUG                           Slf4jFusLogger            INFO: Updating config options
+00:03.389 DEBUG                           LoggingFusHttpClient      FUS GET https://resources.jetbrains.com.cn/storage/fus/config/v4/KTC/KTC.json
+00:03.970 DEBUG                           Slf4jFusLogger            ERROR: Failed to update config options
+00:03.971 DEBUG                           Slf4jFusLogger            INFO: CompositeMetadataStorage not initialized, attempting initialization
+00:03.971 DEBUG                           Slf4jFusLogger            INFO: Failed to get BUNDLED file for 'dictionaries/dictionaries.json'
+00:03.972 DEBUG                           Slf4jFusLogger            INFO: Failed to get BUNDLED file for 'events-scheme.json'
+00:03.972 DEBUG                           Slf4jFusLogger            INFO: Failed to initialize metadata: null
+00:03.972 DEBUG                           Slf4jFusLogger            INFO: Failed to initialize metadata storage
+00:03.973 DEBUG                           CreateFusClientKt         Error loading FUS metadata: LoadError(errorType=PARSING, statusCode=-1, retryCount=0, dictionaryName=null)
+00:03.973 DEBUG                           CreateFusClientKt         Error loading FUS metadata: LoadError(errorType=LOADING, statusCode=-1, retryCount=0, dictionaryName=null)
+00:03.974 DEBUG                           FusReporter$Companion     Awaiting remote FUS config
+00:03.986 DEBUG                           Slf4jFusLogger            closing update schedulers...
+00:03.986 DEBUG                           Slf4jFusLogger            closing update schedulers...
+00:03.991 ERROR                           MainKt                    JVM tests failed for module 'app' with exit code 1 (see errors above)

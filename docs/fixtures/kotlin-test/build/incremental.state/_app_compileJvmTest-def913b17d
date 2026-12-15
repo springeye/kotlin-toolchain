@@ -1,0 +1,52 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {
+        "java.annotation.processor.generated.dir": "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\generated\\app\\test\\src\\apt\\java",
+        "jdk.home": "C:\\Program Files\\Android\\Android Studio\\jbr",
+        "jdk.version": "25.0.4.1",
+        "plugins.config": "[]",
+        "target.platforms": "JVM",
+        "task.output.root": "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvmTest",
+        "toolchains.identifiy": "2.4.20",
+        "user.settings": "{\"kotlin\":{\"compilerVersion\":\"2.4.20\",\"languageVersion\":null,\"apiVersion\":null,\"compileIncrementally\":true,\"allWarningsAsErrors\":false,\"suppressWarnings\":false,\"explicitApi\":\"Disable\",\"debug\":null,\"optimization\":null,\"verbose\":false,\"progressiveMode\":false,\"linkerOptions\":[],\"languageFeatures\":[],\"optIns\":[],\"storeJavaParameterNames\":false,\"freeCompilerArgs\":[],\"compilerPlugins\":[]},\"jvmRelease\":25,\"java\":{\"freeCompilerArgs\":[],\"annotationProcessorOptions\":{},\"compileIncrementally\":false}}"
+    },
+    "inputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\app\\test",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\app\\testResources",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-stdlib\\2.4.20\\kotlin-stdlib-2.4.20.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test-junit5\\2.4.20\\kotlin-test-junit5-2.4.20.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\annotations\\13.0\\annotations-13.0.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test\\2.4.20\\kotlin-test-2.4.20.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\jupiter\\junit-jupiter-api\\5.10.1\\junit-jupiter-api-5.10.1.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\opentest4j\\opentest4j\\1.3.0\\opentest4j-1.3.0.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\platform\\junit-platform-commons\\1.10.1\\junit-platform-commons-1.10.1.jar",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\apiguardian\\apiguardian-api\\1.1.2\\apiguardian-api-1.1.2.jar"
+    ],
+    "inputFilesState": {
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\apiguardian\\apiguardian-api\\1.1.2\\apiguardian-api-1.1.2.jar": "size 6806 mtime 2026-12-03T02:48:39.2036594Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\annotations\\13.0\\annotations-13.0.jar": "size 17536 mtime 2026-12-03T02:47:57.2437079Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-stdlib\\2.4.20\\kotlin-stdlib-2.4.20.jar": "size 1853314 mtime 2026-12-15T11:17:36.4837322Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test-junit5\\2.4.20\\kotlin-test-junit5-2.4.20.jar": "size 5183 mtime 2026-12-15T11:18:04.6341049Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\jetbrains\\kotlin\\kotlin-test\\2.4.20\\kotlin-test-2.4.20.jar": "size 183223 mtime 2026-12-15T11:17:45.8440429Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\jupiter\\junit-jupiter-api\\5.10.1\\junit-jupiter-api-5.10.1.jar": "size 210958 mtime 2026-12-03T02:48:37.2290875Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\platform\\junit-platform-commons\\1.10.1\\junit-platform-commons-1.10.1.jar": "size 106265 mtime 2026-12-03T02:48:37.2590725Z",
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\opentest4j\\opentest4j\\1.3.0\\opentest4j-1.3.0.jar": "size 14304 mtime 2026-12-03T02:48:36.8535612Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\app\\testResources": "MISSING",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\app\\test\\AdderTest.kt": "size 544 mtime 2026-12-15T11:21:33.6396223Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output\\META-INF\\app.kotlin_module": "size 55 mtime 2026-12-15T11:20:18.9887647Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvm\\kotlin-output\\com\\example\\fixture\\MainKt.class": "size 1144 mtime 2026-12-15T11:20:18.9877424Z"
+    },
+    "outputValues": {
+        "jvmCompilerBuildProblems": "[]"
+    },
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvmTest\\kotlin-output"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvmTest\\kotlin-output\\META-INF\\app_test.kotlin_module": "size 24 mtime 2026-12-15T11:21:47.8308555Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\artifacts\\CompiledJvmArtifact\\appjvmTest\\kotlin-output\\com\\example\\fixture\\AdderTest.class": "size 1550 mtime 2026-12-15T11:21:47.8298556Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}

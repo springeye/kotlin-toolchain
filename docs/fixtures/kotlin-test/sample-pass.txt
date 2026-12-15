@@ -1,0 +1,35 @@
+# 采集命令：kotlin test 1> stdout.txt 2> stderr.txt（在 docs/fixtures/kotlin-test 目录执行）
+# 采集环境：Windows 10 + Kotlin Toolchain CLI 0.14.1 (f53674b, 2026-11-20)，全局 `kotlin` 命令，无本地 wrapper
+# 注意：本次运行用的是 app/test/AdderTest.kt 的临时全通过版本（见 README 复现步骤第 2 步），而非提交版源码；提交版含 2 个故意失败用例，跑出的是 sample-fail.txt。
+# 文件结构：=== STDOUT === 与 === STDERR === 分隔段为两条流的完整原样字节（UTF-8，未裁剪）。
+# 退出码：0
+=== STDOUT ===
+✓ Compilation successful for 'app' [jvm tests]
+Started AdderTest
+Started intentionallyFailing()
+Passed intentionallyFailing()
+Started assertionFailure()
+Passed assertionFailure()
+Started addWithNegative()
+Passed addWithNegative()
+Started addReturnsSum()
+Passed addReturnsSum()
+Completed AdderTest
+
+Test run finished after 227 ms
+[         4 containers found      ]
+[         0 containers skipped    ]
+[         4 containers started    ]
+[         0 containers aborted    ]
+[         4 containers successful ]
+[         0 containers failed     ]
+[         4 tests found           ]
+[         0 tests skipped         ]
+[         4 tests started         ]
+[         0 tests aborted         ]
+[         4 tests successful      ]
+[         0 tests failed          ]
+
+
+=== STDERR ===
+WARNING: Found a project.yaml in 'C:\Users\chenjin\Desktop\workspaces\kt-fixture\docs\fixtures\kotlin-test', but the wrapper script is missing; using Kotlin Toolchain v0.14.1. 

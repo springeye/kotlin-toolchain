@@ -1,0 +1,23 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {
+        "junit-listeners-classpath": "amper-junit-listeners-jvm.jar\namper-junit-event-protocol-jvm.jar\nkotlin-stdlib-2.4.21.jar\nannotations-13.0.jar"
+    },
+    "inputFiles": [],
+    "inputFilesState": {},
+    "outputValues": {},
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\amper-junit-listeners-jvm.jar",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\amper-junit-event-protocol-jvm.jar",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\kotlin-stdlib-2.4.21.jar",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\annotations-13.0.jar"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\amper-junit-event-protocol-jvm.jar": "size 64856 mtime 2026-12-15T11:20:20.5065823Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\amper-junit-listeners-jvm.jar": "size 17354 mtime 2026-12-15T11:20:20.5040594Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\annotations-13.0.jar": "size 17536 mtime 2026-12-15T11:20:20.5491896Z",
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\temp\\amper-junit-listeners\\kotlin-stdlib-2.4.21.jar": "size 1853315 mtime 2026-12-15T11:20:20.5471831Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}

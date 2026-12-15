@@ -1,0 +1,19 @@
+{
+    "codeVersion": "0.14.1",
+    "inputValues": {},
+    "inputFiles": [
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\jupiter\\junit-jupiter-api\\5.10.1\\junit-jupiter-api-5.10.1.jar"
+    ],
+    "inputFilesState": {
+        "C:\\Users\\chenjin\\AppData\\Local\\JetBrains\\Kotlin\\.m2.cache\\org\\junit\\jupiter\\junit-jupiter-api\\5.10.1\\junit-jupiter-api-5.10.1.jar": "size 210958 mtime 2026-12-03T02:48:37.2290875Z"
+    },
+    "outputValues": {},
+    "outputFiles": [
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\junit-jupiter-api-5.10.1.jar-cfc3224be391a9c5693d7ec8474ba305db0226b58a625d591e2e90745f612b7c-2.4.20.abi"
+    ],
+    "outputFilesState": {
+        "C:\\Users\\chenjin\\Desktop\\workspaces\\kt-fixture\\docs\\fixtures\\kotlin-test\\build\\ic-cache\\classpath-snapshots\\junit-jupiter-api-5.10.1.jar-cfc3224be391a9c5693d7ec8474ba305db0226b58a625d591e2e90745f612b7c-2.4.20.abi": "size 53150 mtime 2026-12-15T11:20:19.4121672Z"
+    },
+    "excludedOutputFiles": [],
+    "dynamicInputs": {}
+}
