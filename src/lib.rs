@@ -20,13 +20,18 @@ mod diagnostics_check;
 #[allow(dead_code)]
 mod runconfigs;
 
+// kotlin test output → test-tree events (Task 6).
+mod testparse;
+
 // Shared 0.14.1 top-level key tables (completion + diagnostics single source).
 #[allow(dead_code)]
 mod schema_keys;
 
+use std::collections::HashMap;
+
 use openidea_plugin::{
     Error, ExecutionConfigurations, Invocation, Location, Plugin, PluginExecutionConfiguration,
-    Position, TestResults,
+    PluginTestEvent, Position, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
     providers::{CompletionItem, Document, Providers},
@@ -35,7 +40,10 @@ use openidea_plugin::{
 
 /// One instance lives as long as the plugin's Wasm instance.
 #[derive(Default)]
-pub struct Main;
+pub struct Main {
+    /// One incremental parser per test-run configuration id (`kt:<m>:test`).
+    parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+}
 
 impl Plugin for Main {
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -196,8 +204,14 @@ impl ExecutionConfigurations for Main {
 }
 
 impl TestResults for Main {
-    fn parse(&mut self, _config: &str, _chunk: &str) -> Vec<openidea_plugin::PluginTestEvent> {
-        Vec::new()
+    fn parse(&mut self, config: &str, chunk: &str) -> Vec<PluginTestEvent> {
+        // Per-config buckets keep residual-line buffers and pending-failure
+        // state apart when several test runs stream concurrently.
+        self.parsers.borrow_mut().entry(config.to_string()).or_default().feed(chunk)
+    }
+
+    fn select_tests(&mut self, _config: &str, tests: &[Vec<String>]) -> Option<Vec<String>> {
+        testparse::TestOutputParser::new().select_args(tests)
     }
 }
 
@@ -210,14 +224,14 @@ mod tests {
     #[test]
     fn unknown_command_errors() {
         let host = openidea_plugin::mock::MockHost::install();
-        let err = Main.run_command("nope", &host.invocation(), None).unwrap_err();
+        let err = Main::default().run_command("nope", &host.invocation(), None).unwrap_err();
         assert_eq!(err.to_string(), "unknown command nope");
     }
 
     #[test]
     fn show_problems_is_a_placeholder() {
         let host = openidea_plugin::mock::MockHost::install();
-        let err = Main.run_command("show-problems", &host.invocation(), None).unwrap_err();
+        let err = Main::default().run_command("show-problems", &host.invocation(), None).unwrap_err();
         assert_eq!(err.to_string(), "not implemented yet");
     }
 
@@ -229,7 +243,7 @@ mod tests {
             version: 1,
             text: String::new(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         assert!(m.completion(&doc, Default::default(), None).is_empty());
         assert!(m.definition(&doc, Default::default()).is_empty());
     }
@@ -255,7 +269,7 @@ mod tests {
             version: 1,
             text: text.to_string(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         // Completion on the `- ` line: catalog refs and keys.
         let items = m.completion(&doc, Position::new(1, 4), None);
         let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
@@ -281,7 +295,7 @@ mod tests {
             version: 1,
             text: String::new(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         assert!(m.diagnostics(&doc).is_empty());
         assert!(m.execution_configurations("/p").is_empty());
         // Export path must not touch window APIs (pick/input/message).
@@ -296,32 +310,32 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install();
         // A module.yaml with an unknown key surfaces through refresh_diagnostics.
         mock.open_editor("/proj/app/module.yaml", "yaml", "dependencies:\n  - just-a-word\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/app/module.yaml"].clone();
         assert!(diags.iter().any(|d| d.code.as_deref() == Some("bad-dependency")));
         assert!(diags.iter().any(|d| d.code.as_deref() == Some("missing-product") && d.severity == Severity::Error));
 
         // A clean module.yaml yields nothing (and clears stale entries).
         mock.open_editor("/proj/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(mock.provider_diagnostics().get("/proj/app/module.yaml").is_none());
 
         // Non-yaml paths and other yaml files are not checked.
         mock.open_editor("/proj/app/main.rs", "rust", "bogus: 1\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(mock.provider_diagnostics().get("/proj/app/main.rs").is_none());
         mock.open_editor("/proj/other.yaml", "yaml", "bogus: 1\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(mock.provider_diagnostics().get("/proj/other.yaml").is_none());
 
         // project.yaml goes through the project rule set (no product required).
         mock.open_editor("/proj/project.yaml", "yaml", "modules:\n  - //app\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(mock.provider_diagnostics().get("/proj/project.yaml").is_none());
 
         // Broken YAML surfaces as an invalid-yaml error.
         mock.open_editor("/proj/project.yaml", "yaml", "modules: [unclosed\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/project.yaml"].clone();
         assert!(diags.iter().any(|d| d.code.as_deref() == Some("invalid-yaml")));
     }
