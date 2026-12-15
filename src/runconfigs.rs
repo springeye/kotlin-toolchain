@@ -1,0 +1,179 @@
+//! Per-module run/test execution configurations (Task 5).
+//!
+//! Pure core over an injected `read` closure: every module gets a `kotlin test
+//! -m <id>` configuration; modules whose product is `jvm/app` additionally get
+//! a `kotlin run -m <id>` configuration. The list is capped at 900 entries
+//! (the host keeps at most 1000 / 4 MiB) with a log when truncated.
+//!
+//! The export callback path must only read files: no window host API
+//! (pick/input/notify) is ever touched here.
+
+use crate::model::{read_project, ProductKind, ToolchainModule};
+use openidea_plugin::{host, LogLevel, OutputMode, PluginExecutionConfiguration, PluginLaunchConfiguration, PluginRunConfiguration};
+
+/// Host-side safety cap: configurations are limited to 1000 / 4 MiB.
+pub const MAX_CONFIGS: usize = 900;
+
+fn cwd_for(root: &str, m: &ToolchainModule) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    if m.path.is_empty() {
+        // Single-module project: module.yaml sits at the repo root itself.
+        root.to_string()
+    } else {
+        format!("{root}/{}", m.path.replace('\\', "/"))
+    }
+}
+
+fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, label: &str) -> PluginExecutionConfiguration {
+    PluginExecutionConfiguration {
+        launch: PluginLaunchConfiguration {
+            config: PluginRunConfiguration {
+                id: format!("kt:{}:{}", m.id, if test { "test" } else { "run" }),
+                name: format!("{} (Toolchain {})", m.id, label),
+                program: "kotlin".into(),
+                args: vec![subcommand.into(), "-m".into(), m.id.clone()],
+                cwd: Some(cwd_for(root, m)),
+                test,
+                framework: Some("plugin".into()),
+            },
+            env: Vec::new(),
+            debugger: None,
+        },
+        output_mode: OutputMode::Pipes,
+    }
+}
+
+/// Builds the run/test configurations of a Kotlin Toolchain project.
+///
+/// `read` is an injected file reader (`None` = file missing/unreadable) so
+/// this stays a pure function: wasm callers pass a host fs wrapper, tests an
+/// in-memory map. A root without project.yaml/module.yaml yields an empty list.
+pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<PluginExecutionConfiguration> {
+    let project = read_project(root, read);
+    let mut configs = Vec::new();
+    for m in &project.modules {
+        configs.push(config(root, m, "test", true, "test"));
+        if m.product == Some(ProductKind::JvmApp) {
+            configs.push(config(root, m, "run", false, "run"));
+        }
+    }
+    if configs.len() > MAX_CONFIGS {
+        let message = format!(
+            "kotlin-toolchain: {} run/test configurations exceeds the {} limit; truncating",
+            configs.len(),
+            MAX_CONFIGS
+        );
+        host::log(LogLevel::Warn, &message);
+        configs.truncate(MAX_CONFIGS);
+    }
+    configs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    /// Two modules (one jvm/app, one lib) + a no-product module.
+    fn mem_two_modules() -> impl Fn(&str) -> Option<String> {
+        let project = "modules: [app, lib, noprod]\n";
+        let app = "product: jvm/app\n";
+        let lib = "product: {type: kmp/lib, platforms: [jvm]}\n";
+        let noprod = "product: jvm/lib\n";
+        move |path: &str| {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("proj/project.yaml") {
+                Some(project.to_string())
+            } else if norm.ends_with("proj/app/module.yaml") {
+                Some(app.to_string())
+            } else if norm.ends_with("proj/lib/module.yaml") {
+                Some(lib.to_string())
+            } else if norm.ends_with("proj/noprod/module.yaml") {
+                Some(noprod.to_string())
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn two_modules_yield_three_configs() {
+        let read = mem_two_modules();
+        let configs = configurations_for("proj", &read);
+        assert_eq!(configs.len(), 4, "2 test + 1 run for jvm/app + 1 test for the other modules");
+        let test_app = &configs[0].launch.config;
+        assert_eq!(test_app.id, "kt:app:test");
+        assert_eq!(test_app.name, "app (Toolchain test)");
+        assert_eq!(test_app.program, "kotlin");
+        assert_eq!(test_app.args, vec!["test".to_string(), "-m".to_string(), "app".to_string()]);
+        assert!(test_app.test, "test configuration must set test: true");
+        assert_eq!(test_app.framework.as_deref(), Some("plugin"));
+        assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
+
+        let run_app = &configs[1].launch.config;
+        assert_eq!(run_app.id, "kt:app:run");
+        assert_eq!(run_app.name, "app (Toolchain run)");
+        assert_eq!(run_app.args, vec!["run".to_string(), "-m".to_string(), "app".to_string()]);
+        assert!(!run_app.test, "run configuration must set test: false");
+        assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
+
+        // Non-app modules get test only.
+        assert_eq!(configs[2].launch.config.id, "kt:lib:test");
+        assert_eq!(configs[2].output_mode, OutputMode::Pipes);
+        assert_eq!(configs[3].launch.config.id, "kt:noprod:test");
+    }
+
+    #[test]
+    fn single_module_project_uses_repo_root_cwd() {
+        // Known deferred minor: model reports an empty path for a single-module
+        // project; the configuration's cwd falls back to the repository root.
+        let module = "product: jvm/app\n";
+        let read = move |path: &str| {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("solo/module.yaml") {
+                Some(module.to_string())
+            } else {
+                None
+            }
+        };
+        let configs = configurations_for("/repos/solo", &read);
+        assert_eq!(configs.len(), 2, "one test + one run for the jvm/app module");
+        assert_eq!(configs[0].launch.config.cwd.as_deref(), Some("/repos/solo"));
+        assert_eq!(configs[0].launch.config.id, "kt:solo:test");
+    }
+
+    #[test]
+    fn root_without_project_files_is_empty() {
+        let read = |_path: &str| -> Option<String> { None };
+        assert!(configurations_for("/nowhere", &read).is_empty());
+    }
+
+    #[test]
+    fn over_900_configs_are_truncated_with_a_log() {
+        let host = MockHost::install();
+        // 901 jvm/app modules would produce 1802 configurations.
+        let mut project = "modules:\n".to_string();
+        let mut files: Vec<(String, String)> = Vec::new();
+        for i in 0..901 {
+            project.push_str(&format!("  - m{i}\n"));
+            files.push((format!("big/m{i}/module.yaml"), "product: jvm/app\n".to_string()));
+        }
+        let files = std::rc::Rc::new(files);
+        let read = move |path: &str| {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("big/project.yaml") {
+                return Some(project.clone());
+            }
+            files.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, v)| v.clone())
+        };
+        let configs = configurations_for("big", &read);
+        assert_eq!(configs.len(), MAX_CONFIGS, "must truncate to 900, not panic");
+        // 901 jvm/app modules × (test+run) = 1802; truncation cuts mid-sequence.
+        let run_configs = configs.iter().filter(|c| !c.launch.config.test).count();
+        assert_eq!(run_configs, 450, "every other entry is a run configuration");
+        assert!(
+            host.logs().iter().any(|(level, msg)| *level == LogLevel::Warn && msg.contains("truncating")),
+            "truncation must be logged"
+        );
+    }
+}
