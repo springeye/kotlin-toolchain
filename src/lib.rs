@@ -12,6 +12,10 @@ mod model;
 #[allow(dead_code)]
 mod completion;
 
+// module.yaml / project.yaml structural diagnostics (Task 4).
+#[allow(dead_code)]
+mod diagnostics_check;
+
 use openidea_plugin::{
     Error, ExecutionConfigurations, Invocation, Location, Plugin, PluginExecutionConfiguration,
     Position, TestResults,
@@ -125,8 +129,43 @@ impl Providers for Main {
 }
 
 impl DiagnosticsProvider for Main {
-    fn diagnostics(&mut self, _doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
-        Vec::new()
+    fn diagnostics(&mut self, doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
+        if doc.language != "yaml" {
+            return Vec::new();
+        }
+        if doc.path.ends_with("module.yaml") {
+            let mut out = diagnostics_check::check_module_yaml(&doc.text);
+            // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
+            // whole-document error instead of dropping them silently.
+            if model::parse_module_yaml(&doc.text, &doc.path).is_err() {
+                out.insert(
+                    0,
+                    openidea_plugin::Diagnostic::new(
+                        Default::default(),
+                        openidea_plugin::Severity::Error,
+                        "invalid YAML",
+                    )
+                    .code("invalid-yaml"),
+                );
+            }
+            out
+        } else if doc.path.ends_with("project.yaml") {
+            let mut out = diagnostics_check::check_project_yaml(&doc.text);
+            if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
+                out.insert(
+                    0,
+                    openidea_plugin::Diagnostic::new(
+                        Default::default(),
+                        openidea_plugin::Severity::Error,
+                        "invalid YAML",
+                    )
+                    .code("invalid-yaml"),
+                );
+            }
+            out
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -224,6 +263,42 @@ mod tests {
         assert!(m.diagnostics(&doc).is_empty());
         assert!(m.execution_configurations("/p").is_empty());
         assert!(m.parse("kotlin test", "x").is_empty());
+    }
+
+    #[test]
+    fn diagnostics_wiring_via_mock_host() {
+        use openidea_plugin::Severity;
+        let mock = openidea_plugin::mock::MockHost::install();
+        // A module.yaml with an unknown key surfaces through refresh_diagnostics.
+        mock.open_editor("/proj/app/module.yaml", "yaml", "dependencies:\n  - just-a-word\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/app/module.yaml"].clone();
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("bad-dependency")));
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("missing-product") && d.severity == Severity::Error));
+
+        // A clean module.yaml yields nothing (and clears stale entries).
+        mock.open_editor("/proj/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(mock.provider_diagnostics().get("/proj/app/module.yaml").is_none());
+
+        // Non-yaml paths and other yaml files are not checked.
+        mock.open_editor("/proj/app/main.rs", "rust", "bogus: 1\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(mock.provider_diagnostics().get("/proj/app/main.rs").is_none());
+        mock.open_editor("/proj/other.yaml", "yaml", "bogus: 1\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(mock.provider_diagnostics().get("/proj/other.yaml").is_none());
+
+        // project.yaml goes through the project rule set (no product required).
+        mock.open_editor("/proj/project.yaml", "yaml", "modules:\n  - //app\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(mock.provider_diagnostics().get("/proj/project.yaml").is_none());
+
+        // Broken YAML surfaces as an invalid-yaml error.
+        mock.open_editor("/proj/project.yaml", "yaml", "modules: [unclosed\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/project.yaml"].clone();
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("invalid-yaml")));
     }
 
     #[test]
