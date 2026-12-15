@@ -25,13 +25,21 @@ fn cwd_for(root: &str, m: &ToolchainModule) -> String {
 }
 
 fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, label: &str) -> PluginExecutionConfiguration {
+    // Test configurations stream machine-readable TeamCity events so
+    // `TestResults::parse` gets structured data (Task 6); pretty output stays
+    // the fallback for anything that drops the flag.
+    let args = if test {
+        vec![subcommand.into(), "-m".into(), m.id.clone(), "--format=teamcity".into()]
+    } else {
+        vec![subcommand.into(), "-m".into(), m.id.clone()]
+    };
     PluginExecutionConfiguration {
         launch: PluginLaunchConfiguration {
             config: PluginRunConfiguration {
                 id: format!("kt:{}:{}", m.id, if test { "test" } else { "run" }),
                 name: format!("{} (Toolchain {})", m.id, label),
                 program: crate::cli::KOTLIN_PROGRAM.into(),
-                args: vec![subcommand.into(), "-m".into(), m.id.clone()],
+                args,
                 cwd: Some(cwd_for(root, m)),
                 test,
                 framework: Some("plugin".into()),
@@ -112,7 +120,10 @@ mod tests {
         assert_eq!(test_app.id, "kt:app:test");
         assert_eq!(test_app.name, "app (Toolchain test)");
         assert_eq!(test_app.program, "kotlin");
-        assert_eq!(test_app.args, vec!["test".to_string(), "-m".to_string(), "app".to_string()]);
+        assert_eq!(
+            test_app.args,
+            vec!["test".to_string(), "-m".to_string(), "app".to_string(), "--format=teamcity".to_string()]
+        );
         assert!(test_app.test, "test configuration must set test: true");
         assert_eq!(test_app.framework.as_deref(), Some("plugin"));
         assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
