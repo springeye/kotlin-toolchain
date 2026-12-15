@@ -97,6 +97,37 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     Ok(Some(format!("published {count} diagnostics")))
 }
 
+/// `Sync Kotlin Toolchain Project`: re-scans the invoking project, refreshes
+/// the status item and the `kotlinToolchain.active` context key, and notifies
+/// the user with a one-line summary. Non-Toolchain projects get an Info
+/// notice; no window pick/input APIs are used.
+fn sync_command(ctx: &Invocation) -> Result<Option<String>, Error> {
+    let project = ctx.project().ok_or("sync needs an open project window")?;
+    let root = project.root().ok().unwrap_or_default();
+    let read = |path: &str| -> Option<String> { project.read_file(path).ok() };
+    if !is_toolchain_project(&root, &read) {
+        // Also clears a stale status item and mirrors `active=false`.
+        refresh_project_status(&root, &read);
+        host::notify(
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            "当前项目不是 Kotlin Toolchain 项目",
+        );
+        return Ok(None);
+    }
+    let parsed = model::read_project(&root, &read);
+    let modules = parsed.modules.len();
+    let errors = parsed.errors.len();
+    refresh_project_status(&root, &read);
+    let summary = if errors == 0 {
+        format!("已同步：{modules} 个模块")
+    } else {
+        format!("已同步：{modules} 个模块（{errors} 个解析错误）")
+    };
+    host::notify(NotificationLevel::Info, "Kotlin Toolchain", &summary);
+    Ok(Some(format!("synced {modules} modules, {errors} parse errors")))
+}
+
 /// True for the Toolchain YAML files this plugin serves completion/definition on.
 fn is_toolchain_yaml(doc: &Document) -> bool {
         if doc.language != "yaml" {
@@ -342,6 +373,7 @@ impl Plugin for Main {
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "show-problems" => show_problems(ctx),
+            "sync" => sync_command(ctx),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -633,5 +665,83 @@ mod tests {
             Some(&openidea_plugin::ContextValue::Flag(true))
         );
         assert!(mock.status_items().get("kotlin-toolchain").is_some());
+    }
+
+    // ---- Task 10: sync command ----
+
+    #[test]
+    fn sync_refreshes_status_and_notifies_module_count() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        let mut m = Main::default();
+        let result = m.run_command("sync", &mock.invocation(), None).unwrap();
+        assert_eq!(result.as_deref(), Some("synced 2 modules, 0 parse errors"));
+        // Status item refreshed with the new module count.
+        let items = mock.status_items();
+        let item = items.get("kotlin-toolchain").expect("status item set");
+        let tooltip = item.tooltip.as_deref().expect("tooltip");
+        assert!(tooltip.contains('2'), "tooltip should list 2 modules: {tooltip}");
+        // Context key set true.
+        assert_eq!(
+            mock.context_keys().get("kotlinToolchain.active"),
+            Some(&openidea_plugin::ContextValue::Flag(true))
+        );
+        // Summary notification sent.
+        let notes = mock.notifications();
+        assert!(notes.iter().any(|n| n.body.contains("已同步") && n.body.contains("2 个模块")), "{notes:?}");
+    }
+
+    #[test]
+    fn sync_notifies_parse_errors_in_summary() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        // project.yaml present (project recognized) but an unreadable module.
+        mock.add_file("/proj/project.yaml", "modules:\n  - //broken\n");
+        // The referenced module.yaml exists but is invalid YAML → parse error.
+        mock.add_file("/proj/broken/module.yaml", "product: [unclosed\n");
+        let mut m = Main::default();
+        let result = m.run_command("sync", &mock.invocation(), None).unwrap();
+        assert_eq!(result.as_deref(), Some("synced 0 modules, 1 parse errors"));
+        let notes = mock.notifications();
+        assert!(
+            notes.iter().any(|n| n.body.contains("1 个解析错误")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn sync_on_non_toolchain_project_notifies_and_leaves_status_alone() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/gradle-proj"));
+        mock.add_file("/gradle-proj/build.gradle.kts", "plugins {}\n");
+        let mut m = Main::default();
+        let result = m.run_command("sync", &mock.invocation(), None).unwrap();
+        assert!(result.is_none());
+        let notes = mock.notifications();
+        assert!(notes.iter().any(|n| n.body.contains("不是 Kotlin Toolchain 项目")), "{notes:?}");
+        assert!(mock.status_items().get("kotlin-toolchain").is_none());
+        assert_eq!(
+            mock.context_keys().get("kotlinToolchain.active"),
+            Some(&openidea_plugin::ContextValue::Flag(false))
+        );
+    }
+
+    #[test]
+    fn sync_without_project_context_errors_gracefully() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        // No project root configured: the mock's invocation has no project,
+        // so the command must return an error instead of panicking.
+        host.set_project_root(None);
+        let mut m = Main::default();
+        let result = m.run_command("sync", &host.invocation(), None);
+        match result {
+            Err(e) => assert!(e.to_string().contains("sync needs an open project window")),
+            // The mock may still supply a default project; then sync degrades
+            // to the non-Toolchain notice — also graceful, no panic.
+            Ok(_) => assert!(host.notifications().iter().any(|n| n.body.contains("不是 Kotlin Toolchain 项目"))),
+        }
     }
 }

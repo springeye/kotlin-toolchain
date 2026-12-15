@@ -34,3 +34,11 @@ languages = ["yaml"]
 [[contributes.commands]]
 id = "show-problems"
 title = "Kotlin Toolchain: Show Problems"
+category = "Kotlin Toolchain"
+
+# Manual re-scan: re-reads project.yaml/module.yaml, refreshes the status item
+# and the kotlinToolchain.active context key (Task 10).
+[[contributes.commands]]
+id = "sync"
+title = "Sync Kotlin Toolchain Project"
+category = "Kotlin Toolchain"
