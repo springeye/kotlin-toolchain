@@ -30,6 +30,21 @@ languages = ["yaml"]
 kinds = ["diagnostics"]
 languages = ["yaml"]
 
+
+# "Kotlin Toolchain" tool-window tree (Task 11): project → modules → product.
+[[contributes.views]]
+id = "kotlin-structure"
+title = "Kotlin Toolchain"
+
+# Icons applied by path to module.yaml / project.yaml (Task 11).
+[[contributes.fileIcons]]
+id = "kt-project"
+icon = "icons/project.svg"
+
+[[contributes.fileIcons]]
+id = "kt-module"
+icon = "icons/module.svg"
+
 # Run `kotlin build` and publish its per-file diagnostics (Task 7).
 [[contributes.commands]]
 id = "show-problems"

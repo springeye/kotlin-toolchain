@@ -31,6 +31,9 @@ mod schema_keys;
 #[allow(dead_code)]
 mod problems;
 
+// "Kotlin Toolchain" tool-window tree view (Task 11).
+mod views_tree;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
@@ -288,7 +291,10 @@ impl TestResults for Main {
     }
 }
 
-register_plugin!(Main, providers, diagnostics, execution_configurations, test_results);
+register_plugin!(
+    Main, providers, diagnostics, execution_configurations, test_results, views
+);
+
 
 // ---- Task 8: project detection, status item and event-driven refresh ----
 
