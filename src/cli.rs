@@ -2,13 +2,17 @@
 
 use std::process::Command;
 
+/// The declared name of the Kotlin Toolchain CLI executable. Single source
+/// shared by `kotlin_command` and every runconfiguration's `program` field.
+pub const KOTLIN_PROGRAM: &str = "kotlin";
+
 /// Builds the command that runs `kotlin <args…>` in the current directory.
 ///
 /// The IDE resolves the `process:kotlin` capability to the user-approved
 /// executable (on this machine, a `kotlin.bat` wrapper on `PATH`) and pins it;
 /// plugin code always calls the declared name `kotlin`.
 pub fn kotlin_command(args: &[&str]) -> Command {
-    let mut cmd = Command::new("kotlin");
+    let mut cmd = Command::new(KOTLIN_PROGRAM);
     cmd.args(args);
     cmd
 }

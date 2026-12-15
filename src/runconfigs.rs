@@ -30,7 +30,7 @@ fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, label: 
             config: PluginRunConfiguration {
                 id: format!("kt:{}:{}", m.id, if test { "test" } else { "run" }),
                 name: format!("{} (Toolchain {})", m.id, label),
-                program: "kotlin".into(),
+                program: crate::cli::KOTLIN_PROGRAM.into(),
                 args: vec![subcommand.into(), "-m".into(), m.id.clone()],
                 cwd: Some(cwd_for(root, m)),
                 test,
@@ -58,13 +58,20 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
         }
     }
     if configs.len() > MAX_CONFIGS {
+        // Keep every `test` configuration first, then fill the remaining
+        // budget with `run` configurations: truncation must never drop a
+        // test entry in favour of a run entry.
+        let mut kept: Vec<_> = configs.iter().filter(|c| c.launch.config.test).cloned().collect();
+        kept.truncate(MAX_CONFIGS);
+        let run_budget = MAX_CONFIGS - kept.len();
+        kept.extend(configs.iter().filter(|c| !c.launch.config.test).cloned().take(run_budget));
         let message = format!(
-            "kotlin-toolchain: {} run/test configurations exceeds the {} limit; truncating",
+            "kotlin-toolchain: {} run/test configurations exceeds the {} limit; truncating (tests kept first)",
             configs.len(),
             MAX_CONFIGS
         );
         host::log(LogLevel::Warn, &message);
-        configs.truncate(MAX_CONFIGS);
+        configs = kept;
     }
     configs
 }
@@ -168,9 +175,14 @@ mod tests {
         };
         let configs = configurations_for("big", &read);
         assert_eq!(configs.len(), MAX_CONFIGS, "must truncate to 900, not panic");
-        // 901 jvm/app modules × (test+run) = 1802; truncation cuts mid-sequence.
+        // 901 jvm/app modules × (test+run) = 1802: all 900 slots go to the
+        // test configurations, so no run entry survives truncation.
         let run_configs = configs.iter().filter(|c| !c.launch.config.test).count();
-        assert_eq!(run_configs, 450, "every other entry is a run configuration");
+        assert_eq!(run_configs, 0, "truncation must keep tests before runs");
+        assert!(
+            configs.iter().all(|c| c.launch.config.test),
+            "every kept entry must be a test configuration"
+        );
         assert!(
             host.logs().iter().any(|(level, msg)| *level == LogLevel::Warn && msg.contains("truncating")),
             "truncation must be logged"
