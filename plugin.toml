@@ -1,0 +1,31 @@
+id = "springeye.kotlin-toolchain"
+name = "Kotlin Toolchain"
+version = "0.1.0"
+description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
+authors = []
+# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
+# vcs, ai, frameworks, tools, other.
+categories = ["tools"]
+engines.openidea = "^1.24"
+# Built by `openidea-plugin build`. The code is loaded the first time one of
+# its contributions needs it.
+wasm = "dist/plugin.wasm"
+
+# What the code may do. The user approves these when installing.
+# Rationale for each entry is in README.md ("能力说明").
+[capabilities]
+required = ["project.read", "project.write", "process:kotlin", "events"]
+
+# Generate run/test configurations from project.yaml/module.yaml (API 1.4).
+[[contributes.runConfigurations]]
+files = ["project.yaml", "module.yaml"]
+
+# Completion + definition navigation in YAML files.
+[[contributes.providers]]
+kinds = ["completion", "definition"]
+languages = ["yaml"]
+
+# Diagnostics for YAML files.
+[[contributes.providers]]
+kinds = ["diagnostics"]
+languages = ["yaml"]
