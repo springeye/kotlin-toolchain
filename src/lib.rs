@@ -8,10 +8,15 @@ mod cli;
 #[allow(dead_code)]
 mod model;
 
+// YAML completion + $catalog/$libs navigation (Task 3).
+#[allow(dead_code)]
+mod completion;
+
 use openidea_plugin::{
-    Error, ExecutionConfigurations, Invocation, Plugin, PluginExecutionConfiguration, TestResults,
+    Error, ExecutionConfigurations, Invocation, Location, Plugin, PluginExecutionConfiguration,
+    Position, TestResults,
     diagnostics::DiagnosticsProvider,
-    providers::{Document, Providers},
+    providers::{CompletionItem, Document, Providers},
     register_plugin,
 };
 
@@ -29,7 +34,95 @@ impl Plugin for Main {
     }
 }
 
-impl Providers for Main {}
+/// True for the Toolchain YAML files this plugin serves completion/definition on.
+fn is_toolchain_yaml(doc: &Document) -> bool {
+        if doc.language != "yaml" {
+        return false;
+    }
+    let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+    file == "module.yaml" || file == "project.yaml"
+}
+
+/// Walks up from the document's directory to the nearest directory that
+/// holds a project.yaml / module.yaml / catalog.yaml (the project root);
+/// falls back to the document's own directory.
+fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    while !dir.as_os_str().is_empty() {
+        let d = dir.to_string_lossy().replace('\\', "/");
+        for name in ["project.yaml", "module.yaml", "catalog.yaml"] {
+            if read(&format!("{d}/{name}")).is_some() {
+                return d;
+            }
+        }
+        match dir.parent() {
+            Some(p) => dir = p.to_path_buf(),
+            None => break,
+        }
+    }
+    std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// The text of the cursor line from its start up to the UTF-16 column.
+fn line_prefix_u16(line: &str, character: u32) -> String {
+    let mut u16_off = 0u32;
+    let mut end = 0usize;
+    for ch in line.chars() {
+        if u16_off + ch.len_utf16() as u32 > character {
+            break;
+        }
+        u16_off += ch.len_utf16() as u32;
+        end += ch.len_utf8();
+    }
+    line[..end].to_string()
+}
+
+impl Providers for Main {
+    fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if !is_toolchain_yaml(doc) {
+            return Vec::new();
+        }
+        let read = |p: &str| openidea_plugin::host::fs::read_file(p).ok();
+        let root = project_root_of(&doc.path, &read);
+        let project = model::read_project(&root, &read);
+        let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
+        let prefix = line_prefix_u16(line, at.character);
+        let at_line_start = prefix.trim().is_empty();
+        // `catalog_keys` holds referenced keys only; merge keys declared in
+        // the root catalog.yaml so typing `$catalog.` lists every entry.
+        let mut keys = project.catalog_keys;
+        if let Some(catalog_text) = read(&format!("{root}/catalog.yaml")) {
+            for k in completion::declared_catalog_keys(&catalog_text) {
+                if !keys.iter().any(|existing| *existing == k) {
+                    keys.push(k);
+                }
+            }
+        }
+        let mut items = completion::module_yaml_completions(&prefix, at_line_start);
+        items.extend(completion::catalog_completions(&keys, &prefix));
+        // On a bare `- ` list-item line the refs are already suggested;
+        // additionally offer every catalog key as a full `$catalog.key` item.
+        let t = prefix.trim_start();
+        if t.starts_with('-') && !completion::REF_PREFIXES.iter().any(|p| prefix.contains(p)) {
+            items.extend(completion::catalog_completions(&keys, &format!("{prefix}$catalog.")));
+        }
+        items
+    }
+
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if !is_toolchain_yaml(doc) {
+            return Vec::new();
+        }
+        let read = |p: &str| openidea_plugin::host::fs::read_file(p).ok();
+        completion::catalog_definition(&doc.path, &doc.text, at, &read).into_iter().collect()
+    }
+}
 
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, _doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
@@ -70,7 +163,57 @@ mod tests {
     }
 
     #[test]
-    fn providers_return_empty() {
+    fn non_yaml_documents_are_ignored() {
+        let doc = Document {
+            path: "/p/main.kt".into(),
+            language: "kotlin".into(),
+            version: 1,
+            text: String::new(),
+        };
+        let mut m = Main;
+        assert!(m.completion(&doc, Default::default(), None).is_empty());
+        assert!(m.definition(&doc, Default::default()).is_empty());
+    }
+
+    #[test]
+    fn mock_editor_completion_and_definition_nonempty() {
+        let host = openidea_plugin::mock::MockHost::install();
+        // `host::fs::read_file` is served by the mock's `external` map; files
+        // under `fs::plugin_dir()` need no `fs.read:<path>` grant.
+        let root_path = format!(
+            "{}/ktc-mock",
+            openidea_plugin::host::fs::plugin_dir().unwrap()
+        );
+        host.add_external_file(
+            &format!("{root_path}/catalog.yaml"),
+            "catalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n",
+        );
+        let text = "dependencies:\n  - $catalog.ktor\n";
+        host.open_editor(&format!("{root_path}/module.yaml"), "yaml", text, &[]);
+        let doc = Document {
+            path: format!("{root_path}/module.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: text.to_string(),
+        };
+        let mut m = Main;
+        // Completion on the `- ` line: catalog refs and keys.
+        let items = m.completion(&doc, Position::new(1, 4), None);
+        let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        assert!(ls.contains(&"$catalog.".to_string()), "refs missing: {ls:?}");
+        assert!(ls.contains(&"$catalog.ktor".to_string()), "keys missing: {ls:?}");
+        // Definition jumps into catalog.yaml at the `ktor:` line.
+        let locs = m.definition(&doc, Position::new(1, 14));
+        assert_eq!(locs.len(), 1);
+        assert!(locs[0].path.replace('\\', "/").ends_with("/catalog.yaml"));
+        assert_eq!(locs[0].range.start.line, 1);
+        // Top-level indent still gives the key table.
+        let top = m.completion(&doc, Position::new(0, 0), None);
+        assert!(top.iter().any(|i| i.label == "product"));
+    }
+
+    #[test]
+    fn providers_still_cover_the_rest() {
         let doc = Document {
             path: "/p/project.yaml".into(),
             language: "yaml".into(),
@@ -78,8 +221,6 @@ mod tests {
             text: String::new(),
         };
         let mut m = Main;
-        assert!(m.completion(&doc, Default::default(), None).is_empty());
-        assert!(m.definition(&doc, Default::default()).is_empty());
         assert!(m.diagnostics(&doc).is_empty());
         assert!(m.execution_configurations("/p").is_empty());
         assert!(m.parse("kotlin test", "x").is_empty());
