@@ -1,0 +1,10 @@
+# Anchored to 0.14.1: `kotlin init` emits `product: jvm/app`.
+product: jvm/app
+
+dependencies:
+  - $catalog.ktor
+  - ch.qos.logback:logback-classic:1.5.38
+
+settings:
+  jvm:
+    mainClass: org.example.app.MainKt

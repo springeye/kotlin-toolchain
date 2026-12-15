@@ -1,0 +1,6 @@
+# Minimal Kotlin Toolchain project fixture, fields anchored to CLI 0.14.1.
+# Generated against `kotlin init --from-template=jvm-cli` output (0.14.1, 2026-11-20).
+modules:
+  - app
+  - lib
+  - noprod

@@ -1,0 +1,8 @@
+# Minimal Kotlin Toolchain catalog fixture (anchored to 0.14.1 era docs).
+defaults:
+  jvm:
+    ktor: io.ktor:ktor-server-core-jvm:3.2.0
+
+catalog:
+  ktor: io.ktor:ktor-server-core-jvm:3.2.0
+  mylib: com.example:mylib:1.0

@@ -4,6 +4,10 @@
 #[allow(dead_code)]
 mod cli;
 
+// project.yaml / module.yaml model + parsing; consumed by Tasks 3-7.
+#[allow(dead_code)]
+mod model;
+
 use openidea_plugin::{
     Error, ExecutionConfigurations, Invocation, Plugin, PluginExecutionConfiguration, TestResults,
     diagnostics::DiagnosticsProvider,

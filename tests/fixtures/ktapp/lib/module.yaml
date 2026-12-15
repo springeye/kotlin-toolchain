@@ -1,0 +1,8 @@
+# Anchored to 0.14.1: `kotlin init --from-template=kotlin-multiplatform-library`
+# emits `product: {type: kmp/lib, platforms: [...]}`.
+product:
+  type: kmp/lib
+  platforms: [jvm, android, ios]
+
+dependencies:
+  - $libs.mylib
