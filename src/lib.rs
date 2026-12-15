@@ -34,8 +34,8 @@ mod problems;
 use std::collections::HashMap;
 
 use openidea_plugin::{
-    Error, ExecutionConfigurations, Invocation, Location, NotificationLevel, Plugin,
-    PluginExecutionConfiguration, PluginTestEvent, Position, TestResults,
+    Context, ContextValue, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
+    NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, StatusItem, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
     providers::{CompletionItem, Document, Providers},
@@ -47,15 +47,6 @@ use openidea_plugin::{
 pub struct Main {
     /// One incremental parser per test-run configuration id (`kt:<m>:test`).
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
-}
-
-impl Plugin for Main {
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        match id {
-            "show-problems" => show_problems(ctx),
-            _ => Err(format!("unknown command {id}").into()),
-        }
-    }
 }
 
 /// `Kotlin Toolchain: Show Problems`: runs `kotlin build` in the invoking
@@ -268,6 +259,94 @@ impl TestResults for Main {
 
 register_plugin!(Main, providers, diagnostics, execution_configurations, test_results);
 
+// ---- Task 8: project detection, status item and event-driven refresh ----
+
+/// The status bar item this plugin owns.
+const STATUS_ID: &str = "kotlin-toolchain";
+/// The `when`-clause context key reflecting whether the project is ours.
+const CONTEXT_KEY: &str = "kotlinToolchain.active";
+/// The configuration files whose changes trigger a status refresh.
+const CONFIG_FILES: [&str; 3] = ["project.yaml", "module.yaml", "catalog.yaml"];
+
+/// True when `root` is a Kotlin Toolchain project: it holds a `project.yaml`
+/// (multi-module) or a root `module.yaml` (single-module), the root markers of
+/// the 0.14.1 layout. A Gradle-only directory (`build.gradle.kts` etc.) is not
+/// one, and neither is a bare `catalog.yaml`.
+pub fn is_toolchain_project(root: &str, read: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["project.yaml", "module.yaml"].iter().any(|name| read(&format!("{root}/{name}")).is_some())
+}
+
+/// True when `path` is one of the configuration files and lies inside `root`
+/// (`\` and `/` are both accepted as separators).
+fn touches_config(path: &str, root: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let file = path.rsplit('/').next().unwrap_or("");
+    CONFIG_FILES.contains(&file) && (root.is_empty() || path.starts_with(&format!("{root}/")))
+}
+
+/// Recomputes toolchain-ness for `root` and mirrors it into the context key
+/// and the status bar item (tooltip lists the module count).
+fn refresh_project_status(root: &str, read: &dyn Fn(&str) -> Option<String>) {
+    let active = is_toolchain_project(root, read);
+    let _ = host::set_context(CONTEXT_KEY, ContextValue::Flag(active));
+    if active {
+        let modules = model::read_project(root, read).modules.len();
+        host::set_status_item(
+            STATUS_ID,
+            &StatusItem { text: "Kotlin Toolchain".into(), tooltip: Some(format!("{modules} modules")), command: None },
+        );
+    } else {
+        host::remove_status_item(STATUS_ID);
+    }
+}
+
+impl Main {
+    fn refresh_all_projects(&mut self) {
+        for project in host::projects().unwrap_or_default() {
+            let root = project.root().unwrap_or_default();
+            let read = |path: &str| -> Option<String> { project.read_file(path).ok() };
+            refresh_project_status(&root, &read);
+        }
+    }
+}
+
+impl Plugin for Main {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        // File-change events drive the status refresh; requires `events`.
+        let _ = host::subscribe(EventKind::FilesChanged);
+        self.refresh_all_projects();
+        Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+        for event in events {
+            if let Event::FilesChanged(batch) = event {
+                for project in host::projects().unwrap_or_default() {
+                    let root = project.root().unwrap_or_default();
+                    let changed = batch
+                        .created
+                        .iter()
+                        .chain(&batch.modified)
+                        .chain(&batch.removed)
+                        .any(|path| touches_config(path, &root));
+                    if changed {
+                        let read = |path: &str| -> Option<String> { project.read_file(path).ok() };
+                        refresh_project_status(&root, &read);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "show-problems" => show_problems(ctx),
+            _ => Err(format!("unknown command {id}").into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +523,115 @@ mod tests {
         assert_eq!(cmd.get_program().to_string_lossy(), "kotlin");
         let dbg = format!("{cmd:?}");
         assert!(dbg.contains(r#""test""#));
+    }
+
+    // ---- Task 8: project detection, status item, event refresh ----
+
+    #[test]
+    fn is_toolchain_project_recognizes_project_yaml() {
+        let read = |p: &str| (p.ends_with("/project.yaml")).then(|| "modules:\n  - //app\n".to_string());
+        assert!(is_toolchain_project("/proj", &read));
+    }
+
+    #[test]
+    fn is_toolchain_project_recognizes_root_module_yaml() {
+        let read = |p: &str| (p.ends_with("/module.yaml")).then(|| "product: jvm/app\n".to_string());
+        assert!(is_toolchain_project("/proj", &read));
+    }
+
+    #[test]
+    fn is_toolchain_project_rejects_gradle_only() {
+        let read = |p: &str| (p.ends_with("/build.gradle.kts")).then(|| "plugins {}\n".to_string());
+        assert!(!is_toolchain_project("/proj", &read));
+        assert!(!is_toolchain_project("/proj", &|_| None));
+    }
+
+    #[test]
+    fn activate_wires_context_subscription_and_status_item() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
+        assert_eq!(
+            mock.context_keys().get("kotlinToolchain.active"),
+            Some(&openidea_plugin::ContextValue::Flag(true))
+        );
+        assert!(mock.subscriptions().contains(&EventKind::FilesChanged));
+        let items = mock.status_items();
+        let item = items.get("kotlin-toolchain").expect("status item set");
+        assert_eq!(item.text, "Kotlin Toolchain");
+        let tooltip = item.tooltip.as_deref().expect("tooltip");
+        assert!(tooltip.contains('1'), "tooltip should list 1 module: {tooltip}");
+    }
+
+    #[test]
+    fn activate_without_toolchain_project_marks_inactive() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_project_root(Some("/gradle-proj"));
+        mock.add_file("/gradle-proj/build.gradle.kts", "plugins {}\n");
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
+        assert_eq!(
+            mock.context_keys().get("kotlinToolchain.active"),
+            Some(&openidea_plugin::ContextValue::Flag(false))
+        );
+        assert!(mock.status_items().get("kotlin-toolchain").is_none());
+    }
+
+    #[test]
+    fn handle_events_files_changed_refreshes_status() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
+
+        // A project.yaml edit that adds a second module updates the tooltip.
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
+        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        m.handle_events(
+            &[openidea_plugin::Event::FilesChanged(openidea_plugin::FilesChanged {
+                project: Some("/proj".into()),
+                modified: vec!["/proj/project.yaml".into()],
+                ..Default::default()
+            })],
+            &mock.invocation(),
+        );
+        let items = mock.status_items();
+        let item = items.get("kotlin-toolchain").expect("status item kept");
+        assert!(item.tooltip.as_deref().expect("tooltip").contains('2'), "tooltip: {:?}", item.tooltip);
+
+        // Unrelated files do not touch the status item.
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        m.handle_events(
+            &[openidea_plugin::Event::FilesChanged(openidea_plugin::FilesChanged {
+                project: Some("/proj".into()),
+                modified: vec!["/proj/src/main.kt".into()],
+                ..Default::default()
+            })],
+            &mock.invocation(),
+        );
+        let items = mock.status_items();
+        let item = items.get("kotlin-toolchain").expect("status item kept");
+        assert!(item.tooltip.as_deref().expect("tooltip").contains('2'), "unrelated change must not refresh");
+
+        // An event on the `removed` list (here: a stray module.yaml) also
+        // triggers a refresh; the project stays active on its project.yaml.
+        m.handle_events(
+            &[openidea_plugin::Event::FilesChanged(openidea_plugin::FilesChanged {
+                project: Some("/proj".into()),
+                removed: vec!["/proj/app/module.yaml".into()],
+                ..Default::default()
+            })],
+            &mock.invocation(),
+        );
+        assert_eq!(
+            mock.context_keys().get("kotlinToolchain.active"),
+            Some(&openidea_plugin::ContextValue::Flag(true))
+        );
+        assert!(mock.status_items().get("kotlin-toolchain").is_some());
     }
 }
