@@ -29,3 +29,8 @@ languages = ["yaml"]
 [[contributes.providers]]
 kinds = ["diagnostics"]
 languages = ["yaml"]
+
+# Run `kotlin build` and publish its per-file diagnostics (Task 7).
+[[contributes.commands]]
+id = "show-problems"
+title = "Kotlin Toolchain: Show Problems"

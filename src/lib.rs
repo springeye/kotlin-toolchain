@@ -27,11 +27,15 @@ mod testparse;
 #[allow(dead_code)]
 mod schema_keys;
 
+// `kotlin build` diagnostic output → editor diagnostics (Task 7).
+#[allow(dead_code)]
+mod problems;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
-    Error, ExecutionConfigurations, Invocation, Location, Plugin, PluginExecutionConfiguration,
-    PluginTestEvent, Position, TestResults,
+    Error, ExecutionConfigurations, Invocation, Location, NotificationLevel, Plugin,
+    PluginExecutionConfiguration, PluginTestEvent, Position, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
     providers::{CompletionItem, Document, Providers},
@@ -46,13 +50,60 @@ pub struct Main {
 }
 
 impl Plugin for Main {
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
-            // Placeholder for the phase-1 "show problems" pipeline (Task 6/7).
-            "show-problems" => Err("not implemented yet".into()),
+            "show-problems" => show_problems(ctx),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
+}
+
+/// `Kotlin Toolchain: Show Problems`: runs `kotlin build` in the invoking
+/// project and publishes one diagnostic per boxed problem to its file.
+///
+/// Deviation from the brief, anchored by real CLI 0.14.1 runs: the CLI has no
+/// `kotlin show problems` subcommand ("Error: no such subcommand problems"),
+/// so the diagnostics source is `kotlin build`'s boxed output (see
+/// `problems.rs` header and `tests/fixtures/problems-output-0.14.1.txt`).
+/// Publishing goes through `host::publish_diagnostics`, unlocked by
+/// `project.read` — no `diagnostics.publish` capability is declared. When the
+/// output is not a format we recognize (version drift), we notify instead of
+/// publishing anything.
+fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
+    let project = ctx.project().ok_or("show-problems needs an open project window")?;
+    let root = project.root().ok().unwrap_or_default();
+    let out = host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None)?;
+    let text = format!("{}{}", out.stdout, out.stderr);
+    if !problems::output_recognized(&text) {
+        host::notify(
+            NotificationLevel::Warning,
+            "Kotlin Toolchain",
+            "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
+        );
+        return Ok(None);
+    }
+    // Group by file first: publish replaces a path's whole set, so a
+    // per-diagnostic loop would keep only the last one per file.
+    let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
+    for (path, diagnostic) in problems::parse_problems_output(&text) {
+        // The CLI prints paths relative to the project root (with `\` on
+        // Windows, already normalized by the parser); make them absolute.
+        let absolute = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') || root.is_empty() {
+            path
+        } else {
+            format!("{root}/{path}")
+        };
+        match per_file.iter_mut().find(|(p, _)| *p == absolute) {
+            Some((_, items)) => items.push(diagnostic),
+            None => per_file.push((absolute, vec![diagnostic])),
+        }
+    }
+    let mut count = 0usize;
+    for (path, items) in &per_file {
+        host::publish_diagnostics(path, items)?;
+        count += items.len();
+    }
+    Ok(Some(format!("published {count} diagnostics")))
 }
 
 /// True for the Toolchain YAML files this plugin serves completion/definition on.
@@ -229,10 +280,57 @@ mod tests {
     }
 
     #[test]
-    fn show_problems_is_a_placeholder() {
-        let host = openidea_plugin::mock::MockHost::install();
-        let err = Main::default().run_command("show-problems", &host.invocation(), None).unwrap_err();
-        assert_eq!(err.to_string(), "not implemented yet");
+    fn show_problems_publishes_diagnostics() {
+        use openidea_plugin::Severity;
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let fixture = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/problems-output-0.14.1.txt"
+        ))
+        .unwrap();
+        mock.on_process("kotlin", move |args, _stdin| {
+            assert_eq!(args, &["build".to_string()]);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main::default();
+        let result = m.run_command("show-problems", &mock.invocation(), None).unwrap();
+        assert_eq!(result.as_deref(), Some("published 3 diagnostics"));
+        let diags = mock.diagnostics();
+        let file = diags.get("/proj/src/main.kt").expect("diagnostics published");
+        assert_eq!(file.len(), 3);
+        assert!(file.iter().any(|d| d.severity == Severity::Error && d.range.start.line == 1));
+        assert!(file.iter().any(|d| d.severity == Severity::Warning && d.range.start.line == 4));
+        // The command really ran `kotlin build` inside the project.
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "kotlin");
+        assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+    }
+
+    #[test]
+    fn show_problems_unknown_format_notifies_and_publishes_nothing() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "some unrecognized tool output\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main::default();
+        let result = m.run_command("show-problems", &mock.invocation(), None).unwrap();
+        assert!(result.is_none());
+        assert!(mock.provider_diagnostics().is_empty());
+        let notes = mock.notifications();
+        assert!(notes.iter().any(|n| n.body.contains("无法解析输出")));
     }
 
     #[test]
