@@ -14,6 +14,26 @@ use openidea_plugin::{host, LogLevel, OutputMode, PluginExecutionConfiguration, 
 /// Host-side safety cap: configurations are limited to 1000 / 4 MiB.
 pub const MAX_CONFIGS: usize = 900;
 
+/// Task 15：配置 id 合规化。宿主 `validate_item_id`（ide-extension/src/
+/// manifest.rs:669-677）要求 `[a-z0-9][a-z0-9._-]*` 且 ≤64 字符，此前的
+/// `kt:<module>:test` 含冒号与可能的大写会被整批拒绝。格式改为
+/// `kt.<slug>.run|.test`：slug 为模块 id 小写、非 `[a-z0-9._-]` 字符替换
+/// 为 `-`；首字符不是 `[a-z0-9]` 时补 `m-` 前缀；截断保总长 ≤64。
+pub fn config_id(module: &str, test: bool) -> String {
+    let kind = if test { "test" } else { "run" };
+    let mut slug: String = module
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .collect();
+    if !slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+        slug = format!("m-{slug}");
+    }
+    // "kt." + slug + "." + kind ≤ 64 → slug ≤ 64 - 4 - 5。
+    slug.truncate(55);
+    format!("kt.{slug}.{kind}")
+}
+
 fn cwd_for(root: &str, m: &ToolchainModule) -> String {
     let root = root.trim_end_matches(['/', '\\']);
     if m.path.is_empty() {
@@ -36,7 +56,7 @@ fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, label: 
     PluginExecutionConfiguration {
         launch: PluginLaunchConfiguration {
             config: PluginRunConfiguration {
-                id: format!("kt:{}:{}", m.id, if test { "test" } else { "run" }),
+                id: config_id(&m.id, test),
                 name: format!("{} (Toolchain {})", m.id, label),
                 program: crate::cli::KOTLIN_PROGRAM.into(),
                 args,
@@ -85,9 +105,10 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
 }
 
 /// Task 14：从 `path`（文件）向上找最近的 `module.yaml`，返回
-/// `(module id, 配置 id)`。`test=true` → `kt:<id>:test`（任何模块都有）；
-/// `test=false` → `kt:<id>:run`（仅 jvm/app 模块存在该配置，仍返回 id，
-/// 由调用方在 start_run 失败时提示）。不在任何模块内 → `None`。
+/// `(module id, 配置 id)`。`test=true` → `kt.<slug>.test`（任何模块都有）；
+/// `test=false` → `kt.<slug>.run`（仅 jvm/app 模块存在该配置，仍返回 id，
+/// 由调用方在 start_run 失败时提示）。slug 规则见 `config_id`（Task 15）。
+/// 不在任何模块内 → `None`。
 ///
 /// 向上搜索不会越过项目根（`root` 之外不认），路径分隔符 `/`、`\` 均可。
 pub fn config_id_for_file(
@@ -112,8 +133,7 @@ pub fn config_id_for_file(
             // 模块必须仍在项目根内（单模块项目 dir == root 也算）。
             if root_prefix.is_empty() || dir == root || dir.starts_with(&root_prefix) {
                 if let Ok(m) = parse_module_yaml(&text, &format!("{dir}/module.yaml")) {
-                    let kind = if test { "test" } else { "run" };
-                    return Some((m.id.clone(), format!("kt:{}:{kind}", m.id)));
+                    return Some((m.id.clone(), config_id(&m.id, test)));
                 }
                 return None;
             }
@@ -155,7 +175,7 @@ mod tests {
         ]);
         let (module, id) = config_id_for_file("/proj", "/proj/app/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "app");
-        assert_eq!(id, "kt:app:test");
+        assert_eq!(id, "kt.app.test");
     }
 
     #[test]
@@ -166,7 +186,7 @@ mod tests {
         ]);
         let (module, id) = config_id_for_file("/proj", "/proj/app/module.yaml", &read, true).unwrap();
         assert_eq!(module, "app");
-        assert_eq!(id, "kt:app:test");
+        assert_eq!(id, "kt.app.test");
     }
 
     #[test]
@@ -177,7 +197,7 @@ mod tests {
         ]);
         let (module, id) = config_id_for_file("/proj", "/proj/lib/src/L.kt", &read, false).unwrap();
         assert_eq!(module, "lib");
-        assert_eq!(id, "kt:lib:run");
+        assert_eq!(id, "kt.lib.run");
     }
 
     #[test]
@@ -190,7 +210,7 @@ mod tests {
         ]);
         let (module, id) = config_id_for_file("/proj", "/proj/app/src/inner/A.kt", &read, true).unwrap();
         assert_eq!(module, "inner");
-        assert_eq!(id, "kt:inner:test");
+        assert_eq!(id, "kt.inner.test");
     }
 
     #[test]
@@ -207,7 +227,7 @@ mod tests {
         let read = mem_files(&[("solo/module.yaml", "product: jvm/app\n")]);
         let (module, id) = config_id_for_file("/solo", "/solo/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "solo");
-        assert_eq!(id, "kt:solo:test");
+        assert_eq!(id, "kt.solo.test");
     }
 
     #[test]
@@ -224,6 +244,47 @@ mod tests {
         ]);
         let (module, _) = config_id_for_file("C:\\proj", "C:\\proj\\app\\src\\Main.kt", &read, true).unwrap();
         assert_eq!(module, "app");
+    }
+
+    // ---- Task 15: 配置 id 合规（宿主 validate_item_id: [a-z0-9][a-z0-9._-]* ≤64）----
+
+    #[test]
+    fn config_ids_pass_host_item_id_rules() {
+        let ok = |id: &str| {
+            let mut cs = id.chars();
+            cs.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+                && id.len() <= 64
+        };
+        let read = mem_two_modules();
+        for c in configurations_for("proj", &read) {
+            let id = c.launch.config.id;
+            assert!(ok(&id), "id {id} 违反宿主 validate_item_id 规则");
+        }
+    }
+
+    #[test]
+    fn illegal_module_names_are_slugified() {
+        assert_eq!(config_id("My Module:1", true), "kt.my-module-1.test");
+        assert_eq!(config_id("APP", false), "kt.app.run");
+        assert_eq!(config_id("app", true), "kt.app.test");
+        // 首字符非 [a-z0-9] 时补前缀保证合规。
+        let fixed = config_id("_hidden", true);
+        assert!(fixed.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()), "{fixed}");
+        // 截断保 ≤64。
+        let long = "m".repeat(80);
+        assert!(config_id(&long, true).len() <= 64);
+    }
+
+    #[test]
+    fn config_id_for_file_uses_same_compliant_ids() {
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //My App\n"),
+            ("My App/module.yaml", "product: jvm/app\n"),
+        ]);
+        let (module, id) = config_id_for_file("/proj", "/proj/My App/src/Main.kt", &read, true).unwrap();
+        assert_eq!(module, "My App");
+        assert_eq!(id, "kt.my-app.test");
     }
 
     /// Two modules (one jvm/app, one lib) + a no-product module.
@@ -254,7 +315,7 @@ mod tests {
         let configs = configurations_for("proj", &read);
         assert_eq!(configs.len(), 4, "2 test + 1 run for jvm/app + 1 test for the other modules");
         let test_app = &configs[0].launch.config;
-        assert_eq!(test_app.id, "kt:app:test");
+        assert_eq!(test_app.id, "kt.app.test");
         assert_eq!(test_app.name, "app (Toolchain test)");
         assert_eq!(test_app.program, "kotlin");
         assert_eq!(
@@ -266,16 +327,16 @@ mod tests {
         assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
 
         let run_app = &configs[1].launch.config;
-        assert_eq!(run_app.id, "kt:app:run");
+        assert_eq!(run_app.id, "kt.app.run");
         assert_eq!(run_app.name, "app (Toolchain run)");
         assert_eq!(run_app.args, vec!["run".to_string(), "-m".to_string(), "app".to_string()]);
         assert!(!run_app.test, "run configuration must set test: false");
         assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
 
         // Non-app modules get test only.
-        assert_eq!(configs[2].launch.config.id, "kt:lib:test");
+        assert_eq!(configs[2].launch.config.id, "kt.lib.test");
         assert_eq!(configs[2].output_mode, OutputMode::Pipes);
-        assert_eq!(configs[3].launch.config.id, "kt:noprod:test");
+        assert_eq!(configs[3].launch.config.id, "kt.noprod.test");
     }
 
     #[test]
@@ -294,7 +355,7 @@ mod tests {
         let configs = configurations_for("/repos/solo", &read);
         assert_eq!(configs.len(), 2, "one test + one run for the jvm/app module");
         assert_eq!(configs[0].launch.config.cwd.as_deref(), Some("/repos/solo"));
-        assert_eq!(configs[0].launch.config.id, "kt:solo:test");
+        assert_eq!(configs[0].launch.config.id, "kt.solo.test");
     }
 
     #[test]

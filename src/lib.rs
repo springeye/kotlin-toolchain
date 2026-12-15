@@ -279,17 +279,40 @@ impl DiagnosticsProvider for Main {
     }
 }
 
+/// Task 15：项目根归一化。宿主传 `workspace_root.to_string_lossy()`
+/// （Windows 原生反斜杠、可能带尾分隔符），SDK `Project::root()` 返回
+/// IPC 形式（wit_host.rs:1141：paths reach plugins in IPC form `/` on
+/// Windows）——精确比较永不相等，必须先归一化再比。
+fn norm_root(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
 impl ExecutionConfigurations for Main {
     fn execution_configurations(&mut self, project_root: &str) -> Vec<PluginExecutionConfiguration> {
         // The export callback only reads project files; window APIs are forbidden here.
         let projects = host::projects().unwrap_or_default();
-        // Only the project matching `project_root`; never fall back to another
-        // project's files (a mismatched root yields an empty list).
-        let project = projects
+        // Only the project matching `project_root`（归一化后比较）; never fall
+        // back to another project's files (a mismatched root yields an empty list).
+        let wanted = norm_root(project_root);
+        let project = match projects
             .iter()
-            .find(|p| p.root().ok().as_deref() == Some(project_root));
-        let read = |path: &str| -> Option<String> { project?.read_file(path).ok() };
-        runconfigs::configurations_for(project_root, &read)
+            .find(|p| p.root().ok().as_ref().map(|r| norm_root(r)).as_deref() == Some(wanted.as_str()))
+        {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        // 用 IPC 形式的根构造文件路径（cwd/路径拼接同形），read_file 入参也
+        // 归一化为 `/` 分隔：真实宿主按 PathBuf 解析无所谓，mock 按文本匹配。
+        let root = match project.root() {
+            Ok(r) => norm_root(&r),
+            Err(_) => norm_root(project_root),
+        };
+        let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
+        runconfigs::configurations_for(&root, &read)
     }
 }
 
@@ -946,10 +969,31 @@ mod tests {
         };
         let app_configs: Vec<_> = runconfigs::configurations_for("/proj", &read)
             .into_iter()
-            .filter(|c| c.launch.config.id.starts_with("kt:app:"))
+            .filter(|c| c.launch.config.id.starts_with("kt.app."))
             .collect();
         mock.set_execution_configurations(app_configs);
         mock
+    }
+
+    #[test]
+    fn execution_configurations_matches_native_and_ipc_roots() {
+        // Task 15：宿主传 workspace_root.to_string_lossy()（Windows 原生反斜杠），
+        // SDK Project::root() 返回 IPC 形式（wit_host.rs:1141 注释：paths reach
+        // plugins in IPC form `/` on Windows）→ 必须归一化后比较。
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("C:/proj"));
+        mock.add_file("C:/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("C:/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        // IPC 正斜杠形式。
+        assert!(!m.execution_configurations("C:/proj").is_empty());
+        // 原生反斜杠形式（修复前静默空返回）。
+        assert!(!m.execution_configurations("C:\\proj").is_empty());
+        // 带尾部斜杠也归一化命中。
+        assert!(!m.execution_configurations("C:/proj/").is_empty());
+        // 其他项目根仍为空（不得回落到别的项目的文件）。
+        assert!(m.execution_configurations("C:/other").is_empty());
+        assert!(m.execution_configurations("C:\\proj\\sub").is_empty());
     }
 
     #[test]
@@ -958,10 +1002,10 @@ mod tests {
         mock.select_paths(&["/proj/app/src/Main.kt"]);
         let mut m = Main::default();
         let out = m.run_command("test-kotlin", &mock.invocation(), None).unwrap();
-        assert_eq!(out.as_deref(), Some("started kt:app:test (mock-run-0)"));
+        assert_eq!(out.as_deref(), Some("started kt.app.test (mock-run-0)"));
         let runs = mock.configuration_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].1, "kt:app:test");
+        assert_eq!(runs[0].1, "kt.app.test");
         assert!(!runs[0].3, "must not be a debug launch");
     }
 
@@ -972,8 +1016,8 @@ mod tests {
         mock.open_editor("/proj/app/src/Main.kt", "kotlin", "fun main() {}\n", &[]);
         let mut m = Main::default();
         let out = m.run_command("run-kotlin", &mock.invocation(), None).unwrap();
-        assert_eq!(out.as_deref(), Some("started kt:app:run (mock-run-0)"));
-        assert_eq!(mock.configuration_runs()[0].1, "kt:app:run");
+        assert_eq!(out.as_deref(), Some("started kt.app.run (mock-run-0)"));
+        assert_eq!(mock.configuration_runs()[0].1, "kt.app.run");
     }
 
     #[test]
