@@ -97,7 +97,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
-source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.60#f18c9e997d31e658cfba4287756e738eab88f0a6"
+source = "git+https://github.com/l0ng-ai/openidea?rev=07f28f1#07f28f1685e8889a044409ec33927ac10d635b33"
 dependencies = [
  "serde",
  "serde_json",
