@@ -7,6 +7,7 @@ mod cli;
 // project.yaml / module.yaml model + parsing; consumed by Tasks 3-7.
 #[allow(dead_code)]
 mod model;
+pub mod tokens;
 
 // YAML completion + $catalog/$libs navigation (Task 3).
 #[allow(dead_code)]
@@ -43,6 +44,7 @@ use openidea_plugin::{
     host,
     providers::{CompletionItem, Document, Providers},
     register_plugin,
+    semantic_tokens::{SemanticToken, SemanticTokens},
 };
 
 /// One instance lives as long as the plugin's Wasm instance.
@@ -292,8 +294,19 @@ impl TestResults for Main {
 }
 
 register_plugin!(
-    Main, providers, diagnostics, execution_configurations, test_results, views
+    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens
 );
+
+// ---- Task 12: semantic-tokens provider wiring ----
+
+impl SemanticTokens for Main {
+    fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
+        if doc.language != "kotlin" {
+            return Vec::new();
+        }
+        tokens::tokenize(&doc.text)
+    }
+}
 
 
 // ---- Task 8: project detection, status item and event-driven refresh ----
