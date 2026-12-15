@@ -36,6 +36,15 @@ languages = ["yaml"]
 kinds = ["semantic-tokens"]
 languages = ["kotlin"]
 
+# Kotlin 源码识别（Task 13，降级自研）：宿主提供语法符号，插件补
+# definitions/references 边与 definition/diagnostics provider。
+[[contributes.documentIndexers]]
+extensions = ["kt"]
+
+[[contributes.providers]]
+kinds = ["definition", "diagnostics"]
+languages = ["kotlin"]
+
 # "Kotlin Toolchain" tool-window tree (Task 11): project → modules → product.
 [[contributes.views]]
 id = "kotlin-structure"

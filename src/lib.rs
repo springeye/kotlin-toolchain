@@ -32,6 +32,9 @@ mod schema_keys;
 #[allow(dead_code)]
 mod problems;
 
+// Kotlin 源码识别：索引边 / definition / 轻量诊断（Task 13）。
+mod kotlinnav;
+
 // "Kotlin Toolchain" tool-window tree view (Task 11).
 mod views_tree;
 
@@ -42,6 +45,7 @@ use openidea_plugin::{
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, StatusItem, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
+    indexing::{Document as IndexDocument, DocumentIndexer, Edges},
     providers::{CompletionItem, Document, Providers},
     register_plugin,
     semantic_tokens::{SemanticToken, SemanticTokens},
@@ -215,6 +219,10 @@ impl Providers for Main {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if doc.language == "kotlin" {
+            // Task 13：`at` 位置词命中本文件已知 Kotlin 声明 → 定义位置。
+            return kotlinnav::definition_at(&doc.path, &doc.text, at).into_iter().collect();
+        }
         if !is_toolchain_yaml(doc) {
             return Vec::new();
         }
@@ -225,6 +233,10 @@ impl Providers for Main {
 
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
+        if doc.language == "kotlin" {
+            // Task 13：轻量语法级诊断（未闭合块注释 / 顶层声明重复）。
+            return kotlinnav::check_kotlin(&doc.text);
+        }
         if doc.language != "yaml" {
             return Vec::new();
         }
@@ -294,8 +306,24 @@ impl TestResults for Main {
 }
 
 register_plugin!(
-    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens
+    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing
 );
+
+// ---- Task 13: document-indexer export for .kt files ----
+
+/// .kt 文件交给自研索引；其余文件（理论上不会被宿主分发，保险起见）返回空边。
+fn is_kotlin_file(path: &str) -> bool {
+    path.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase().ends_with(".kt")
+}
+
+impl DocumentIndexer for Main {
+    fn index(&mut self, doc: &IndexDocument) -> Edges {
+        if !is_kotlin_file(&doc.path) {
+            return Edges::default();
+        }
+        kotlinnav::index(doc)
+    }
+}
 
 // ---- Task 12: semantic-tokens provider wiring ----
 
@@ -344,7 +372,13 @@ fn refresh_project_status(root: &str, read: &dyn Fn(&str) -> Option<String>) {
         let modules = model::read_project(root, read).modules.len();
         host::set_status_item(
             STATUS_ID,
-            &StatusItem { text: "Kotlin Toolchain".into(), tooltip: Some(format!("{modules} modules")), command: None },
+            &StatusItem {
+                text: "Kotlin Toolchain".into(),
+                tooltip: Some(format!(
+                    "{modules} modules · 安装 kotlin-lsp 可获得完整源码导航（宿主已内置配置）"
+                )),
+                command: None,
+            },
         );
     } else {
         host::remove_status_item(STATUS_ID);
