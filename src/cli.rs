@@ -16,3 +16,10 @@ pub fn kotlin_command(args: &[&str]) -> Command {
     cmd.args(args);
     cmd
 }
+
+/// [`kotlin_command`] for the host process API (`host::run_command`), which
+/// takes the SDK's own `host::Command` (its `process:kotlin` resolution and
+/// project cwd come from the host, not from this process).
+pub fn kotlin_host_command(args: &[&str]) -> openidea_plugin::host::Command {
+    openidea_plugin::host::Command::new(KOTLIN_PROGRAM).args(args.iter().copied())
+}

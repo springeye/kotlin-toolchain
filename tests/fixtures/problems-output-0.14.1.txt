@@ -1,0 +1,23 @@
+    ╭─ WARNING: 'fun old(): Unit' is deprecated. old one.
+    │ → src\main.kt:5:5 (probe)
+    │
+  5 │     old()
+    │     ⌃⌃⌃
+    ╰─
+✓ Compilation successful for 'probe' [jvm]
+Build successful
+
+    ╭─ ERROR: Initializer type mismatch: expected 'Int', actual 'String'.
+    │ → src\main.kt:2:16 (probe)
+    │
+  2 │     val x: Int = "not a number"
+    │                ⌃
+    ╰─
+    ╭─ ERROR: Unresolved reference 'undefinedFunction'.
+    │ → src\main.kt:3:5 (probe)
+    │
+  3 │     undefinedFunction()
+    │     ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+    ╰─
+
+ERROR: Task ':probe:compileJvm' failed: Kotlin compilation failed with 2 errors (see above)
