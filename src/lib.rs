@@ -325,6 +325,46 @@ impl DocumentIndexer for Main {
     }
 }
 
+// ---- Task 14: Run/Test Kotlin (current module) ----
+
+/// 「Run/Test Kotlin (current module)」：从命令目标文件（projectView 选中
+/// 的路径优先，退化为当前编辑器文件）向上找最近 `module.yaml` 定模块，
+/// 再用 `host::start_run` 启动本插件导出的对应 run/test 配置。找不到模块
+/// 或配置不存在时 notify Info，不报错打断。
+fn run_kotlin(ctx: &Invocation, test: bool) -> Result<Option<String>, Error> {
+    let project = ctx.project().ok_or("run/test needs an open project window")?;
+    let root = project.root().ok().unwrap_or_default();
+    let path = ctx
+        .selected_paths()
+        .first()
+        .cloned()
+        .or_else(|| ctx.editor().map(|e| e.path()))
+        .unwrap_or_default();
+    let read = |p: &str| project.read_file(p).ok();
+    let kind = if test { "test" } else { "run" };
+    match runconfigs::config_id_for_file(&root, &path, &read, test) {
+        Some((module, config_id)) => match host::start_run(&config_id, &[], false) {
+            Ok(run_id) => Ok(Some(format!("started {config_id} ({run_id})"))),
+            Err(_) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!("模块 {module} 没有可用的 {kind} 配置（run 仅支持 product: jvm/app 模块）"),
+                );
+                Ok(None)
+            }
+        },
+        None => {
+            host::notify(
+                NotificationLevel::Info,
+                "Kotlin Toolchain",
+                "未找到 Kotlin Toolchain 模块（向上未找到 module.yaml）",
+            );
+            Ok(None)
+        }
+    }
+}
+
 // ---- Task 12: semantic-tokens provider wiring ----
 
 impl SemanticTokens for Main {
@@ -423,10 +463,12 @@ impl Plugin for Main {
         }
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "show-problems" => show_problems(ctx),
             "sync" => sync_command(ctx),
+            "run-kotlin" => run_kotlin(ctx, false),
+            "test-kotlin" => run_kotlin(ctx, true),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -796,5 +838,181 @@ mod tests {
             // to the non-Toolchain notice — also graceful, no panic.
             Ok(_) => assert!(host.notifications().iter().any(|n| n.body.contains("不是 Kotlin Toolchain 项目"))),
         }
+    }
+
+    // ---- Task 13: Kotlin 源码识别 ----
+
+    const KT_SAMPLE: &str = "class Greeter {\n    fun greet() {}\n}\nfun main() {\n    Greeter().greet()\n}\n";
+
+    #[test]
+    fn indexer_indexes_kt_documents() {
+        let mut m = Main::default();
+        let doc = IndexDocument {
+            path: "/proj/app/src/Main.kt".into(),
+            text: KT_SAMPLE.into(),
+            symbols: Vec::new(),
+        };
+        let edges = m.index(&doc);
+        let defs: Vec<&str> = edges.definitions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(defs, vec!["kt:Greeter", "kt:greet", "kt:main"]);
+        assert!(edges.references.iter().any(|a| a.key == "kt:Greeter" && a.range.start.line == 4));
+        assert!(!edges.aliases.is_empty() || true, "aliases stay empty for kotlin");
+        assert!(edges.aliases.is_empty());
+        assert!(edges.markers.is_empty());
+    }
+
+    #[test]
+    fn indexer_ignores_non_kt_files() {
+        let mut m = Main::default();
+        let doc = IndexDocument {
+            path: "/proj/app/src/Main.rs".into(),
+            text: "class Greeter {}\n".into(),
+            symbols: Vec::new(),
+        };
+        let edges = m.index(&doc);
+        assert!(edges.definitions.is_empty());
+    }
+
+    #[test]
+    fn kotlin_definition_provider_hits_and_misses() {
+        let mut m = Main::default();
+        let doc = Document {
+            path: "/proj/app/src/Main.kt".into(),
+            language: "kotlin".into(),
+            version: 1,
+            text: KT_SAMPLE.into(),
+        };
+        // `Greeter().greet()` 第 4 行的 Greeter → 跳到第 0 行声明。
+        let locs = m.definition(&doc, Position::new(4, 5));
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/proj/app/src/Main.kt");
+        assert_eq!(locs[0].range.start, Position::new(0, 6));
+        // 未知词不命中。
+        assert!(m.definition(&doc, Position::new(4, 12)).is_empty());
+    }
+
+    #[test]
+    fn kotlin_diagnostics_provider_reports_light_issues() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.open_editor("/proj/app/src/Bad.kt", "kotlin", "/* open\nfun dup() {}\nfun dup() {}\n", &[]);
+        mock.refresh_diagnostics(&mut Main::default());
+        let diags = mock.provider_diagnostics()["/proj/app/src/Bad.kt"].clone();
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("unclosed-block-comment")));
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("duplicate-declaration")));
+
+        // 干净文件清除旧诊断；非 kotlin 不检查。
+        mock.open_editor("/proj/app/src/Ok.kt", "kotlin", "fun main() {}\n", &[]);
+        mock.refresh_diagnostics(&mut Main::default());
+        assert!(mock.provider_diagnostics().get("/proj/app/src/Ok.kt").is_none());
+        mock.open_editor("/proj/app/src/x.py", "python", "/* open\n", &[]);
+        mock.refresh_diagnostics(&mut Main::default());
+        assert!(mock.provider_diagnostics().get("/proj/app/src/x.py").is_none());
+    }
+
+    #[test]
+    fn status_tooltip_hints_kotlin_lsp() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        m.run_command("sync", &mock.invocation(), None).unwrap();
+        let items = mock.status_items();
+        let item = items.get("kotlin-toolchain").expect("status item");
+        let tooltip = item.tooltip.as_deref().expect("tooltip");
+        assert!(tooltip.contains("安装 kotlin-lsp 可获得完整源码导航"), "{tooltip}");
+        assert!(!tooltip.contains('\u{fffd}'), "tooltip must be valid text");
+        assert!(mock.notifications().iter().all(|n| !n.body.contains("kotlin-lsp")), "no popup for the hint");
+    }
+
+    // ---- Task 14: Run/Test Kotlin (current module) ----
+
+    fn mock_toolchain_project() -> openidea_plugin::mock::MockHost {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        // 注册插件导出的执行配置（与 execution_configurations 导出同构）。
+        let read = |p: &str| -> Option<String> {
+            let norm = p.replace('\\', "/");
+            match norm.as_str() {
+                "/proj/project.yaml" => Some("modules:\n  - //app\n  - //lib\n".into()),
+                "/proj/app/module.yaml" => Some("product: jvm/app\n".into()),
+                "/proj/lib/module.yaml" => Some("product: jvm/library\n".into()),
+                _ => None,
+            }
+        };
+        let app_configs: Vec<_> = runconfigs::configurations_for("/proj", &read)
+            .into_iter()
+            .filter(|c| c.launch.config.id.starts_with("kt:app:"))
+            .collect();
+        mock.set_execution_configurations(app_configs);
+        mock
+    }
+
+    #[test]
+    fn test_kotlin_on_app_module_starts_test_config() {
+        let mock = mock_toolchain_project();
+        mock.select_paths(&["/proj/app/src/Main.kt"]);
+        let mut m = Main::default();
+        let out = m.run_command("test-kotlin", &mock.invocation(), None).unwrap();
+        assert_eq!(out.as_deref(), Some("started kt:app:test (mock-run-0)"));
+        let runs = mock.configuration_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, "kt:app:test");
+        assert!(!runs[0].3, "must not be a debug launch");
+    }
+
+    #[test]
+    fn run_kotlin_on_app_module_starts_run_config() {
+        let mock = mock_toolchain_project();
+        // 无选中路径：退化为当前编辑器文件。
+        mock.open_editor("/proj/app/src/Main.kt", "kotlin", "fun main() {}\n", &[]);
+        let mut m = Main::default();
+        let out = m.run_command("run-kotlin", &mock.invocation(), None).unwrap();
+        assert_eq!(out.as_deref(), Some("started kt:app:run (mock-run-0)"));
+        assert_eq!(mock.configuration_runs()[0].1, "kt:app:run");
+    }
+
+    #[test]
+    fn run_kotlin_on_lib_module_notifies_no_run_config() {
+        let mock = mock_toolchain_project();
+        mock.select_paths(&["/proj/lib/src/L.kt"]);
+        let mut m = Main::default();
+        let out = m.run_command("run-kotlin", &mock.invocation(), None).unwrap();
+        assert!(out.is_none());
+        assert!(
+            mock.notifications().iter().any(|n| n.body.contains("没有可用的 run 配置")),
+            "{:?}",
+            mock.notifications()
+        );
+    }
+
+    #[test]
+    fn run_kotlin_outside_any_module_notifies() {
+        let mock = mock_toolchain_project();
+        mock.select_paths(&["/proj/README.md"]);
+        let mut m = Main::default();
+        let out = m.run_command("run-kotlin", &mock.invocation(), None).unwrap();
+        assert!(out.is_none());
+        assert!(
+            mock.notifications().iter().any(|n| n.body.contains("未找到 Kotlin Toolchain 模块")),
+            "{:?}",
+            mock.notifications()
+        );
+        assert!(mock.configuration_runs().is_empty());
+    }
+
+    #[test]
+    fn test_kotlin_outside_project_notifies() {
+        let mock = mock_toolchain_project();
+        mock.select_paths(&["/elsewhere/src/Main.kt"]);
+        let mut m = Main::default();
+        let out = m.run_command("test-kotlin", &mock.invocation(), None).unwrap();
+        assert!(out.is_none());
+        assert!(mock.notifications().iter().any(|n| n.body.contains("未找到 Kotlin Toolchain 模块")));
+        assert!(mock.configuration_runs().is_empty());
     }
 }

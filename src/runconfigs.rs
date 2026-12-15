@@ -8,7 +8,7 @@
 //! The export callback path must only read files: no window host API
 //! (pick/input/notify) is ever touched here.
 
-use crate::model::{read_project, ProductKind, ToolchainModule};
+use crate::model::{parse_module_yaml, read_project, ProductKind, ToolchainModule};
 use openidea_plugin::{host, LogLevel, OutputMode, PluginExecutionConfiguration, PluginLaunchConfiguration, PluginRunConfiguration};
 
 /// Host-side safety cap: configurations are limited to 1000 / 4 MiB.
@@ -84,10 +84,147 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
     configs
 }
 
+/// Task 14：从 `path`（文件）向上找最近的 `module.yaml`，返回
+/// `(module id, 配置 id)`。`test=true` → `kt:<id>:test`（任何模块都有）；
+/// `test=false` → `kt:<id>:run`（仅 jvm/app 模块存在该配置，仍返回 id，
+/// 由调用方在 start_run 失败时提示）。不在任何模块内 → `None`。
+///
+/// 向上搜索不会越过项目根（`root` 之外不认），路径分隔符 `/`、`\` 均可。
+pub fn config_id_for_file(
+    root: &str,
+    path: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    test: bool,
+) -> Option<(String, String)> {
+    let norm = |p: &str| p.replace('\\', "/");
+    let root = norm(root).trim_end_matches('/').to_string();
+    let path = norm(path);
+    let root_prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+    if !root_prefix.is_empty() && !path.starts_with(&root_prefix) {
+        return None;
+    }
+    let mut dir = std::path::Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    loop {
+        if let Some(text) = read(&format!("{dir}/module.yaml")) {
+            // 模块必须仍在项目根内（单模块项目 dir == root 也算）。
+            if root_prefix.is_empty() || dir == root || dir.starts_with(&root_prefix) {
+                if let Ok(m) = parse_module_yaml(&text, &format!("{dir}/module.yaml")) {
+                    let kind = if test { "test" } else { "run" };
+                    return Some((m.id.clone(), format!("kt:{}:{kind}", m.id)));
+                }
+                return None;
+            }
+            return None;
+        }
+        if dir == root || dir.is_empty() {
+            return None;
+        }
+        match std::path::Path::new(&dir).parent() {
+            Some(p) => dir = p.to_string_lossy().replace('\\', "/"),
+            None => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    // ---- Task 14: config_id_for_file ----
+
+    fn mem_files(files: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let files: Vec<(String, String)> = files
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        move |path: &str| {
+            let norm = path.replace('\\', "/");
+            files.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn kt_file_in_app_module_maps_to_test_config() {
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //app\n"),
+            ("app/module.yaml", "product: jvm/app\n"),
+        ]);
+        let (module, id) = config_id_for_file("/proj", "/proj/app/src/Main.kt", &read, true).unwrap();
+        assert_eq!(module, "app");
+        assert_eq!(id, "kt:app:test");
+    }
+
+    #[test]
+    fn yaml_selected_path_also_resolves_to_its_module() {
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //app\n"),
+            ("app/module.yaml", "product: jvm/app\n"),
+        ]);
+        let (module, id) = config_id_for_file("/proj", "/proj/app/module.yaml", &read, true).unwrap();
+        assert_eq!(module, "app");
+        assert_eq!(id, "kt:app:test");
+    }
+
+    #[test]
+    fn run_config_id_only_for_requested_kind() {
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //lib\n"),
+            ("lib/module.yaml", "product: jvm/library\n"),
+        ]);
+        let (module, id) = config_id_for_file("/proj", "/proj/lib/src/L.kt", &read, false).unwrap();
+        assert_eq!(module, "lib");
+        assert_eq!(id, "kt:lib:run");
+    }
+
+    #[test]
+    fn nearest_module_yaml_wins() {
+        // app/src/inner/module.yaml 比 app/module.yaml 更近。
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //app\n"),
+            ("app/module.yaml", "product: jvm/app\n"),
+            ("app/src/inner/module.yaml", "product: jvm/library\n"),
+        ]);
+        let (module, id) = config_id_for_file("/proj", "/proj/app/src/inner/A.kt", &read, true).unwrap();
+        assert_eq!(module, "inner");
+        assert_eq!(id, "kt:inner:test");
+    }
+
+    #[test]
+    fn file_outside_project_root_is_none() {
+        let read = mem_files(&[("project.yaml", "modules:\n  - //app\n")]);
+        assert!(config_id_for_file("/proj", "/other/src/Main.kt", &read, true).is_none());
+    }
+
+    #[test]
+    fn file_in_root_without_any_module_yaml_is_none() {
+        let read = mem_files(&[("project.yaml", "modules:\n  - //app\n")]);
+        assert!(config_id_for_file("/proj", "/proj/README.md", &read, true).is_none());
+        // 根目录自身的 module.yaml（单模块项目）能命中。
+        let read = mem_files(&[("solo/module.yaml", "product: jvm/app\n")]);
+        let (module, id) = config_id_for_file("/solo", "/solo/src/Main.kt", &read, true).unwrap();
+        assert_eq!(module, "solo");
+        assert_eq!(id, "kt:solo:test");
+    }
+
+    #[test]
+    fn invalid_module_yaml_is_none_not_panic() {
+        let read = mem_files(&[("solo/module.yaml", "product: [unclosed\n")]);
+        assert!(config_id_for_file("/solo", "/solo/src/Main.kt", &read, true).is_none());
+    }
+
+    #[test]
+    fn windows_separators_are_accepted() {
+        let read = mem_files(&[
+            ("project.yaml", "modules:\n  - //app\n"),
+            ("app/module.yaml", "product: jvm/app\n"),
+        ]);
+        let (module, _) = config_id_for_file("C:\\proj", "C:\\proj\\app\\src\\Main.kt", &read, true).unwrap();
+        assert_eq!(module, "app");
+    }
 
     /// Two modules (one jvm/app, one lib) + a no-product module.
     fn mem_two_modules() -> impl Fn(&str) -> Option<String> {

@@ -71,3 +71,34 @@ category = "Kotlin Toolchain"
 id = "sync"
 title = "Sync Kotlin Toolchain Project"
 category = "Kotlin Toolchain"
+
+# 快速运行（Task 14）：当前模块的 run/test 配置经 host::start_run 启动。
+[[contributes.commands]]
+id = "run-kotlin"
+title = "Run Kotlin (current module)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "test-kotlin"
+title = "Test Kotlin (current module)"
+category = "Kotlin Toolchain"
+
+# 编辑器右键（仅 .kt 文件时显示）。
+[[contributes.menus]]
+menu = "editor.context"
+command = "run-kotlin"
+when = "editorLangId == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "test-kotlin"
+when = "editorLangId == kotlin"
+
+# 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "run-kotlin"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "test-kotlin"
