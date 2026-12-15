@@ -20,6 +20,10 @@ mod diagnostics_check;
 #[allow(dead_code)]
 mod runconfigs;
 
+// Shared 0.14.1 top-level key tables (completion + diagnostics single source).
+#[allow(dead_code)]
+mod schema_keys;
+
 use openidea_plugin::{
     Error, ExecutionConfigurations, Invocation, Location, Plugin, PluginExecutionConfiguration,
     Position, TestResults,
@@ -138,7 +142,10 @@ impl DiagnosticsProvider for Main {
         if doc.language != "yaml" {
             return Vec::new();
         }
-        if doc.path.ends_with("module.yaml") {
+        // Exact file-name match (any separator), not `ends_with`: a path like
+        // `my-module.yaml` must not be treated as `module.yaml`.
+        let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+        if file == "module.yaml" {
             let mut out = diagnostics_check::check_module_yaml(&doc.text);
             // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
             // whole-document error instead of dropping them silently.
@@ -154,7 +161,7 @@ impl DiagnosticsProvider for Main {
                 );
             }
             out
-        } else if doc.path.ends_with("project.yaml") {
+        } else if file == "project.yaml" {
             let mut out = diagnostics_check::check_project_yaml(&doc.text);
             if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
                 out.insert(
@@ -178,10 +185,11 @@ impl ExecutionConfigurations for Main {
     fn execution_configurations(&mut self, project_root: &str) -> Vec<PluginExecutionConfiguration> {
         // The export callback only reads project files; window APIs are forbidden here.
         let projects = host::projects().unwrap_or_default();
+        // Only the project matching `project_root`; never fall back to another
+        // project's files (a mismatched root yields an empty list).
         let project = projects
             .iter()
-            .find(|p| p.root().ok().as_deref() == Some(project_root))
-            .or_else(|| projects.first());
+            .find(|p| p.root().ok().as_deref() == Some(project_root));
         let read = |path: &str| -> Option<String> { project?.read_file(path).ok() };
         runconfigs::configurations_for(project_root, &read)
     }

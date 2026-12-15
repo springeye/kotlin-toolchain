@@ -11,12 +11,7 @@
 //! range, 0-based line + UTF-16 columns as required by LSP consumers).
 
 use openidea_plugin::{Diagnostic, Position, Range, Severity};
-
-/// Top-level keys of a 0.14.1 `module.yaml` (anchored against the local CLI).
-const MODULE_TOP_KEYS: [&str; 7] = ["product", "dependencies", "settings", "repositories", "aliases", "apply", "layout"];
-
-/// Top-level keys of a 0.14.1 `project.yaml`.
-const PROJECT_TOP_KEYS: [&str; 5] = ["modules", "settings", "repositories", "aliases", "apply"];
+use crate::schema_keys::{MODULE_TOP_KEYS, PROJECT_TOP_KEYS};
 
 /// Legal `product.type` values, mirroring `model::kind_from`.
 const PRODUCT_TYPES: [&str; 4] = ["jvm/app", "jvm/lib", "kmp/lib", "lib"];

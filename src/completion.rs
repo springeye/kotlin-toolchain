@@ -5,22 +5,9 @@
 //! this machine via `kotlin init --from-template=jvm-cli` output (top-level
 //! `product`) and the project fixtures generated against the same template.
 
+use crate::schema_keys::ALL_TOP_KEYS;
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 use openidea_plugin::{Location, Position, Range};
-
-/// Top-level keys of module.yaml / project.yaml (0.14.1). A single table is
-/// used for both files: unknown keys are simply never suggested.
-const TOP_KEYS: [&str; 9] = [
-    "product",
-    "dependencies",     // dependencies section
-    "settings",     // settings section
-    "repositories",
-    "aliases",
-    "apply",
-    "layout",
-    "name",
-    "modules",
-];
 
 /// Values accepted by `product.type` (0.14.1).
 const PRODUCT_TYPES: [&str; 3] = ["jvm/app", "jvm/lib", "kmp/lib"];
@@ -54,7 +41,7 @@ fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionIt
 pub fn module_yaml_completions(line_prefix: &str, at_line_start: bool) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
     if at_line_start || t.is_empty() {
-        return TOP_KEYS.iter().map(|k| item(k, CompletionKind::Property, None)).collect();
+        return ALL_TOP_KEYS.iter().map(|k| item(k, CompletionKind::Property, None)).collect();
     }
     if t.starts_with('-') {
         return REF_PREFIXES
@@ -112,9 +99,10 @@ fn utf16_col(s: &str, byte_idx: usize) -> u32 {
     s[..idx].encode_utf16().count() as u32
 }
 
-/// The catalog key referenced at `at` (if the cursor sits inside a
-/// `$catalog.key` / `$libs.key` occurrence on its line).
-fn key_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
+/// The catalog key referenced at `at`, together with the matched prefix
+/// (`$catalog.` / `$libs.`) and the reference's UTF-16 column span, when the
+/// cursor sits inside a `$catalog.key` / `$libs.key` occurrence on its line.
+fn key_at(text: &str, at: Position) -> Option<(String, String, u32, u32)> {
     let line = text.lines().nth(at.line as usize)?;
     let mut u16_off = 0u32;
     let mut byte_off = 0usize;
@@ -141,7 +129,7 @@ fn key_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
                 let col = utf16_col(line, start);
                 let key = line[key_start..key_end].to_string();
                 let end_col = col + (prefix.len() + key.len()) as u32;
-                return Some((key, col, end_col));
+                return Some((prefix.to_string(), key, col, end_col));
             }
             from = key_end.max(key_start + 1);
         }
@@ -169,59 +157,125 @@ fn catalog_candidates(doc_path: &str) -> Vec<String> {
     out
 }
 
+/// Candidates ordered by the reference prefix: a `$catalog.` reference looks
+/// at `catalog.yaml` files first, a `$libs.` reference at `libs.versions.toml`
+/// files first (the other file kind remains a fallback in both cases).
+fn ordered_candidates(doc_path: &str, prefix: &str) -> Vec<String> {
+    let mut out = catalog_candidates(doc_path);
+    if prefix == "$libs." {
+        // catalog_candidates returns [yaml…, toml…]; rotate for $libs.
+        let split = out.iter().position(|p| p.ends_with(".toml")).unwrap_or(out.len());
+        let tomls: Vec<String> = out.drain(split..).collect();
+        let mut rotated = tomls;
+        rotated.append(&mut out);
+        out = rotated;
+    }
+    out
+}
+
+/// Location (0-based line, UTF-16 columns) of a YAML declaration of `key`:
+/// any indented `key:` line, preferring one inside the top-level `catalog:`
+/// section over same-named keys elsewhere (e.g. under `defaults:`).
+fn yaml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
+    let catalog_section_at = content
+        .lines()
+        .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
+    let mut fallback: Option<(usize, &str)> = None;
+    for (i, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            if rest.starts_with(':') {
+                let in_catalog_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
+                if in_catalog_section {
+                    let col = utf16_col(line, line.len() - trimmed.len());
+                    return Some((i, col, col + key.encode_utf16().count() as u32));
+                }
+                if fallback.is_none() {
+                    fallback = Some((i, line));
+                }
+            }
+        }
+    }
+    fallback.map(|(i, line)| {
+        let col = utf16_col(line, line.len() - line.trim_start().len());
+        (i, col, col + key.encode_utf16().count() as u32)
+    })
+}
+
+/// Whether `name` looks like a version-catalog entry name (alnum plus the
+/// catalog punctuation `.`, `-`, `_`; rejects comments or prose).
+fn is_catalog_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+/// Location of a TOML declaration of `key` in a `libs.versions.toml`:
+/// either an inline assignment `name = …` (the `[versions]` table style) or
+/// a section header `[libraries.<key>]` / `[versions.<key>]`. Scanned
+/// linearly; the first match wins.
+fn toml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
+    for (i, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            // Section header: [libraries.<key>] or [versions.<key>].
+            if let Some(end) = trimmed.find(']') {
+                let inner = &trimmed[1..end];
+                let segs: Vec<&str> = inner.split('.').collect();
+                if segs.len() >= 2
+                    && (segs[0] == "libraries" || segs[0] == "versions")
+                    && segs[1..].join(".") == key
+                {
+                    let col = utf16_col(line, line.len() - line.trim_start().len());
+                    let span = trimmed[..=end].encode_utf16().count() as u32;
+                    return Some((i, col, col + span));
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        // Inline assignment: `name = …` (value may be a string or a table).
+        if let Some(eq) = trimmed.find('=') {
+            let name = trimmed[..eq].trim().trim_matches('"');
+            if name == key && is_catalog_name(name) {
+                let col = utf16_col(line, line.len() - line.trim_start().len());
+                return Some((i, col, col + name.encode_utf16().count() as u32));
+            }
+        }
+    }
+    None
+}
+
 /// Locate the definition of the `$catalog.<key>` / `$libs.<key>` reference at
 /// `at` in the document `text` (path `doc_path`): searches the catalog files
-/// (resolved through `read`) above the document for a line declaring
-/// `<key>:` and returns its location (0-based line, UTF-16 columns). Returns
-/// `None` when the cursor is not on a reference, the catalog file is missing,
-/// or the key is not declared.
+/// (resolved through `read`) above the document — `catalog.yaml` with YAML
+/// `key:` declarations, `libs.versions.toml` with TOML `name = …` / section
+/// declarations — and returns the declaring line's location (0-based line,
+/// UTF-16 columns). Returns `None` when the cursor is not on a reference, no
+/// catalog file exists, or the key is not declared.
 pub fn catalog_definition(
     doc_path: &str,
     text: &str,
     at: Position,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Location> {
-    let (key, _start_col, _end_col) = key_at(text, at)?;
-    for candidate in catalog_candidates(doc_path) {
+    let (prefix, key, _start_col, _end_col) = key_at(text, at)?;
+    for candidate in ordered_candidates(doc_path, &prefix) {
         let Some(content) = read(&candidate) else { continue };
-        // Prefer a declaration inside the top-level `catalog:` section over
-        // same-named keys elsewhere (e.g. under `defaults:`).
-        let catalog_section_at = content
-            .lines()
-            .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
-        let mut fallback: Option<(usize, &str)> = None;
-        for (i, line) in content.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix(&key) {
-                if rest.starts_with(':') {
-                    let in_catalog_section =
-                        catalog_section_at.map(|s| i > s).unwrap_or(false);
-                    if in_catalog_section {
-                        let col = utf16_col(line, line.len() - trimmed.len());
-                        return Some(Location {
-                            path: candidate.clone(),
-                            range: Range {
-                                start: Position::new(i as u32, col),
-                                end: Position::new(
-                                    i as u32,
-                                    col + key.encode_utf16().count() as u32,
-                                ),
-                            },
-                        });
-                    }
-                    if fallback.is_none() {
-                        fallback = Some((i, line));
-                    }
-                }
-            }
-        }
-        if let Some((i, line)) = fallback {
-            let col = utf16_col(line, line.len() - line.trim_start().len());
+        let found = if candidate.ends_with(".toml") {
+            toml_declaration(&content, &key)
+        } else {
+            yaml_declaration(&content, &key)
+        };
+        if let Some((i, col, end)) = found {
             return Some(Location {
                 path: candidate,
                 range: Range {
                     start: Position::new(i as u32, col),
-                    end: Position::new(i as u32, col + key.encode_utf16().count() as u32),
+                    end: Position::new(i as u32, end),
                 },
             });
         }
@@ -265,10 +319,10 @@ mod tests {
     fn top_level_indent_gives_full_key_table() {
         let items = module_yaml_completions("  ", true);
         let ls = labels(&items);
-        for k in TOP_KEYS {
+        for k in ALL_TOP_KEYS {
             assert!(ls.contains(&k.to_string()), "missing top key {k}");
         }
-        assert_eq!(ls.len(), TOP_KEYS.len());
+        assert_eq!(ls.len(), ALL_TOP_KEYS.len());
     }
 
     #[test]
@@ -326,5 +380,32 @@ mod tests {
         let read = |_p: &str| -> Option<String> { None };
         let text = "dependencies:\n  - $catalog.ktor\n";
         assert!(catalog_definition("/nowhere/app/module.yaml", text, Position::new(1, 10), &read).is_none());
+    }
+
+    #[test]
+    fn definition_in_libs_versions_toml_inline_and_section() {
+        let dir = std::env::temp_dir().join(format!("ktc-def-toml-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let toml = "[versions]\nktor = \"3.2.0\"\n\n[libraries.ktor]\nmodule = \"io.ktor:ktor-server-core-jvm\"\n\n[libraries.mylib]\nmodule = \"y\"\n";
+        std::fs::write(dir.join("libs.versions.toml"), &toml).unwrap();
+        let doc_path = dir.join("app/module.yaml").to_string_lossy().replace('\\', "/");
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        // Inline form: `$libs.ktor` resolves to the `[versions]` entry.
+        let text = "dependencies:\n  - $libs.ktor\n";
+        let loc = catalog_definition(&doc_path, text, Position::new(1, 12), &read).expect("inline definition found");
+        assert!(loc.path.replace('\\', "/").ends_with("/libs.versions.toml"));
+        assert_eq!(loc.range.start.line, 1);
+        assert_eq!(loc.range.start.character, 0, "toml entries are unindented");
+        assert_eq!(loc.range.end.character, 4, "span covers `ktor`");
+        // Section form: `$libs.mylib` resolves to the `[libraries.mylib]` header.
+        let text2 = "dependencies:\n  - $libs.mylib\n";
+        let loc = catalog_definition(&doc_path, text2, Position::new(1, 14), &read).expect("section definition found");
+        assert_eq!(loc.range.start.line, 6);
+        assert_eq!(loc.range.start.character, 0);
+        assert_eq!(loc.range.end.character, 17, "span covers `[libraries.mylib]`");
+        // Key absent from the catalog -> None.
+        let text3 = "dependencies:\n  - $libs.nope\n";
+        assert!(catalog_definition(&doc_path, text3, Position::new(1, 12), &read).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
