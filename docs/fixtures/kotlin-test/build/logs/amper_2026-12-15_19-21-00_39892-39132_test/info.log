@@ -1,6 +1,0 @@
-Kotlin Toolchain version 0.14.1 (f53674b, 2026-11-20)
-running on Windows 11 10.0 jvm arch amd64
-
-00:02.499 INFO  :app:compileJvmTest       Slf4jExtensionsKt         Compiling module 'app' for platform 'jvm'...
-00:06.877 INFO  :app:compileJvmTest       MessagesKt                Compilation successful for 'app' [jvm tests]
-00:06.904 INFO  :app:testJvm              Slf4jExtensionsKt         Testing module 'app' for platform 'jvm'...
