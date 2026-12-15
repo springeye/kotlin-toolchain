@@ -8,10 +8,14 @@ mod cli;
 #[allow(dead_code)]
 mod model;
 
+// Per-module run/test execution configurations (Task 5).
+#[allow(dead_code)]
+mod runconfigs;
+
 use openidea_plugin::{
     Error, ExecutionConfigurations, Invocation, Plugin, PluginExecutionConfiguration, TestResults,
     diagnostics::DiagnosticsProvider,
-    providers::{Document, Providers},
+    host, providers::{Document, Providers},
     register_plugin,
 };
 
@@ -38,8 +42,15 @@ impl DiagnosticsProvider for Main {
 }
 
 impl ExecutionConfigurations for Main {
-    fn execution_configurations(&mut self, _project_root: &str) -> Vec<PluginExecutionConfiguration> {
-        Vec::new()
+    fn execution_configurations(&mut self, project_root: &str) -> Vec<PluginExecutionConfiguration> {
+        // The export callback only reads project files; window APIs are forbidden here.
+        let projects = host::projects().unwrap_or_default();
+        let project = projects
+            .iter()
+            .find(|p| p.root().ok().as_deref() == Some(project_root))
+            .or_else(|| projects.first());
+        let read = |path: &str| -> Option<String> { project?.read_file(path).ok() };
+        runconfigs::configurations_for(project_root, &read)
     }
 }
 
@@ -71,6 +82,8 @@ mod tests {
 
     #[test]
     fn providers_return_empty() {
+        // execution_configurations now consults the host; a mock must be installed.
+        let host = openidea_plugin::mock::MockHost::install();
         let doc = Document {
             path: "/p/project.yaml".into(),
             language: "yaml".into(),
@@ -82,6 +95,9 @@ mod tests {
         assert!(m.definition(&doc, Default::default()).is_empty());
         assert!(m.diagnostics(&doc).is_empty());
         assert!(m.execution_configurations("/p").is_empty());
+        // Export path must not touch window APIs (pick/input/message).
+        assert!(host.message_calls().is_empty());
+        assert!(host.pick_at_calls().is_empty());
         assert!(m.parse("kotlin test", "x").is_empty());
     }
 
