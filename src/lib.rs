@@ -413,11 +413,28 @@ impl search::SearchDataSource for SearchSources {
         // 计划三 Task 3：词表仍来自 cache::catalog_keys（find_upward 覆盖
         // 子目录），锚点取 catalogrefs 反查到的第一条真实引用位置（真实
         // 文件 + 实际行）；无引用（仅声明未引用）回退 {root}/module.yaml。
-        cache::catalog_keys(&self.root, &*self.read)
-            .into_iter()
-            .map(|k| {
-                let refs = catalogrefs::catalog_key_refs(&self.root, &k);
-                search::catalog_anchor(&self.root, &k, &refs)
+        // P6 Task 3：锚点走 cache::catalog_anchor 缓存——compute 一次
+        // search_text("$catalog.") 取全部引用，命中缓存后零次 search_text
+        // （原先每键一次检索的 N 倍放大消除）；缓存未覆盖的键回退实时
+        // catalog_key_refs（storage 未授权 / 词表键不在锚点表内时）。
+        let root = self.root.clone();
+        let keys = cache::catalog_keys(&root, &*self.read);
+        let search = |q: &openidea_plugin::TextQuery| -> Vec<openidea_plugin::TextMatch> {
+            host::project_of(&root)
+                .and_then(|p| p.search_text(q, catalogrefs::SEARCH_LIMIT).ok())
+                .map(|s| s.matches)
+                .unwrap_or_default()
+        };
+        let anchors = cache::catalog_anchor(&root, &keys, &*self.read, &search);
+        keys.into_iter()
+            .map(|k| match anchors.get(&k) {
+                Some((path, line)) => {
+                    search::SourceHit { name: k, path: path.clone(), line: *line }
+                }
+                None => {
+                    let refs = catalogrefs::catalog_key_refs(&root, &k);
+                    search::catalog_anchor(&root, &k, &refs)
+                }
             })
             .collect()
     }

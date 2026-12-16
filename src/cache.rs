@@ -30,6 +30,9 @@ use openidea_plugin::host;
 /// storage 键前缀；完整键 = 前缀 + 归一化后的项目根。
 pub const CACHE_KEY_PREFIX: &str = "kotlin-toolchain/catalog-keys/";
 
+/// 锚点缓存键前缀（Task 3）：完整键 = 前缀 + 归一化项目根。
+pub const ANCHOR_KEY_PREFIX: &str = "kotlin-toolchain/catalog-anchors/";
+
 /// storage 中的缓存条目。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CacheEntry {
@@ -39,6 +42,18 @@ struct CacheEntry {
     fingerprint: String,
     /// 缓存的合并键表。
     keys: Vec<String>,
+}
+
+/// storage 中的锚点缓存条目（Task 3）：键 → 引用锚点 `(路径, 行)`。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AnchorEntry {
+    /// compute 时 search_text 命中过的配置文件（绝对路径，供指纹重读）。
+    source_files: Vec<String>,
+    /// 来源文件内容指纹（FNV-1a 拼串，与键表缓存同算法）。
+    fingerprint: String,
+    /// `(key, path, line)` 列表；无引用的键存 `{root}/module.yaml` line 0
+    /// 回退锚点（与 search::catalog_anchor 的空引用回退一致）。
+    anchors: Vec<(String, String, u32)>,
 }
 
 /// FNV-1a 64 位哈希（无新依赖的简单内容指纹）。
@@ -133,14 +148,134 @@ pub fn catalog_keys(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<St
 }
 
 /// 删除 `root` 的缓存键（Task 2 事件路径在配置文件变化时调用）。
+/// Task 3：同时删除锚点缓存，配置文件变化后锚点不得命中旧行号。
 pub fn invalidate(root: &str) {
     let _ = host::storage::delete(&cache_key(root));
+    let _ = host::storage::delete(&format!("{ANCHOR_KEY_PREFIX}{}", crate::norm_root(root)));
+}
+
+// ---- Task 3：search 锚点缓存（键 → `$catalog.<key>` 首条引用锚点） ----
+//
+// SearchSources::catalog_keys 原先对每个键各调一次 catalogrefs::catalog_key_refs
+// （内部各走一次 host search_text）——大词表 N 键放大 N 次检索。这里改为：
+// compute 阶段一次 `search_text("$catalog.")` 取回全部引用，按 key 分组取
+// 首条（与单键反查同序、同过滤规则），连同 `{root}/module.yaml` line 0
+// 回退锚点一起写进 storage；后续 search 命中缓存后零次 search_text。
+//
+// 陈旧性（与键表缓存同构的双层防护）：
+// - 会话内编辑：`handle_events` 的配置文件变化路径调 `invalidate` →
+//   锚点缓存一并删除，下次重算；
+// - 离线编辑：`get` 命中后逐个重读来源文件（compute 时 search_text 命中
+//   过的配置文件）比对指纹，不一致即 miss 重算。
+// 局限（与键表缓存同款、已接受）：compute 时零匹配的配置文件不在来源
+// 集合内，离线期间给「已缓存键」在**新文件**里新增了更靠前的引用不会改
+// 变指纹；下次 invalidate 事件才会被发现。零引用键不在锚点表内时调用方
+// 走实时反查回退，天然不会取到陈旧锚点。
+
+/// 锚点表：key → (引用文件绝对路径, 0-based 行)。
+pub type AnchorMap = std::collections::BTreeMap<String, (String, u32)>;
+
+/// 检索回调抽象：给定 TextQuery 返回全部匹配（宿主不可用返回空集）。
+pub type SearchFn<'a> = &'a dyn Fn(&openidea_plugin::TextQuery) -> Vec<openidea_plugin::TextMatch>;
+
+/// 直查计算：一次 search_text 取全部 `$catalog.` 引用，按 key 分组取首条；
+/// 词表键无引用时记回退锚点。同时返回 search_text 命中过的文件清单（供
+/// 指纹重读）。过滤规则与 `catalogrefs::filter_ref_matches` 一致（剔注释、
+/// key 段精确比较）；首条取 search 返回序，与单键反查取首条同源同序。
+fn compute_anchors(
+    root: &str,
+    keys: &[String],
+    search: SearchFn<'_>,
+) -> (Vec<(String, String, u32)>, Vec<String>) {
+    let query = openidea_plugin::TextQuery {
+        pattern: crate::catalogrefs::PREFIX.to_string(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: false,
+        include: crate::catalogrefs::CATALOG_REF_INCLUDES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        exclude: Vec::new(),
+    };
+    let matches = search(&query);
+    let mut anchors: Vec<(String, String, u32)> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for m in &matches {
+        let path = crate::catalogrefs::resolve_ref_path(root, &m.location.path);
+        if !files.contains(&path) {
+            files.push(path.clone());
+        }
+        let start = m.location.range.start;
+        if crate::catalogrefs::in_comment(&m.line, start.character) {
+            continue;
+        }
+        let col = start.character + crate::catalogrefs::PREFIX.encode_utf16().count() as u32;
+        let Some(key) = crate::catalogrefs::ref_key_at(&m.line, col) else { continue };
+        if !anchors.iter().any(|(k, _, _)| *k == key) {
+            anchors.push((key, path, start.line));
+        }
+    }
+    let fallback = format!("{}/module.yaml", root.trim_end_matches('/'));
+    for k in keys {
+        if !anchors.iter().any(|(ek, _, _)| ek == k) {
+            anchors.push((k.clone(), fallback.clone(), 0));
+        }
+    }
+    (anchors, files)
+}
+
+/// 键 → 锚点映射：缓存命中且来源指纹一致时直接返回（零次 search_text）；
+/// 指纹不一致 / 来源消失 / 条目非法 / storage 未授权时重算并写回。
+pub fn catalog_anchor(
+    root: &str,
+    keys: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    search: SearchFn<'_>,
+) -> AnchorMap {
+    let key = format!("{ANCHOR_KEY_PREFIX}{}", crate::norm_root(root));
+    if let Ok(Some(value)) = host::storage::get(&key)
+        && let Ok(entry) = serde_json::from_str::<AnchorEntry>(&value)
+    {
+        let mut contents: Vec<(String, String)> = Vec::with_capacity(entry.source_files.len());
+        let mut intact = true;
+        for path in &entry.source_files {
+            match read(path) {
+                Some(c) => contents.push((path.clone(), c)),
+                None => {
+                    intact = false;
+                    break;
+                }
+            }
+        }
+        if intact && fingerprint(&contents) == entry.fingerprint {
+            return entry
+                .anchors
+                .into_iter()
+                .map(|(k, p, l)| (k, (p, l)))
+                .collect();
+        }
+    }
+    let (anchors, files) = compute_anchors(root, keys, search);
+    let contents: Vec<(String, String)> =
+        files.iter().filter_map(|f| read(f).map(|c| (f.clone(), c))).collect();
+    let entry = AnchorEntry {
+        source_files: files,
+        fingerprint: fingerprint(&contents),
+        anchors: anchors.clone(),
+    };
+    // 序列化失败跳过写回：写占位会毒化缓存。
+    if let Ok(json) = serde_json::to_string(&entry) {
+        let _ = host::storage::set(&key, &json);
+    }
+    anchors.into_iter().map(|(k, p, l)| (k, (p, l))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{Location, Position, Range, TextMatch, TextQuery};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -291,5 +426,63 @@ mod tests {
         assert!(keys.contains(&"ktor".to_string()), "{keys:?}");
         assert!(keys.contains(&"ktorx".to_string()), "{keys:?}");
         assert!(stored_entry("/p").is_none(), "denied write must not store anything");
+    }
+
+    /// Task 3 RED→GREEN 钉测试：文档变更后同键锚点反映新位置（不命中陈旧行号）。
+    #[test]
+    fn search_anchor_cache_no_stale_after_doc_change() {
+        let _mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let line = Rc::new(Cell::new(3u32));
+        let content = Rc::new(std::cell::RefCell::new("  - $catalog.ktor\n".to_string()));
+        let searches = Rc::new(Cell::new(0usize));
+        let l = line.clone();
+        let s = searches.clone();
+        let search = move |_q: &TextQuery| -> Vec<TextMatch> {
+            s.set(s.get() + 1);
+            let cur = l.get();
+            vec![TextMatch {
+                location: Location {
+                    path: "app/module.yaml".to_string(),
+                    range: Range::new(Position::new(cur, 4), Position::new(cur, 17)),
+                },
+                line: "  - $catalog.ktor".to_string(),
+            }]
+        };
+        let c = content.clone();
+        let read = move |p: &str| -> Option<String> {
+            match p {
+                "/p/app/module.yaml" => Some(c.borrow().clone()),
+                _ => None,
+            }
+        };
+        let anchor_for = |search: &dyn Fn(&TextQuery) -> Vec<TextMatch>| {
+            catalog_anchor("/p", &["ktor".to_string()], &read, search)
+        };
+        // 首次取数：直查 + 写回缓存。
+        let map = anchor_for(&search);
+        assert_eq!(map.get("ktor"), Some(&("/p/app/module.yaml".to_string(), 3u32)));
+        // 第二次取数：命中缓存，不再触发 search_text。
+        let before = searches.get();
+        let map2 = anchor_for(&search);
+        assert_eq!(map2.get("ktor"), Some(&("/p/app/module.yaml".to_string(), 3u32)));
+        assert_eq!(searches.get(), before, "命中缓存不得再次 search_text");
+        // 会话内文档变更（行移动）：handle_events 走 invalidate → 新位置。
+        line.set(9);
+        invalidate("/p");
+        let map3 = anchor_for(&search);
+        assert_eq!(
+            map3.get("ktor"),
+            Some(&("/p/app/module.yaml".to_string(), 9u32)),
+            "文档变更后同键锚点必须反映新位置，不得命中陈旧行号"
+        );
+        // 离线编辑（无 invalidate 事件）：来源内容指纹变化 → miss 重算。
+        line.set(12);
+        *content.borrow_mut() = "# moved\n  - $catalog.ktor\n".to_string();
+        let map4 = anchor_for(&search);
+        assert_eq!(
+            map4.get("ktor"),
+            Some(&("/p/app/module.yaml".to_string(), 12u32)),
+            "离线编辑后指纹不一致必须重算，不得命中陈旧行号"
+        );
     }
 }
