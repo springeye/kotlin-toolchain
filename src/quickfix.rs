@@ -135,30 +135,13 @@ fn best_catalog_hit(gav: &str, vocabulary: &[String]) -> Option<String> {
     prefix_hit.cloned()
 }
 
-/// Read a project file the SDK way first (`Project::read_file`); outside an
-/// open project (native tests) fall back to plain `std::fs`.
-/// In the `cfg(test)` build the host call is skipped entirely: the SDK mock
-/// panics ("no mock host") whenever it is consulted without an installed
-/// `MockHost`, and quick-fix tests drive it with plain-fs fixtures — the
-/// production (wasm) path keeps the sanctioned `Project::read_file` route.
-#[cfg(not(test))]
-fn host_read_file(path: &str) -> Option<String> {
+/// Read a document through the host only: `host::project_of` + `Project::read_file`.
+/// Paths outside an open project yield `None` — quick-fix serves in-project
+/// yaml only, so there is deliberately no `std::fs` fallback (outside the
+/// project the SDK read silently fails and must not be papered over).
+fn read_doc_text(path: &str) -> Option<String> {
     let project = openidea_plugin::host::project_of(path)?;
-    project.read_file(path).ok()
-}
-
-#[cfg(test)]
-fn host_read_file(_path: &str) -> Option<String> {
-    None
-}
-
-fn read_file(path: &str) -> Option<String> {
-    if let Some(text) = host_read_file(path) {
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-    std::fs::read_to_string(path).ok().filter(|t| !t.is_empty())
+    project.read_file(path).ok().filter(|t| !t.is_empty())
 }
 
 /// Catalog vocabulary for the document at `doc_path`: the `$catalog.` /
@@ -177,7 +160,7 @@ fn catalog_vocabulary(doc_path: &str, doc_text: &str) -> Vec<String> {
             ("libs.versions.toml", &declared_toml_library_keys),
         ] {
             let path = d.join(name).to_string_lossy().replace('\\', "/");
-            if let Some(text) = read_file(&path) {
+            if let Some(text) = read_doc_text(&path) {
                 for k in extract(&text) {
                     if !keys.contains(&k) {
                         keys.push(k);
@@ -335,8 +318,23 @@ mod tests {
 
     const PATH: &str = "/p/module.yaml";
 
+    fn mock_host(root: &str) -> openidea_plugin::mock::MockHost {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some(root));
+        mock
+    }
+
+    #[test]
+    fn read_doc_text_falls_back_to_none_without_host_read() {
+        // 装好 mock 宿主但不提供文件：read_doc_text 只走 host 读路径，
+        // mock 不命中即 None，不再有 std::fs 兜底读真实磁盘。
+        let _mock = mock_host("/none");
+        assert_eq!(read_doc_text("/none/app/module.yaml"), None);
+    }
+
     #[test]
     fn unknown_key_suggests_nearest_key() {
+        let _mock = mock_host("/p");
         let text = "productt:\n  type: jvm/app\n";
         let actions = code_actions_for(PATH, text, sel(0));
         // rename 修复 + missing-product 插入修复（该文本也缺 product）。
@@ -351,12 +349,14 @@ mod tests {
 
     #[test]
     fn edit_distance_over_two_gives_no_guess() {
+        let _mock = mock_host("/p");
         let text = "zzzzzzzzz:\n  x: 1\nproduct: jvm/lib\n";
         assert!(code_actions_for(PATH, text, sel(0)).is_empty());
     }
 
     #[test]
     fn missing_product_inserts_fix_with_exact_range() {
+        let _mock = mock_host("/p");
         let text = "dependencies:\n  - $catalog.stdlib\n";
         let actions = code_actions_for(PATH, text, sel(0));
         assert_eq!(actions.len(), 1);
@@ -369,28 +369,31 @@ mod tests {
 
     #[test]
     fn valid_module_yaml_has_no_actions() {
+        let _mock = mock_host("/p");
         let text = "product: jvm/lib\ndependencies:\n  - $catalog.stdlib\n";
         assert!(code_actions_for(PATH, text, sel(0)).is_empty());
     }
 
     #[test]
     fn non_config_file_has_no_actions() {
+        let _mock = mock_host("/p");
         assert!(code_actions_for("/p/Main.kt", "productt:\n", sel(0)).is_empty());
     }
 
     // ---- Task 8 ③：bad-dependency / 原始 GAV → catalog key 替换 ----
 
-    /// 建一个临时工程：`app/module.yaml` + 根目录 `catalog.yaml`，返回 doc 路径。
-    fn catalog_project(catalog: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("ktc-qf8-{}-{}", std::process::id(), catalog.len()));
-        std::fs::create_dir_all(dir.join("app")).unwrap();
-        std::fs::write(dir.join("catalog.yaml"), catalog).unwrap();
-        dir.join("app/module.yaml").to_string_lossy().replace('\\', "/")
+    /// 建 mock 工程：`app/module.yaml` + 根目录 `catalog.yaml`，返回 (mock 句柄, doc 路径)。
+    /// mock 是线程本地的，句柄必须由测试持有否则宿主被卸载。
+    fn catalog_project(catalog: &str) -> (openidea_plugin::mock::MockHost, String) {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/catalog.yaml", catalog);
+        (mock, "/proj/app/module.yaml".to_string())
     }
 
     #[test]
     fn raw_gav_reverse_lookup_suggests_catalog_key() {
-        let path = catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let (_mock, path) = catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         let actions = code_actions_for(&path, text, sel(2));
         let fix = actions
@@ -405,7 +408,7 @@ mod tests {
 
     #[test]
     fn artifact_only_catalog_key_also_suggested() {
-        let path = catalog_project("catalog:\n  ktor-client-core: x\n");
+        let (_mock, path) = catalog_project("catalog:\n  ktor-client-core: x\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:1.0\n";
         let actions = code_actions_for(&path, text, sel(2));
         assert!(
@@ -417,14 +420,14 @@ mod tests {
 
     #[test]
     fn gav_without_catalog_hit_gives_no_guess() {
-        let path = catalog_project("catalog:\n  unrelated: y\n");
+        let (_mock, path) = catalog_project("catalog:\n  unrelated: y\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         assert!(code_actions_for(&path, text, sel(2)).is_empty());
     }
 
     #[test]
     fn catalog_reference_and_module_ref_get_no_replace_fix() {
-        let path = catalog_project("catalog:\n  ktor: y\n");
+        let (_mock, path) = catalog_project("catalog:\n  ktor: y\n");
         let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n";
         assert!(code_actions_for(&path, text, sel(2)).is_empty());
     }
@@ -432,7 +435,7 @@ mod tests {
     #[test]
     fn referenced_catalog_keys_in_doc_count_as_vocabulary() {
         // 词表 = 声明键 ∪ 文档内已引用键：文档里已用过的 $catalog.ktor 也可建议。
-        let path = catalog_project("catalog:\n  other: y\n");
+        let (_mock, path) = catalog_project("catalog:\n  other: y\n");
         let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - io.ktor:ktor:1\n";
         let actions = code_actions_for(&path, text, sel(3));
         assert!(actions.iter().any(|a| a.title == "Use catalog key '$catalog.ktor'"));

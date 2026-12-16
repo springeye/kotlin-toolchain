@@ -1050,6 +1050,9 @@ mod tests {
     #[test]
     fn code_actions_wiring_via_mock_host() {
         // Task 7：unknown-key 选区行给出 rename quick-fix；合法文件无动作。
+        // quickfix 读路径已收紧为 host::project_of——测试须装 mock 宿主。
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        _mock.set_project_root(Some("/p"));
         let doc = Document {
             path: "/p/module.yaml".into(),
             language: "yaml".into(),
