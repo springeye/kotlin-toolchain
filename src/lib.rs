@@ -242,30 +242,14 @@ impl Providers for Main {
         let handle = host::project_of(&doc.path);
         let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         let root = project_root_of(&doc.path, &read);
-        let project = model::read_project(&root, &read);
         let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
         let prefix = line_prefix_u16(line, at.character);
         let at_line_start = prefix.trim().is_empty();
-        // `catalog_keys` holds referenced keys only; merge keys declared in
-        // the root catalog.yaml so typing `$catalog.` lists every entry.
-        let mut keys = project.catalog_keys;
-        // Catalog files live at the project root, which may sit above the
-        // resolved `root` (a module dir holding module.yaml stops the walk).
-        if let Some(catalog_text) = find_upward(&root, "catalog.yaml", &read) {
-            for k in completion::declared_catalog_keys(&catalog_text) {
-                if !keys.iter().any(|existing| *existing == k) {
-                    keys.push(k);
-                }
-            }
-        }
-        // Gradle-style version catalog: `$libs.` entries of libs.versions.toml.
-        if let Some(toml_text) = find_upward(&root, "libs.versions.toml", &read) {
-            for k in completion::declared_toml_library_keys(&toml_text) {
-                if !keys.iter().any(|existing| *existing == k) {
-                    keys.push(k);
-                }
-            }
-        }
+        // Catalog keys（referenced ∪ declared）经 storage 缓存取数（Task 3）：
+        // cache::catalog_keys 内部聚合 read_project 引用键与向上找到的
+        // catalog.yaml / libs.versions.toml 声明键；配置文件变化时 handle_events 调
+        // cache::invalidate 清缓存，下次取数直读刷新。
+        let keys = cache::catalog_keys(&root, &read);
         let parent_path = completion::key_path_at(&doc.text, at.line as usize);
         let mut items = completion::module_yaml_completions(&prefix, at_line_start, &parent_path);
         items.extend(completion::catalog_completions(&keys, &prefix));
@@ -549,6 +533,9 @@ impl Plugin for Main {
                         .chain(&batch.removed)
                         .any(|path| touches_config(path, &root));
                     if changed {
+                        // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
+                        // 下次补全直读新内容。
+                        cache::invalidate(&root);
                         let read = |path: &str| -> Option<String> { project.read_file(path).ok() };
                         refresh_project_status(&root, &read);
                     }
