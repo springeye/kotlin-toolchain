@@ -423,7 +423,7 @@ impl search::SearchDataSource for SearchSources {
         let keys = cache::catalog_keys(&root, &*self.read);
         let search = |q: &openidea_plugin::TextQuery| -> Vec<openidea_plugin::TextMatch> {
             host::project_of(&root)
-                .and_then(|p| p.search_text(q, catalogrefs::SEARCH_LIMIT).ok())
+                .and_then(|p| p.search_text(q, catalogrefs::ANCHOR_SEARCH_LIMIT).ok())
                 .map(|s| s.matches)
                 .unwrap_or_default()
         };
@@ -1697,7 +1697,7 @@ mod tests {
         let read = |p: &str| -> Option<String> {
             let norm = p.replace('\\', "/");
             match norm.as_str() {
-                "/proj/project.yaml" => Some("modules:\n  - //app\n  - //lib\n".into()),
+                "/proj/project.yaml" => Some(project_yaml(&["//app", "//lib"])),
                 "/proj/app/module.yaml" => Some("product: jvm/app\n".into()),
                 "/proj/lib/module.yaml" => Some("product: jvm/library\n".into()),
                 _ => None,
@@ -1709,6 +1709,60 @@ mod tests {
             .collect();
         mock.set_execution_configurations(app_configs);
         mock
+    }
+
+    /// P7 遗留 #1 钉测试：mock_toolchain_project 的 project.yaml 内容必须
+    /// 来自 testing::project_yaml helper（不得回退硬编码字符串）。
+    #[test]
+    fn mock_toolchain_project_yaml_comes_from_helper() {
+        let _mock = mock_toolchain_project();
+        let pj = openidea_plugin::host::project_of("/proj/app/module.yaml").expect("落根内");
+        assert_eq!(
+            pj.read_file("/proj/project.yaml").ok().as_deref(),
+            Some(project_yaml(&["//app", "//lib"]).as_str())
+        );
+    }
+
+    /// P7 遗留 #3 钉测试：锚点 compute 的 `$catalog.` 全量查询不得被
+    /// SEARCH_LIMIT 截断——1500 条匹配中被截掉的靠后键必须仍拿到真实
+    /// 锚点（而非 line-0 回退）。
+    #[test]
+    fn anchor_search_not_truncated_by_single_query_limit() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-lim"));
+        mock_project(&mock, "/ktc-lim", &[("app", APP_MODULE_YAML)]);
+        mock.add_file("/ktc-lim/catalog.yaml", "catalog:\n  ktor: x\n  late: y\n");
+        mock.on_search(|q, limit| {
+            assert_eq!(q.pattern, "$catalog.", "锚点 compute 走全量前缀查询");
+            let mut matches = Vec::new();
+            for i in 0..1500u32 {
+                let (key, line) = if i == 1400 { ("late", 9u32) } else { ("filler", 1u32) };
+                let end = 4 + 9 + key.encode_utf16().count() as u32;
+                matches.push(openidea_plugin::TextMatch {
+                    location: Location {
+                        path: "/ktc-lim/app/module.yaml".into(),
+                        range: Range::new(Position::new(line, 4), Position::new(line, end)),
+                    },
+                    line: format!("  - $catalog.{key}"),
+                });
+            }
+            let n = (limit as usize).min(matches.len());
+            let limit_hit = matches.len() > n;
+            Ok(openidea_plugin::TextSearch { matches: matches.drain(..n).collect(), limit_hit })
+        });
+        let mut m = Main::default();
+        use openidea_plugin::search::SearchProvider as _;
+        let page = m.search("kotlin-toolchain", "late", 100, &mock.invocation()).expect("search ok");
+        let item = page.items.iter().find(|i| i.title == "late").expect("late 键在结果中");
+        let loc = match &item.target {
+            openidea_plugin::search::SearchTarget::Location(l) => l,
+            _ => panic!("锚点条目 target 必须是 Location"),
+        };
+        assert!(
+            loc.path.ends_with("/app/module.yaml"),
+            "靠后键必须拿到真实引用锚点，不得落 line-0 回退：{loc:?}"
+        );
+        assert_eq!(loc.range.start.line, 9, "锚点行号 = 引用真实行：{loc:?}");
     }
 
     #[test]

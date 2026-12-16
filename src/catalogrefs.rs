@@ -25,8 +25,16 @@ use openidea_plugin::{host, Location, Position, Range, TextMatch, TextQuery};
 /// 检索范围：只搜 Toolchain 配置文件（include 为工程相对 glob）。
 pub const CATALOG_REF_INCLUDES: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
 
-/// search_text 结果上限。
+/// search_text 结果上限（逐键反查路径）。
 pub const SEARCH_LIMIT: u32 = 1000;
+
+/// 锚点 compute 全量查询（`$catalog.` 前缀一次查全部引用）的结果上限
+/// （P7 遗留 #3）：逐键反查只关心单键匹配，1000 足够；全量查询要覆盖
+/// 整个词表的所有引用，沿用 1000 会在极端大词表下截断，靠后键落回
+/// line-0 回退锚点。SDK search_text 无分页/offset 参数，无法分批续查，
+/// 故单独放大该路径上限；超过此上限仍截断（极端词表精度退化，见
+/// cache.rs 模块注释）。
+pub const ANCHOR_SEARCH_LIMIT: u32 = 100_000;
 
 /// `$catalog.` 前缀（含末尾 `.`）。
 pub const PREFIX: &str = "$catalog.";

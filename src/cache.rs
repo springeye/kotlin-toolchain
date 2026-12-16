@@ -167,10 +167,16 @@ pub fn invalidate(root: &str) {
 //   锚点缓存一并删除，下次重算；
 // - 离线编辑：`get` 命中后逐个重读来源文件（compute 时 search_text 命中
 //   过的配置文件）比对指纹，不一致即 miss 重算。
-// 局限（与键表缓存同款、已接受）：compute 时零匹配的配置文件不在来源
-// 集合内，离线期间给「已缓存键」在**新文件**里新增了更靠前的引用不会改
-// 变指纹；下次 invalidate 事件才会被发现。零引用键不在锚点表内时调用方
-// 走实时反查回退，天然不会取到陈旧锚点。
+// 局限（P7 遗留 #4 已收窄）：compute 时存在但零匹配的配置文件（project.yaml
+// / 根 module.yaml / project.yaml 声明模块的 module.yaml）已纳入指纹来源集合
+// （candidate_files），离线新增引用会被指纹感知重算。仍接受的残余窗口：compute
+// 时**不存在**的文件（如离线新建的模块 module.yaml）不在来源集合内，要等下一
+// 次 invalidate 事件才被发现——与键表缓存同款已接受局限。零引用键不在锚点表
+// 内时调用方走实时反查回退，天然不会取到陈旧锚点。
+//
+// 查询上限（P7 遗留 #3）：compute 一次全量查询的 limit 用
+// `catalogrefs::ANCHOR_SEARCH_LIMIT`（100_000，见该常量注释）——逐键反查的
+// SEARCH_LIMIT=1000 在极端大词表下会截断靠后键、使其落回 line-0 回退锚点。
 
 /// 锚点表：key → (引用文件绝对路径, 0-based 行)。
 pub type AnchorMap = std::collections::BTreeMap<String, (String, u32)>;
@@ -225,6 +231,27 @@ fn compute_anchors(
     (anchors, files)
 }
 
+/// 锚点指纹候选文件（P7 遗留 #4）：project.yaml、根 module.yaml、
+/// project.yaml 声明模块各自的 module.yaml——compute 时可能**零匹配**但仍
+/// 会被离线编辑的配置文件，必须参与指纹，否则离线新增 `$catalog.` 引用
+/// 感知不到。返回时只保留当前真实存在的文件（不存在的文件写入来源集合
+/// 会让 get 路径永远 miss）；顺序去重。
+fn candidate_files(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let base = root.trim_end_matches('/');
+    let mut out = vec![format!("{base}/project.yaml"), format!("{base}/module.yaml")];
+    for m in crate::model::read_project(root, read).modules {
+        let p = if m.path.is_empty() {
+            format!("{base}/module.yaml")
+        } else {
+            format!("{base}/{}/module.yaml", m.path)
+        };
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.into_iter().filter(|p| read(p).is_some()).collect()
+}
+
 /// 键 → 锚点映射：缓存命中且来源指纹一致时直接返回（零次 search_text）；
 /// 指纹不一致 / 来源消失 / 条目非法 / storage 未授权时重算并写回。
 pub fn catalog_anchor(
@@ -257,6 +284,13 @@ pub fn catalog_anchor(
         }
     }
     let (anchors, files) = compute_anchors(root, keys, search);
+    // P7 遗留 #4：并入候选文件（存在者），零匹配声明文件也参与指纹。
+    let mut files = files;
+    for c in candidate_files(root, read) {
+        if !files.contains(&c) {
+            files.push(c);
+        }
+    }
     let contents: Vec<(String, String)> =
         files.iter().filter_map(|f| read(f).map(|c| (f.clone(), c))).collect();
     let entry = AnchorEntry {
@@ -483,6 +517,65 @@ mod tests {
             map4.get("ktor"),
             Some(&("/p/app/module.yaml".to_string(), 12u32)),
             "离线编辑后指纹不一致必须重算，不得命中陈旧行号"
+        );
+    }
+
+    /// P7 遗留 #4 钉测试：compute 时零匹配、但 project.yaml 声明的模块
+    /// module.yaml 必须纳入指纹来源集合——离线给该文件新增 `$catalog.`
+    /// 引用后，不得命中陈旧锚点，须重算并取到新引用位置。
+    #[test]
+    fn anchor_cache_detects_offline_new_ref_in_zero_match_file() {
+        let _mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let app = Rc::new(std::cell::RefCell::new("  - $catalog.ktor\n".to_string()));
+        let lib = Rc::new(std::cell::RefCell::new("product: jvm/library\n".to_string()));
+        let lib_has_ref = Rc::new(Cell::new(false));
+        let lh = lib_has_ref.clone();
+        let search = move |_q: &TextQuery| -> Vec<TextMatch> {
+            let mut out = vec![TextMatch {
+                location: Location {
+                    path: "/p/app/module.yaml".to_string(),
+                    range: Range::new(Position::new(0, 4), Position::new(0, 17)),
+                },
+                line: "  - $catalog.ktor".to_string(),
+            }];
+            if lh.get() {
+                out.insert(
+                    0,
+                    TextMatch {
+                        location: Location {
+                            path: "/p/lib/module.yaml".to_string(),
+                            range: Range::new(Position::new(0, 4), Position::new(0, 17)),
+                        },
+                        line: "  - $catalog.ktor".to_string(),
+                    },
+                );
+            }
+            out
+        };
+        let a = app.clone();
+        let b = lib.clone();
+        let read = move |p: &str| -> Option<String> {
+            match p {
+                "/p/project.yaml" => Some("modules:\n  - //app\n  - //lib\n".into()),
+                "/p/app/module.yaml" => Some(a.borrow().clone()),
+                "/p/lib/module.yaml" => Some(b.borrow().clone()),
+                _ => None,
+            }
+        };
+        let anchor_for = |search: &dyn Fn(&TextQuery) -> Vec<TextMatch>| {
+            catalog_anchor("/p", &["ktor".to_string()], &read, search)
+        };
+        // 首次：lib/module.yaml 零匹配（compute 时真实状态）。
+        let map = anchor_for(&search);
+        assert_eq!(map.get("ktor"), Some(&("/p/app/module.yaml".to_string(), 0u32)));
+        // 离线（无 invalidate）：lib/module.yaml 新增更靠前的引用。
+        *lib.borrow_mut() = "  - $catalog.ktor\nproduct: jvm/library\n".to_string();
+        lib_has_ref.set(true);
+        let map2 = anchor_for(&search);
+        assert_eq!(
+            map2.get("ktor"),
+            Some(&("/p/lib/module.yaml".to_string(), 0u32)),
+            "零匹配声明文件离线新增引用必须被指纹感知，不得命中陈旧锚点"
         );
     }
 }
