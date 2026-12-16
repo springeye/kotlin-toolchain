@@ -47,6 +47,9 @@ mod cache;
 // "Kotlin Toolchain" tool-window tree view (Task 11).
 mod views_tree;
 
+// Task 6：module.yaml 键的 KDoc 悬浮提示（hover provider）。
+mod hover;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
@@ -295,6 +298,19 @@ impl Providers for Main {
     }
 }
 
+impl openidea_plugin::hover::HoverProvider for Main {
+    fn hover(
+        &mut self,
+        doc: &Document,
+        at: Position,
+    ) -> Option<openidea_plugin::hover::Hover> {
+        if !is_toolchain_yaml(doc) {
+            return None;
+        }
+        hover::hover_at(&doc.text, at)
+    }
+}
+
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
         if doc.language == "kotlin" {
@@ -393,7 +409,7 @@ impl TestResults for Main {
 }
 
 register_plugin!(
-    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing
+    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing, hover
 );
 
 // ---- Task 13: document-indexer export for .kt files ----

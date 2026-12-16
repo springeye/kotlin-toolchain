@@ -20,9 +20,9 @@ required = ["project.read", "project.write", "process:kotlin", "events", "storag
 [[contributes.runConfigurations]]
 files = ["project.yaml", "module.yaml"]
 
-# Completion + definition navigation in YAML files.
+# Completion + definition + hover (schema KDoc, Task 6) in YAML files.
 [[contributes.providers]]
-kinds = ["completion", "definition"]
+kinds = ["completion", "definition", "hover"]
 languages = ["yaml"]
 
 # Diagnostics for YAML files.
