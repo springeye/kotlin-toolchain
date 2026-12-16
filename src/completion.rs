@@ -18,6 +18,28 @@ const SETTINGS_SUBKEYS: [&str; 4] = ["jvm", "android", "ios", "compose"];
 /// Keys under `settings.compose` (0.14.1).
 const COMPOSE_SUBKEYS: [&str; 1] = ["enabled"];
 
+/// Keys under `settings.compose.resources` (seen in real projects, e.g. the
+/// dsm_mobile shared module).
+const COMPOSE_RESOURCES_SUBKEYS: [&str; 2] = ["packageName", "exposedAccessors"];
+
+/// Keys under `settings.kotlin` (0.14.1 fixtures + real projects).
+const KOTLIN_SETTINGS_SUBKEYS: [&str; 2] = ["version", "compilerPlugins"];
+
+/// Keys under `settings.android` (0.14.1 fixtures + real projects).
+const ANDROID_SETTINGS_SUBKEYS: [&str; 8] = [
+    "applicationId", "namespace", "minSdk", "targetSdk", "compileSdk", "versionCode", "versionName",
+    "signing",
+];
+
+/// Values accepted by `product.platforms` list items.
+const PRODUCT_PLATFORMS: [&str; 3] = ["android", "ios", "jvm"];
+
+/// Dependency-section top-level keys whose list items are catalog references.
+pub const DEP_LIST_KEYS: [&str; 2] = ["dependencies", "test-dependencies"];
+
+/// `dependencies@<platform>` variant suffixes.
+const DEP_PLATFORM_VARIANTS: [&str; 3] = ["android", "ios", "jvm"];
+
 /// Second-level keys of a map-shaped `product` block.
 const PRODUCT_SUBKEYS: [&str; 2] = ["type", "platforms"];
 
@@ -30,23 +52,99 @@ fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionIt
     it
 }
 
+/// The chain of ancestor mapping keys above `up_to_line` (0-based, exclusive):
+/// lines `key:` with the smallest unclaimed indentation stack as parents.
+/// List items, comments and lines at or after `up_to_line` are ignored.
+pub fn key_path_at(text: &str, up_to_line: usize) -> Vec<String> {
+    let mut stack: Vec<(usize, &str)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i >= up_to_line {
+            break;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else { continue };
+        let key = &trimmed[..colon];
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '@' || c == '.')
+        {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        stack.push((indent, key));
+    }
+    stack.into_iter().map(|(_, k)| k.to_string()).collect()
+}
+
+/// Sub-key completions for a nested position, from the ancestor key path.
+fn nested_subkeys(path: &[String]) -> Vec<&'static str> {
+    let Some(last) = path.last() else { return Vec::new() };
+    match last.as_str() {
+        "settings" => SETTINGS_SUBKEYS.to_vec(),
+        "product" => PRODUCT_SUBKEYS.to_vec(),
+        "compose" if path.len() >= 2 && path[path.len() - 2] == "settings" => {
+            let mut v: Vec<&'static str> = COMPOSE_SUBKEYS.to_vec();
+            v.push("resources");
+            v
+        }
+        "resources" if path.len() >= 3 && path[path.len() - 2] == "compose" => COMPOSE_RESOURCES_SUBKEYS.to_vec(),
+        "kotlin" if path.len() >= 2 && path[path.len() - 2] == "settings" => KOTLIN_SETTINGS_SUBKEYS.to_vec(),
+        "android" if path.len() >= 2 && path[path.len() - 2] == "settings" => ANDROID_SETTINGS_SUBKEYS.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 /// Completions for the current line of a module.yaml / project.yaml.
 ///
 /// `line_prefix` is the text typed so far on the cursor line (from the line
 /// start up to the caret); `at_line_start` is true when nothing but optional
 /// indentation has been typed. The level is decided from the line prefix:
-/// indentation only -> top-level keys; a `- ` list item -> `$catalog.` /
-/// `$libs.` reference items; `type` -> product types; a parent key with a
-/// colon -> its second-level keys.
-pub fn module_yaml_completions(line_prefix: &str, at_line_start: bool) -> Vec<CompletionItem> {
+/// indentation only -> the sub-keys of the ancestor key path (`parent_path`,
+/// top-level keys when empty); a `- ` list item -> `$catalog.` / `$libs.`
+/// reference items in dependency sections, platform values under
+/// `product.platforms`; `type` -> product types; a parent key with a colon
+/// -> its second-level keys.
+pub fn module_yaml_completions(
+    line_prefix: &str,
+    at_line_start: bool,
+    parent_path: &[String],
+) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
     if at_line_start || t.is_empty() {
-        return ALL_TOP_KEYS.iter().map(|k| item(k, CompletionKind::Property, None)).collect();
+        return if parent_path.is_empty() {
+            ALL_TOP_KEYS.iter().map(|k| item(k, CompletionKind::Property, None)).collect()
+        } else {
+            nested_subkeys(parent_path)
+                .into_iter()
+                .map(|k| item(k, CompletionKind::Field, None))
+                .collect()
+        };
     }
     if t.starts_with('-') {
+        // Platform values under `product.platforms`; catalog references in
+        // dependency sections; unknown sections fall back to references.
+        if parent_path.last().is_some_and(|k| k == "platforms") && parent_path.iter().any(|k| k == "product") {
+            return PRODUCT_PLATFORMS.iter().map(|k| item(k, CompletionKind::Value, Some("platform"))).collect();
+        }
         return REF_PREFIXES
             .iter()
             .map(|p| item(p, CompletionKind::Constant, Some("catalog reference")))
+            .collect();
+    }
+    // `dependencies@…` variant typing.
+    if let Some(rest) = t.strip_prefix("dependencies@") {
+        let rest = rest.trim_start_matches(':').trim_start();
+        return DEP_PLATFORM_VARIANTS
+            .iter()
+            .filter(|p| p.starts_with(rest))
+            .map(|p| item(&format!("dependencies@{p}"), CompletionKind::Property, Some("platform variant")))
             .collect();
     }
     if t.starts_with("type") {
@@ -307,6 +405,44 @@ pub fn declared_catalog_keys(catalog_text: &str) -> Vec<String> {
     keys
 }
 
+/// Keys *declared* in a `libs.versions.toml` (Gradle-style version catalog):
+/// the entry names of the `[libraries]` table, both the inline form
+/// (`name = { module = … }`) and the section form (`[libraries.name]`).
+/// These feed `$libs.` completion the same way `declared_catalog_keys`
+/// feeds `$catalog.`.
+pub fn declared_toml_library_keys(toml_text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut in_libraries = false;
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_libraries = trimmed.starts_with("[libraries]");
+            // `[libraries.name]` itself declares an entry.
+            if let Some(name) = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .strip_prefix("libraries.")
+            {
+                let name = name.trim().trim_matches('"');
+                if is_catalog_name(name) && !keys.iter().any(|k: &String| k == name) {
+                    keys.push(name.to_string());
+                }
+            }
+            continue;
+        }
+        if !in_libraries || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(eq) = trimmed.find('=') {
+            let name = trimmed[..eq].trim().trim_matches('"');
+            if is_catalog_name(name) && !keys.iter().any(|k: &String| k == name) {
+                keys.push(name.to_string());
+            }
+        }
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,8 +452,68 @@ mod tests {
     }
 
     #[test]
+    fn key_path_walks_ancestor_indentation() {
+        let text = "product:\n  type: kmp/lib\nsettings:\n  compose:\n    resources:\n      packageName: x\n";
+        // Above the `packageName` line: settings -> compose -> resources.
+        assert_eq!(key_path_at(text, 5), vec!["settings", "compose", "resources"]);
+        // Above `compose:`: just settings.
+        assert_eq!(key_path_at(text, 3), vec!["settings"]);
+        // `dependencies@android:` is a valid key; list items are skipped.
+        let deps = "dependencies:\n  - //app: exported\ndependencies@android:\n  - $libs.ktor\n";
+        assert_eq!(key_path_at(deps, 3), vec!["dependencies@android"]);
+    }
+
+    #[test]
+    fn nested_indent_gives_subkeys_by_path() {
+        let items = module_yaml_completions("    ", true, &["settings".to_string(), "compose".to_string()]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"enabled".to_string()));
+        assert!(ls.contains(&"resources".to_string()));
+        let items = module_yaml_completions(
+            "      ",
+            true,
+            &["settings".to_string(), "compose".to_string(), "resources".to_string()],
+        );
+        let ls = labels(&items);
+        assert!(ls.contains(&"packageName".to_string()));
+        assert!(ls.contains(&"exposedAccessors".to_string()));
+    }
+
+    #[test]
+    fn platforms_list_gives_platform_values() {
+        let items = module_yaml_completions(
+            "    - ",
+            false,
+            &["product".to_string(), "platforms".to_string()],
+        );
+        let ls = labels(&items);
+        assert!(ls.contains(&"android".to_string()));
+        assert!(ls.contains(&"ios".to_string()));
+    }
+
+    #[test]
+    fn dependencies_variant_typing_suggests_platforms() {
+        let items = module_yaml_completions("  dependencies@a", false, &[]);
+        let ls = labels(&items);
+        assert_eq!(ls, vec!["dependencies@android".to_string()]);
+    }
+
+    #[test]
+    fn toml_library_keys_inline_and_section() {
+        let toml = "[versions]\nktor = \"3.2.0\"\n\n[libraries]\nktor-client-mock = { module = \"io.ktor:ktor-client-mock\", version.ref = \"ktor\" }\nmy-lib = { module = \"y\" }\n\n[libraries.coil.compose]\nmodule = \"z\"\n";
+        let keys = declared_toml_library_keys(toml);
+        assert!(keys.contains(&"ktor-client-mock".to_string()));
+        assert!(keys.contains(&"my-lib".to_string()));
+        assert!(keys.contains(&"coil.compose".to_string()));
+        // `[versions]` entries are not libraries.
+        assert!(!keys.contains(&"ktor".to_string()));
+        // Commented / non-name lines are ignored.
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[test]
     fn top_level_indent_gives_full_key_table() {
-        let items = module_yaml_completions("  ", true);
+        let items = module_yaml_completions("  ", true, &[]);
         let ls = labels(&items);
         for k in ALL_TOP_KEYS {
             assert!(ls.contains(&k.to_string()), "missing top key {k}");
@@ -327,7 +523,7 @@ mod tests {
 
     #[test]
     fn under_deps_gives_catalog_refs() {
-        let items = module_yaml_completions("  - ", false);
+        let items = module_yaml_completions("  - ", false, &["dependencies".to_string()]);
         let ls = labels(&items);
         assert!(ls.contains(&"$catalog.".to_string()));
         assert!(ls.contains(&"$libs.".to_string()));
@@ -347,7 +543,7 @@ mod tests {
 
     #[test]
     fn product_type_values() {
-        let items = module_yaml_completions("  type: ", false);
+        let items = module_yaml_completions("  type: ", false, &[]);
         assert_eq!(labels(&items), PRODUCT_TYPES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     }
 

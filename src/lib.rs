@@ -186,12 +186,33 @@ fn line_prefix_u16(line: &str, character: u32) -> String {
     line[..end].to_string()
 }
 
+/// Walks up from `start_dir` (inclusive) to the filesystem root and returns
+/// the text of the first existing `name` file. Reads outside the open project
+/// fail in the host sandbox, so this cannot leak beyond the project.
+fn find_upward(start_dir: &str, name: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut dir = std::path::PathBuf::from(start_dir);
+    loop {
+        let d = dir.to_string_lossy().replace('\\', "/");
+        let p = format!("{d}/{name}");
+        if let Some(text) = read(&p) {
+            return Some(text);
+        }
+        match dir.parent() {
+            Some(p) => dir = p.to_path_buf(),
+            None => return None,
+        }
+    }
+}
+
 impl Providers for Main {
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
         if !is_toolchain_yaml(doc) {
             return Vec::new();
         }
-        let read = |p: &str| openidea_plugin::host::fs::read_file(p).ok();
+        // Reads go through the project resource: host::fs::read_file only
+        // serves files outside the open projects (fs.read:<path> grants).
+        let handle = host::project_of(&doc.path);
+        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         let root = project_root_of(&doc.path, &read);
         let project = model::read_project(&root, &read);
         let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
@@ -200,19 +221,34 @@ impl Providers for Main {
         // `catalog_keys` holds referenced keys only; merge keys declared in
         // the root catalog.yaml so typing `$catalog.` lists every entry.
         let mut keys = project.catalog_keys;
-        if let Some(catalog_text) = read(&format!("{root}/catalog.yaml")) {
+        // Catalog files live at the project root, which may sit above the
+        // resolved `root` (a module dir holding module.yaml stops the walk).
+        if let Some(catalog_text) = find_upward(&root, "catalog.yaml", &read) {
             for k in completion::declared_catalog_keys(&catalog_text) {
                 if !keys.iter().any(|existing| *existing == k) {
                     keys.push(k);
                 }
             }
         }
-        let mut items = completion::module_yaml_completions(&prefix, at_line_start);
+        // Gradle-style version catalog: `$libs.` entries of libs.versions.toml.
+        if let Some(toml_text) = find_upward(&root, "libs.versions.toml", &read) {
+            for k in completion::declared_toml_library_keys(&toml_text) {
+                if !keys.iter().any(|existing| *existing == k) {
+                    keys.push(k);
+                }
+            }
+        }
+        let parent_path = completion::key_path_at(&doc.text, at.line as usize);
+        let mut items = completion::module_yaml_completions(&prefix, at_line_start, &parent_path);
         items.extend(completion::catalog_completions(&keys, &prefix));
-        // On a bare `- ` list-item line the refs are already suggested;
-        // additionally offer every catalog key as a full `$catalog.key` item.
+        // On a bare `- ` list-item line in a dependency section the refs are
+        // already suggested; additionally offer every catalog key as a full
+        // `$catalog.key` item.
         let t = prefix.trim_start();
-        if t.starts_with('-') && !completion::REF_PREFIXES.iter().any(|p| prefix.contains(p)) {
+        let in_dep_section = parent_path
+            .last()
+            .is_some_and(|k| completion::DEP_LIST_KEYS.contains(&k.as_str()));
+        if t.starts_with('-') && in_dep_section && !completion::REF_PREFIXES.iter().any(|p| prefix.contains(p)) {
             items.extend(completion::catalog_completions(&keys, &format!("{prefix}$catalog.")));
         }
         items
@@ -226,7 +262,10 @@ impl Providers for Main {
         if !is_toolchain_yaml(doc) {
             return Vec::new();
         }
-        let read = |p: &str| openidea_plugin::host::fs::read_file(p).ok();
+        // Project-resource reads (see completion): catalog files live inside
+        // the open project, host::fs::read_file would refuse them.
+        let handle = host::project_of(&doc.path);
+        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         completion::catalog_definition(&doc.path, &doc.text, at, &read).into_iter().collect()
     }
 }
@@ -578,17 +617,13 @@ mod tests {
     #[test]
     fn mock_editor_completion_and_definition_nonempty() {
         let host = openidea_plugin::mock::MockHost::install();
-        // `host::fs::read_file` is served by the mock's `external` map; files
-        // under `fs::plugin_dir()` need no `fs.read:<path>` grant.
-        let root_path = format!(
-            "{}/ktc-mock",
-            openidea_plugin::host::fs::plugin_dir().unwrap()
-        );
-        host.add_external_file(
-            &format!("{root_path}/catalog.yaml"),
-            "catalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n",
-        );
+        // Completion reads go through the project resource (`Project::read_file`),
+        // served by the mock's `add_file` map; `project_of` resolves the doc path.
+        let root_path = "/ktc-mock-proj";
+        host.set_project_root(Some(root_path));
+        host.add_file(&format!("{root_path}/catalog.yaml"), "catalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n");
         let text = "dependencies:\n  - $catalog.ktor\n";
+        host.add_file(&format!("{root_path}/module.yaml"), text);
         host.open_editor(&format!("{root_path}/module.yaml"), "yaml", text, &[]);
         let doc = Document {
             path: format!("{root_path}/module.yaml"),
@@ -949,6 +984,22 @@ mod tests {
     }
 
     // ---- Task 14: Run/Test Kotlin (current module) ----
+
+    #[test]
+    fn find_upward_reaches_project_root_above_module_dir() {
+        // The resolved root can be the module dir (it holds module.yaml);
+        // catalog files live above it, at the project root.
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/libs.versions.toml" => Some("[libraries]\nktor = { module = \"io.ktor:ktor-core\" }\n".into()),
+                _ => None,
+            }
+        };
+        let text = find_upward("/proj/app", "libs.versions.toml", &read).expect("found at project root");
+        let keys = completion::declared_toml_library_keys(&text);
+        assert_eq!(keys, vec!["ktor".to_string()]);
+        assert!(find_upward("/proj/app", "catalog.yaml", &read).is_none());
+    }
 
     fn mock_toolchain_project() -> openidea_plugin::mock::MockHost {
         let mock = openidea_plugin::mock::MockHost::install()
