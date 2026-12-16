@@ -6,7 +6,7 @@
 //! `product`) and the project fixtures generated against the same template.
 
 use crate::schema_data::{self, entries_at, find as schema_find, Kind, SchemaFile, Since};
-use crate::schema_keys::ALL_TOP_KEYS;
+use crate::schema_keys::all_top_keys;
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 use openidea_plugin::{host, Location, Position, Range};
 
@@ -232,8 +232,16 @@ pub fn module_yaml_completions_with_cli(
     let t = line_prefix.trim_start();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            let mut items: Vec<CompletionItem> = ALL_TOP_KEYS
+            let mut items: Vec<CompletionItem> = all_top_keys()
                 .iter()
+                // Since::New 键（随 schema_data 派生进表，Module+Project）不进
+                // 基础表：CLI >= 0.15 时 Module New 另行以 "0.15+" 标记追加。
+                .filter(|k| {
+                    !schema_data::top_keys(SchemaFile::Module)
+                        .into_iter()
+                        .chain(schema_data::top_keys(SchemaFile::Project))
+                        .any(|e| matches!(e.since, Since::New) && e.name == **k)
+                })
                 .map(|k| item(k, CompletionKind::Property, None))
                 .collect();
             // Since::New 顶层键（如 mavenPlugins）：CLI >= 0.15 才追加到尾部。
@@ -652,12 +660,29 @@ mod tests {
 
     #[test]
     fn top_level_indent_gives_full_key_table() {
+        // 0.14.1 默认口径：Stable 键全量给出（New 键按 Since 过滤，见
+        // new_keys_filtered_on_0_14_and_shown_on_0_16）。
         let items = module_yaml_completions("  ", true, &[]);
         let ls = labels(&items);
-        for k in ALL_TOP_KEYS {
-            assert!(ls.contains(&k.to_string()), "missing top key {k}");
+        for k in all_top_keys() {
+            if !schema_data::top_keys(SchemaFile::Module)
+                .into_iter()
+                .chain(schema_data::top_keys(SchemaFile::Project))
+                .any(|e| matches!(e.since, Since::New) && e.name == k)
+            {
+                assert!(ls.contains(&k.to_string()), "missing top key {k}");
+            }
         }
-        assert_eq!(ls.len(), ALL_TOP_KEYS.len());
+        let new_cnt = all_top_keys()
+            .into_iter()
+            .filter(|k| {
+                schema_data::top_keys(SchemaFile::Module)
+                    .into_iter()
+                    .chain(schema_data::top_keys(SchemaFile::Project))
+                    .any(|e| matches!(e.since, Since::New) && e.name == *k)
+            })
+            .count();
+        assert_eq!(ls.len(), all_top_keys().len() - new_cnt);
     }
 
     #[test]
@@ -766,17 +791,29 @@ mod tests {
             "New keys carry the 0.15+ marker"
         );
         // 顶层：mavenPlugins（Since::New）在 0.14.1 不出现，0.16 出现在尾部带标记。
-        let top = module_yaml_completions_with_cli("  ", true, &[], (0, 14, 1));
-        assert!(!top.iter().any(|i| i.label == "mavenPlugins"), "0.14.1 top list must hide New keys");
-        assert_eq!(labels(&top).len(), ALL_TOP_KEYS.len(), "0.14.1 main list unchanged");
-        let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
-        // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
-        // "0.15+" 标记追加，Stable 集不变。
+        // all_top_keys 派生自 schema_data（含 New 键），0.14.1 过滤后剩 Stable 数。
         let new_top: Vec<&str> = schema_data::top_keys(SchemaFile::Module)
             .into_iter()
             .filter(|e| matches!(e.since, Since::New))
             .map(|e| e.name)
             .collect();
+        // all_top_keys 派生自 schema_data，含全部 New 键（Module+Project）；
+        // 补全基础表恒剔除 New，0.16 另行追加 Module New 带标记版本。
+        let new_in_all = all_top_keys()
+            .into_iter()
+            .filter(|k| {
+                schema_data::top_keys(SchemaFile::Module)
+                    .into_iter()
+                    .chain(schema_data::top_keys(SchemaFile::Project))
+                    .any(|e| matches!(e.since, Since::New) && e.name == *k)
+            })
+            .count();
+        let top = module_yaml_completions_with_cli("  ", true, &[], (0, 14, 1));
+        assert!(!top.iter().any(|i| i.label == "mavenPlugins"), "0.14.1 top list must hide New keys");
+        assert_eq!(labels(&top).len(), all_top_keys().len() - new_in_all, "0.14.1 main list unchanged");
+        let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
+        // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
+        // "0.15+" 标记追加，Stable 集不变。
         assert!(!new_top.is_empty(), "schema must define New top keys");
         for name in &new_top {
             assert!(
@@ -786,7 +823,7 @@ mod tests {
                 "0.16 top list must append {name} with marker"
             );
         }
-        assert_eq!(labels(&top16).len(), ALL_TOP_KEYS.len() + new_top.len());
+        assert_eq!(labels(&top16).len(), all_top_keys().len() - new_in_all + new_top.len());
     }
 
     #[test]

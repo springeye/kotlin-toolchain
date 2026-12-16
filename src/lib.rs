@@ -1814,9 +1814,10 @@ mod tests {
     // ---- 计划二 Task 7：rename / search / inlay-hints 真源接线 ----
 
     /// rename 接线钉测试：CatalogRefsSource 消费 catalogrefs 的
-    /// `$` 起点 Location，key 段起点列必须 +10（T5 Important-1 公式）。
-    /// 索引引用落在另一文件行 3 列 4（`  - $catalog.ktor` 的 `$`）；
-    /// 产出的跨文件编辑必须把 key 段（列 14..18）替换为新名。
+    /// `$` 起点 Location，key 段起点列必须加 "$catalog.".len()（= 9；
+    /// T5 Important-1 公式）。索引引用落在另一文件行 3 列 4
+    /// （`  - $catalog.ktor` 的 `$`）；产出的跨文件编辑必须把 key 段
+    /// （列 13..17）替换为新名。
     #[test]
     fn rename_provider_wires_catalogrefs_with_key_column_offset() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
