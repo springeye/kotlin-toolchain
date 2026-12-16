@@ -33,6 +33,8 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
    - `select_tests` 生成的 `['test','--include-classes=<FQN>']` **不含 `-m`**，依赖配置 cwd 定位模块——集成期未实跑验证（移交 lead 冒烟）。
 4. **多项目 set_context 全局键**：`kotlinToolchain.active` 是全局 context key，多项目窗口焦点切换时最后刷新者为准（Toolchain + Gradle 双项目场景未实测）。
 5. **测试树 parser 对 CLI 未来版本 teamcity 格式漂移敏感**：解析器按 0.14.1（commit f53674b）真实采集的 fixture（`docs/fixtures/kotlin-test/sample-fail-teamcity.txt`）锚定；CLI 升级若改 teamcity 事件格式需同步 parser。
+6. **测试树依赖 `kotlin.bat` 经 cmd 调用，宿主进程 PATH 过长时 wrapper 检测发行版失败**：cmd 的命令行长度上限为 8191 字符，宿主进程 PATH 超过该长度时 `kotlin.bat` wrapper 检测发行版失败，报 `failed to detect the distribution version`（真机 dsm_mobile 实证：PATH 14595 字符触发）。非插件缺陷，宿主需缩短 PATH（如从 PATH 中移除冗余条目）。
+7. **`.kt` 语义跳转为单文件降级**：definition 只在当前打开的 `.kt` 文件内解析（Task 13 自研索引边），跨文件跳转需安装 kotlin-lsp，本插件不提供。
 
 ## 验证
 
@@ -49,3 +51,13 @@ openidea-plugin build .   # → dist/plugin.wasm
 openidea-plugin check .   # 像安装一样校验清单与贡献
 openidea-plugin link .    # 在 IDE 中加载本目录（Settings › Plugins）
 ```
+
+`build` 只产出 `dist/plugin.wasm`；完整安装包还需要 `plugin.toml` 与 `icons/`。`scripts/sync-install.ps1` 把三者组装成完整包目录 `dist/plugin/` 并用 `openidea-plugin check` 校验：
+
+```sh
+pwsh -File scripts/sync-install.ps1            # 组装 + 校验 dist/plugin/
+pwsh -File scripts/sync-install.ps1 -Install   # 另同步到 IDE 插件目录（OPENIDEA_PLUGINS_DIR 或 %APPDATA%\ai.l0ng.openidea\plugins）下的 <id>/
+pwsh -File scripts/sync-install.ps1 -To <dir>  # 另同步到指定目录
+```
+
+说明：`openidea-plugin` CLI 本身没有 install 子命令（`--help` 实证）；当前开发机用 `link .`（links.json 指向本仓库根目录，根下 plugin.toml + icons/ + dist/plugin.wasm 齐备，无需额外同步）。`-Install` 按已安装包约定（插件目录下按 plugin id 命名的目录，manifest 在根）同步完整包，用于非 link 的正式安装路径。
