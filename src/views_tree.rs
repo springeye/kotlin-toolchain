@@ -130,6 +130,10 @@ pub fn refresh_test_badges(project: &openidea_plugin::Project, root: &str, modul
 
 impl Views for crate::Main {
     fn render(&mut self, view: &str, _viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+        // P2②（计划二 Task 3）：show 家族视图（kotlin show 输出树）。
+        if view == crate::showcmd::SHOW_VIEW_ID {
+            return crate::showcmd::render(ctx, self.show_tab.get());
+        }
         if view != TREE_VIEW_ID {
             return Err(format!("unknown view {view}").into());
         }
@@ -148,6 +152,15 @@ impl Views for crate::Main {
     }
 
     fn handle(&mut self, _view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if _view == crate::showcmd::SHOW_VIEW_ID {
+            // 工具栏刷新按钮：重渲染（render 每次重新拉取 CLI）。
+            if let ViewEvent::Button(id) = &event {
+                if id == crate::showcmd::REFRESH_BUTTON {
+                    openidea_plugin::host::refresh_view(crate::showcmd::SHOW_VIEW_ID);
+                }
+            }
+            return Ok(());
+        }
         if let ViewEvent::Activate(key) = &event {
             if let Some(id) = key.strip_prefix("module:") {
                 if let Some(project) = ctx.project() {

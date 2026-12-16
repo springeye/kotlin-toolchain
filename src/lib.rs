@@ -55,6 +55,9 @@ mod quickfix;
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
+// P2②（计划二 Task 3）：`kotlin show` 家族视图（工具窗口树）。
+mod showcmd;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
@@ -73,6 +76,8 @@ use openidea_plugin::{
 pub struct Main {
     /// One incremental parser per test-run configuration id (`kt:<m>:test`).
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+    /// show 家族视图当前展示的子命令（`kt-show-*` 命令设置，渲染时使用）。
+    show_tab: std::cell::Cell<Option<showcmd::ShowCommand>>,
 }
 
 /// storage 键（Task 3 复用）：值为 JSON 数组，记录上一轮 `show-problems`
@@ -603,6 +608,9 @@ impl Plugin for Main {
             "kt-package" => batch_command(ctx, "kt-package", &["package"]),
             "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
             "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
+            "kt-show-modules" | "kt-show-tasks" | "kt-show-deps" => {
+                show_view_command(self, ctx, id)
+            }
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -621,6 +629,18 @@ fn batch_command(ctx: &Invocation, id: &str, args: &[&str]) -> Result<Option<Str
     let title = format!("kotlin {}", args.join(" "));
     host::open_log_tab(id, &title, &openidea_plugin::details::ProcessLog::new(cli::KOTLIN_PROGRAM, args))?;
     Ok(Some(format!("opened {title}")))
+}
+
+/// `kt-show-modules` / `kt-show-tasks` / `kt-show-deps`：记录要展示的
+/// 子命令，把已声明的 `kotlin-show` 视图带前（`host::reveal_view`），再
+/// `host::refresh_view` 触发一次重渲染（渲染时按 `show_tab` 拉取 CLI）。
+fn show_view_command(main: &mut Main, ctx: &Invocation, id: &str) -> Result<Option<String>, Error> {
+    let cmd = showcmd::command_for_id(id).ok_or_else(|| format!("unknown command {id}"))?;
+    ctx.project().ok_or(format!("{id} needs an open project window"))?;
+    main.show_tab.set(Some(cmd));
+    host::reveal_view(showcmd::SHOW_VIEW_ID)?;
+    host::refresh_view(showcmd::SHOW_VIEW_ID);
+    Ok(Some(format!("revealed {} (kotlin show {})", showcmd::SHOW_VIEW_ID, cmd.subcommand())))
 }
 
 /// P2①：控制台链接点击回调——解析 `path[:line[:col]]`，相对路径接工程根，
@@ -653,6 +673,7 @@ fn open_location_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::views::{Body, Views};
 
     #[test]
     fn unknown_command_errors() {
@@ -1482,5 +1503,91 @@ mod tests {
         assert!(out.is_none());
         assert!(mock.notifications().iter().any(|n| n.body.contains("未找到 Kotlin Toolchain 模块")));
         assert!(mock.configuration_runs().is_empty());
+    }
+
+    // ---- 计划二 Task 3（P2②）：show 家族视图 wiring ----
+
+    /// plugin.toml ↔ lib.rs 一一对应：三个 kt-show-* 命令已声明、
+    /// kotlin-show 视图已声明、run_command 认得每一个声明的命令 id。
+    #[test]
+    fn plugin_toml_and_run_command_agree_on_show_commands() {
+        let manifest = std::fs::read_to_string("plugin.toml").expect("plugin.toml");
+        for id in ["kt-show-modules", "kt-show-tasks", "kt-show-deps"] {
+            assert!(manifest.contains(&format!("id = \"{id}\"")), "{id} not declared");
+            let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+            let mut m = Main::default();
+            // 未知命令才报错：已声明且已接线（分发臂存在）即可通过。
+            let result = m.run_command(id, &host.invocation(), None);
+            let err = match result {
+                Err(e) => e.to_string(),
+                Ok(_) => continue,
+            };
+            assert_ne!(err, format!("unknown command {id}"), "{id} missing dispatch arm");
+        }
+        assert!(manifest.contains("id = \"kotlin-show\""), "kotlin-show view not declared");
+        assert!(manifest.contains("[[contributes.views]]"));
+    }
+
+    #[test]
+    fn show_commands_reveal_and_refresh_the_view() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command("kt-show-modules", &mock.invocation(), None).unwrap().expect("reveals");
+        assert_eq!(mock.revealed_views(), [showcmd::SHOW_VIEW_ID.to_string()]);
+        m.run_command("kt-show-deps", &mock.invocation(), None).unwrap().unwrap();
+        m.run_command("kt-show-tasks", &mock.invocation(), None).unwrap().unwrap();
+        assert_eq!(mock.revealed_views().len(), 3);
+    }
+
+    #[test]
+    fn show_view_renders_cli_tree_via_mock_process() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |args, _stdin| {
+            assert_eq!(args, ["show", "modules"]);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "╭──────┬─────────╮\n│ Name │ Type    │\n├──────┼─────────┤\n│ app  │ jvm/app │\n╰──────┴─────────╯\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main::default();
+        m.run_command("kt-show-modules", &mock.invocation(), None).unwrap();
+        let view = m.render(showcmd::SHOW_VIEW_ID, None, &mock.invocation()).unwrap();
+        match view.body {
+            openidea_plugin::views::Body::Tree(items) => {
+                assert_eq!(items[0].label, "app");
+            }
+            other => panic!("expected tree, got {other:?}"),
+        }
+        assert_eq!(view.toolbar.len(), 1, "refresh button present");
+        assert_eq!(view.toolbar[0].id, showcmd::REFRESH_BUTTON);
+    }
+
+    #[test]
+    fn show_view_error_node_when_cli_fails() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "ERROR: No Kotlin project found.".into(),
+            })
+        });
+        let mut m = Main::default();
+        m.run_command("kt-show-deps", &mock.invocation(), None).unwrap();
+        let view = m.render(showcmd::SHOW_VIEW_ID, None, &mock.invocation()).unwrap();
+        match view.body {
+            openidea_plugin::views::Body::Tree(items) => {
+                assert_eq!(items.len(), 1);
+                assert!(items[0].label.contains("失败"), "{}", items[0].label);
+            }
+            other => panic!("expected tree, got {other:?}"),
+        }
     }
 }
