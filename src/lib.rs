@@ -35,6 +35,9 @@ mod problems;
 // Kotlin 源码识别：索引边 / definition / 轻量诊断（Task 13）。
 mod kotlinnav;
 
+// storage 缓存 catalog keys（Task 3）；配置文件变化时由事件路径 invalidate。
+mod cache;
+
 // "Kotlin Toolchain" tool-window tree view (Task 11).
 mod views_tree;
 
@@ -836,12 +839,15 @@ mod tests {
             .iter()
             .map(String::as_str)
             .collect();
-        for glob in SUBSCRIBE_GLOBS {
-            assert!(globs.contains(&glob), "missing glob {glob}: {globs:?}");
-        }
         // Mock 语义：subscribe_paths("files-changed") 会同时把 EventKind::FilesChanged
         // 记入 subscriptions（表示可接收该类事件），过滤范围只体现在 path_subscriptions。
-        // 因此「不再有无过滤订阅」以 glob 集合精确等于三配置项来钉住。
+        // 因此「不再有无过滤订阅」以 glob 集合精确等于三配置项来钉住：
+        // 改回无过滤 host::subscribe(EventKind::FilesChanged) 会使 path_subscriptions
+        // 失去 "files-changed" 条目，本测试失败。
+        // 已知盲区：若实现者在 subscribe_paths 之外**叠加**一条无过滤
+        // host::subscribe(EventKind::FilesChanged)，MockHost 无法区分——path_subscriptions
+        // 只记录 glob 过滤订阅、subscriptions() 的 FilesChanged 本就因 subscribe_paths
+        // 而存在，叠加订阅在 mock 状态上不可见，本测试对叠加无过滤订阅不设防。
         assert_eq!(globs, SUBSCRIBE_GLOBS, "files-changed globs must be exactly SUBSCRIBE_GLOBS");
     }
 
