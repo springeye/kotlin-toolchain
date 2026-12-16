@@ -15,6 +15,10 @@ wasm = "dist/plugin.wasm"
 # Rationale for each entry is in README.md ("能力说明").
 [capabilities]
 required = ["project.read", "project.write", "process:kotlin", "events", "storage"]
+# LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
+# （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
+# 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
+optional = ["code.semantics"]
 
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]

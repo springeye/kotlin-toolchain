@@ -302,8 +302,12 @@ impl Providers for Main {
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
         if doc.language == "kotlin" {
-            // Task 13：`at` 位置词命中本文件已知 Kotlin 声明 → 定义位置。
-            return kotlinnav::definition_at(&doc.path, &doc.text, at).into_iter().collect();
+            // Task 13 + 计划二 Task 4：LSP-first——宿主 language server 命中即
+            // 用；空集/不可用（无 code.semantics、无 server）落自研正则路线。
+            let handle = host::project_of(&doc.path);
+            return kotlinnav::definition_at_lsp(handle.as_ref(), &doc.path, &doc.text, at)
+                .into_iter()
+                .collect();
         }
         if !is_toolchain_yaml(doc) {
             return Vec::new();
@@ -322,6 +326,13 @@ impl openidea_plugin::hover::HoverProvider for Main {
         doc: &Document,
         at: Position,
     ) -> Option<openidea_plugin::hover::Hover> {
+        if doc.language == "kotlin" {
+            // 计划二 Task 4：LSP-first hover——Kotlin server 的签名/文档；
+            // 空集/不可用 → None（Kotlin 文档无自研 hover 落点）。
+            let handle = host::project_of(&doc.path);
+            return kotlinnav::hover_at_lsp(handle.as_ref(), &doc.path, at)
+                .map(openidea_plugin::hover::Hover::new);
+        }
         if !is_toolchain_yaml(doc) {
             return None;
         }
@@ -896,6 +907,8 @@ mod tests {
 
     #[test]
     fn non_yaml_documents_are_ignored() {
+        // LSP-first 后 definition 会走 host::project_of——mock 宿主必须装好。
+        let _mock = openidea_plugin::mock::MockHost::install();
         let doc = Document {
             path: "/p/main.kt".into(),
             language: "kotlin".into(),
@@ -1275,6 +1288,9 @@ mod tests {
 
     #[test]
     fn kotlin_definition_provider_hits_and_misses() {
+        // LSP-first 后 definition 会走 host::project_of——mock 宿主必须装好；
+        // 无 code.semantics 授权 → LSP 报错 → 落自研正则路线（既有断言不变）。
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         let mut m = Main::default();
         let doc = Document {
             path: "/proj/app/src/Main.kt".into(),
@@ -1589,5 +1605,82 @@ mod tests {
             }
             other => panic!("expected tree, got {other:?}"),
         }
+    }
+
+    // ---- 计划二 Task 4：LSP-first 语义（definition/hover provider 走新包装） ----
+
+    const KT_LSP_SAMPLE: &str = "class Greeter {\n    fun greet() {\n        println(greet)\n    }\n}\nfun main() {\n    val g = Greeter()\n    g.greet()\n}\n";
+
+    fn kt_lsp_doc(path: &str) -> Document {
+        Document { path: path.into(), language: "kotlin".into(), version: 1, text: KT_LSP_SAMPLE.into() }
+    }
+
+    #[test]
+    fn kotlin_definition_provider_prefers_lsp() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock.set_project_root(Some("/ktc-lsp2"));
+        let path = "/ktc-lsp2/src/Main.kt";
+        let at = Position::new(6, 13);
+        mock.set_lsp_definition(
+            "/ktc-lsp2",
+            path,
+            at,
+            vec![Location {
+                path: "/ktc-lsp2/lib/Greeter.kt".into(),
+                range: Range::new(Position::new(3, 6), Position::new(3, 13)),
+            }],
+        );
+        let mut m = Main::default();
+        let locs = m.definition(&kt_lsp_doc(path), at);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/ktc-lsp2/lib/Greeter.kt");
+    }
+
+    #[test]
+    fn kotlin_definition_provider_falls_back_without_semantics_grant() {
+        // 无 code.semantics：LSP 不可用 → 落自研正则路线（本文件命中）。
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-fb2"));
+        let path = "/ktc-fb2/src/Main.kt";
+        let mut m = Main::default();
+        let locs = m.definition(&kt_lsp_doc(path), Position::new(6, 13));
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, path);
+        assert_eq!(locs[0].range.start, Position::new(0, 6));
+    }
+
+    #[test]
+    fn kotlin_hover_provider_uses_lsp_markdown() {
+        use openidea_plugin::hover::HoverProvider as _;
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock.set_project_root(Some("/ktc-hv"));
+        let path = "/ktc-hv/src/Main.kt";
+        let at = Position::new(6, 13);
+        mock.set_lsp_hover("/ktc-hv", path, at, "**fun** greet(): Unit");
+        let mut m = Main::default();
+        let h = m.hover(&kt_lsp_doc(path), at).expect("lsp hover");
+        assert_eq!(h.markdown, "**fun** greet(): Unit");
+        // 无 LSP 结果的位置 → None。
+        assert!(m.hover(&kt_lsp_doc(path), Position::new(0, 0)).is_none());
+    }
+
+    #[test]
+    fn yaml_definition_path_untouched_by_lsp_first() {
+        // yaml 的 $catalog definition 不走 LSP 包装（授权存在也不改变行为）。
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock.set_project_root(Some("/ktc-yaml"));
+        mock.add_file("/ktc-yaml/catalog.yaml", "catalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n");
+        let text = "dependencies:\n  - $catalog.ktor\n";
+        mock.add_file("/ktc-yaml/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-yaml/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        let locs = m.definition(&doc, Position::new(1, 14));
+        assert_eq!(locs.len(), 1);
+        assert!(locs[0].path.replace('\\', "/").ends_with("/catalog.yaml"));
     }
 }

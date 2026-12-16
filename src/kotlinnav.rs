@@ -182,6 +182,45 @@ pub fn definition_at(path: &str, text: &str, at: Position) -> Option<Location> {
         .map(|d| Location { path: path.to_string(), range: d.range })
 }
 
+/// LSP-first definition（计划二 Task 4）：宿主 language server（`code.semantics`
+/// 授权，事件驱动 provider 内调用，50ms 预算语义）命中即用；空集 / Err
+/// （授权缺失、无 server、无项目资源）落 `definition_at` 自研正则路线。
+pub fn definition_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, text: &str, at: Position) -> Option<Location> {
+    if let Some(pj) = project {
+        if let Ok(locs) = pj.lsp_definition(path, at) {
+            if let Some(first) = locs.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    definition_at(path, text, at)
+}
+
+/// LSP-first references：宿主 references 查询；不可用时返回空集。注意本插件
+/// 的跨文件 references 由宿主索引图（indexing 边）承载，SDK 无 references
+/// provider 挂点——此包装保留给后续接线，当前不被 provider 调用。
+#[allow(dead_code)]
+pub fn references_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, at: Position, limit: u32) -> Vec<Location> {
+    if let Some(pj) = project {
+        if let Ok(mut locs) = pj.lsp_references(path, at, limit) {
+            locs.truncate(limit as usize);
+            return locs;
+        }
+    }
+    Vec::new()
+}
+
+/// LSP-first hover：宿主 hover Markdown（Kotlin server 的签名/文档）；空集
+/// / Err 返回 None。Kotlin 文档无自研 hover 落点（hover.rs 只覆盖 yaml 键）。
+pub fn hover_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, at: Position) -> Option<String> {
+    if let Some(pj) = project {
+        if let Ok(Some(markdown)) = pj.lsp_hover_info(path, at) {
+            return Some(markdown);
+        }
+    }
+    None
+}
+
 /// 轻量语法级诊断（宁缺勿滥，只做确定性规则）：
 /// 1. `unclosed-block-comment`：`/*` 未闭合（带字符串字面量感知，避免
 ///    字符串内的 `/*` 误报）。
@@ -266,6 +305,7 @@ pub fn check_kotlin(text: &str) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
     use openidea_plugin::indexing::Document as IndexDocument;
+    use openidea_plugin::mock::MockHost;
 
     const SAMPLE: &str = "class Greeter {\n    fun greet() {\n        println(greet)\n    }\n}\nfun main() {\n    val g = Greeter()\n    g.greet()\n}\n";
 
@@ -376,5 +416,100 @@ mod tests {
     #[test]
     fn clean_kotlin_has_no_diagnostics() {
         assert!(check_kotlin(SAMPLE).is_empty());
+    }
+
+    // ---- 计划二 Task 4：LSP-first 语义（先 LSP 后自研） ----
+
+    /// 在 mock 宿主上取 `host::project_of`（doc path 必须落在项目根内）。
+    fn mock_project(mock: &MockHost, root: &str) {
+        mock.set_project_root(Some(root));
+    }
+
+    #[test]
+    fn lsp_first_definition_prefers_lsp_result() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock_project(&mock, "/ktc-lsp-proj");
+        let path = "/ktc-lsp-proj/src/Main.kt";
+        let at = Position::new(6, 13); // SAMPLE 里的 `greet` 调用
+        let lsp_loc = Location {
+            path: "/ktc-lsp-proj/lib/Greeter.kt".into(),
+            range: Range::new(Position::new(3, 6), Position::new(3, 13)),
+        };
+        mock.set_lsp_definition("/ktc-lsp-proj", path, at, vec![lsp_loc.clone()]);
+        let pj = openidea_plugin::host::project_of(path);
+        let loc = definition_at_lsp(pj.as_ref(), path, SAMPLE, at).expect("LSP hit");
+        // LSP 结果优先：不是自研正则路线的本文件位置。
+        assert_eq!(loc, lsp_loc);
+    }
+
+    #[test]
+    fn lsp_empty_or_unavailable_falls_back_to_self_research() {
+        // 无 code.semantics 授权：mock lsp_definition 报 Denied → 落自研。
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock_project(&mock, "/ktc-fb-proj");
+        let path = "/ktc-fb-proj/src/Main.kt";
+        let at = Position::new(6, 13);
+        let pj = openidea_plugin::host::project_of(path);
+        let loc = definition_at_lsp(pj.as_ref(), path, SAMPLE, at).expect("fallback hit");
+        assert_eq!(loc.path, path);
+        assert_eq!(loc.range.start, Position::new(0, 6)); // `class Greeter` 名字 span
+
+        // LSP 授权可用但该位置无结果（空集）→ 同样落自研。
+        let mock2 = MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock_project(&mock2, "/ktc-fb-proj");
+        let pj2 = openidea_plugin::host::project_of(path);
+        let loc2 = definition_at_lsp(pj2.as_ref(), path, SAMPLE, at).expect("fallback hit 2");
+        assert_eq!(loc2.range.start, Position::new(0, 6));
+
+        // 完全无项目资源（project_of 失败）→ 不崩，落自研。
+        let loc3 = definition_at_lsp(None, path, SAMPLE, at).expect("fallback hit 3");
+        assert_eq!(loc3.range.start, Position::new(0, 6));
+    }
+
+    #[test]
+    fn lsp_hover_first_and_fallback() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock_project(&mock, "/ktc-hover-proj");
+        let path = "/ktc-hover-proj/src/Main.kt";
+        let at = Position::new(6, 13);
+        mock.set_lsp_hover("/ktc-hover-proj", path, at, "**fun** greet(): Unit");
+        let pj = openidea_plugin::host::project_of(path);
+        assert_eq!(hover_at_lsp(pj.as_ref(), path, at).as_deref(), Some("**fun** greet(): Unit"));
+
+        // 该位置无 hover → None（Kotlin 文档无自研 hover 落点）。
+        let other = Position::new(0, 0);
+        assert!(hover_at_lsp(pj.as_ref(), path, other).is_none());
+        // 无项目资源 → None，不崩。
+        assert!(hover_at_lsp(None, path, at).is_none());
+    }
+
+    #[test]
+    fn lsp_references_unavailable_yields_empty() {
+        // references_at 是 LSP-only 包装（宿主索引图负责 references 边）：
+        // 授权可用返回注入结果；不可用/无资源返回空集不崩。
+        let mock = MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
+        mock_project(&mock, "/ktc-ref-proj");
+        let path = "/ktc-ref-proj/src/Main.kt";
+        let at = Position::new(6, 13);
+        mock.set_lsp_references(
+            "/ktc-ref-proj",
+            path,
+            at,
+            vec![Location {
+                path: "/ktc-ref-proj/src/Other.kt".into(),
+                range: Range::new(Position::new(1, 4), Position::new(1, 9)),
+            }],
+        );
+        let pj = openidea_plugin::host::project_of(path);
+        let refs = references_at_lsp(pj.as_ref(), path, at, 50);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].path, "/ktc-ref-proj/src/Other.kt");
+        // 无授权 → 空。
+        let mock2 = MockHost::install().with_capabilities(&["project.read"]);
+        mock_project(&mock2, "/ktc-ref-proj");
+        let pj2 = openidea_plugin::host::project_of(path);
+        assert!(references_at_lsp(pj2.as_ref(), path, at, 50).is_empty());
+        // 上限裁剪。
+        assert!(references_at_lsp(pj.as_ref(), path, at, 0).is_empty());
     }
 }

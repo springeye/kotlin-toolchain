@@ -16,6 +16,12 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
 | `events` | 订阅生命周期事件：`FilesChanged` 时在项目根下配置文件变动后刷新项目识别状态项；项目 activate/deactivate 时设置 `kotlinToolchain.active` 上下文键。 |
 | `storage` | 插件级 KV 持久化：`show-problems` 记录上一轮发布过诊断的路径清单（`kotlin-toolchain/published-problems`），构建通过后对旧路径发布空集清掉残留诊断；后续缓存（catalog keys 等）复用同一存储。 |
 
+`plugin.toml` 另声明一条 `[capabilities] optional`：
+
+| 能力 | 理由与降级语义 |
+| --- | --- |
+| `code.semantics`（可选） | LSP-first 语义查询（计划二 Task 4）：`.kt` 文件的 definition / hover 优先走宿主 language server（`Project::lsp_definition` / `lsp_hover_info`，API 1.21，仅可信工程且事件驱动 provider 内调用）。**降级语义**：工程未授此能力或不可信（LSP 报错）、LSP 返回空集时，definition 静默落自研正则路线（`src/kotlinnav.rs::definition_at`，本文件 `class/fun/object` 声明命中），hover 返回 None——无任何弹窗或行为异常，与未声明该能力时完全一致。 |
+
 ## 功能
 
 - **配置补全 + 导航**：`module.yaml` / `project.yaml` 的键补全（单源键表 `schema_keys.rs`，`$libs.*` / `$catalog.*` 引用补全）与 definition 跳转。
