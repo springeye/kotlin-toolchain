@@ -52,6 +52,9 @@ mod hover;
 // Task 7：quick-fix（unknown-key 最近键 rename + missing-product 插入）。
 mod quickfix;
 
+// P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
+mod console_view;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
@@ -558,6 +561,9 @@ impl Plugin for Main {
         // File-change events drive the status refresh; requires `events`.
         // 精确 glob 订阅：宿主只派发匹配配置文件的改动，非配置文件不唤醒插件。
         let _ = host::subscribe_paths("files-changed", &SUBSCRIBE_GLOBS);
+        // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
+        // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
+        let _ = console_view::install();
         self.refresh_all_projects();
         Ok(())
     }
@@ -585,15 +591,43 @@ impl Plugin for Main {
         }
     }
 
-        fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "show-problems" => show_problems(ctx),
             "sync" => sync_command(ctx),
             "run-kotlin" => run_kotlin(ctx, false),
             "test-kotlin" => run_kotlin(ctx, true),
+            console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
+}
+
+/// P2①：控制台链接点击回调——解析 `path[:line[:col]]`，相对路径接工程根，
+/// 缺行/列默认 0，调 `host::open_location` 跳转。解析失败 notify 后静默返回。
+fn open_location_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let arg = arg.ok_or("open-location needs a path[:line[:col]] argument")?;
+    let parsed = match console_view::parse_location_arg(arg) {
+        Some(p) => p,
+        None => {
+            host::notify(
+                NotificationLevel::Warning,
+                "Kotlin Toolchain",
+                &format!("无法解析跳转参数：{arg}"),
+            );
+            return Ok(None);
+        }
+    };
+    // 相对路径接工程根（绝对路径 / 盘符路径原样）；IPC 形式的根用 `/` 分隔。
+    let root = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
+    let path = parsed.path.replace('\\', "/");
+    let absolute = if !path.starts_with('/') && path.as_bytes().get(1) != Some(&b':') && !root.is_empty() {
+        format!("{root}/{path}")
+    } else {
+        path
+    };
+    host::open_location(&absolute, parsed.line, parsed.column)?;
+    Ok(Some(format!("opened {absolute}:{}:{}", parsed.line, parsed.column)))
 }
 
 #[cfg(test)]
@@ -605,6 +639,125 @@ mod tests {
         let host = openidea_plugin::mock::MockHost::install();
         let err = Main::default().run_command("nope", &host.invocation(), None).unwrap_err();
         assert_eq!(err.to_string(), "unknown command nope");
+    }
+
+    // ---- P2① (计划二 Task 1): console links + rules ----
+
+    #[test]
+    fn activate_registers_console_rules_and_links() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        // mock 的 set_console_links 拒绝未声明的命令：先登记自有命令。
+        mock.on_own_command(console_view::OPEN_LOCATION_COMMAND, |_| Ok(None));
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
+
+        // 着色规则：ERROR 红、WARN 黄，整行；条数 ≤100、pattern ≤512 字节。
+        let rules = mock.console_rules();
+        assert!(rules.len() <= 100);
+        let err_rule = rules.iter().find(|r| r.pattern == "ERROR").expect("ERROR rule");
+        assert_eq!(err_rule.foreground.as_deref(), Some("red"));
+        assert!(err_rule.whole_line);
+        let warn_rule = rules.iter().find(|r| r.pattern == "WARN").expect("WARN rule");
+        assert_eq!(warn_rule.foreground.as_deref(), Some("yellow"));
+        assert!(warn_rule.whole_line);
+
+        // 链接规则：file:line:col → open-location 命令，参数模板捕获三组。
+        let links = mock.console_links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].command, console_view::OPEN_LOCATION_COMMAND);
+        assert_eq!(links[0].argument.as_deref(), Some(console_view::LINK_ARGUMENT));
+        assert!(links[0].pattern.len() <= 512);
+        // 共享子集合规：无命名组（`(?P<` / `(?<`）、无 lookaround（`(?=`/`(?!`）、
+        // 无反向引用（`\1`）、无 POSIX 类（`[[:`）。
+        let p = &links[0].pattern;
+        assert!(!p.contains("(?P<") && !p.contains("(?<") && !p.contains("(?=") && !p.contains("(?!"));
+        assert!(!p.contains("\\1") && !p.contains("[[:"));
+    }
+
+    #[test]
+    fn parse_location_args() {
+        // 相对路径 + 行 + 列。
+        let p = console_view::parse_location_arg("src/main.kt:12:5").unwrap();
+        assert_eq!((p.path.as_str(), p.line, p.column), ("src/main.kt", 12, 5));
+        // Windows 盘符绝对路径不被拆坏。
+        let p = console_view::parse_location_arg("C:/proj/src/Main.kt:3:1").unwrap();
+        assert_eq!(p.path, "C:/proj/src/Main.kt");
+        assert_eq!((p.line, p.column), (3, 1));
+        // 只有行 → 列默认 0。
+        let p = console_view::parse_location_arg("src/main.kt:12").unwrap();
+        assert_eq!((p.path.as_str(), p.line, p.column), ("src/main.kt", 12, 0));
+        // 纯路径 → 行列默认 0。
+        let p = console_view::parse_location_arg("src/main.kt").unwrap();
+        assert_eq!((p.path.as_str(), p.line, p.column), ("src/main.kt", 0, 0));
+        // 反斜杠归一化为 `/`。
+        let p = console_view::parse_location_arg("src\\main.kt:1:2").unwrap();
+        assert_eq!(p.path, "src/main.kt");
+        // 空参数 / 纯数字（无路径）拒绝。
+        assert!(console_view::parse_location_arg("").is_none());
+        assert!(console_view::parse_location_arg("   ").is_none());
+        assert!(console_view::parse_location_arg(":12:5").is_none());
+        // 未替换的参数模板（捕获替换未生效时）不产出文件名。
+        assert!(console_view::parse_location_arg(console_view::LINK_ARGUMENT).is_none());
+    }
+
+    #[test]
+    fn open_location_command_joins_project_root() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        let out = m
+            .run_command(
+                console_view::OPEN_LOCATION_COMMAND,
+                &mock.invocation(),
+                Some("src/main.kt:12:5"),
+            )
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("opened /proj/src/main.kt:12:5"));
+        let locs = mock.opened_locations();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(&locs[0], &("/proj/src/main.kt".to_string(), 12u32, 5u32));
+    }
+
+    #[test]
+    fn open_location_command_keeps_absolute_paths() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command(
+            console_view::OPEN_LOCATION_COMMAND,
+            &mock.invocation(),
+            Some("C:/other/src/Main.kt:3:1"),
+        )
+        .unwrap();
+        let locs = mock.opened_locations();
+        assert_eq!(&locs[0], &("C:/other/src/Main.kt".to_string(), 3u32, 1u32));
+    }
+
+    #[test]
+    fn open_location_command_unparseable_notifies_without_jump() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        let out = m
+            .run_command(console_view::OPEN_LOCATION_COMMAND, &mock.invocation(), Some(":12:5"))
+            .unwrap();
+        assert!(out.is_none());
+        assert!(mock.opened_locations().is_empty());
+        assert!(mock.notifications().iter().any(|n| n.body.contains("无法解析跳转参数")));
+    }
+
+    #[test]
+    fn open_location_command_without_arg_errors() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        let mut m = Main::default();
+        let err = m
+            .run_command(console_view::OPEN_LOCATION_COMMAND, &mock.invocation(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("argument"));
     }
 
     #[test]

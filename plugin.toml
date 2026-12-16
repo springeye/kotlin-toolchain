@@ -84,6 +84,13 @@ id = "test-kotlin"
 title = "Test Kotlin (current module)"
 category = "Kotlin Toolchain"
 
+# 控制台 file:line:col 链接的点击回调（P2①）：链接规则指向本命令，
+# 宿主要求目标命令必须在 [[contributes.commands]] 中声明。
+[[contributes.commands]]
+id = "kotlin-toolchain.open-location"
+title = "Kotlin Toolchain: Open Location"
+category = "Kotlin Toolchain"
+
 # 编辑器右键（仅 .kt 文件时显示）。
 [[contributes.menus]]
 menu = "editor.context"
