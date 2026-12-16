@@ -49,16 +49,18 @@ mod views_tree;
 
 // Task 6：module.yaml 键的 KDoc 悬浮提示（hover provider）。
 mod hover;
+// Task 7：quick-fix（unknown-key 最近键 rename + missing-product 插入）。
+mod quickfix;
 
 use std::collections::HashMap;
 
 use openidea_plugin::{
     Context, ContextValue, Error, Event, ExecutionConfigurations, Invocation, Location,
-    NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, StatusItem, TestResults,
+    NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range, StatusItem, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
     indexing::{Document as IndexDocument, DocumentIndexer, Edges},
-    providers::{CompletionItem, Document, Providers},
+    providers::{CodeAction, CompletionItem, Document, Providers},
     register_plugin,
     semantic_tokens::{SemanticToken, SemanticTokens},
 };
@@ -242,6 +244,14 @@ fn find_upward(start_dir: &str, name: &str, read: &dyn Fn(&str) -> Option<String
 }
 
 impl Providers for Main {
+    // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
+    fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
+        if !is_toolchain_yaml(doc) {
+            return Vec::new();
+        }
+        quickfix::code_actions_for(&doc.path, &doc.text, selection)
+    }
+
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
         if !is_toolchain_yaml(doc) {
             return Vec::new();
@@ -409,6 +419,8 @@ impl TestResults for Main {
 }
 
 register_plugin!(
+    // code_actions 随 providers arm 导出（__providers_exports 内含 code_actions fn），
+    // 宏无独立 code_actions 分支（Task 7 trait 签名核实结论）。
     Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing, hover
 );
 
@@ -699,6 +711,26 @@ mod tests {
         let mut m = Main::default();
         assert!(m.completion(&doc, Default::default(), None).is_empty());
         assert!(m.definition(&doc, Default::default()).is_empty());
+    }
+
+    #[test]
+    fn code_actions_wiring_via_mock_host() {
+        // Task 7：unknown-key 选区行给出 rename quick-fix；合法文件无动作。
+        let doc = Document {
+            path: "/p/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "productt:\n  type: jvm/app\n".into(),
+        };
+        let mut m = Main::default();
+        let sel = Range { start: Position::new(0, 0), end: Position::new(0, 5) };
+        let actions = m.code_actions(&doc, sel);
+        // rename 修复 + missing-product 插入修复（该文本也缺 product）。
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().any(|a| a.title == "Rename to 'product'"));
+
+        let ok = Document { text: "product: jvm/lib\n".into(), ..doc };
+        assert!(m.code_actions(&ok, sel).is_empty());
     }
 
     #[test]
