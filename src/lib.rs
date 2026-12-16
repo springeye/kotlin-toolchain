@@ -41,7 +41,7 @@ mod views_tree;
 use std::collections::HashMap;
 
 use openidea_plugin::{
-    Context, ContextValue, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
+    Context, ContextValue, Error, Event, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, StatusItem, TestResults,
     diagnostics::DiagnosticsProvider,
     host,
@@ -468,6 +468,9 @@ impl SemanticTokens for Main {
 
 /// The status bar item this plugin owns.
 const STATUS_ID: &str = "kotlin-toolchain";
+
+/// 只订阅配置文件：非配置文件改动不应唤醒插件刷新状态。
+pub const SUBSCRIBE_GLOBS: [&str; 3] = ["**/module.yaml", "**/project.yaml", "**/*.toml"];
 /// The `when`-clause context key reflecting whether the project is ours.
 const CONTEXT_KEY: &str = "kotlinToolchain.active";
 /// The configuration files whose changes trigger a status refresh.
@@ -525,7 +528,8 @@ impl Main {
 impl Plugin for Main {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         // File-change events drive the status refresh; requires `events`.
-        let _ = host::subscribe(EventKind::FilesChanged);
+        // 精确 glob 订阅：宿主只派发匹配配置文件的改动，非配置文件不唤醒插件。
+        let _ = host::subscribe_paths("files-changed", &SUBSCRIBE_GLOBS);
         self.refresh_all_projects();
         Ok(())
     }
@@ -807,12 +811,38 @@ mod tests {
             mock.context_keys().get("kotlinToolchain.active"),
             Some(&openidea_plugin::ContextValue::Flag(true))
         );
-        assert!(mock.subscriptions().contains(&EventKind::FilesChanged));
+        assert!(mock.path_subscriptions().get("files-changed").is_some_and(|g| {
+            SUBSCRIBE_GLOBS.iter().all(|glob| g.contains(&glob.to_string()))
+        }));
         let items = mock.status_items();
         let item = items.get("kotlin-toolchain").expect("status item set");
         assert_eq!(item.text, "Kotlin Toolchain");
         let tooltip = item.tooltip.as_deref().expect("tooltip");
         assert!(tooltip.contains('1'), "tooltip should list 1 module: {tooltip}");
+    }
+
+    #[test]
+    fn subscription_globs_only_config() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
+        let path_subscriptions = mock.path_subscriptions();
+        let globs: Vec<&str> = path_subscriptions
+            .get("files-changed")
+            .expect("activate should subscribe files-changed via globs")
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for glob in SUBSCRIBE_GLOBS {
+            assert!(globs.contains(&glob), "missing glob {glob}: {globs:?}");
+        }
+        // Mock 语义：subscribe_paths("files-changed") 会同时把 EventKind::FilesChanged
+        // 记入 subscriptions（表示可接收该类事件），过滤范围只体现在 path_subscriptions。
+        // 因此「不再有无过滤订阅」以 glob 集合精确等于三配置项来钉住。
+        assert_eq!(globs, SUBSCRIBE_GLOBS, "files-changed globs must be exactly SUBSCRIBE_GLOBS");
     }
 
     #[test]
