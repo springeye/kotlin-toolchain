@@ -87,11 +87,13 @@ impl<S: SearchDataSource> SearchProvider for CatalogSearch<S> {
     }
 }
 
-/// 由 [`SourceHit`] 组装搜索条目：id = `<kind>:<name>`，target 一律 Location 直达行。
+/// 由 [`SourceHit`] 组装搜索条目：id = `<kind>:<name>@<path>`（T6 Minor③：
+/// path 入 id 消同名冲突），target 一律 Location 直达行。range 终列为
+/// 占位（T6 Minor④：SourceHit 只带行号，真实列需改动已审签名；本任务维持）。
 fn item(kind: &str, h: &SourceHit) -> SearchItem {
     let len = h.name.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
     SearchItem {
-        id: format!("{kind}:{}", h.name),
+        id: format!("{kind}:{}@{}", h.name, h.path),
         title: h.name.clone(),
         description: Some(h.path.clone()),
         target: SearchTarget::Location(Location {
@@ -157,12 +159,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("module:app".into(), "app".into()),
-                ("module:lib".into(), "lib".into()),
-                ("catalog:compose".into(), "compose".into()),
-                ("catalog:coroutines".into(), "coroutines".into()),
-                ("yaml-key:product".into(), "product".into()),
-                ("yaml-key:dependencies".into(), "dependencies".into()),
+                ("module:app@P:/proj/app".into(), "app".into()),
+                ("module:lib@P:/proj/lib".into(), "lib".into()),
+                ("catalog:compose@P:/proj/app/module.yaml".into(), "compose".into()),
+                ("catalog:coroutines@P:/proj/app/module.yaml".into(), "coroutines".into()),
+                ("yaml-key:product@P:/proj/app/module.yaml".into(), "product".into()),
+                ("yaml-key:dependencies@P:/proj/app/module.yaml".into(), "dependencies".into()),
             ],
             "顺序：模块名 → catalog key → yaml 键名"
         );
@@ -178,14 +180,14 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("catalog:compose".into(), "compose".into()),
-                ("catalog:coroutines".into(), "coroutines".into()),
+                ("catalog:compose@P:/proj/app/module.yaml".into(), "compose".into()),
+                ("catalog:coroutines@P:/proj/app/module.yaml".into(), "coroutines".into()),
             ]
         );
         assert_location(&page.items[0], "P:/proj/app/module.yaml", 3);
         // 模块名与 yaml 键名也参与匹配（跨类目）。
         let page = search("app", 10).expect("search ok");
-        assert_eq!(collect(&page), vec![("module:app".into(), "app".into())]);
+        assert_eq!(collect(&page), vec![("module:app@P:/proj/app".into(), "app".into())]);
     }
 
     #[test]

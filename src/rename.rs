@@ -98,11 +98,37 @@ fn locate(doc: &Document, at: Position) -> Option<(u32, (u32, u32), String)> {
 }
 
 /// 校验当前文档在 `(line, col)` 处确实是 `$catalog.<key>` 的 key 段起点。
+/// 按行重定位：`col` 必须恰为一个 `$catalog.<key>` 的 key 段起点且 key 名一致
+/// （T6 Minor②：不依赖包含式扫描，索引列落前缀内 / key 不符 / 行越界均拒绝）。
 fn doc_has_key_at(doc: &Document, line: u32, col: u32, key: &str) -> bool {
     let Some(l) = doc.text.lines().nth(line as usize) else {
         return false;
     };
-    matches!(key_segment_at(l, col), Some((s, _, k)) if s == col && k == key)
+    let chars: Vec<(char, u32)> = l.chars().scan(0u32, |off, c| {
+        let start = *off;
+        *off += c.len_utf16() as u32;
+        Some((c, start))
+    }).collect();
+    // col 必须对齐到某个字符起点。
+    let Some(key_start_idx) = chars.iter().position(|(_, off)| *off == col) else {
+        return false;
+    };
+    // 向前回看 `$catalog.` 前缀（前缀全 ASCII，占 9 个 UTF-16 码元）。
+    if key_start_idx < PREFIX.chars().count() {
+        return false;
+    }
+    let prefix_start_idx = key_start_idx - PREFIX.chars().count();
+    let prefix: String = chars[prefix_start_idx..key_start_idx].iter().map(|(c, _)| c).collect();
+    if prefix != PREFIX {
+        return false;
+    }
+    // 向后读 key 段并与目标 key 精确比对。
+    let mut key_end_idx = key_start_idx;
+    while key_end_idx < chars.len() && is_key_char(chars[key_end_idx].0) {
+        key_end_idx += 1;
+    }
+    let got: String = chars[key_start_idx..key_end_idx].iter().map(|(c, _)| c).collect();
+    got == key
 }
 
 impl<S: CatalogRefSource> RenameProvider for CatalogRename<S> {
@@ -132,6 +158,14 @@ impl<S: CatalogRefSource> RenameProvider for CatalogRename<S> {
         if !all.iter().any(|(p, l, c)| p == &here.0 && l == &here.1 && c == &here.2) {
             all.push(here);
         }
+        // 去重保序（T6 Minor①）：同一位置只保留一条编辑。
+        let mut uniq: Vec<(String, u32, u32)> = Vec::new();
+        for e in all {
+            if !uniq.contains(&e) {
+                uniq.push(e);
+            }
+        }
+        let all = uniq;
         let key_len = utf16_len(&key);
         let mut out: Vec<(String, Vec<TextEdit>)> = Vec::new();
         for (path, line, col) in all {
@@ -245,6 +279,55 @@ mod tests {
         assert!(matches!(p.rename(&d, Position::new(1, 25), "a b"), Err(Error::Invalid(_))));
         // 非 key 段（前缀上）。
         assert!(matches!(p.rename(&d, Position::new(1, 14), "x"), Err(Error::Invalid(_))));
+    }
+
+    // T6 Minor① 移交：索引重复条目去重且保序（同一位置只出一条编辑）。
+    #[test]
+    fn rename_dedups_stale_duplicate_index_entries_in_order() {
+        struct DupRefs;
+        impl CatalogRefSource for DupRefs {
+            fn refs(&self, key: &str) -> Vec<(String, u32, u32)> {
+                if key == "compose" {
+                    vec![
+                        ("P:/proj/lib/src/main.kt".into(), 10, 20),
+                        ("P:/proj/lib/src/main.kt".into(), 10, 20), // 重复
+                        ("P:/proj/app/src/other.kt".into(), 2, 0),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let mut p = CatalogRename { refs: DupRefs };
+        let d = doc("P:/proj/app/src/other.kt", "x = $catalog.compose\n");
+        let files = p.rename(&d, Position::new(0, 13), "k2").expect("rename ok");
+        let lib = files.iter().find(|(p, _)| p == "P:/proj/lib/src/main.kt").expect("lib");
+        assert_eq!(lib.1.len(), 1, "重复索引条目只出一条编辑");
+    }
+
+    // T6 Minor② 移交：doc_has_key_at 按行重定位——索引列落在前缀内 /
+    // key 名不符 / 行越界时一律拒绝，列恰为另一 key 段起点时拒绝错 key。
+    #[test]
+    fn rename_rejects_index_entries_that_do_not_relocate_exactly() {
+        struct MisplacedRefs;
+        impl CatalogRefSource for MisplacedRefs {
+            fn refs(&self, key: &str) -> Vec<(String, u32, u32)> {
+                if key == "compose" {
+                    vec![
+                        ("P:/proj/app/module.yaml".into(), 1, 13), // `$` 前缀起点，非 key
+                        ("P:/proj/app/module.yaml".into(), 1, 22), // ktor 段起点，key 不符
+                        ("P:/proj/app/module.yaml".into(), 9, 22), // 行越界
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let mut p = CatalogRename { refs: MisplacedRefs };
+        let d = doc("P:/proj/app/module.yaml", "dependencies:\n  - catalog: $catalog.compose\n");
+        let files = p.rename(&d, Position::new(1, 25), "k2").expect("rename ok");
+        let app = files.iter().find(|(p, _)| p == "P:/proj/app/module.yaml").expect("当前文档");
+        assert_eq!(app.1.len(), 1, "三条滞后索引全部剔除，仅光标处 1 条");
     }
 
     #[test]

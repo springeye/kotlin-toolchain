@@ -96,7 +96,14 @@ pub fn parse_box_table(stdout: &str) -> Vec<Vec<String>> {
         }
         rows.push(cells);
     }
-    rows.into_iter().skip(1).collect() // 第一条数据行之前是表头
+    // T3 Important 移交：表头按字样识别（Name/Type 列），识别不到不跳行。
+    let has_header = rows
+        .first()
+        .is_some_and(|r| r.iter().any(|c| c == "Name" || c == "Type"));
+    if has_header {
+        rows.remove(0);
+    }
+    rows
 }
 
 /// `task :app:name -> dep1, dep2` 行 → (任务，依赖)。无依赖行 deps 为空。
@@ -305,6 +312,19 @@ Module app
     #[test]
     fn parse_box_table_skips_header_and_borders() {
         let rows = parse_box_table(SAMPLE_MODULES);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], vec!["app".to_string(), "jvm/app".to_string()]);
+    }
+
+    // T3 Important 移交：无表头的 box 表不许吞掉第一条数据行。
+    #[test]
+    fn parse_box_table_keeps_rows_when_header_absent() {
+        let out = "\
+╭──────┬─────────╮
+│ app  │ jvm/app │
+╰──────┴─────────╯
+";
+        let rows = parse_box_table(out);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0], vec!["app".to_string(), "jvm/app".to_string()]);
     }

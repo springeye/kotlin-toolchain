@@ -181,12 +181,12 @@ pub struct GavLookup {
 }
 
 impl GavLookup {
-    /// 候选 catalog 文件：每个祖先目录先 YAML 后 TOML。
+    /// 候选 catalog 文件：起点目录及其每个祖先目录，先 YAML 后 TOML。
+    /// （Task 7 接线修正：原实现从 start_dir 的 parent 开始，漏掉文档
+    /// 所在目录本身——根级 module.yaml 旁的 catalog 因此查不到。）
     fn candidates(&self) -> Vec<String> {
         let mut dirs = Vec::new();
-        let mut dir: Option<std::path::PathBuf> = std::path::Path::new(&self.start_dir)
-            .parent()
-            .map(|p| p.to_path_buf());
+        let mut dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from(&self.start_dir));
         while let Some(d) = dir {
             dirs.push(d.to_string_lossy().replace('\\', "/"));
             dir = d.parent().map(|p| p.to_path_buf());
@@ -258,6 +258,10 @@ pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
     let mut hints = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let Some(trim_idx) = line.find("product") else { continue };
+        // T5 Important-2：注释行（`#` 在 product 之前）不产出 hint。
+        if in_comment(line, trim_idx as u32) {
+            continue;
+        }
         let trimmed = &line[trim_idx..];
         if !trimmed.starts_with("product") {
             continue;
@@ -382,6 +386,15 @@ mod tests {
         assert_eq!(hints[0].position, Position::new(0, 56));
         // 未知标量类型不渲染。
         assert!(product_platform_hints("product: weird/target\n").is_empty());
+    }
+
+    // T5 Important-2 移交：注释行里的 product 字样不得产出 hint。
+    #[test]
+    fn product_in_comment_line_has_no_hint() {
+        let text = "# product: jvm/app\n  # product: jvm/lib\nproduct: jvm/app\n";
+        let hints = product_platform_hints(text);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].position, Position::new(2, 16));
     }
 
     #[test]

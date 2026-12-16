@@ -58,6 +58,13 @@ mod console_view;
 // P2②（计划二 Task 3）：`kotlin show` 家族视图（工具窗口树）。
 mod showcmd;
 
+// P3④⑤（计划二 Task 5/6）：`$catalog` 引用索引（definition 词表），
+// rename provider / search provider 及编辑器 inlay hints（计划二 Task 7 接线）。
+mod catalogrefs;
+mod inlays;
+mod rename;
+mod search;
+
 use std::collections::HashMap;
 
 use openidea_plugin::{
@@ -66,8 +73,9 @@ use openidea_plugin::{
     diagnostics::DiagnosticsProvider,
     host,
     indexing::{Document as IndexDocument, DocumentIndexer, Edges},
-    providers::{CodeAction, CompletionItem, Document, Providers},
+    providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
+    TextEdit,
     semantic_tokens::{SemanticToken, SemanticTokens},
 };
 
@@ -336,7 +344,125 @@ impl openidea_plugin::hover::HoverProvider for Main {
         if !is_toolchain_yaml(doc) {
             return None;
         }
-        hover::hover_at(&doc.text, at)
+    hover::hover_at(&doc.text, at)
+    }
+}
+
+// ---- 计划二 Task 7（P3④⑤ + inlays）：rename / search / inlay-hints 接线 ----
+
+/// rename 的 catalog 引用真源：catalogrefs 反查（SDK Find-in-Files）。
+/// `catalog_key_refs` 的 range 覆盖 `$catalog.<key>` 整段（start.character
+/// 是 `$` 列）；rename 只替换 key 段 → 起点加前缀长（`"$catalog.".len()`
+/// = 9，T5 Important-1 移交公式；移交文字写 +10 系笔误，以 len() 为准）。
+struct CatalogRefs {
+    root: String,
+}
+
+impl rename::CatalogRefSource for CatalogRefs {
+    fn refs(&self, key: &str) -> Vec<(String, u32, u32)> {
+        catalogrefs::catalog_key_refs(&self.root, key)
+            .into_iter()
+            .map(|l| {
+                let start = l.range.start.character + catalogrefs::PREFIX.encode_utf16().count() as u32;
+                (l.path, l.range.start.line, start)
+            })
+            .collect()
+    }
+}
+
+impl RenameProvider for Main {
+    fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
+        if !is_toolchain_yaml(doc) {
+            return None;
+        }
+        let root = host::project_of(&doc.path).and_then(|p| p.root().ok()).unwrap_or_default();
+        rename::CatalogRename { refs: CatalogRefs { root } }.prepare_rename(doc, at)
+    }
+
+    fn rename(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        new_name: &str,
+    ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
+        if !is_toolchain_yaml(doc) {
+            return Err(Error::Invalid("rename 只支持 module.yaml / project.yaml".into()));
+        }
+        let root = host::project_of(&doc.path).and_then(|p| p.root().ok()).unwrap_or_default();
+        rename::CatalogRename { refs: CatalogRefs { root } }.rename(doc, at, new_name)
+    }
+}
+
+/// search 的三类真源：模块名（model::read_project）、catalog 键
+/// （cache::catalog_keys）、yaml 顶层键（schema_data::top_keys）。
+struct SearchSources {
+    root: String,
+    read: std::rc::Rc<dyn Fn(&str) -> Option<String>>,
+}
+
+impl search::SearchDataSource for SearchSources {
+    fn modules(&self) -> Vec<search::SourceHit> {
+        model::read_project(&self.root, &*self.read)
+            .modules
+            .into_iter()
+            .map(|m| search::SourceHit { name: m.id, path: m.path, line: 0 })
+            .collect()
+    }
+
+    fn catalog_keys(&self) -> Vec<search::SourceHit> {
+        cache::catalog_keys(&self.root, &*self.read)
+            .into_iter()
+            .map(|k| search::SourceHit {
+                name: k,
+                path: format!("{}/module.yaml", self.root.trim_end_matches('/')),
+                line: 0,
+            })
+            .collect()
+    }
+
+    fn yaml_keys(&self) -> Vec<search::SourceHit> {
+        let module_keys = schema_data::top_keys(schema_data::SchemaFile::Module);
+        let project_keys = schema_data::top_keys(schema_data::SchemaFile::Project);
+        module_keys
+            .into_iter()
+            .chain(project_keys)
+            .map(|e| e.name.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|k| search::SourceHit {
+                name: k,
+                path: format!("{}/module.yaml", self.root.trim_end_matches('/')),
+                line: 0,
+            })
+            .collect()
+    }
+}
+
+impl openidea_plugin::search::SearchProvider for Main {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        ctx: &Invocation,
+    ) -> Result<openidea_plugin::search::SearchPage, Error> {
+        let root = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
+        let handle = ctx.project();
+        let read = std::rc::Rc::new(move |p: &str| {
+            handle.as_ref().and_then(|pj| pj.read_file(p).ok())
+        });
+        search::CatalogSearch { source: SearchSources { root, read } }.search(category, query, limit, ctx)
+    }
+}
+
+impl openidea_plugin::inlay_hints::InlayHints for Main {
+    fn inlay_hints(&mut self, doc: &Document, _range: Range) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
+        if !is_toolchain_yaml(doc) {
+            return Vec::new();
+        }
+        let handle = host::project_of(&doc.path);
+        let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+        inlays::hints_for(doc, Box::new(read))
     }
 }
 
@@ -440,7 +566,8 @@ impl TestResults for Main {
 register_plugin!(
     // code_actions 随 providers arm 导出（__providers_exports 内含 code_actions fn），
     // 宏无独立 code_actions 分支（Task 7 trait 签名核实结论）。
-    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing, hover
+    Main, providers, diagnostics, execution_configurations, test_results, views, semantic_tokens, indexing, hover,
+    inlay_hints, rename, search
 );
 
 // ---- Task 13: document-indexer export for .kt files ----
@@ -1682,5 +1809,98 @@ mod tests {
         let locs = m.definition(&doc, Position::new(1, 14));
         assert_eq!(locs.len(), 1);
         assert!(locs[0].path.replace('\\', "/").ends_with("/catalog.yaml"));
+    }
+
+    // ---- 计划二 Task 7：rename / search / inlay-hints 真源接线 ----
+
+    /// rename 接线钉测试：CatalogRefsSource 消费 catalogrefs 的
+    /// `$` 起点 Location，key 段起点列必须 +10（T5 Important-1 公式）。
+    /// 索引引用落在另一文件行 3 列 4（`  - $catalog.ktor` 的 `$`）；
+    /// 产出的跨文件编辑必须把 key 段（列 14..18）替换为新名。
+    #[test]
+    fn rename_provider_wires_catalogrefs_with_key_column_offset() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-rn"));
+        let text = "dependencies:\n  - $catalog.ktor\n";
+        mock.add_file("/ktc-rn/module.yaml", text);
+        mock.on_search(|q, _limit| {
+            assert_eq!(q.pattern, "$catalog.ktor", "query built from catalogrefs");
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: Location {
+                        path: "/ktc-rn/lib/module.yaml".into(),
+                        range: Range::new(Position::new(3, 4), Position::new(3, 17)),
+                    },
+                    line: "  - $catalog.ktor".into(),
+                }],
+                limit_hit: false,
+            })
+        });
+        let doc = Document {
+            path: "/ktc-rn/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::RenameProvider as _;
+        // 光标落在 key 段内（`$` 在列 4，前缀 "$catalog." 长 9，key 段 13..17，
+        // 取列 15）。
+        let files = m.rename(&doc, Position::new(1, 15), "ktor2").expect("rename ok");
+        let lib = files.iter().find(|(p, _)| p == "/ktc-rn/lib/module.yaml").expect("索引引用入编辑");
+        assert_eq!(lib.1.len(), 1);
+        // 接线钉：起点列 = `$` 列 4 + "$catalog.".len() = 13；若误用 `$` 起点列
+        // 本身（4），此断言必炸。
+        assert_eq!(lib.1[0].range, Range::new(Position::new(3, 13), Position::new(3, 17)));
+        assert_eq!(lib.1[0].text, "ktor2");
+    }
+
+    /// search 接线：三类真源（模块 / catalog 键 / yaml 键）经 mock 工程
+    /// 汇出；类目一致 `kotlin-toolchain`。
+    #[test]
+    fn search_provider_wires_three_real_sources() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-se"));
+        mock.add_file("/ktc-se/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/ktc-se/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/ktc-se/catalog.yaml", "catalog:\n  ktor: io.ktor:ktor:1\n");
+        mock.on_search(|_q, _limit| Ok(openidea_plugin::TextSearch::default()));
+        let mut m = Main::default();
+        use openidea_plugin::search::SearchProvider as _;
+        let page = m.search("kotlin-toolchain", "", 100, &mock.invocation()).expect("search ok");
+        let titles: Vec<&str> = page.items.iter().map(|i| i.title.as_str()).collect();
+        assert!(titles.contains(&"app"), "模块名真源：{titles:?}");
+        assert!(titles.contains(&"ktor"), "catalog 键真源：{titles:?}");
+        assert!(titles.contains(&"product"), "yaml 键真源：{titles:?}");
+        assert!(matches!(m.search("other-category", "", 10, &mock.invocation()), Err(_)));
+    }
+
+    /// inlay-hints 接线：is_toolchain_yaml 门 + GAV / product 平台提示。
+    #[test]
+    fn inlay_hints_wires_gav_and_product_hints_on_yaml_docs() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-ih"));
+        mock.add_file("/ktc-ih/catalog.yaml", "catalog:\n  ktor: io.ktor:ktor-core:1.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n";
+        mock.add_file("/ktc-ih/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-ih/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::inlay_hints::InlayHints as _;
+        let hints = m.inlay_hints(&doc, Range::new(Position::new(0, 0), Position::new(3, 0)));
+        assert!(hints.iter().any(|h| h.label == "io.ktor:ktor-core:1.0"), "GAV hint：{hints:?}");
+        assert!(hints.iter().any(|h| h.label == "platforms: jvm"), "product hint：{hints:?}");
+        // 非 toolchain yaml：零 hint。
+        let other = Document {
+            path: "/ktc-ih/other.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: jvm/app\n".into(),
+        };
+        assert!(m.inlay_hints(&other, Range::new(Position::new(0, 0), Position::new(1, 0))).is_empty());
     }
 }

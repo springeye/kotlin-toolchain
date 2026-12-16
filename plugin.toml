@@ -25,9 +25,10 @@ optional = ["code.semantics"]
 files = ["project.yaml", "module.yaml"]
 
 # Completion + definition + hover (schema KDoc, Task 6) + quick-fix (Task 7)
-# in YAML files.
+# in YAML files. 计划二 Task 7：+inlay-hints（$catalog GAV / product 平台）
+# +rename（$catalog.<key> 跨文件重命名）。
 [[contributes.providers]]
-kinds = ["completion", "definition", "hover", "code-actions"]
+kinds = ["completion", "definition", "hover", "code-actions", "inlay-hints", "rename"]
 languages = ["yaml"]
 
 # Diagnostics for YAML files.
@@ -53,6 +54,11 @@ languages = ["kotlin"]
 # "Kotlin Toolchain" tool-window tree (Task 11): project → modules → product.
 [[contributes.views]]
 id = "kotlin-structure"
+title = "Kotlin Toolchain"
+
+# Search Everywhere 自定义类目（计划二 Task 7）：模块名 / catalog 键 / yaml 键。
+[[contributes.searchCategories]]
+id = "kotlin-toolchain"
 title = "Kotlin Toolchain"
 
 # Icons applied by path to module.yaml / project.yaml (Task 11).
