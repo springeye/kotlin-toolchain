@@ -410,31 +410,40 @@ impl search::SearchDataSource for SearchSources {
     }
 
     fn catalog_keys(&self) -> Vec<search::SourceHit> {
+        // 计划三 Task 3：词表仍来自 cache::catalog_keys（find_upward 覆盖
+        // 子目录），锚点取 catalogrefs 反查到的第一条真实引用位置（真实
+        // 文件 + 实际行）；无引用（仅声明未引用）回退 {root}/module.yaml。
         cache::catalog_keys(&self.root, &*self.read)
             .into_iter()
-            .map(|k| search::SourceHit {
-                name: k,
-                path: format!("{}/module.yaml", self.root.trim_end_matches('/')),
-                line: 0,
+            .map(|k| {
+                let refs = catalogrefs::catalog_key_refs(&self.root, &k);
+                search::catalog_anchor(&self.root, &k, &refs)
             })
             .collect()
     }
 
     fn yaml_keys(&self) -> Vec<search::SourceHit> {
-        let module_keys = schema_data::top_keys(schema_data::SchemaFile::Module);
-        let project_keys = schema_data::top_keys(schema_data::SchemaFile::Project);
-        module_keys
+        // 计划三 Task 3 验收：Project 键 target 指向 project.yaml，module
+        // 键指向 module.yaml（schema 键表无行信息，行保持 0 占位）；重名
+        // 键（罕见）按先见归属。
+        let module_path = format!("{}/module.yaml", self.root.trim_end_matches('/'));
+        let project_path = format!("{}/project.yaml", self.root.trim_end_matches('/'));
+        let candidates = schema_data::top_keys(schema_data::SchemaFile::Module)
             .into_iter()
-            .chain(project_keys)
-            .map(|e| e.name.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|k| search::SourceHit {
-                name: k,
-                path: format!("{}/module.yaml", self.root.trim_end_matches('/')),
-                line: 0,
-            })
-            .collect()
+            .map(|e| (e.name.to_string(), module_path.clone()))
+            .chain(
+                schema_data::top_keys(schema_data::SchemaFile::Project)
+                    .into_iter()
+                    .map(|e| (e.name.to_string(), project_path.clone())),
+            );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (name, path) in candidates {
+            if seen.insert(name.clone()) {
+                out.push(search::SourceHit { name, path, line: 0 });
+            }
+        }
+        out
     }
 }
 

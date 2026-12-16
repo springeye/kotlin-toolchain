@@ -48,6 +48,17 @@ pub trait SearchDataSource {
     fn yaml_keys(&self) -> Vec<SourceHit>;
 }
 
+/// catalog 键锚点解析（计划三 Task 3）：catalogrefs 反查到的真实引用位置
+/// 中取第一条作为锚点——target 指向声明该键的子模块配置文件与实际行；
+/// 无任何引用（仅声明未引用等）时回退 `{root}/module.yaml` line 0。
+/// 列沿用既有 UTF-16 约定（item() 内 encode_utf16 计长）。
+pub fn catalog_anchor(root: &str, key: &str, refs: &[Location]) -> SourceHit {
+    let fallback = format!("{}/module.yaml", root.trim_end_matches('/'));
+    refs.first()
+        .map(|l| SourceHit { name: key.to_string(), path: l.path.clone(), line: l.range.start.line })
+        .unwrap_or_else(|| SourceHit { name: key.to_string(), path: fallback, line: 0 })
+}
+
 /// 通用 search provider，泛化于任何 [`SearchDataSource`]。
 pub struct CatalogSearch<S: SearchDataSource> {
     /// 数据源（Task 7 注入真源）。
@@ -213,5 +224,46 @@ mod tests {
         let ctx = host.invocation();
         let mut p = CatalogSearch { source: FakeSource };
         assert!(matches!(p.search("other", "", 10, &ctx), Err(Error::Invalid(_))));
+    }
+
+    fn submodule_refs() -> Vec<Location> {
+        vec![Location {
+            path: "/p/app/module.yaml".to_string(),
+            range: Range::new(Position::new(7, 4), Position::new(7, 17)),
+        }]
+    }
+
+    /// 钉测试（计划三 Task 3 RED→GREEN）：子模块声明的 catalog 键，
+    /// 锚点必须指向该子模块文件，而非 `{root}/module.yaml` 假设。
+    #[test]
+    fn search_targets_point_at_declaring_file() {
+        let hit = catalog_anchor("/p", "coroutines", &submodule_refs());
+        assert_eq!(hit.path, "/p/app/module.yaml", "锚点指向子模块声明文件，非 root 假设");
+        assert_eq!(hit.name, "coroutines");
+        // 无引用时回退 {root}/module.yaml（保持旧行为兜底）。
+        let hit = catalog_anchor("/p", "orphan", &[]);
+        assert_eq!(hit.path, "/p/module.yaml");
+    }
+
+    /// 钉测试：锚点行号是真实声明行（非 0 占位），并透传为 Location 行。
+    #[test]
+    fn search_line_is_real_not_zero() {
+        let hit = catalog_anchor("/p", "coroutines", &submodule_refs());
+        assert_eq!(hit.line, 7, "行号为声明行，非 0 占位");
+        // 锚点接入 CatalogSearch 后行号原样透出到 Location。
+        struct AnchoredSource;
+        impl SearchDataSource for AnchoredSource {
+            fn modules(&self) -> Vec<SourceHit> { Vec::new() }
+            fn catalog_keys(&self) -> Vec<SourceHit> {
+                vec![catalog_anchor("/p", "coroutines", &submodule_refs())]
+            }
+            fn yaml_keys(&self) -> Vec<SourceHit> { Vec::new() }
+        }
+        let host = MockHost::install();
+        let ctx = host.invocation();
+        let page = CatalogSearch { source: AnchoredSource }
+            .search(CATEGORY, "coroutines", 10, &ctx)
+            .expect("search ok");
+        assert_location(&page.items[0], "/p/app/module.yaml", 7);
     }
 }
