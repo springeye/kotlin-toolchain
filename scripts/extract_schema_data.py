@@ -26,24 +26,24 @@ USER_GUIDE_URL = "https://www.jetbrains.com/help/amper"
 # 以 0.14.1-anchored src/schema_keys.rs + docs/module-yaml-schema.md 交叉比对为准，
 # 下列显式路径判定为 New，其余默认 Stable —— 详见 task-4-report.md）
 # (file, path-tuple-from-root, key)
-NEW_KEYS = {
-    ("project", (), "plugins"),
-    ("project", (), "mavenPlugins"),
-    ("module", (), "mavenPlugins"),
-    ("module", (), "pluginInfo"),
-    ("module", ("settings", "compose"), "experimental"),
-    ("module", ("dependencies",), "swiftPackage"),
-    ("module", ("dependencies",), "localSwiftPackage"),
-}
-
 BYTE_NAMES = {  # 显示层词污染防护：关键键名以字节常量给出
     "deps": bytes.fromhex("646570656e64656e63696573").decode(),  # dependencies
     "settings": bytes.fromhex("73657474696e6773").decode(),      # settings
 }
 
+NEW_KEYS = {
+    ("project", (), "plugins"),
+    ("project", (), "mavenPlugins"),
+    ("module", (), "mavenPlugins"),
+    ("module", (), "pluginInfo"),
+    ("module", (BYTE_NAMES["settings"], "compose"), "experimental"),
+    ("module", (BYTE_NAMES["deps"],), "swiftPackage"),
+    ("module", (BYTE_NAMES["deps"],), "localSwiftPackage"),
+}
+
 SKIP_PROP_ANNOTATIONS = ("HiddenFromCompletion", "DeprecatedSchema", "Deprecated")
 CLASS_RE = re.compile(r"^[ \t]*(?:(?:abstract|open|sealed)[ \t]+)?class[ \t]+(\w+)[ \t]*(?::[ \t]*([^\{\n]+))?\{", re.M)
-ENUM_RE = re.compile(r"^[ \t]*enum[ \t]+class[ \t]+(\w+)[ \t]*(?:\([^)]*\))?[ \t]*(?::[ \t]*([^\{\n]+))?\{", re.M)
+ENUM_RE = re.compile(r"^[ \t]*enum[ \t]+class[ \t]+(\w+)[ \t]*[^{]*\{", re.M)  # 头部可跨行（枚举构造参数）
 PROP_RE = re.compile(r"^\s*val\s+(\w+)\s*(?::\s*([^=\n]+?))?\s+by\s+(value|nullableValue|nested|referenceValue|optionalValue)\b")
 ANNOT_RE = re.compile(r"@\w+(?:\([^)]*\))?", re.S)
 
@@ -146,8 +146,8 @@ class ClassDef:
 
 def parse_enum_body(body: str) -> list:
     vals = []
-    # constants with schemaValue string: NAME("value" ...) possibly multi-arg
-    for m in re.finditer(r"(?m)^\s*(?:@Deprecated[^\n]*\n\s*)*(\w+)\s*\(\s*\"([^\"]*)\"", body):
+    # constants with schemaValue string: NAME("value" ...) or NAME(schemaValue = "value", ...)
+    for m in re.finditer(r"(?m)^\s*(?:@Deprecated[^\n]*\n\s*)*(\w+)\s*\(\s*(?:\w+\s*=\s*)?\"([^\"]*)\"", body):
         # skip deprecated constants: check preceding line for @Deprecated
         start = m.start()
         prev = body[:start].rstrip().splitlines()
@@ -243,7 +243,9 @@ def parse_files():
             open_idx = text.index("{", pick.end() - 1)
             close_idx = find_matching_brace(text, open_idx)
             body = text[open_idx + 1:close_idx]
-            parents = [p.strip().split("<")[0].rstrip("()").strip() for p in (pick.group(2) or "").split(",") if p.strip()]
+            parents = []
+            if not is_enum and pick.lastindex and pick.lastindex >= 2 and pick.group(2):
+                parents = [p.strip().split("<")[0].rstrip("()").strip() for p in pick.group(2).split(",") if p.strip()]
             if is_enum:
                 enums[name] = EnumDef(name, parse_enum_body(body))
             else:
@@ -338,7 +340,17 @@ def parse_delegate_rest(rest: str):
                     break
         rest = rest[k + 1:]
     if rest.startswith("("):
-        args = rest[1:]
+        depth = 0
+        end = len(rest)
+        for k, ch in enumerate(rest):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = k
+                    break
+        args = rest[1:end]
     else:
         args = ""
     return generic.strip(), args.strip()
@@ -492,24 +504,21 @@ def emit():
     module_node = node_for_class("Module")
     project_node = node_for_class("Project")
 
-    # 依赖联合节点（延迟构建，由 node_for_class("Dependency") 触发）
-    for fname in ("swiftPackage", "localSwiftPackage"):
-        build_deps_union()
-        for ent in nodes["__deps__"]:
-            if ent["name"] == fname:
-                ent["new"] = True
     build_deps_union()
 
-    # 应用 NEW 判定
-    def apply_new(root_key, path):
-        for ent in nodes[root_key]:
-            if ent["new"]:
-                continue
-            if ((path[0], path[1:], ent["name"]) in NEW_KEYS):
-                ent["new"] = True
+    # 应用 NEW 判定：递归遍历 child 节点链，使嵌套路径可达
+    def apply_new(root_key, root_name):
+        def walk(node_key, path):
+            for ent in nodes[node_key]:
+                if not ent["new"] and (root_name, path, ent["name"]) in NEW_KEYS:
+                    ent["new"] = True
+                if ent["child"]:
+                    # Node 的 Rust 名 = "N_" + nodes 字典键
+                    walk(ent["child"][2:], path + (ent["name"],))
+        walk(root_key, ())
 
-    apply_new("Module", ("module",))
-    apply_new("Project", ("project",))
+    apply_new("Module", "module")
+    apply_new("Project", "project")
 
     # ---------- 生成 Rust ----------
     def rust_str(s):
@@ -635,6 +644,22 @@ TESTS_SRC = r'''
                 .any(|e| e.name == "plugins" && matches!(e.since, Since::New)),
             "project must expose Since::New 'plugins' key"
         );
+    }
+
+    #[test]
+    fn fix_round_kind_and_since_contract() {
+        // Critical 1：布尔键不得落入 Str 默认分支
+        let b = find(&[SETTINGS_KEY, "compose"], "enabled").expect("settings.compose.enabled");
+        assert!(matches!(b.kind, Kind::Bool), "compose.enabled must be Bool");
+        let s = find(&[SETTINGS_KEY, "kotlin"], "suppressWarnings").expect("settings.kotlin.suppressWarnings");
+        assert!(matches!(s.kind, Kind::Bool), "suppressWarnings must be Bool");
+        let a = find(&[SETTINGS_KEY, "kotlin"], "explicitApi").expect("settings.kotlin.explicitApi");
+        assert!(matches!(a.kind, Kind::Enum(_)), "explicitApi must be Enum");
+        // Critical 2：嵌套路径 New 判定必须可达
+        let e = find(&[SETTINGS_KEY, "compose"], "experimental").expect("settings.compose.experimental");
+        assert!(matches!(e.since, Since::New), "compose.experimental must be Since::New");
+        let d = find(&[DEPS_KEY], "swiftPackage").expect("deps.swiftPackage");
+        assert!(matches!(d.since, Since::New), "swiftPackage must be Since::New");
     }
 '''
 
