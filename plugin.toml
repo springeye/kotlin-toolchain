@@ -14,7 +14,7 @@ wasm = "dist/plugin.wasm"
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").
 [capabilities]
-required = ["project.read", "project.write", "process:kotlin", "events"]
+required = ["project.read", "project.write", "process:kotlin", "events", "storage"]
 
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]

@@ -58,6 +58,13 @@ pub struct Main {
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
 }
 
+/// storage 键（Task 3 复用）：值为 JSON 数组，记录上一轮 `show-problems`
+/// 实际发布过诊断的绝对路径。构建通过后对其中已不在本轮清单的路径发布
+/// 空集，清掉编辑器里的残留诊断。
+pub fn published_paths_key() -> &'static str {
+    "kotlin-toolchain/published-problems"
+}
+
 /// `Kotlin Toolchain: Show Problems`: runs `kotlin build` in the invoking
 /// project and publishes one diagnostic per boxed problem to its file.
 ///
@@ -98,11 +105,29 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
             None => per_file.push((absolute, vec![diagnostic])),
         }
     }
+    // 上一轮发布过的路径（storage 未声明或读失败时按空表处理，功能静默降级）。
+    let prev: Vec<String> = host::storage::get(published_paths_key())
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
     let mut count = 0usize;
     for (path, items) in &per_file {
         host::publish_diagnostics(path, items)?;
         count += items.len();
     }
+    // 残留清零：上一轮有、本轮没有的路径发布空集（发布空集会清空该路径
+    // 的诊断集合），然后把本轮路径写回 storage，供下一轮比较。
+    for path in &prev {
+        if !per_file.iter().any(|(p, _)| p == path) {
+            host::publish_diagnostics(path, &[])?;
+        }
+    }
+    let published: Vec<&str> = per_file.iter().map(|(p, _)| p.as_str()).collect();
+    let _ = host::storage::set(
+        published_paths_key(),
+        &serde_json::to_string(&published).unwrap_or_else(|_| "[]".into()),
+    );
     Ok(Some(format!("published {count} diagnostics")))
 }
 
@@ -579,6 +604,45 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].program, "kotlin");
         assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+    }
+
+    #[test]
+    fn stale_paths_cleared() {
+        use openidea_plugin::Severity;
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        // 上一轮对 a.yaml 与 b.yaml 都发布过诊断（storage 记录在案）。
+        host::storage::set(published_paths_key(), r#"["/proj/a.yaml","/proj/b.yaml"]"#).unwrap();
+        host::publish_diagnostics(
+            "/proj/b.yaml",
+            &[openidea_plugin::Diagnostic::new(
+                Default::default(),
+                Severity::Error,
+                "old",
+            )],
+        )
+        .unwrap();
+        // 本轮只报 a.yaml：b.yaml 的旧诊断必须被清零。
+        let fixture = "    ╭─ ERROR: boom\n    │ → a.yaml:1:1 (probe)\n    │\n  1 │ val x = y\n    │         ⌃\n    ╰─\nERROR: Task ':probe:compileJvm' failed: Kotlin compilation failed with 1 errors (see above)\n".to_string();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main::default();
+        let result = m.run_command("show-problems", &mock.invocation(), None).unwrap();
+        assert_eq!(result.as_deref(), Some("published 1 diagnostics"));
+        let diags = mock.diagnostics();
+        assert!(diags.contains_key("/proj/a.yaml"), "{:?}", diags.keys());
+        // MockHost 不记录空集发布，但空集发布会从 map 里移除该路径——
+        // 即 publish_diagnostics("/proj/b.yaml", []) 的可观测效果。
+        assert!(!diags.contains_key("/proj/b.yaml"), "stale path must be cleared");
+        // storage 键更新为本轮实际发布的路径列表。
+        let stored = host::storage::get(published_paths_key()).unwrap().unwrap();
+        assert_eq!(stored, r#"["/proj/a.yaml"]"#);
     }
 
     #[test]

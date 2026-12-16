@@ -14,6 +14,7 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
 | `project.write` | 在打开的项目内创建/修改文件（一期实现按需才会真正写入；声明为安装授权边界）。 |
 | `process:kotlin` | 运行 Toolchain CLI 子进程：每模块 `kotlin run` / `kotlin test`（执行配置）、`kotlin build`（show-problems 命令的 boxed 诊断来源）、`kotlin test --format=teamcity`（测试树主路）。代码统一用声明名 `kotlin`（`src/cli.rs:7` 的 `KOTLIN_PROGRAM` 常量）调用，授权时由宿主按 PATH 解析并固定（绝对路径 + 内容哈希）；Windows 上 `.bat` wrapper 由 PATH 解析机制处理（Task 1 已用 `openidea-plugin check .` 实证 `process:kotlin` 声明名被接受）。 |
 | `events` | 订阅生命周期事件：`FilesChanged` 时在项目根下配置文件变动后刷新项目识别状态项；项目 activate/deactivate 时设置 `kotlinToolchain.active` 上下文键。 |
+| `storage` | 插件级 KV 持久化：`show-problems` 记录上一轮发布过诊断的路径清单（`kotlin-toolchain/published-problems`），构建通过后对旧路径发布空集清掉残留诊断；后续缓存（catalog keys 等）复用同一存储。 |
 
 ## 功能
 
