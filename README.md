@@ -28,10 +28,18 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
 - **结构诊断**：YAML 编辑即时校验——unknown-key（未知键）、missing-product（product 引用不存在）、invalid-product-type（product 类型非法）、bad-dependency（依赖引用坏）。
 - **每模块执行配置**：从 `project.yaml` / `module.yaml` 自动导出每个模块的 run 与 test 配置（`kotlin run -m <id>` / `kotlin test -m <id> --format=teamcity`）；超过 900 条按 run 优先截断并记 Warn 日志。
 - **run 目标扩充（计划二 Task 2）**：app 型 product（android/ios/macos/linux/windows/wasm-js/js）按映射表发 `run -m <id> -p <platform>` 配置（`-p` 只接受叶平台名，0.14.1 实测；ios/app 默认 `iosSimulatorArm64`）；`settings:` 下 `compose: enabled` 的模块追加 Compose Hot-Reload 配置（`--compose-hot-reload`，kmp 库需含 jvm 平台，自动加 `-p jvm`）；Ktor/Spring 模板模块（product: jvm/app）由通用 run 配置覆盖。
-- **一次性命令批（计划二 Task 2）**：`Kotlin Toolchain: Clean / Check / Package / Convert Project / Jaeger` 五个命令，全部经 `host::open_log_tab` 委托宿主 spawn 并跟随输出（`kotlin clean`、`kotlin check`、`kotlin package`、`kotlin tool convert-project`、`kotlin tool jaeger`）。
+- **从模板初始化项目（计划三 Task 4）**：命令「Kotlin Toolchain: Init From Template」（id `kt-init`）是 `kotlin init` 的薄封装。arg 传模板 id，四模板清单（本机 `kotlin init --help` 实测）：`jvm-cli` | `kotlin-multiplatform-library` | `ktor-server` | `spring-boot-kotlin`。默认不加 `--no-ai`（保持 CLI 默认行为）；经 `process:kotlin` 授权（required 已含）。
+- **快速运行 / 测试命令（Task 14）**：`Run Kotlin (current module)` / `Test Kotlin (current module)`（id `run-kotlin` / `test-kotlin`）把当前模块的 run/test 配置经 `host::start_run` 启动。挂载菜单：`.kt` 文件的编辑器右键、项目视图右键（选中项向上找最近 `module.yaml` 定位模块）。
+- **一次性命令批（计划二 Task 2）**：`Kotlin Toolchain: Clean / Check / Package / Convert Project / Jaeger` 五个命令（id `kt-clean` / `kt-check` / `kt-package` / `kt-convert` / `kt-jaeger`，其中 `kt-clean` 仅 `.kt` 文件的编辑器右键显示），全部经 `host::open_log_tab` 委托宿主 spawn 并跟随输出（`kotlin clean`、`kotlin check`、`kotlin package`、`kotlin tool convert-project`、`kotlin tool jaeger`）。
 - **show 家族视图（计划二 Task 3）**：工具窗口「Kotlin Show」（视图 id `kotlin-show`）展示 `kotlin show` 的结构化输出；命令 `Show Modules / Show Tasks / Show Dependencies` 分别 reveal 视图并拉取 `kotlin show modules / tasks / dependencies`。CLI 失败或无输出时视图显示错误节点（不 panic）；工具栏刷新按钮重拉（每次渲染即重新拉取，不在 provider 热路径）。子命令名以 0.14.1 `kotlin show --help` 字节级实测为准。
 - **测试输出解析**：test 配置运行时把输出解析为测试树——主路 `--format=teamcity` 机器可读事件流（`##teamcity[...]`，含中文 `|0x....` Unicode 转义解码），pretty 文本输出作回退；`select_tests` 把 IDE 内选中测试映射为 `--include-classes=<FQN>` 参数。
 - **Show Problems 命令**：菜单命令「Kotlin Toolchain: Show Problems」运行 `kotlin build`，把 boxed 编译错误输出解析为逐文件编辑器诊断。
+- **控制台位置链接（P2①）**：`kotlin` 输出中的 `file:line:col` 链接点击回调由命令 `Kotlin Toolchain: Open Location`（id `kotlin-toolchain.open-location`）处理，跳转到对应文件的行列位置（宿主要求目标命令在 `[[contributes.commands]]` 中声明，故单列）。
+- **手动同步命令**：「Sync Kotlin Toolchain Project」（id `sync`）手动重读 `project.yaml` / `module.yaml`，刷新状态项与 `kotlinToolchain.active` 上下文键（FilesChanged 自动刷新之外的手动入口）。
+- **Kotlin 源码索引（Task 13，降级自研）**：插件声明 `[[contributes.documentIndexers]] extensions = ["kt"]` 并提供 `.kt` 的 definition / diagnostics provider——宿主提供语法符号，插件补 definitions/references 边（跨文件跳转仍受已知限制第 7 条约束）。
+- **编辑器提示与重命名（计划二 Task 7）**：YAML 内 inlay-hints（`$catalog` GAV 内联提示 / product 平台提示）与 rename provider（`$catalog.<key>` 跨文件重命名）；`.kt` 内 semantic-tokens 高亮（Task 12）。
+- **Search Everywhere 类目（计划二 Task 7）**：自定义类目「Kotlin Toolchain」（id `kotlin-toolchain`），可搜模块名 / catalog 键 / yaml 键三类符号；catalog 键的定位语义为锚到**真实声明位置**（`[libraries.<key>]` 节或 inline 声明处），三类真源分别在 `module.yaml` 模块声明、`module.yaml` libraries 段、yaml 键本身。
+- **结构视图（Task 11）**：工具窗口「Kotlin Toolchain」（视图 id `kotlin-structure`）树形展示 project → modules → product；`project.yaml` / `module.yaml` 按路径应用文件图标（`icons/project.svg` / `icons/module.svg`）。
 - **项目识别 + 状态项 + 刷新**：打开项目时检测根下 `project.yaml` 识别 Toolchain 项目，设置状态项（id `kotlin-toolchain`，tooltip 列模块数）与 `kotlinToolchain.active` 上下文键；`FilesChanged` 事件下配置文件变动时自动刷新状态项（run 配置为导出型，宿主自动重读）。
 
 ## 已知限制（如实）
