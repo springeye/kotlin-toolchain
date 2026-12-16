@@ -28,6 +28,12 @@ mod testparse;
 #[allow(dead_code)]
 mod schema_keys;
 
+// Apache-2.0 KDoc 提取生成的 schema 键表（Task 4）；补全下钻（Task 5）与
+// hover / quick-fix（Task 6+）查询的事实源。脚本 scripts/extract_schema_data.py
+// 重跑幂等，勿手改。
+#[allow(dead_code)]
+mod schema_data;
+
 // `kotlin build` diagnostic output → editor diagnostics (Task 7).
 #[allow(dead_code)]
 mod problems;
@@ -251,7 +257,14 @@ impl Providers for Main {
         // cache::invalidate 清缓存，下次取数直读刷新。
         let keys = cache::catalog_keys(&root, &read);
         let parent_path = completion::key_path_at(&doc.text, at.line as usize);
-        let mut items = completion::module_yaml_completions(&prefix, at_line_start, &parent_path);
+        // CLI 版本（探测结果缓存）注入补全：0.14.1 只给 Stable 键，0.15+ 追加
+        // Since::New 键（Task 5 深度下钻 + Review Focus 3）。
+        let mut items = completion::module_yaml_completions_with_cli(
+            &prefix,
+            at_line_start,
+            &parent_path,
+            completion::cached_cli_version(),
+        );
         items.extend(completion::catalog_completions(&keys, &prefix));
         // On a bare `- ` list-item line in a dependency section the refs are
         // already suggested; additionally offer every catalog key as a full

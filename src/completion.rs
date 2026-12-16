@@ -5,31 +5,13 @@
 //! this machine via `kotlin init --from-template=jvm-cli` output (top-level
 //! `product`) and the project fixtures generated against the same template.
 
+use crate::schema_data::{self, entries_at, find as schema_find, Kind, SchemaFile, Since};
 use crate::schema_keys::ALL_TOP_KEYS;
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
-use openidea_plugin::{Location, Position, Range};
+use openidea_plugin::{host, Location, Position, Range};
 
 /// Values accepted by `product.type` (0.14.1).
 const PRODUCT_TYPES: [&str; 3] = ["jvm/app", "jvm/lib", "kmp/lib"];
-
-/// Second-level keys under the `settings` section (0.14.1 fixture shape).
-const SETTINGS_SUBKEYS: [&str; 4] = ["jvm", "android", "ios", "compose"];
-
-/// Keys under `settings.compose` (0.14.1).
-const COMPOSE_SUBKEYS: [&str; 1] = ["enabled"];
-
-/// Keys under `settings.compose.resources` (seen in real projects, e.g. the
-/// dsm_mobile shared module).
-const COMPOSE_RESOURCES_SUBKEYS: [&str; 2] = ["packageName", "exposedAccessors"];
-
-/// Keys under `settings.kotlin` (0.14.1 fixtures + real projects).
-const KOTLIN_SETTINGS_SUBKEYS: [&str; 2] = ["version", "compilerPlugins"];
-
-/// Keys under `settings.android` (0.14.1 fixtures + real projects).
-const ANDROID_SETTINGS_SUBKEYS: [&str; 8] = [
-    "applicationId", "namespace", "minSdk", "targetSdk", "compileSdk", "versionCode", "versionName",
-    "signing",
-];
 
 /// Values accepted by `product.platforms` list items.
 const PRODUCT_PLATFORMS: [&str; 3] = ["android", "ios", "jvm"];
@@ -39,9 +21,6 @@ pub const DEP_LIST_KEYS: [&str; 2] = ["dependencies", "test-dependencies"];
 
 /// `dependencies@<platform>` variant suffixes.
 const DEP_PLATFORM_VARIANTS: [&str; 3] = ["android", "ios", "jvm"];
-
-/// Second-level keys of a map-shaped `product` block.
-const PRODUCT_SUBKEYS: [&str; 2] = ["type", "platforms"];
 
 /// The two reference prefixes understood inside dependency lists.
 pub const REF_PREFIXES: [&str; 2] = ["$catalog.", "$libs."];
@@ -83,22 +62,144 @@ pub fn key_path_at(text: &str, up_to_line: usize) -> Vec<String> {
     stack.into_iter().map(|(_, k)| k.to_string()).collect()
 }
 
-/// Sub-key completions for a nested position, from the ancestor key path.
-fn nested_subkeys(path: &[String]) -> Vec<&'static str> {
-    let Some(last) = path.last() else { return Vec::new() };
-    match last.as_str() {
-        "settings" => SETTINGS_SUBKEYS.to_vec(),
-        "product" => PRODUCT_SUBKEYS.to_vec(),
-        "compose" if path.len() >= 2 && path[path.len() - 2] == "settings" => {
-            let mut v: Vec<&'static str> = COMPOSE_SUBKEYS.to_vec();
-            v.push("resources");
-            v
+/// True when the CLI at `cli` (major.minor.patch) is 0.15 or newer and may
+/// surface `Since::New` schema keys.
+fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
+    cli >= (0, 15, 0)
+}
+
+/// Sub-key completions for a nested position, queried from the generated
+/// schema (`schema_data::entries_at`). Stable keys come first in schema
+/// order; `Since::New` keys (CLI >= 0.15 only) are appended with a "0.15+"
+/// detail marker so the main list stays Stable-only on 0.14.1.
+fn schema_subkeys(path: &[String], cli: (u32, u32, u32)) -> Vec<CompletionItem> {
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    let mut stable = Vec::new();
+    let mut fresh = Vec::new();
+    for entry in entries_at(&refs) {
+        match entry.since {
+            Since::Stable => stable.push(item(entry.name, CompletionKind::Field, None)),
+            Since::New if new_keys_allowed(cli) => {
+                fresh.push(item(entry.name, CompletionKind::Field, Some("0.15+")))
+            }
+            Since::New => {}
         }
-        "resources" if path.len() >= 3 && path[path.len() - 2] == "compose" => COMPOSE_RESOURCES_SUBKEYS.to_vec(),
-        "kotlin" if path.len() >= 2 && path[path.len() - 2] == "settings" => KOTLIN_SETTINGS_SUBKEYS.to_vec(),
-        "android" if path.len() >= 2 && path[path.len() - 2] == "settings" => ANDROID_SETTINGS_SUBKEYS.to_vec(),
+    }
+    stable.append(&mut fresh);
+    stable
+}
+
+/// Value completions for a `key: ` position under `path`, dispatched by the
+/// schema kind: enums give their values, bools give true/false. String and
+/// other kinds suggest nothing (no guessed values).
+fn value_completions(path: &[String], key: &str) -> Vec<CompletionItem> {
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    let Some(entry) = schema_find(&refs, key) else {
+        return Vec::new();
+    };
+    match entry.kind {
+        Kind::Enum(values) => values
+            .iter()
+            .map(|v| item(v, CompletionKind::Value, Some("enum value")))
+            .collect(),
+        Kind::Bool => ["true", "false"]
+            .iter()
+            .map(|v| item(v, CompletionKind::Value, Some("bool")))
+            .collect(),
+        // Module schema currently has no Variant positions; the branch stays
+        // for list-item label support once the schema grows one.
+        Kind::Variant => Vec::new(),
         _ => Vec::new(),
     }
+}
+
+/// `product.type` enum values from the schema, with the 0.14.1 hardcoded
+/// triple as a fallback should the generated data ever lose the entry.
+fn product_type_values() -> Vec<CompletionItem> {
+    if let Some(entry) = schema_find(&["product"], "type") {
+        if let Kind::Enum(values) = entry.kind {
+            return values
+                .iter()
+                .map(|v| item(v, CompletionKind::Value, Some("product type")))
+                .collect();
+        }
+    }
+    PRODUCT_TYPES
+        .iter()
+        .map(|k| item(k, CompletionKind::Value, Some("product type")))
+        .collect()
+}
+
+// ---- CLI version detection (Since::New gating) ----
+
+thread_local! {
+    /// Cached detected CLI version; `None` = not yet probed. Probe failures
+    /// are cached as the 0.14.1 Stable anchor (conservative: hides New keys).
+    static CLI_VERSION_CACHE: std::cell::Cell<Option<(u32, u32, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// First `major.minor.patch` triple found in `text` (e.g. `kotlin version
+/// 0.14.1`); `None` when the output carries none.
+fn parse_cli_version(text: &str) -> Option<(u32, u32, u32)> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let (seg1, rest) = (start, i);
+        if i < b.len() && b[i] == b'.' {
+            let s2 = i + 1;
+            let mut j = s2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > s2 && j < b.len() && b[j] == b'.' {
+                let s3 = j + 1;
+                let mut k = s3;
+                while k < b.len() && b[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > s3 {
+                    let major = text[seg1..rest].parse().ok()?;
+                    let minor = text[s2..j].parse().ok()?;
+                    let patch = text[s3..k].parse().ok()?;
+                    return Some((major, minor, patch));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The CLI version used to gate `Since::New` keys: probed once via
+/// `host::run_command(kotlin --version)` and cached; a failed probe falls
+/// back to the 0.14.1 Stable anchor. Unit tests inject versions directly
+/// through `module_yaml_completions_with_cli` instead.
+pub fn cached_cli_version() -> (u32, u32, u32) {
+    CLI_VERSION_CACHE.with(|cache| {
+        if let Some(v) = cache.get() {
+            return v;
+        }
+        let detected = host::run_command(&crate::cli::kotlin_host_command(&["--version"]), None, None)
+            .ok()
+            .and_then(|out| parse_cli_version(&format!("{}{}", out.stdout, out.stderr)))
+            .unwrap_or((0, 14, 1));
+        cache.set(Some(detected));
+        detected
+    })
+}
+
+/// Test hook: clears the cached CLI version so a fresh probe (or fallback)
+/// runs on the next `cached_cli_version`.
+pub fn reset_cli_version_cache() {
+    CLI_VERSION_CACHE.with(|cache| cache.set(None));
 }
 
 /// Completions for the current line of a module.yaml / project.yaml.
@@ -116,15 +217,38 @@ pub fn module_yaml_completions(
     at_line_start: bool,
     parent_path: &[String],
 ) -> Vec<CompletionItem> {
+    module_yaml_completions_with_cli(line_prefix, at_line_start, parent_path, (0, 14, 1))
+}
+
+/// Same as [`module_yaml_completions`] with the CLI version injected (the
+/// unit-test and lib-wiring entry point): `(0, 14, 1)` keeps the historical
+/// Stable-only behavior; `(0, 16, 0)` surfaces `Since::New` keys.
+pub fn module_yaml_completions_with_cli(
+    line_prefix: &str,
+    at_line_start: bool,
+    parent_path: &[String],
+    cli: (u32, u32, u32),
+) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            ALL_TOP_KEYS.iter().map(|k| item(k, CompletionKind::Property, None)).collect()
+            let mut items: Vec<CompletionItem> = ALL_TOP_KEYS
+                .iter()
+                .map(|k| item(k, CompletionKind::Property, None))
+                .collect();
+            // Since::New 顶层键（如 mavenPlugins）：CLI >= 0.15 才追加到尾部。
+            if new_keys_allowed(cli) {
+                for entry in schema_data::top_keys(SchemaFile::Module) {
+                    if matches!(entry.since, Since::New)
+                        && !items.iter().any(|i| i.label == entry.name)
+                    {
+                        items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
+                    }
+                }
+            }
+            items
         } else {
-            nested_subkeys(parent_path)
-                .into_iter()
-                .map(|k| item(k, CompletionKind::Field, None))
-                .collect()
+            schema_subkeys(parent_path, cli)
         };
     }
     if t.starts_with('-') {
@@ -148,23 +272,38 @@ pub fn module_yaml_completions(
             .collect();
     }
     if t.starts_with("type") {
-        return PRODUCT_TYPES.iter().map(|k| item(k, CompletionKind::Value, Some("product type"))).collect();
+        return product_type_values();
     }
     let sett = "settings";
     if t.starts_with(sett) {
-        let rest = t[sett.len()..].trim_start_matches(':').trim_start_matches('.');
-        let subkeys: &[&str] = if rest.starts_with("compose") && rest != "compose" { &COMPOSE_SUBKEYS } else { &SETTINGS_SUBKEYS };
-        return subkeys.iter().map(|k| item(k, CompletionKind::Field, None)).collect();
+        let rest = t[sett.len()..].trim_start_matches(':').trim_start_matches('.').trim();
+        let mut path = vec![sett.to_string()];
+        if !rest.is_empty() {
+            path.push(rest.to_string());
+        }
+        return schema_subkeys(&path, cli);
     }
     if t.starts_with("product") {
         let rest = t["product".len()..].trim_start_matches(':').trim_start_matches('{').trim_start();
         if rest.is_empty() {
-            return PRODUCT_SUBKEYS.iter().map(|k| item(k, CompletionKind::Field, None)).collect();
+            return schema_subkeys(&["product".to_string()], cli);
         }
         if rest.starts_with("type") {
-            return PRODUCT_TYPES.iter().map(|k| item(k, CompletionKind::Value, Some("product type"))).collect();
+            return product_type_values();
         }
         return Vec::new();
+    }
+    // 值位置：`key: `（冒号后无内容）→ 按键类型给枚举/布尔值。
+    if let Some(colon) = t.find(':') {
+        let key = t[..colon].trim();
+        if !key.is_empty()
+            && t[colon + 1..].trim().is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '@' || c == '.')
+        {
+            return value_completions(parent_path, key);
+        }
     }
     Vec::new()
 }
@@ -544,7 +683,110 @@ mod tests {
     #[test]
     fn product_type_values() {
         let items = module_yaml_completions("  type: ", false, &[]);
-        assert_eq!(labels(&items), PRODUCT_TYPES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // schema 为事实源：13 个 product 类型（含旧硬编码 3 个）。
+        let ls = labels(&items);
+        assert_eq!(ls.len(), 13, "schema product types: {ls:?}");
+        for v in PRODUCT_TYPES {
+            assert!(ls.contains(&v.to_string()), "missing {v}");
+        }
+        assert!(ls.contains(&"android/app".to_string()));
+    }
+
+    // ---- Task 5: 深度补全下钻（schema_data 查询） ----
+
+    #[test]
+    fn nested_under_deps_gives_schema_subkeys() {
+        // `dependencies:` 下换行：schema 子键（version、languageFeatures…），
+        // 不再只有硬编码的少数键。
+        let items = module_yaml_completions("  ", true, &["dependencies".to_string()]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"version".to_string()), "deps subkeys: {ls:?}");
+        assert!(ls.contains(&"scope".to_string()), "deps subkeys: {ls:?}");
+        assert!(ls.contains(&"groupId".to_string()), "deps subkeys: {ls:?}");
+        assert!(ls.len() > 2, "schema subkeys must exceed the old hardcoded list: {ls:?}");
+        // brief 原例的 languageFeatures 实际在 settings.kotlin 下（schema 口径）。
+        let kotlin = module_yaml_completions("    ", true, &["settings".to_string(), "kotlin".to_string()]);
+        assert!(
+            labels(&kotlin).contains(&"languageFeatures".to_string()),
+            "kotlin settings subkeys: {:?}",
+            labels(&kotlin)
+        );
+    }
+
+    #[test]
+    fn enum_position_gives_schema_values() {
+        // `type: ` 枚举位置：schema 的 13 个 product 类型（超出旧硬编码 3 个）。
+        let items = module_yaml_completions("  type: ", false, &["product".to_string()]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"jvm/app".to_string()));
+        assert!(ls.contains(&"android/app".to_string()), "schema enum values: {ls:?}");
+        assert!(ls.len() > 3, "schema product types exceed the old 3: {ls:?}");
+    }
+
+    #[test]
+    fn bool_position_gives_true_false() {
+        // 布尔键值位置给 true/false（schema Kind::Bool：settings.compose.enabled，
+        // brief 原例；settings.kotlin.debug 同理）。
+        let items = module_yaml_completions(
+            "  debug: ",
+            false,
+            &["settings".to_string(), "kotlin".to_string()],
+        );
+        assert_eq!(labels(&items), vec!["true".to_string(), "false".to_string()]);
+        let items = module_yaml_completions(
+            "  enabled: ",
+            false,
+            &["settings".to_string(), "compose".to_string()],
+        );
+        assert_eq!(labels(&items), vec!["true".to_string(), "false".to_string()]);
+        // 非布尔/非枚举键的值位置为空（普通字符串键不猜值）。
+        let items = module_yaml_completions(
+            "  version: ",
+            false,
+            &["settings".to_string(), "kotlin".to_string()],
+        );
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn new_keys_filtered_on_0_14_and_shown_on_0_16() {
+        // CLI=0.14.1：0.15+ 新键不进补全列表（deps 下 swiftPackage 等）。
+        let stable = module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 14, 1));
+        let ls = labels(&stable);
+        assert!(!ls.contains(&"swiftPackage".to_string()), "0.14.1 must hide New keys: {ls:?}");
+        assert!(!ls.contains(&"localSwiftPackage".to_string()), "0.14.1 must hide New keys: {ls:?}");
+        // CLI=0.16.0：新键追加到列表尾部且 detail 带 "0.15+" 标记。
+        let fresh = module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 16, 0));
+        let ls = labels(&fresh);
+        let stable_pos = ls.iter().position(|k| k == "version").expect("stable key present");
+        let new_pos = ls.iter().position(|k| k == "swiftPackage").expect("0.16 shows New keys");
+        assert!(new_pos > stable_pos, "New keys append after stable ones: {ls:?}");
+        assert!(
+            fresh.iter().any(|i| i.label == "swiftPackage" && i.detail.as_deref() == Some("0.15+")),
+            "New keys carry the 0.15+ marker"
+        );
+        // 顶层：mavenPlugins（Since::New）在 0.14.1 不出现，0.16 出现在尾部带标记。
+        let top = module_yaml_completions_with_cli("  ", true, &[], (0, 14, 1));
+        assert!(!top.iter().any(|i| i.label == "mavenPlugins"), "0.14.1 top list must hide New keys");
+        assert_eq!(labels(&top).len(), ALL_TOP_KEYS.len(), "0.14.1 main list unchanged");
+        let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
+        // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
+        // "0.15+" 标记追加，Stable 集不变。
+        let new_top: Vec<&str> = schema_data::top_keys(SchemaFile::Module)
+            .into_iter()
+            .filter(|e| matches!(e.since, Since::New))
+            .map(|e| e.name)
+            .collect();
+        assert!(!new_top.is_empty(), "schema must define New top keys");
+        for name in &new_top {
+            assert!(
+                top16
+                    .iter()
+                    .any(|i| i.label == *name && i.detail.as_deref() == Some("0.15+")),
+                "0.16 top list must append {name} with marker"
+            );
+        }
+        assert_eq!(labels(&top16).len(), ALL_TOP_KEYS.len() + new_top.len());
     }
 
     #[test]
