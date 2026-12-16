@@ -61,7 +61,7 @@ fn config_with(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, ki
     }
 }
 
-fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, label: &str) -> PluginExecutionConfiguration {
+fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, _label: &str) -> PluginExecutionConfiguration {
     let kind = if test { "test" } else { "run" };
     config_with(root, m, subcommand, test, kind, &[])
 }
@@ -207,7 +207,7 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
         let mut kept: Vec<_> = configs.iter().filter(|c| c.launch.config.test).cloned().collect();
         kept.truncate(MAX_CONFIGS);
         let run_budget = MAX_CONFIGS - kept.len();
-        kept.extend(configs.iter().filter(|c| !c.launch.config.test).cloned().take(run_budget));
+        kept.extend(configs.iter().filter(|c| !c.launch.config.test).take(run_budget).cloned());
         let message = format!(
             "kotlin-toolchain: {} run/test configurations exceeds the {} limit; truncating (tests kept first)",
             configs.len(),
@@ -257,10 +257,7 @@ pub fn config_id_for_file(
         if dir == root || dir.is_empty() {
             return None;
         }
-        match std::path::Path::new(&dir).parent() {
-            Some(p) => dir = p.to_string_lossy().replace('\\', "/"),
-            None => return None,
-        }
+        dir = std::path::Path::new(&dir).parent()?.to_string_lossy().replace('\\', "/");
     }
 }
 
@@ -525,7 +522,7 @@ mod tests {
             let runs = run_specs("proj", &read);
             assert_eq!(runs.len(), 1, "{ty} must emit exactly one run config");
             assert_eq!(runs[0].0, format!("kt.mob.run.{platform}"), "{ty} id must embed the platform");
-            assert_eq!(runs[0].1, vec!["run", "-m", "mob", "-p", platform].iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{ty} args");
+            assert_eq!(runs[0].1, ["run", "-m", "mob", "-p", platform].iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{ty} args");
         }
     }
 

@@ -128,32 +128,31 @@ fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnost
             continue;
         }
 
-        if in_product_block && !product_type_found {
+        if in_product_block
+            && !product_type_found
             // `product:` mapping form: look for a `type:` sub-key.
-            if let Some((k, v)) = trimmed.split_once(':') {
-                if k.trim() == "type" {
-                    product_type_found = true;
-                    let v = v.trim();
-                    if !v.is_empty() && !PRODUCT_TYPES.contains(&v) {
-                        out.push(line_diagnostic(
-                            i,
-                            line,
-                            Severity::Error,
-                            "invalid-product-type",
-                            format!("invalid product type '{v}'"),
-                        ));
-                    }
-                }
+            && let Some((k, v)) = trimmed.split_once(':')
+            && k.trim() == "type"
+        {
+            product_type_found = true;
+            let v = v.trim();
+            if !v.is_empty() && !PRODUCT_TYPES.contains(&v) {
+                out.push(line_diagnostic(
+                    i,
+                    line,
+                    Severity::Error,
+                    "invalid-product-type",
+                    format!("invalid product type '{v}'"),
+                ));
             }
             continue;
         }
 
-        if in_dependencies {
-            if let Some(item) = trimmed.strip_prefix("- ") {
-                if let Some(problem) = dependency_problem(item) {
-                    out.push(line_diagnostic(i, line, Severity::Warning, "bad-dependency", problem));
-                }
-            }
+        if in_dependencies
+            && let Some(item) = trimmed.strip_prefix("- ")
+            && let Some(problem) = dependency_problem(item)
+        {
+            out.push(line_diagnostic(i, line, Severity::Warning, "bad-dependency", problem));
         }
     }
 

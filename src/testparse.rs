@@ -73,9 +73,10 @@ fn tc_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '|' {
-            if let Some(&c) = chars.get(i + 1) {
-                match c {
+        if chars[i] == '|'
+            && let Some(&c) = chars.get(i + 1)
+        {
+            match c {
                     '\'' | '"' | '[' | ']' | 'r' | 'n' => {
                         out.push(match c { 'n' => '\n', 'r' => '\r', other => other });
                         i += 2;
@@ -85,17 +86,16 @@ fn tc_unescape(s: &str) -> String {
                         // |uXXXX or |0xXXXX → code point
                         let (start, len) = if c == 'u' { (i + 2, 4) } else { (i + 3, 4) };
                         let hex: String = chars.get(start..start + len).map(|cs| cs.iter().collect()).unwrap_or_default();
-                        if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                                i = start + len;
-                                continue;
-                            }
+                        if let Ok(cp) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(cp)
+                        {
+                            out.push(ch);
+                            i = start + len;
+                            continue;
                         }
                     }
                     _ => {}
                 }
-            }
         }
         out.push(chars[i]);
         i += 1;
@@ -188,10 +188,11 @@ impl TestOutputParser {
         }
         let mut classes: Vec<String> = Vec::new();
         for path in tests {
-            if let Some(first) = path.first() {
-                if first.contains('.') && !classes.contains(first) {
-                    classes.push(first.clone());
-                }
+            if let Some(first) = path.first()
+                && first.contains('.')
+                && !classes.contains(first)
+            {
+                classes.push(first.clone());
             }
         }
         if classes.is_empty() {

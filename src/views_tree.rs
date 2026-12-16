@@ -120,7 +120,7 @@ pub fn refresh_test_badges(project: &openidea_plugin::Project, root: &str, modul
         };
         if matches!(project.stat(&dir), Ok(stat) if stat.kind == FileKind::Directory) {
             let _ = openidea_plugin::host::set_file_decoration(
-                &dir.trim_end_matches("/src/test").to_string(),
+                dir.trim_end_matches("/src/test"),
                 ICON_SET,
                 &FileDecoration { badge: Some("T".into()), style: "info".into(), tooltip: Some("含测试".into()) },
             );
@@ -154,30 +154,29 @@ impl Views for crate::Main {
     fn handle(&mut self, _view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if _view == crate::showcmd::SHOW_VIEW_ID {
             // 工具栏刷新按钮：重渲染（render 每次重新拉取 CLI）。
-            if let ViewEvent::Button(id) = &event {
-                if id == crate::showcmd::REFRESH_BUTTON {
-                    openidea_plugin::host::refresh_view(crate::showcmd::SHOW_VIEW_ID);
-                }
+            if let ViewEvent::Button(id) = &event
+                && id == crate::showcmd::REFRESH_BUTTON
+            {
+                openidea_plugin::host::refresh_view(crate::showcmd::SHOW_VIEW_ID);
             }
             return Ok(());
         }
-        if let ViewEvent::Activate(key) = &event {
-            if let Some(id) = key.strip_prefix("module:") {
-                if let Some(project) = ctx.project() {
-                    let root = project.root().ok().unwrap_or_default();
-                    let path = if root.is_empty() || id == std::path::Path::new(&root)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .as_deref()
-                        .unwrap_or("")
-                    {
-                        format!("{}/module.yaml", root)
-                    } else {
-                        format!("{root}/{id}/module.yaml")
-                    };
-                    openidea_plugin::host::open_location(&path, 0, 0)?;
-                }
-            }
+        if let ViewEvent::Activate(key) = &event
+            && let Some(id) = key.strip_prefix("module:")
+            && let Some(project) = ctx.project()
+        {
+            let root = project.root().ok().unwrap_or_default();
+            let path = if root.is_empty() || id == std::path::Path::new(&root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .as_deref()
+                .unwrap_or("")
+            {
+                format!("{}/module.yaml", root)
+            } else {
+                format!("{root}/{id}/module.yaml")
+            };
+            openidea_plugin::host::open_location(&path, 0, 0)?;
         }
         Ok(())
     }

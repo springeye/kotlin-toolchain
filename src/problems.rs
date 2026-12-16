@@ -93,12 +93,11 @@ fn echoed_line_len(line: &str) -> Option<u32> {
 /// `    ╭─ ERROR: msg` / `    ╭─ WARNING: msg` → (Severity, message).
 fn boxed_header(line: &str) -> Option<(Severity, String)> {
     let rest = line.trim_start().strip_prefix("╭─ ")?;
-    if let Some(msg) = rest.strip_prefix("ERROR: ") {
-        Some((Severity::Error, msg.trim_end().to_string()))
-    } else if let Some(msg) = rest.strip_prefix("WARNING: ") {
-        Some((Severity::Warning, msg.trim_end().to_string()))
-    } else {
-        None
+    match rest.strip_prefix("ERROR: ") {
+        Some(msg) => Some((Severity::Error, msg.trim_end().to_string())),
+        None => rest
+            .strip_prefix("WARNING: ")
+            .map(|msg| (Severity::Warning, msg.trim_end().to_string())),
     }
 }
 

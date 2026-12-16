@@ -88,7 +88,7 @@ fn compute_keys(root: &str, read: &dyn Fn(&str) -> Option<String>) -> (Vec<Strin
     .chain(crate::completion::declared_toml_library_keys(
         &crate::find_upward(root, "libs.versions.toml", &recording).unwrap_or_default(),
     )) {
-        if !keys.iter().any(|k| *k == extra) {
+        if !keys.contains(&extra) {
             keys.push(extra);
         }
     }
@@ -100,23 +100,23 @@ fn compute_keys(root: &str, read: &dyn Fn(&str) -> Option<String>) -> (Vec<Strin
 /// storage 未授权时回退直读（compute + 写回；序列化失败跳过写回）。
 pub fn catalog_keys(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let key = cache_key(root);
-    if let Ok(Some(value)) = host::storage::get(&key) {
-        if let Ok(entry) = serde_json::from_str::<CacheEntry>(&value) {
-            let mut contents: Vec<(String, String)> = Vec::with_capacity(entry.source_files.len());
-            let mut intact = true;
-            for path in &entry.source_files {
-                match read(path) {
-                    Some(c) => contents.push((path.clone(), c)),
-                    None => {
-                        // 来源文件消失 → 条目已不可信。
-                        intact = false;
-                        break;
-                    }
+    if let Ok(Some(value)) = host::storage::get(&key)
+        && let Ok(entry) = serde_json::from_str::<CacheEntry>(&value)
+    {
+        let mut contents: Vec<(String, String)> = Vec::with_capacity(entry.source_files.len());
+        let mut intact = true;
+        for path in &entry.source_files {
+            match read(path) {
+                Some(c) => contents.push((path.clone(), c)),
+                None => {
+                    // 来源文件消失 → 条目已不可信。
+                    intact = false;
+                    break;
                 }
             }
-            if intact && fingerprint(&contents) == entry.fingerprint {
-                return entry.keys;
-            }
+        }
+        if intact && fingerprint(&contents) == entry.fingerprint {
+            return entry.keys;
         }
     }
     let (keys, contents) = compute_keys(root, read);

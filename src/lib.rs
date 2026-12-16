@@ -252,10 +252,7 @@ fn find_upward(start_dir: &str, name: &str, read: &dyn Fn(&str) -> Option<String
         if let Some(text) = read(&p) {
             return Some(text);
         }
-        match dir.parent() {
-            Some(p) => dir = p.to_path_buf(),
-            None => return None,
-        }
+        dir = dir.parent()?.to_path_buf();
     }
 }
 
@@ -395,9 +392,12 @@ impl RenameProvider for Main {
 
 /// search 的三类真源：模块名（model::read_project）、catalog 键
 /// （cache::catalog_keys）、yaml 顶层键（schema_data::top_keys）。
+/// 共享读取回调（避免重复书写复杂类型）。
+type SharedRead = std::rc::Rc<dyn Fn(&str) -> Option<String>>;
+
 struct SearchSources {
     root: String,
-    read: std::rc::Rc<dyn Fn(&str) -> Option<String>>,
+    read: SharedRead,
 }
 
 impl search::SearchDataSource for SearchSources {
@@ -852,7 +852,7 @@ fn open_location_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openidea_plugin::views::{Body, Views};
+    use openidea_plugin::views::Views;
 
     #[test]
     fn unknown_command_errors() {
@@ -1177,20 +1177,20 @@ mod tests {
         // A clean module.yaml yields nothing (and clears stale entries).
         mock.open_editor("/proj/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/app/module.yaml").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/app/module.yaml"));
 
         // Non-yaml paths and other yaml files are not checked.
         mock.open_editor("/proj/app/main.rs", "rust", "bogus: 1\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/app/main.rs").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/app/main.rs"));
         mock.open_editor("/proj/other.yaml", "yaml", "bogus: 1\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/other.yaml").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/other.yaml"));
 
         // project.yaml goes through the project rule set (no product required).
         mock.open_editor("/proj/project.yaml", "yaml", "modules:\n  - //app\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/project.yaml").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/project.yaml"));
 
         // Broken YAML surfaces as an invalid-yaml error.
         mock.open_editor("/proj/project.yaml", "yaml", "modules: [unclosed\n", &[]);
@@ -1288,7 +1288,7 @@ mod tests {
             mock.context_keys().get("kotlinToolchain.active"),
             Some(&openidea_plugin::ContextValue::Flag(false))
         );
-        assert!(mock.status_items().get("kotlin-toolchain").is_none());
+        assert!(!mock.status_items().contains_key("kotlin-toolchain"));
     }
 
     #[test]
@@ -1343,7 +1343,7 @@ mod tests {
             mock.context_keys().get("kotlinToolchain.active"),
             Some(&openidea_plugin::ContextValue::Flag(true))
         );
-        assert!(mock.status_items().get("kotlin-toolchain").is_some());
+        assert!(mock.status_items().contains_key("kotlin-toolchain"));
     }
 
     // ---- Task 10: sync command ----
@@ -1401,7 +1401,7 @@ mod tests {
         assert!(result.is_none());
         let notes = mock.notifications();
         assert!(notes.iter().any(|n| n.body.contains("不是 Kotlin Toolchain 项目")), "{notes:?}");
-        assert!(mock.status_items().get("kotlin-toolchain").is_none());
+        assert!(!mock.status_items().contains_key("kotlin-toolchain"));
         assert_eq!(
             mock.context_keys().get("kotlinToolchain.active"),
             Some(&openidea_plugin::ContextValue::Flag(false))
@@ -1490,10 +1490,10 @@ mod tests {
         // 干净文件清除旧诊断；非 kotlin 不检查。
         mock.open_editor("/proj/app/src/Ok.kt", "kotlin", "fun main() {}\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/app/src/Ok.kt").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/app/src/Ok.kt"));
         mock.open_editor("/proj/app/src/x.py", "python", "/* open\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());
-        assert!(mock.provider_diagnostics().get("/proj/app/src/x.py").is_none());
+        assert!(!mock.provider_diagnostics().contains_key("/proj/app/src/x.py"));
     }
 
     #[test]
@@ -1983,7 +1983,7 @@ mod tests {
         assert!(titles.contains(&"app"), "模块名真源：{titles:?}");
         assert!(titles.contains(&"ktor"), "catalog 键真源：{titles:?}");
         assert!(titles.contains(&"product"), "yaml 键真源：{titles:?}");
-        assert!(matches!(m.search("other-category", "", 10, &mock.invocation()), Err(_)));
+        assert!(m.search("other-category", "", 10, &mock.invocation()).is_err());
     }
 
     /// inlay-hints 接线：is_toolchain_yaml 门 + GAV / product 平台提示。

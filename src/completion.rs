@@ -116,13 +116,13 @@ fn value_completions(path: &[String], key: &str) -> Vec<CompletionItem> {
 /// `product.type` enum values from the schema, with the 0.14.1 hardcoded
 /// triple as a fallback should the generated data ever lose the entry.
 fn product_type_values() -> Vec<CompletionItem> {
-    if let Some(entry) = schema_find(&["product"], "type") {
-        if let Kind::Enum(values) = entry.kind {
-            return values
-                .iter()
-                .map(|v| item(v, CompletionKind::Value, Some("product type")))
-                .collect();
-        }
+    if let Some(entry) = schema_find(&["product"], "type")
+        && let Kind::Enum(values) = entry.kind
+    {
+        return values
+            .iter()
+            .map(|v| item(v, CompletionKind::Value, Some("product type")))
+            .collect();
     }
     PRODUCT_TYPES
         .iter()
@@ -283,16 +283,16 @@ pub fn module_yaml_completions_with_cli(
         return product_type_values();
     }
     let sett = "settings";
-    if t.starts_with(sett) {
-        let rest = t[sett.len()..].trim_start_matches(':').trim_start_matches('.').trim();
+    if let Some(rest) = t.strip_prefix(sett) {
+        let rest = rest.trim_start_matches(':').trim_start_matches('.').trim();
         let mut path = vec![sett.to_string()];
         if !rest.is_empty() {
             path.push(rest.to_string());
         }
         return schema_subkeys(&path, cli);
     }
-    if t.starts_with("product") {
-        let rest = t["product".len()..].trim_start_matches(':').trim_start_matches('{').trim_start();
+    if let Some(rest) = t.strip_prefix("product") {
+        let rest = rest.trim_start_matches(':').trim_start_matches('{').trim_start();
         if rest.is_empty() {
             return schema_subkeys(&["product".to_string()], cli);
         }
@@ -428,16 +428,16 @@ fn yaml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
     let mut fallback: Option<(usize, &str)> = None;
     for (i, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(key) {
-            if rest.starts_with(':') {
-                let in_catalog_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
-                if in_catalog_section {
-                    let col = utf16_col(line, line.len() - trimmed.len());
-                    return Some((i, col, col + key.encode_utf16().count() as u32));
-                }
-                if fallback.is_none() {
-                    fallback = Some((i, line));
-                }
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && rest.starts_with(':')
+        {
+            let in_catalog_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
+            if in_catalog_section {
+                let col = utf16_col(line, line.len() - trimmed.len());
+                return Some((i, col, col + key.encode_utf16().count() as u32));
+            }
+            if fallback.is_none() {
+                fallback = Some((i, line));
             }
         }
     }
@@ -830,8 +830,8 @@ mod tests {
     fn definition_finds_catalog_line() {
         let dir = std::env::temp_dir().join(format!("ktc-def-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("app")).unwrap();
-        let catalog = format!("defaults:\n  jvm:\n    ktor: x\ncatalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n  mylib: y\n");
-        std::fs::write(dir.join("catalog.yaml"), &catalog).unwrap();
+        let catalog = "defaults:\n  jvm:\n    ktor: x\ncatalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n  mylib: y\n";
+        std::fs::write(dir.join("catalog.yaml"), catalog).unwrap();
         let doc_path = dir.join("app/module.yaml").to_string_lossy().replace('\\', "/");
         let text = "dependencies:\n  - $catalog.ktor\n";
         // Cursor on the key: line 1, somewhere inside `$catalog.ktor`.
@@ -862,7 +862,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ktc-def-toml-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("app")).unwrap();
         let toml = "[versions]\nktor = \"3.2.0\"\n\n[libraries.ktor]\nmodule = \"io.ktor:ktor-server-core-jvm\"\n\n[libraries.mylib]\nmodule = \"y\"\n";
-        std::fs::write(dir.join("libs.versions.toml"), &toml).unwrap();
+        std::fs::write(dir.join("libs.versions.toml"), toml).unwrap();
         let doc_path = dir.join("app/module.yaml").to_string_lossy().replace('\\', "/");
         let read = |p: &str| std::fs::read_to_string(p).ok();
         // Inline form: `$libs.ktor` resolves to the `[versions]` entry.

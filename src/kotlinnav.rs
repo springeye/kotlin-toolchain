@@ -186,12 +186,11 @@ pub fn definition_at(path: &str, text: &str, at: Position) -> Option<Location> {
 /// 授权，事件驱动 provider 内调用，50ms 预算语义）命中即用；空集 / Err
 /// （授权缺失、无 server、无项目资源）落 `definition_at` 自研正则路线。
 pub fn definition_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, text: &str, at: Position) -> Option<Location> {
-    if let Some(pj) = project {
-        if let Ok(locs) = pj.lsp_definition(path, at) {
-            if let Some(first) = locs.into_iter().next() {
-                return Some(first);
-            }
-        }
+    if let Some(pj) = project
+        && let Ok(locs) = pj.lsp_definition(path, at)
+        && let Some(first) = locs.into_iter().next()
+    {
+        return Some(first);
     }
     definition_at(path, text, at)
 }

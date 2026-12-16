@@ -237,21 +237,21 @@ fn tokenize_line(line: &str, line_idx: u32, in_block_comment: &mut bool) -> Vec<
             if KEYWORDS.contains(&word.text.as_str()) {
                 out.push(push(i, end_j, TokenKind::Keyword, &[]));
                 // `fun <name>` → function declaration name.
-                if word.text == "fun" {
-                    if let Some(next) = next_word(&chars, end_j) {
-                        out.push(push(next.0, next.1, TokenKind::Function, &[TokenModifier::Declaration]));
-                        i = next.1;
-                        continue;
-                    }
+                if word.text == "fun"
+                    && let Some(next) = next_word(&chars, end_j)
+                {
+                    out.push(push(next.0, next.1, TokenKind::Function, &[TokenModifier::Declaration]));
+                    i = next.1;
+                    continue;
                 }
                 // `class`/`interface`/`object`/`enum class <name>` → type name.
-                if ["class", "interface", "object"].contains(&word.text.as_str()) {
-                    if let Some(next) = next_word(&chars, end_j) {
-                        let kind = if word.text == "interface" { TokenKind::Interface } else { TokenKind::Class };
-                        out.push(push(next.0, next.1, kind, &[TokenModifier::Declaration]));
-                        i = next.1;
-                        continue;
-                    }
+                if ["class", "interface", "object"].contains(&word.text.as_str())
+                    && let Some(next) = next_word(&chars, end_j)
+                {
+                    let kind = if word.text == "interface" { TokenKind::Interface } else { TokenKind::Class };
+                    out.push(push(next.0, next.1, kind, &[TokenModifier::Declaration]));
+                    i = next.1;
+                    continue;
                 }
             }
             i = end_j;
@@ -308,6 +308,7 @@ mod tests {
             .collect()
     }
 
+    #[allow(dead_code)] // 测试辅助，当前用例未触达，保留供后续断言
     fn at(line: u32, start: u32, end: u32) -> (u32, u32, u32) {
         (line, start, end)
     }

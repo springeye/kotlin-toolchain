@@ -115,16 +115,14 @@ fn platforms_from(raw: &RawProduct) -> Option<Vec<String>> {
 fn product_span(text: &str) -> Option<Span> {
     for (line_idx, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("product") {
-            let rest = &trimmed["product".len()..];
-            let first_non_space = rest.trim_start().chars().next();
-            if first_non_space == Some(':') {
-                let indent = &line[..line.len() - trimmed.len()];
-                return Some(Span {
-                    line: line_idx as u32,
-                    col: indent.encode_utf16().count() as u32,
-                });
-            }
+        let Some(rest) = trimmed.strip_prefix("product") else { continue };
+        let first_non_space = rest.trim_start().chars().next();
+        if first_non_space == Some(':') {
+            let indent = &line[..line.len() - trimmed.len()];
+            return Some(Span {
+                line: line_idx as u32,
+                col: indent.encode_utf16().count() as u32,
+            });
         }
     }
     None

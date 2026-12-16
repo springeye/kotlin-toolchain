@@ -20,6 +20,7 @@ pub const SHOW_VIEW_ID: &str = "kotlin-show";
 pub const REFRESH_BUTTON: &str = "kt-show-refresh";
 
 /// `kotlin show` 的子命令（真实 CLI 词，字节级实测见模块注释）。
+#[allow(dead_code)] // Settings/Checks/CustomCommands 为 CLI 词表占位，当前 UI 仅暴露部分子命令
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowCommand {
     /// `kotlin show modules` — 模块清单表。
@@ -55,6 +56,7 @@ impl ShowCommand {
     }
 
     /// Human view title.
+    #[allow(dead_code)] // 保留给未来视图标题渲染，当前 show 视图未消费
     pub fn title(self) -> &'static str {
         match self {
             ShowCommand::Modules => "Modules",

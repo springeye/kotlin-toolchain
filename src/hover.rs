@@ -17,8 +17,8 @@
 //! 不弹空卡片（Review Focus 4）。
 
 use crate::schema_data::{self, Kind, Since};
-use openidea_plugin::hover::{Hover, HoverProvider};
-use openidea_plugin::{Document, Position, Range};
+use openidea_plugin::hover::Hover;
+use openidea_plugin::{Position, Range};
 
 /// UTF-16 column of the `n`-th char boundary in `s` (clamped to the end).
 fn utf16_col(s: &str, byte_idx: usize) -> u32 {
@@ -76,9 +76,9 @@ pub(crate) fn key_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
 pub(crate) fn hover_markdown(key: &str, entry: &schema_data::Entry) -> String {
     let mut out = format!("### `{key}`\n");
     if !entry.doc.is_empty() {
-        out.push_str("\n");
+        out.push('\n');
         out.push_str(entry.doc);
-        out.push_str("\n");
+        out.push('\n');
     }
     if let Kind::Enum(values) = &entry.kind {
         out.push_str("\nAllowed values: ");
@@ -89,7 +89,7 @@ pub(crate) fn hover_markdown(key: &str, entry: &schema_data::Entry) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        out.push_str("\n");
+        out.push('\n');
     }
     if matches!(entry.since, Since::New) {
         out.push_str("\n*since 0.15+*\n");

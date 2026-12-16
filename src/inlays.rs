@@ -173,11 +173,14 @@ pub fn gav_from_catalog(catalog_text: &str, catalog_path: &str, key: &str) -> Op
 
 /// catalog 词表查找器：向上找 catalog 文件并按 key 解析 GAV。
 /// `read` 注入（wasm 侧传 Project::read_file 包装；测试传内存表）。
+/// 项目内文件读取回调（共享形态，避免重复书写复杂类型）。
+pub type ReadFn = Box<dyn Fn(&str) -> Option<String>>;
+
 pub struct GavLookup {
     /// 文档所在目录（用于向上搜索）。
     pub start_dir: String,
     /// 项目内文件读取。
-    pub read: Box<dyn Fn(&str) -> Option<String>>,
+    pub read: ReadFn,
 }
 
 impl GavLookup {
@@ -204,10 +207,10 @@ impl GavLookup {
     /// 解析 `key` 的 GAV；找不到 catalog 文件或键未声明时 None。
     pub fn gav_of(&self, key: &str) -> Option<String> {
         for path in self.candidates() {
-            if let Some(text) = (self.read)(&path) {
-                if let Some(gav) = gav_from_catalog(&text, &path, key) {
-                    return Some(gav);
-                }
+            if let Some(text) = (self.read)(&path)
+                && let Some(gav) = gav_from_catalog(&text, &path, key)
+            {
+                return Some(gav);
             }
         }
         None
@@ -308,7 +311,7 @@ pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
 
 /// Task 7 入口：provider 侧纯集合（catalog 引用 GAV 提示 + product 平台提示）。
 /// 本文件不注册进 lib.rs；Task 7 在 Main 上实现 SDK `InlayHints` 并委托这里。
-pub fn hints_for(doc: &Document, read: Box<dyn Fn(&str) -> Option<String>>) -> Vec<InlayHint> {
+pub fn hints_for(doc: &Document, read: ReadFn) -> Vec<InlayHint> {
     let lookup = GavLookup {
         start_dir: std::path::Path::new(&doc.path)
             .parent()
@@ -322,6 +325,7 @@ pub fn hints_for(doc: &Document, read: Box<dyn Fn(&str) -> Option<String>>) -> V
 }
 
 /// Project 资源读取包装（wasm 侧专用形态；Task 7 复用）。
+#[allow(dead_code)] // wasm 侧接线预留形态，当前 Main provider 走内联读取
 pub fn project_read(doc_path: &str) -> Option<impl Fn(&str) -> Option<String> + '_> {
     host::project_of(doc_path).map(|pj| move |p: &str| pj.read_file(p).ok())
 }

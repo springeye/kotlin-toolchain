@@ -1,4 +1,5 @@
 //! GENERATED FILE — do not edit by hand.
+#![allow(non_upper_case_globals)] // 生成文件：静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名
 //! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)
 //! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).
 
@@ -507,8 +508,8 @@ static N_Project: Node = Node {
 
 static EMPTY: Node = Node { entries: &[] };
 
-static MODULE_ROOT: Node = Node { entries: &N_Module.entries };
-static PROJECT_ROOT: Node = Node { entries: &N_Project.entries };
+static MODULE_ROOT: Node = Node { entries: N_Module.entries };
+static PROJECT_ROOT: Node = Node { entries: N_Project.entries };
 
 
 pub fn top_keys(file: SchemaFile) -> Vec<Entry> {

@@ -192,7 +192,7 @@ mod tests {
             },
             line: line.clone(),
         };
-        let locs = filter_ref_matches("/proj", "ktor", &[m.clone()]);
+        let locs = filter_ref_matches("/proj", "ktor", std::slice::from_ref(&m));
         assert_eq!(locs.len(), 1);
         let l = &locs[0];
         assert_eq!(l.path, "/proj/app/module.yaml");
