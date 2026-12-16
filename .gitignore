@@ -6,3 +6,7 @@
 /_ref_kotlin-toolchain/
 /_ref_official-plugin/
 /_*.txt
+/.openidea/
+/META-INF/
+/messages/
+/templates/
