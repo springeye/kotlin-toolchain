@@ -128,6 +128,14 @@ id = "kt-jaeger"
 title = "Kotlin Toolchain: Jaeger"
 category = "Kotlin Toolchain"
 
+# kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
+# kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
+# 本机 `kotlin init --help` 实测）；经 process:kotlin（required 已含，无需新增）。
+[[contributes.commands]]
+id = "kt-init"
+title = "Kotlin Toolchain: Init From Template"
+category = "Kotlin Toolchain"
+
 # show 家族视图（计划二 Task 3，P2②）：`kotlin show` 输出的工具窗口树
 # （modules / tasks / dependencies），kt-show-* 命令 reveal + 重拉。
 [[contributes.views]]

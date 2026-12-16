@@ -755,6 +755,7 @@ impl Plugin for Main {
             "kt-package" => batch_command(ctx, "kt-package", &["package"]),
             "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
             "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
+            "kt-init" => kt_init_command(ctx, arg),
             "kt-show-modules" | "kt-show-tasks" | "kt-show-deps" => {
                 show_view_command(self, ctx, id)
             }
@@ -788,6 +789,37 @@ fn show_view_command(main: &mut Main, ctx: &Invocation, id: &str) -> Result<Opti
     host::reveal_view(showcmd::SHOW_VIEW_ID)?;
     host::refresh_view(showcmd::SHOW_VIEW_ID);
     Ok(Some(format!("revealed {} (kotlin show {})", showcmd::SHOW_VIEW_ID, cmd.subcommand())))
+}
+
+/// Task 4（P5）：`kt-init` —— `kotlin init` 薄封装。arg=模板 id（四模板
+/// 枚举校验，清单来自本机 `kotlin init --help` 实测），拼装
+/// `init --from-template <t> --target-dir <工程根> --no-git --no-ai` 后经
+/// `host::run_command` 执行（SDK host.rs:1658；cwd 由宿主按 project 决定，
+/// 故显式传 ctx.project()）。CLI 非零退出或非空 stderr 原样透传为 Error。
+fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    const TEMPLATES: [&str; 4] =
+        ["jvm-cli", "kotlin-multiplatform-library", "ktor-server", "spring-boot-kotlin"];
+    let template = arg.ok_or("kt-init needs a template id argument")?;
+    if !TEMPLATES.contains(&template) {
+        return Err(Error::Invalid(format!(
+            "kt-init：非法模板 id {template:?}，合法值：{}",
+            TEMPLATES.join(" | ")
+        )));
+    }
+    let project = ctx.project().ok_or("kt-init needs an open project window")?;
+    let root = project.root().unwrap_or_default();
+    if root.is_empty() {
+        return Err(Error::Invalid("kt-init：无法确定工程目录".into()));
+    }
+    let cmd = cli::kotlin_init_command(template, &root);
+    let out = host::run_command(&cmd, Some(&project), None)?;
+    if out.status.unwrap_or(1) != 0 || !out.stderr.is_empty() {
+        return Err(Error::Invalid(format!(
+            "kotlin init 失败（status {:?}）：\n{}",
+            out.status, out.stderr
+        )));
+    }
+    Ok(Some(format!("kotlin init {template} → {root} done")))
 }
 
 /// P2①：控制台链接点击回调——解析 `path[:line[:col]]`，相对路径接工程根，
@@ -1532,6 +1564,72 @@ mod tests {
         m.run_command("kt-clean", &mock.invocation(), None).unwrap();
         m.run_command("kt-clean", &mock.invocation(), None).unwrap();
         assert_eq!(mock.log_tabs().len(), 1);
+    }
+
+    // ---- Task 4（P5）：kt-init 向导（kotlin init 薄封装） ----
+
+    /// 非法模板 id 拒绝，且文案枚举四个合法值（与本机 `kotlin init --help` 实测一致）。
+    #[test]
+    fn kt_init_rejects_unknown_template() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        let err = m
+            .run_command("kt-init", &mock.invocation(), Some("no-such-template"))
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no-such-template"), "{msg}");
+        for legal in ["jvm-cli", "kotlin-multiplatform-library", "ktor-server", "spring-boot-kotlin"] {
+            assert!(msg.contains(legal), "error must list {legal}: {msg}");
+        }
+        assert!(mock.process_runs().is_empty(), "invalid template must not spawn");
+    }
+
+    /// argv 逐项断言：init --from-template <t> --target-dir <dir> --no-git --no-ai。
+    #[test]
+    fn kt_init_args_match_design() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: "done".into(), stderr: String::new() })
+        });
+        let mut m = Main::default();
+        let out = m
+            .run_command("kt-init", &mock.invocation(), Some("jvm-cli"))
+            .unwrap()
+            .expect("success reports a summary");
+        assert!(out.contains("jvm-cli"), "{out}");
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "kotlin");
+        assert_eq!(
+            runs[0].args,
+            vec![
+                "init",
+                "--from-template",
+                "jvm-cli",
+                "--target-dir",
+                "/proj",
+                "--no-git",
+                "--no-ai",
+            ]
+        );
+    }
+
+    /// CLI 非零退出 / 非空 stderr 原样透传：Error 文案含 stderr 原文，不吞。
+    #[test]
+    fn kt_init_surfaces_cli_failure() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(1), stdout: String::new(), stderr: "error: target dir not empty".into() })
+        });
+        let mut m = Main::default();
+        let err = m.run_command("kt-init", &mock.invocation(), Some("ktor-server")).unwrap_err();
+        assert!(err.to_string().contains("error: target dir not empty"), "{err}");
     }
 
     #[test]
