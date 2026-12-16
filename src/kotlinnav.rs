@@ -196,27 +196,22 @@ pub fn definition_at_lsp(project: Option<&openidea_plugin::host::Project>, path:
     definition_at(path, text, at)
 }
 
-/// LSP-first references：宿主 references 查询；不可用时返回空集。注意本插件
-/// 的跨文件 references 由宿主索引图（indexing 边）承载，SDK 无 references
-/// provider 挂点——此包装保留给后续接线，当前不被 provider 调用。
-#[allow(dead_code)]
-pub fn references_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, at: Position, limit: u32) -> Vec<Location> {
-    if let Some(pj) = project {
-        if let Ok(mut locs) = pj.lsp_references(path, at, limit) {
-            locs.truncate(limit as usize);
-            return locs;
-        }
-    }
-    Vec::new()
-}
+/// 拒授 hover 降级文案：宿主语义服务 Err（`code.semantics` 未授予、无
+/// server 等）时作为 hover 返回，引导用户去 设置 › 插件 › 权限 授予
+/// （`host::open_permissions()` 打开的就是这一页）。
+pub const LSP_PERMISSION_HINT: &str =
+    "Kotlin 语义 hover 不可用：需要宿主授予 `code.semantics` 能力。请在 设置 › 插件 › 权限 中授予（open_permissions）。";
 
-/// LSP-first hover：宿主 hover Markdown（Kotlin server 的签名/文档）；空集
-/// / Err 返回 None。Kotlin 文档无自研 hover 落点（hover.rs 只覆盖 yaml 键）。
+/// LSP-first hover：宿主 hover Markdown（Kotlin server 的签名/文档）。
+/// 命中返回原文；该位置无结果（Ok(None)）或无项目资源返回 None；
+/// Err（拒授等）返回可读的 [`LSP_PERMISSION_HINT`]，不静默 None。
 pub fn hover_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, at: Position) -> Option<String> {
     if let Some(pj) = project {
-        if let Ok(Some(markdown)) = pj.lsp_hover_info(path, at) {
-            return Some(markdown);
-        }
+        return match pj.lsp_hover_info(path, at) {
+            Ok(Some(markdown)) => Some(markdown),
+            Err(_) => Some(LSP_PERMISSION_HINT.to_string()),
+            Ok(None) => None,
+        };
     }
     None
 }
@@ -484,32 +479,28 @@ mod tests {
     }
 
     #[test]
-    fn lsp_references_unavailable_yields_empty() {
-        // references_at 是 LSP-only 包装（宿主索引图负责 references 边）：
-        // 授权可用返回注入结果；不可用/无资源返回空集不崩。
-        let mock = MockHost::install().with_capabilities(&["project.read", "code.semantics"]);
-        mock_project(&mock, "/ktc-ref-proj");
-        let path = "/ktc-ref-proj/src/Main.kt";
+    fn denied_hover_mentions_open_permissions() {
+        // 缺 code.semantics（拒授）→ hover 降级为可读提示，不再静默 None：
+        // 文案须引导用户去宿主 权限 设置页（open_permissions）授予。
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock_project(&mock, "/ktc-hint-proj");
+        let path = "/ktc-hint-proj/src/Main.kt";
         let at = Position::new(6, 13);
-        mock.set_lsp_references(
-            "/ktc-ref-proj",
-            path,
-            at,
-            vec![Location {
-                path: "/ktc-ref-proj/src/Other.kt".into(),
-                range: Range::new(Position::new(1, 4), Position::new(1, 9)),
-            }],
-        );
         let pj = openidea_plugin::host::project_of(path);
-        let refs = references_at_lsp(pj.as_ref(), path, at, 50);
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].path, "/ktc-ref-proj/src/Other.kt");
-        // 无授权 → 空。
-        let mock2 = MockHost::install().with_capabilities(&["project.read"]);
-        mock_project(&mock2, "/ktc-ref-proj");
-        let pj2 = openidea_plugin::host::project_of(path);
-        assert!(references_at_lsp(pj2.as_ref(), path, at, 50).is_empty());
-        // 上限裁剪。
-        assert!(references_at_lsp(pj.as_ref(), path, at, 0).is_empty());
+        let hover = hover_at_lsp(pj.as_ref(), path, at).expect("拒授应有可读降级文案");
+        assert!(hover.contains("open_permissions"), "提示须提及 open_permissions: {hover}");
+        assert!(hover.contains("code.semantics"), "提示须点名缺失的能力: {hover}");
+    }
+
+    #[test]
+    fn lsp_references_wrapper_deleted_no_callers() {
+        // 裁定（YAGNI）：该 LSP references 包装 dead code 删除后，源文件里
+        // 不得再有任何引用（含定义与调用）。needle 动态拼装，避免测试自身命中。
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kotlinnav.rs"),
+        )
+        .expect("read kotlinnav.rs");
+        let needle = ["references", "_at", "_lsp"].concat();
+        assert!(!src.contains(&needle), "LSP references 包装应已删除且无残留引用");
     }
 }
