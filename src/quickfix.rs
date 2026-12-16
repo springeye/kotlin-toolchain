@@ -386,7 +386,7 @@ mod tests {
     /// mock 是线程本地的，句柄必须由测试持有否则宿主被卸载。
     fn catalog_project(catalog: &str) -> (openidea_plugin::mock::MockHost, String) {
         let mock = mock_host("/proj");
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/project.yaml", &crate::testing::project_yaml(&["//app"]));
         mock.add_file("/proj/catalog.yaml", catalog);
         (mock, "/proj/app/module.yaml".to_string())
     }

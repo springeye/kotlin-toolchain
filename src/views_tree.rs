@@ -255,8 +255,8 @@ mod tests {
     fn mock_host_render_and_activate_open_module_yaml() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/proj/project.yaml", &crate::testing::project_yaml(&["app"]));
+        mock.add_file("/proj/app/module.yaml", crate::testing::APP_MODULE_YAML);
         mock.add_dir("/proj/app/src/test");
 
         let mut main = crate::Main::default();

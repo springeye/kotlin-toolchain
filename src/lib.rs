@@ -64,6 +64,8 @@ mod catalogrefs;
 mod inlays;
 mod rename;
 mod search;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use std::collections::HashMap;
 
@@ -877,6 +879,7 @@ fn open_location_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{mock_project, project_yaml, APP_MODULE_YAML, LIB_MODULE_YAML};
     use openidea_plugin::views::Views;
 
     #[test]
@@ -895,8 +898,7 @@ mod tests {
         // mock 的 set_console_links 拒绝未声明的命令：先登记自有命令。
         mock.on_own_command(console_view::OPEN_LOCATION_COMMAND, |_| Ok(None));
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
 
@@ -1257,8 +1259,7 @@ mod tests {
     fn activate_wires_context_subscription_and_status_item() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
         assert_eq!(
@@ -1279,8 +1280,7 @@ mod tests {
     fn subscription_globs_only_config() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
         let path_subscriptions = mock.path_subscriptions();
@@ -1320,14 +1320,13 @@ mod tests {
     fn handle_events_files_changed_refreshes_status() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read", "events"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain")).unwrap();
 
         // A project.yaml edit that adds a second module updates the tooltip.
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
-        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        mock.add_file("/proj/project.yaml", &project_yaml(&["//app", "//lib"]));
+        mock.add_file("/proj/lib/module.yaml", LIB_MODULE_YAML);
         m.handle_events(
             &[openidea_plugin::Event::FilesChanged(openidea_plugin::FilesChanged {
                 project: Some("/proj".into()),
@@ -1341,7 +1340,7 @@ mod tests {
         assert!(item.tooltip.as_deref().expect("tooltip").contains('2'), "tooltip: {:?}", item.tooltip);
 
         // Unrelated files do not touch the status item.
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/project.yaml", &project_yaml(&["//app"]));
         m.handle_events(
             &[openidea_plugin::Event::FilesChanged(openidea_plugin::FilesChanged {
                 project: Some("/proj".into()),
@@ -1377,9 +1376,7 @@ mod tests {
     fn sync_refreshes_status_and_notifies_module_count() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
-        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML), ("lib", LIB_MODULE_YAML)]);
         let mut m = Main::default();
         let result = m.run_command("sync", &mock.invocation(), None).unwrap();
         assert_eq!(result.as_deref(), Some("synced 2 modules, 0 parse errors"));
@@ -1403,7 +1400,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
         // project.yaml present (project recognized) but an unreadable module.
-        mock.add_file("/proj/project.yaml", "modules:\n  - //broken\n");
+        mock.add_file("/proj/project.yaml", &project_yaml(&["//broken"]));
         // The referenced module.yaml exists but is invalid YAML → parse error.
         mock.add_file("/proj/broken/module.yaml", "product: [unclosed\n");
         let mut m = Main::default();
@@ -1525,8 +1522,7 @@ mod tests {
     fn status_tooltip_hints_kotlin_lsp() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         m.run_command("sync", &mock.invocation(), None).unwrap();
         let items = mock.status_items();
@@ -1696,9 +1692,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n");
-        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
-        mock.add_file("/proj/lib/module.yaml", "product: jvm/library\n");
+        mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML), ("lib", LIB_MODULE_YAML)]);
         // 注册插件导出的执行配置（与 execution_configurations 导出同构）。
         let read = |p: &str| -> Option<String> {
             let norm = p.replace('\\', "/");
@@ -1724,8 +1718,7 @@ mod tests {
         // plugins in IPC form `/` on Windows）→ 必须归一化后比较。
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("C:/proj"));
-        mock.add_file("C:/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("C:/proj/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "C:/proj", &[("app", APP_MODULE_YAML)]);
         let mut m = Main::default();
         // IPC 正斜杠形式。
         assert!(!m.execution_configurations("C:/proj").is_empty());
@@ -2016,8 +2009,7 @@ mod tests {
     fn search_provider_wires_three_real_sources() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/ktc-se"));
-        mock.add_file("/ktc-se/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/ktc-se/app/module.yaml", "product: jvm/app\n");
+        mock_project(&mock, "/ktc-se", &[("app", APP_MODULE_YAML)]);
         mock.add_file("/ktc-se/catalog.yaml", "catalog:\n  ktor: io.ktor:ktor:1\n");
         mock.on_search(|_q, _limit| Ok(openidea_plugin::TextSearch::default()));
         let mut m = Main::default();
