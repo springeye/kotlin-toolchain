@@ -795,7 +795,8 @@ fn show_view_command(main: &mut Main, ctx: &Invocation, id: &str) -> Result<Opti
 /// 枚举校验，清单来自本机 `kotlin init --help` 实测），拼装
 /// `init --from-template <t> --target-dir <工程根> --no-git --no-ai` 后经
 /// `host::run_command` 执行（SDK host.rs:1658；cwd 由宿主按 project 决定，
-/// 故显式传 ctx.project()）。CLI 非零退出或非空 stderr 原样透传为 Error。
+/// 故显式传 ctx.project()）。Task 2（P6）判定语义：非零退出必失败（stderr
+/// 原样透传）；零退出且 stderr 非空视为成功，stderr 原文带警告前缀并入返回文案。
 fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     const TEMPLATES: [&str; 4] =
         ["jvm-cli", "kotlin-multiplatform-library", "ktor-server", "spring-boot-kotlin"];
@@ -813,13 +814,20 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
     }
     let cmd = cli::kotlin_init_command(template, &root);
     let out = host::run_command(&cmd, Some(&project), None)?;
-    if out.status.unwrap_or(1) != 0 || !out.stderr.is_empty() {
+    if out.status.unwrap_or(1) != 0 {
         return Err(Error::Invalid(format!(
             "kotlin init 失败（status {:?}）：\n{}",
             out.status, out.stderr
         )));
     }
-    Ok(Some(format!("kotlin init {template} → {root} done")))
+    if out.stderr.is_empty() {
+        Ok(Some(format!("kotlin init {template} → {root} done")))
+    } else {
+        Ok(Some(format!(
+            "kotlin init {template} → {root} done（警告）：\n{}",
+            out.stderr
+        )))
+    }
 }
 
 /// P2①：控制台链接点击回调——解析 `path[:line[:col]]`，相对路径接工程根，
@@ -1616,6 +1624,25 @@ mod tests {
                 "--no-ai",
             ]
         );
+    }
+
+    /// Task 2（P6）：零退出码但 stderr 非空 → 成功且文案带警告前缀 + stderr 原文，
+    /// 不判 Err（kotlin init 成功路径会向 stderr 打印警告，如 JVM 参数告警）。
+    #[test]
+    fn kt_init_zero_status_stderr_is_warning_not_failure() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: "done".into(), stderr: "warning: Picked up JAVA_TOOL_OPTIONS".into() })
+        });
+        let mut m = Main::default();
+        let out = m
+            .run_command("kt-init", &mock.invocation(), Some("jvm-cli"))
+            .unwrap()
+            .expect("zero status with stderr is a success, not an Err");
+        assert!(out.contains("警告"), "{out}");
+        assert!(out.contains("warning: Picked up JAVA_TOOL_OPTIONS"), "{out}");
     }
 
     /// CLI 非零退出 / 非空 stderr 原样透传：Error 文案含 stderr 原文，不吞。
