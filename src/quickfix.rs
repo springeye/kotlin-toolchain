@@ -17,6 +17,8 @@
 use openidea_plugin::providers::CodeAction;
 use openidea_plugin::{Position, Range, TextEdit};
 use crate::schema_data::{self, SchemaFile};
+use crate::completion::{declared_catalog_keys, declared_toml_library_keys, DEP_LIST_KEYS};
+use crate::model;
 
 /// 编辑距离阈值：>2 的拼写差异不猜。
 const MAX_EDIT_DISTANCE: usize = 2;
@@ -63,6 +65,190 @@ fn top_key(line: &str) -> Option<&str> {
 
 fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32
+}
+
+// ---- Task 8 ③：原始 Maven 坐标 → catalog key 替换 ----
+
+/// A legal Maven coordinate (`group:artifact[:…]`), same shape as
+/// `diagnostics_check::is_legal_coordinate`.
+fn is_maven_coordinate(item: &str) -> bool {
+    let segments: Vec<&str> = item.split(':').collect();
+    segments.len() >= 3
+        && segments.iter().all(|s| {
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+        })
+}
+
+/// Candidate catalog keys reverse-looked-up from a GAV: the full
+/// `group.artifact` form (separators mapped to `.`) and the bare artifact.
+fn gav_catalog_candidates(gav: &str) -> Vec<String> {
+    let segments: Vec<&str> = gav.split(':').collect();
+    if segments.len() < 2 {
+        return Vec::new();
+    }
+    let (group, artifact) = (segments[0], segments[1]);
+    let mut out = Vec::new();
+    let full = format!("{group}.{artifact}");
+    if !out.contains(&full) {
+        out.push(full);
+    }
+    if !out.iter().any(|k| k == artifact) {
+        out.push(artifact.to_string());
+    }
+    out
+}
+
+/// Catalog-key comparison normalizes the segment separators (`-` `_` `.` →
+/// `/`) and is case-insensitive: `ktor.client`, `ktor-client-core` and
+/// `Ktor_Client` all denote the same key shape.
+fn norm_catalog_key(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '-' | '_' | '.' => '/',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Reverse lookup of one GAV against the catalog vocabulary. Exact
+/// normalized equality wins; otherwise a key that is a prefix of the
+/// candidate **at a segment boundary** matches — the convention by which
+/// `ktor.client` (or `ktor.client.auth`) names `io.ktor:ktor-client-core`
+/// / `io.ktor:ktor-client-auth`. No hit → `None`, never a guess.
+fn best_catalog_hit(gav: &str, vocabulary: &[String]) -> Option<String> {
+    let mut prefix_hit: Option<&String> = None;
+    for cand in gav_catalog_candidates(gav) {
+        let cn = norm_catalog_key(&cand);
+        for key in vocabulary {
+            let kn = norm_catalog_key(key);
+            if kn == cn {
+                return Some(key.clone());
+            }
+            if prefix_hit.is_none()
+                && cn.starts_with(&kn)
+                && cn.as_bytes().get(kn.len()) == Some(&b'/')
+            {
+                prefix_hit = Some(key);
+            }
+        }
+    }
+    prefix_hit.cloned()
+}
+
+/// Read a project file the SDK way first (`Project::read_file`); outside an
+/// open project (native tests) fall back to plain `std::fs`.
+/// In the `cfg(test)` build the host call is skipped entirely: the SDK mock
+/// panics ("no mock host") whenever it is consulted without an installed
+/// `MockHost`, and quick-fix tests drive it with plain-fs fixtures — the
+/// production (wasm) path keeps the sanctioned `Project::read_file` route.
+#[cfg(not(test))]
+fn host_read_file(path: &str) -> Option<String> {
+    let project = openidea_plugin::host::project_of(path)?;
+    project.read_file(path).ok()
+}
+
+#[cfg(test)]
+fn host_read_file(_path: &str) -> Option<String> {
+    None
+}
+
+fn read_file(path: &str) -> Option<String> {
+    if let Some(text) = host_read_file(path) {
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    std::fs::read_to_string(path).ok().filter(|t| !t.is_empty())
+}
+
+/// Catalog vocabulary for the document at `doc_path`: the `$catalog.` /
+/// `$libs.` keys referenced in the document itself plus the keys declared in
+/// the `catalog.yaml` / `libs.versions.toml` catalog files above it (same aggregation the
+/// completion cache uses; here recomputed per call — code actions are rare).
+fn catalog_vocabulary(doc_path: &str, doc_text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = model::parse_catalog_keys(doc_text)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    let mut dir = std::path::Path::new(doc_path).parent().map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        for (name, extract) in [
+            ("catalog.yaml", &declared_catalog_keys as &dyn Fn(&str) -> Vec<String>),
+            ("libs.versions.toml", &declared_toml_library_keys),
+        ] {
+            let path = d.join(name).to_string_lossy().replace('\\', "/");
+            if let Some(text) = read_file(&path) {
+                for k in extract(&text) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    keys
+}
+
+/// The `catalog replace` code action for dependency list items: a raw Maven
+/// coordinate whose GAV reverse-resolves to a catalog key becomes
+/// `Use catalog key '$catalog.<key>'` (whole item replaced). Unknown keys are
+/// never guessed.
+fn catalog_replace_actions(
+    doc_path: &str,
+    doc_text: &str,
+    selection: Range,
+) -> Vec<CodeAction> {
+    let vocabulary = catalog_vocabulary(doc_path, doc_text);
+    if vocabulary.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| DEP_LIST_KEYS.contains(&k) || k.starts_with("dependencies@") || k.starts_with("test-dependencies@")) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ") else { continue };
+        let item = item.trim();
+        if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+            continue;
+        }
+        if !is_maven_coordinate(item) {
+            continue;
+        }
+        let Some(hit) = best_catalog_hit(item, &vocabulary) else {
+            continue;
+        };
+        let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]); // after "- "
+        let end_col = utf16_len(line.trim_end());
+        out.push(CodeAction {
+            title: format!("Use catalog key '$catalog.{hit}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                doc_path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: format!("$catalog.{hit}"),
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
 }
 
 /// quick-fix 主入口（与 `Providers::code_actions` 一一对应）。
@@ -133,6 +319,9 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
         });
     }
 
+    // ③ 依赖列表里的原始 Maven 坐标反查 catalog 词表 → $catalog.<key> 替换。
+    out.extend(catalog_replace_actions(path, text, selection));
+
     out
 }
 
@@ -187,5 +376,65 @@ mod tests {
     #[test]
     fn non_config_file_has_no_actions() {
         assert!(code_actions_for("/p/Main.kt", "productt:\n", sel(0)).is_empty());
+    }
+
+    // ---- Task 8 ③：bad-dependency / 原始 GAV → catalog key 替换 ----
+
+    /// 建一个临时工程：`app/module.yaml` + 根目录 `catalog.yaml`，返回 doc 路径。
+    fn catalog_project(catalog: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("ktc-qf8-{}-{}", std::process::id(), catalog.len()));
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(dir.join("catalog.yaml"), catalog).unwrap();
+        dir.join("app/module.yaml").to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn raw_gav_reverse_lookup_suggests_catalog_key() {
+        let path = catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Use catalog key '$catalog.ktor.client'")
+            .expect("GAV must reverse to the declared catalog key");
+        let edit = &fix.edits[0].1[0];
+        // 整个 item 文本被替换为 $catalog.<key>。
+        assert_eq!(edit.range.start, Position::new(2, 4));
+        assert_eq!(edit.text, "$catalog.ktor.client");
+    }
+
+    #[test]
+    fn artifact_only_catalog_key_also_suggested() {
+        let path = catalog_project("catalog:\n  ktor-client-core: x\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:1.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(
+            actions.iter().any(|a| a.title == "Use catalog key '$catalog.ktor-client-core'"),
+            "artifact-segment match must hit: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn gav_without_catalog_hit_gives_no_guess() {
+        let path = catalog_project("catalog:\n  unrelated: y\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+    }
+
+    #[test]
+    fn catalog_reference_and_module_ref_get_no_replace_fix() {
+        let path = catalog_project("catalog:\n  ktor: y\n");
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n";
+        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+    }
+
+    #[test]
+    fn referenced_catalog_keys_in_doc_count_as_vocabulary() {
+        // 词表 = 声明键 ∪ 文档内已引用键：文档里已用过的 $catalog.ktor 也可建议。
+        let path = catalog_project("catalog:\n  other: y\n");
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - io.ktor:ktor:1\n";
+        let actions = code_actions_for(&path, text, sel(3));
+        assert!(actions.iter().any(|a| a.title == "Use catalog key '$catalog.ktor'"));
     }
 }

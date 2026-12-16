@@ -11,7 +11,7 @@
 //! range, 0-based line + UTF-16 columns as required by LSP consumers).
 
 use openidea_plugin::{Diagnostic, Position, Range, Severity};
-use crate::schema_keys::{MODULE_TOP_KEYS, PROJECT_TOP_KEYS};
+use crate::schema_data::{self, SchemaFile};
 
 /// Legal `product.type` values, mirroring `model::kind_from`.
 const PRODUCT_TYPES: [&str; 4] = ["jvm/app", "jvm/lib", "kmp/lib", "lib"];
@@ -82,8 +82,11 @@ impl<'a> LineWalk<'a> {
 }
 
 /// Structural check shared by module.yaml and project.yaml.
+/// `top_keys` are the known top-level key names (Task 8: the single source is
+/// `schema_data::top_keys`, all keys — Since filtering is a completion-side
+/// concern; diagnostics deliberately cover every known key, Stable and New).
 /// `require_product` only applies to module.yaml.
-fn check(text: &str, top_keys: &[&str], require_product: bool) -> Vec<Diagnostic> {
+fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let walk = LineWalk { lines: &lines };
@@ -114,7 +117,7 @@ fn check(text: &str, top_keys: &[&str], require_product: bool) -> Vec<Diagnostic
                 }
                 continue;
             }
-            if !top_keys.contains(&key) {
+            if !top_keys.iter().any(|k| k == key) {
                 out.push(line_diagnostic(i, line, Severity::Warning, "unknown-key", format!("unknown key '{key}'")));
             }
             continue;
@@ -167,12 +170,20 @@ fn check(text: &str, top_keys: &[&str], require_product: bool) -> Vec<Diagnostic
 
 /// Structural diagnostics for one `module.yaml` text.
 pub fn check_module_yaml(text: &str) -> Vec<Diagnostic> {
-    check(text, &MODULE_TOP_KEYS, true)
+    let keys: Vec<String> = schema_data::top_keys(SchemaFile::Module)
+        .into_iter()
+        .map(|e| e.name.to_string())
+        .collect();
+    check(text, &keys, true)
 }
 
 /// Structural diagnostics for one `project.yaml` text (no `product` rule).
 pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
-    check(text, &PROJECT_TOP_KEYS, false)
+    let keys: Vec<String> = schema_data::top_keys(SchemaFile::Project)
+        .into_iter()
+        .map(|e| e.name.to_string())
+        .collect();
+    check(text, &keys, false)
 }
 
 #[cfg(test)]
@@ -264,5 +275,34 @@ mod tests {
     fn empty_text_reports_missing_product() {
         let out = check_module_yaml("");
         assert_eq!(codes(&out), ["missing-product"]);
+    }
+
+    // ---- Task 8：双源键表统一（键表以 schema_data::top_keys 为准） ----
+
+    #[test]
+    fn renamed_description_key_is_not_unknown() {
+        // schema_data Module 顶层含 description；旧 MODULE_TOP_KEYS 没有，
+        // rename 成 description 后诊断曾误报 unknown-key。
+        let text = "product: jvm/app\ndescription: hello\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn new_since_keys_are_diagnosed_as_known() {
+        // 裁定：诊断不过滤 Since——全部已知键（含 0.15+ New 键）不报 unknown-key。
+        let text = "product: jvm/app\nmavenPlugins:\n  x: y\npluginInfo: info\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn project_plugins_key_is_known() {
+        let text = "modules:\n  - //app\nplugins:\n  my-plugin:\n";
+        assert!(check_project_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn truly_unknown_key_still_warns() {
+        let text = "product: jvm/app\nbogus: 1\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["unknown-key"]);
     }
 }

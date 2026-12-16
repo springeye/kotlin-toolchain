@@ -105,3 +105,65 @@
 
 （执行中填写）
 
+
+## 附录：quick-fix 裁定表（Task 8 · 2026-12-16）
+
+依据 `_ref_official-plugin/ANALYSIS.md` C 节官方 ~45 个 quick-fix 逐条裁定。裁定口径：**可行** = 纯静态分析 + 文本编辑即可复刻（无宿主 IDE 能力依赖）；**部分** = 依赖少量已声明/可声明宿主能力；**不可行** = 依赖 IDEA 内部模型、前端 UI 或插件生命周期宿主侧机制，wasm 插件边界内无法复刻。本任务落地项：GAV 反查 catalog key 替换（对应官方 UnresolvedGradleMavenDependency / UpdateWithCatalogVersion 一族）。
+
+### AmperFrontendQuickFixContributor（15 fix + 7 坐标清洗）
+
+| 官方 fix | 裁定 | 理由 |
+|---|---|---|
+| EnableComposeFix | 可行 | 静态改 `settings.compose.enabled` 文本编辑 |
+| GenerateKeystoreQuickFix（+PropertiesFileFixModCommand） | 不可行 | 依赖 ModCommand/命令执行体系与密钥生成进程 |
+| RenameTemplateFileFix | 可行 | 纯文件 rename 文本编辑 |
+| RemoveRedundantSettingFix | 可行 | 删除冗余键行（diagnostics 已有冗余检测） |
+| DependencyIsNotMultiplatformQuickFixFactory | 可行 | 静态改依赖平台修饰符 |
+| PlatformsAreNotSupportedQuickFixFactory | 部分 | 需平台→目标矩阵事实单，文本编辑可行但语义校验依赖 CLI 实测 |
+| JvmReleaseTooLowForDependencyQuickFixFactory | 部分 | 需依赖元数据（jvm target），纯文本不可得 |
+| PublishingSettingsMissingInDependenciesQuickFixFactory | 可行 | 静态补 `publishing` 键插入 |
+| RemoveBadSymbols / RemoveLineBreak / RemoveSlash / RemoveSpace / RemoveTrailingDots / AddMissingSpace / RemoveMavenClassifier（7） | 可行 | 坐标字符串清洗，纯文本替换 |
+| MissingValueQuickFixFactory（SetEmptyObjectFix） | 可行 | 空值补 `{}` 文本插入 |
+| ModuleDependencyPlatformsQuickFixFactory | 可行 | 静态补 `@platform` 修饰 |
+| ModuleDependencyWithOverriddenVersionQuickFixFactory | 可行 | 静态删/改版本覆写文本 |
+| UnresolvedModuleDependencyQuickFixFactory | 可行 | 静态改 `module:` 引用（词表来自工程模块清单） |
+| UnresolvedModuleDeclarationQuickFixFactory | 可行 | 静态改 `product`/模块声明 |
+| UnresolvedTemplateQuickFixFactory | 可行 | 静态改 template 引用词表 |
+
+### AmperPluginQuickFixContributor（2）
+
+| 官方 fix | 裁定 | 理由 |
+|---|---|---|
+| PluginYamlMissing → CreatePluginYamlFix | 可行 | 新建 plugin.yaml 文本写入 |
+| PluginNotEnabledButConfigured → EnableConfiguredPluginFixFactory | 部分 | 需宿主「启用插件」生命周期动作，文本侧只能改配置 |
+
+### AmperProjectQuickFixContributor（3）
+
+| 官方 fix | 裁定 | 理由 |
+|---|---|---|
+| RemoveGlobFix | 可行 | 删除 glob 条目行 |
+| RemoveExplicitRootModuleReferenceFix | 可行 | 删除根模块显式引用行 |
+| SortProjectModuleListFix | 可行 | 列表排序文本编辑 |
+
+### 通用/局部（~20）
+
+| 官方 fix | 裁定 | 理由 |
+|---|---|---|
+| ConfigureAmperFix | 不可行 | 依赖 IDEA 配置 UI 流程 |
+| CreateModuleFix / RegisterModuleFix / IgnoreAllModulesInFix | 部分 | 文本侧可插模块声明/忽略，但官方走 Project 模型交互 |
+| OpenAmperProjectFix | 不可行 | 宿主打开工程动作 |
+| RunSyncQuickFix | 部分 | 需触发 CLI 进程（process 能力），非纯文本 |
+| GenerateSourceFoldersFix(WithPlatforms) | 部分 | 需文件系统创建目录（fs 写能力），文本编辑器边界外 |
+| FixMainClassName / AmperSetMainMethodAsEntrypoint | 部分 | 需代码索引/源码解析定位主类 |
+| FixModulePath / FixTemplateReferenceFix / RemoveTemplateReferenceFix | 可行 | 词表命中后的引用替换（与 Task 8 落地同型） |
+| AndroidVersionAtLeastMinSdkQuickFix | 部分 | 需 Android SDK 元数据比对 |
+| AddPlatformsToLibQuickFix / AddPlatformsToModuleFix | 可行 | 静态补平台修饰符 |
+| UnresolvedGradleMavenDependencyQuickFix | 可行 | **Task 8 已落地**：GAV 反查 catalog key → `$catalog.<key>` 替换（词表未命中不猜） |
+| UpdateWithCatalogVersionFix / UpdateVersionToMatchResolvedInCatalog / Locally | 可行 | 版本串替换（catalog 词表比对），后续任务可复用 Task 8 词表 |
+| EnablePluginFix / EnableConfiguredPluginFixFactory | 部分 | 同上插件启用生命周期 |
+| AmperBuildProblemQuickFixFactory | 部分复用 | 按 DiagnosticId 分发的统一入口形态——本插件 diagnostics→quickfix 映射已同构实现 |
+
+### 统计
+
+- 官方 ~45 个 quick-fix：**可行 ~22、部分 ~13、不可行 ~6**（以逐条裁定为准，含 7 个坐标清洗合并计数）。
+- 本任务落地：bad-dependency/GAV → catalog key 替换 + 双源键表统一（diagnostics 不过滤 Since，裁定理由见 diagnostics_check.rs 模块注释与 schema_keys.rs 注释）。
