@@ -1,0 +1,397 @@
+//! inlay hints（Task 5 / P3②③）：`$catalog.<key>` 行内 GAV 提示 + product 平台展开。
+//!
+//! SDK trait 签名核实（sdk/rust/openidea-plugin/src/inlay_hints.rs:7/24/66）：
+//! ```text
+//! pub enum InlayKind { Type, Parameter, Other }   // 本模块一律 InlayKind::Other
+//! pub struct InlayHint { position, label, kind, tooltip: Option<String>,
+//!                        padding_left, padding_right }
+//! pub trait InlayHints { fn inlay_hints(&mut self, doc: &Document, range: Range)
+//!                        -> Vec<InlayHint>; }
+//! ```
+//! `Position`/`Range` 为 0-based 行 + 0-based UTF-16 列。
+//!
+//! GAV 来源（词表）：向上找到的 catalog 文件——YAML 版本目录 `key: <value>`
+//! 声明（值去引号/注释），或 TOML 版本目录 `name = "<g:a:v>"` 内联字符串。
+//! 读取走 Project 资源（host::project_of + Project::read_file）：
+//! host::fs::read_file 只服务项目外文件，项目内用它静默返回空
+//! （2026-12-16 补全失效真根因）。
+//!
+//! 行为：
+//! - 每处 `$catalog.<key>` 引用在该引用末尾（key 之后）渲染一个 hint，
+//!   label 为词表解析出的 GAV；键不在词表中时不产生 hint（悬空引用，
+//!   诊断归 Task 4，不重复报）。
+//! - `product: jvm/app` / `jvm/lib` 标量形态在该行末尾渲染隐含平台
+//!   （`platforms: jvm`）；映射形态 `product: {type: ..., platforms: [...]}`
+//!   渲染 `platforms: a, b`。无 product / 未知类型不渲染。
+
+use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
+use openidea_plugin::providers::Document;
+use openidea_plugin::{host, Position};
+
+/// `$catalog.` 前缀（含末尾 `.`）。
+const PREFIX: &str = "$catalog.";
+
+/// key 名允许的字符（catalog 键可含点，如 `ktor.client`）。
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
+}
+
+/// 某一行内自 `prefix_start_u16`（`$catalog.` 起始列）起的引用 → key 名。
+fn ref_key_at_prefix(line: &str, prefix_start_u16: u32) -> Option<String> {
+    let mut u16_off = 0u32;
+    for (byte_idx, ch) in line.char_indices() {
+        if u16_off == prefix_start_u16 && line[byte_idx..].starts_with(PREFIX) {
+            let key_start = byte_idx + PREFIX.len();
+            let key: String = line[key_start..]
+                .chars()
+                .take_while(|c| is_key_char(*c))
+                .collect();
+            if key.is_empty() {
+                return None;
+            }
+            return Some(key);
+        }
+        if u16_off > prefix_start_u16 {
+            return None;
+        }
+        u16_off += ch.len_utf16() as u32;
+    }
+    None
+}
+
+/// 行内某 UTF-16 列之前的文本是否含 `#`（注释行过滤）。
+fn in_comment(line: &str, col_u16: u32) -> bool {
+    let mut u16_off = 0u32;
+    for ch in line.chars() {
+        if u16_off >= col_u16 {
+            break;
+        }
+        if ch == '#' {
+            return true;
+        }
+        u16_off += ch.len_utf16() as u32;
+    }
+    false
+}
+
+/// 引用起始列 → 引用末尾（key 之后）的 UTF-16 列。
+fn ref_end_col(line: &str, prefix_start_u16: u32) -> Option<u32> {
+    let key = ref_key_at_prefix(line, prefix_start_u16)?;
+    Some(prefix_start_u16 + PREFIX.encode_utf16().count() as u32 + key.encode_utf16().count() as u32)
+}
+
+/// UTF-16 列 → 字节偏移（越界返回 None）。
+fn line_u16_to_byte(line: &str, col_u16: u32) -> Option<usize> {
+    let mut u16_off = 0u32;
+    for (byte_idx, ch) in line.char_indices() {
+        if u16_off == col_u16 {
+            return Some(byte_idx);
+        }
+        if u16_off > col_u16 {
+            return None;
+        }
+        u16_off += ch.len_utf16() as u32;
+    }
+    (u16_off == col_u16).then_some(line.len())
+}
+
+/// YAML 值清洗：去行尾 `#` 注释、首尾空白与成对引号。
+fn clean_yaml_value(raw: &str) -> String {
+    let mut v = raw.trim().to_string();
+    if let Some(pos) = v.find(" #") {
+        v.truncate(pos);
+    }
+    let v = v.trim();
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+/// 从 YAML 版本目录文本解析 `key` 的 GAV：`key: <value>` 行的值，
+/// 去引号与行尾注释；优先顶层 `catalog:` 节内的声明。
+fn gav_from_yaml(catalog_text: &str, key: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    let catalog_section_at = catalog_text
+        .lines()
+        .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
+    for (i, line) in catalog_text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix(key) else { continue };
+        let Some(value) = rest.strip_prefix(':') else { continue };
+        if !value.trim().is_empty() {
+            let gav = clean_yaml_value(value);
+            if !gav.is_empty() {
+                let in_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
+                if in_section {
+                    return Some(gav);
+                }
+                if fallback.is_none() {
+                    fallback = Some(gav);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// 从 TOML 版本目录文本解析 `key` 的 GAV：内联 `name = "<g:a:v>"` 形式。
+/// `{ module = ... }` 表形式不支持（返回 None）。
+fn gav_from_toml(catalog_text: &str, key: &str) -> Option<String> {
+    for line in catalog_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else { continue };
+        let name = trimmed[..eq].trim().trim_matches('"');
+        if name != key {
+            continue;
+        }
+        let value = clean_yaml_value(&trimmed[eq + 1..]);
+        if value.starts_with('{') {
+            return None;
+        }
+        if value.matches(':').count() >= 2 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// 从 catalog 文本（按扩展名分派 YAML/TOML 解析）解析 `key` 的 GAV。
+pub fn gav_from_catalog(catalog_text: &str, catalog_path: &str, key: &str) -> Option<String> {
+    if catalog_path.ends_with(".toml") {
+        gav_from_toml(catalog_text, key)
+    } else {
+        gav_from_yaml(catalog_text, key)
+    }
+}
+
+/// catalog 词表查找器：向上找 catalog 文件并按 key 解析 GAV。
+/// `read` 注入（wasm 侧传 Project::read_file 包装；测试传内存表）。
+pub struct GavLookup {
+    /// 文档所在目录（用于向上搜索）。
+    pub start_dir: String,
+    /// 项目内文件读取。
+    pub read: Box<dyn Fn(&str) -> Option<String>>,
+}
+
+impl GavLookup {
+    /// 候选 catalog 文件：每个祖先目录先 YAML 后 TOML。
+    fn candidates(&self) -> Vec<String> {
+        let mut dirs = Vec::new();
+        let mut dir: Option<std::path::PathBuf> = std::path::Path::new(&self.start_dir)
+            .parent()
+            .map(|p| p.to_path_buf());
+        while let Some(d) = dir {
+            dirs.push(d.to_string_lossy().replace('\\', "/"));
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+        let mut out = Vec::new();
+        for d in &dirs {
+            out.push(format!("{d}/catalog.yaml"));
+        }
+        for d in &dirs {
+            out.push(format!("{d}/libs.versions.toml"));
+        }
+        out
+    }
+
+    /// 解析 `key` 的 GAV；找不到 catalog 文件或键未声明时 None。
+    pub fn gav_of(&self, key: &str) -> Option<String> {
+        for path in self.candidates() {
+            if let Some(text) = (self.read)(&path) {
+                if let Some(gav) = gav_from_catalog(&text, &path, key) {
+                    return Some(gav);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 纯函数核心：扫描 `text` 全部 `$catalog.<key>` 引用，逐处产出行内 hint
+/// （label = `gav_of(key)`，position = 引用末尾，padding_left）。
+/// 键无 GAV 时跳过；注释行跳过；引用内的子串不重复匹配。
+pub fn catalog_ref_hints(text: &str, gav_of: &dyn Fn(&str) -> Option<String>) -> Vec<InlayHint> {
+    let mut hints = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut skip_u16 = 0u32;
+        loop {
+            let rest = &line[line_u16_to_byte(line, skip_u16).unwrap_or(line.len())..];
+            let Some(off) = rest.find(PREFIX) else { break };
+            let col = skip_u16 + rest[..off].encode_utf16().count() as u32;
+            let (Some(key), Some(end)) = (ref_key_at_prefix(line, col), ref_end_col(line, col)) else {
+                skip_u16 = col + 1;
+                continue;
+            };
+            let gav = if in_comment(line, col) { None } else { gav_of(&key) };
+            if let Some(gav) = gav {
+                hints.push(
+                    InlayHint::new(Position::new(i as u32, end), gav)
+                        .kind(InlayKind::Other)
+                        .tooltip(format!("{PREFIX}{key}"))
+                        .padding_left(),
+                );
+            }
+            skip_u16 = end;
+        }
+    }
+    hints
+}
+
+/// 标量 product 的隐含平台。
+fn implied_platforms(scalar: &str) -> Option<&'static str> {
+    match scalar {
+        "jvm/app" | "jvm/lib" => Some("jvm"),
+        _ => None,
+    }
+}
+
+/// 纯函数核心：product 平台展开提示（每条 product 声明行至多一个 hint，
+/// position = 该行 UTF-16 末尾）。
+pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
+    let mut hints = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let Some(trim_idx) = line.find("product") else { continue };
+        let trimmed = &line[trim_idx..];
+        if !trimmed.starts_with("product") {
+            continue;
+        }
+        let after = match trimmed
+            .strip_prefix("product")
+            .and_then(|r| r.trim_start().strip_prefix(':'))
+        {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        let label = if let Some(list) = after.strip_prefix('{') {
+            // 映射形态：提取 platforms: [...]。
+            let Some(pidx) = list.find("platforms") else { continue };
+            let after_p = &list[pidx + "platforms".len()..];
+            let Some(bracket) = after_p.find('[') else { continue };
+            let inner = after_p[bracket + 1..].split(']').next().unwrap_or("");
+            let plats: Vec<&str> = inner
+                .split(',')
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if plats.is_empty() {
+                continue;
+            }
+            format!("platforms: {}", plats.join(", "))
+        } else {
+            let scalar = after.split_whitespace().next().unwrap_or("");
+            match implied_platforms(scalar) {
+                Some(p) => format!("platforms: {p}"),
+                None => continue,
+            }
+        };
+        let end = line.encode_utf16().count() as u32;
+        hints.push(
+            InlayHint::new(Position::new(i as u32, end), label)
+                .kind(InlayKind::Other)
+                .tooltip("product platforms")
+                .padding_left(),
+        );
+    }
+    hints
+}
+
+/// Task 7 入口：provider 侧纯集合（catalog 引用 GAV 提示 + product 平台提示）。
+/// 本文件不注册进 lib.rs；Task 7 在 Main 上实现 SDK `InlayHints` 并委托这里。
+pub fn hints_for(doc: &Document, read: Box<dyn Fn(&str) -> Option<String>>) -> Vec<InlayHint> {
+    let lookup = GavLookup {
+        start_dir: std::path::Path::new(&doc.path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default(),
+        read,
+    };
+    let mut hints = catalog_ref_hints(&doc.text, &|k| lookup.gav_of(k));
+    hints.extend(product_platform_hints(&doc.text));
+    hints
+}
+
+/// Project 资源读取包装（wasm 侧专用形态；Task 7 复用）。
+pub fn project_read(doc_path: &str) -> Option<impl Fn(&str) -> Option<String> + '_> {
+    host::project_of(doc_path).map(|pj| move |p: &str| pj.read_file(p).ok())
+}
+
+/// Task 7 集成对照（不产生行为）：
+/// ```ignore
+/// impl InlayHints for Main {
+///     fn inlay_hints(&mut self, doc: &Document, _range: Range) -> Vec<InlayHint> {
+///         if !super::is_toolchain_yaml(doc) { return Vec::new(); }
+///         inlays::hints_for(doc, Box::new(
+///             inlays::project_read(&doc.path).unwrap_or(|_| None)))
+///     }
+/// }
+/// ```
+#[allow(dead_code)]
+fn registration_sketch() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // TDD ①：$catalog.key 行内 hint 的位置与 label。
+    #[test]
+    fn catalog_ref_hint_position_and_label() {
+        // 行 1：`  - $catalog.ktor`，`$` 在列 4，`$catalog.ktor` 长 13 → 末尾列 17。
+        let text = "dependencies:\n  - $catalog.ktor\n";
+        let gav = |k: &str| if k == "ktor" { Some("io.ktor:ktor-core:3.2.0".to_string()) } else { None };
+        let hints = catalog_ref_hints(text, &gav);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let h = &hints[0];
+        assert_eq!(h.position, Position::new(1, 17), "hint must sit after the key");
+        assert_eq!(h.label, "io.ktor:ktor-core:3.2.0");
+        assert_eq!(h.kind, InlayKind::Other);
+        assert!(h.padding_left && !h.padding_right);
+        assert_eq!(h.tooltip.as_deref(), Some("$catalog.ktor"));
+        // UTF-16 越界安全：中文注释行后的引用按码元定位。
+        let text2 = "# \u{4e2d}\u{6587}\n  - $catalog.ktor\n";
+        let hints2 = catalog_ref_hints(text2, &gav);
+        assert_eq!(hints2[0].position, Position::new(1, 17));
+    }
+
+    // TDD ②：非引用行零 hint（含注释行、$libs.、悬空键）。
+    #[test]
+    fn non_reference_lines_have_no_hints() {
+        let text = "dependencies:\n  - module:lib\n  - io.ktor:ktor:1\n  - $libs.other\n# - $catalog.ktor\n  - $catalog.gone\nproduct: jvm/app\n";
+        let gav = |k: &str| if k == "ktor" { Some("g:a:1".to_string()) } else { None };
+        let hints = catalog_ref_hints(text, &gav);
+        assert!(hints.is_empty(), "{hints:?}");
+        // product hint 独立工作：行 6 的 product: jvm/app（行长 16）。
+        let p = product_platform_hints(text);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].label, "platforms: jvm");
+        assert_eq!(p[0].position, Position::new(6, 16), "end of the product line");
+    }
+
+    #[test]
+    fn product_map_form_hint_lists_platforms() {
+        let text = "product: {type: kmp/lib, platforms: [jvm, android, ios]}\n";
+        let hints = product_platform_hints(text);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].label, "platforms: jvm, android, ios");
+        assert_eq!(hints[0].position, Position::new(0, 56));
+        // 未知标量类型不渲染。
+        assert!(product_platform_hints("product: weird/target\n").is_empty());
+    }
+
+    #[test]
+    fn gav_parsing_yaml_and_toml() {
+        let yaml = "defaults:\n  jvm:\n    ktor: x\ncatalog:\n  ktor: io.ktor:ktor-core:3.2.0\n  q: \"a:b:c\" # note\n";
+        assert_eq!(gav_from_catalog(yaml, "x.yaml", "ktor").as_deref(), Some("io.ktor:ktor-core:3.2.0"));
+        assert_eq!(gav_from_catalog(yaml, "x.yaml", "q").as_deref(), Some("a:b:c"));
+        assert_eq!(gav_from_catalog(yaml, "x.yaml", "nope"), None);
+        let toml = "[libraries]\nktor = \"io.ktor:ktor-core:3.2.0\"\n";
+        assert_eq!(gav_from_catalog(toml, "x.toml", "ktor").as_deref(), Some("io.ktor:ktor-core:3.2.0"));
+        assert_eq!(gav_from_catalog(toml, "x.toml", "other"), None);
+    }
+}
