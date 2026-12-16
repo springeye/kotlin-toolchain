@@ -21,6 +21,8 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
 - **配置补全 + 导航**：`module.yaml` / `project.yaml` 的键补全（单源键表 `schema_keys.rs`，`$libs.*` / `$catalog.*` 引用补全）与 definition 跳转。
 - **结构诊断**：YAML 编辑即时校验——unknown-key（未知键）、missing-product（product 引用不存在）、invalid-product-type（product 类型非法）、bad-dependency（依赖引用坏）。
 - **每模块执行配置**：从 `project.yaml` / `module.yaml` 自动导出每个模块的 run 与 test 配置（`kotlin run -m <id>` / `kotlin test -m <id> --format=teamcity`）；超过 900 条按 run 优先截断并记 Warn 日志。
+- **run 目标扩充（计划二 Task 2）**：app 型 product（android/ios/macos/linux/windows/wasm-js/js）按映射表发 `run -m <id> -p <platform>` 配置（`-p` 只接受叶平台名，0.14.1 实测；ios/app 默认 `iosSimulatorArm64`）；`settings:` 下 `compose: enabled` 的模块追加 Compose Hot-Reload 配置（`--compose-hot-reload`，kmp 库需含 jvm 平台，自动加 `-p jvm`）；Ktor/Spring 模板模块（product: jvm/app）由通用 run 配置覆盖。
+- **一次性命令批（计划二 Task 2）**：`Kotlin Toolchain: Clean / Check / Package / Convert Project / Jaeger` 五个命令，全部经 `host::open_log_tab` 委托宿主 spawn 并跟随输出（`kotlin clean`、`kotlin check`、`kotlin package`、`kotlin tool convert-project`、`kotlin tool jaeger`）。
 - **测试输出解析**：test 配置运行时把输出解析为测试树——主路 `--format=teamcity` 机器可读事件流（`##teamcity[...]`，含中文 `|0x....` Unicode 转义解码），pretty 文本输出作回退；`select_tests` 把 IDE 内选中测试映射为 `--include-classes=<FQN>` 参数。
 - **Show Problems 命令**：菜单命令「Kotlin Toolchain: Show Problems」运行 `kotlin build`，把 boxed 编译错误输出解析为逐文件编辑器诊断。
 - **项目识别 + 状态项 + 刷新**：打开项目时检测根下 `project.yaml` 识别 Toolchain 项目，设置状态项（id `kotlin-toolchain`，tooltip 列模块数）与 `kotlinToolchain.active` 上下文键；`FilesChanged` 事件下配置文件变动时自动刷新状态项（run 配置为导出型，宿主自动重读）。

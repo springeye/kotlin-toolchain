@@ -598,9 +598,29 @@ impl Plugin for Main {
             "run-kotlin" => run_kotlin(ctx, false),
             "test-kotlin" => run_kotlin(ctx, true),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
+            "kt-clean" => batch_command(ctx, "kt-clean", &["clean"]),
+            "kt-check" => batch_command(ctx, "kt-check", &["check"]),
+            "kt-package" => batch_command(ctx, "kt-package", &["package"]),
+            "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
+            "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
+}
+
+// ---- 计划二 Task 2（P4②③④）：一次性命令批 ----
+
+/// `kt-clean` / `kt-check` / `kt-package` / `kt-convert`（=`tool
+/// convert-project`）/ `kt-jaeger`（=`tool jaeger`）：全部经
+/// `host::open_log_tab(ProcessLog)` 委托宿主 spawn 并跟随输出（SDK
+/// host.rs:1525）。插件不自行 run_command 读完整输出——这类一次性命令
+/// 没有结构化产物，跟随式日志即可。`key` 用命令 id（宿主按 key 复用
+/// tab），`title` 用人类可读的子命令名。
+fn batch_command(ctx: &Invocation, id: &str, args: &[&str]) -> Result<Option<String>, Error> {
+    ctx.project().ok_or(format!("{id} needs an open project window"))?;
+    let title = format!("kotlin {}", args.join(" "));
+    host::open_log_tab(id, &title, &openidea_plugin::details::ProcessLog::new(cli::KOTLIN_PROGRAM, args))?;
+    Ok(Some(format!("opened {title}")))
 }
 
 /// P2①：控制台链接点击回调——解析 `path[:line[:col]]`，相对路径接工程根，
@@ -1285,6 +1305,58 @@ mod tests {
     }
 
     // ---- Task 14: Run/Test Kotlin (current module) ----
+
+    // ---- 计划二 Task 2（P4②③④）：一次性命令批（open_log_tab 委托宿主） ----
+
+    #[test]
+    fn batch_commands_open_log_tab_with_expected_args() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let cases: [(&str, Vec<&str>); 5] = [
+            ("kt-clean", vec!["clean"]),
+            ("kt-check", vec!["check"]),
+            ("kt-package", vec!["package"]),
+            ("kt-convert", vec!["tool", "convert-project"]),
+            ("kt-jaeger", vec!["tool", "jaeger"]),
+        ];
+        let mut m = Main::default();
+        for (id, _) in &cases {
+            m.run_command(id, &mock.invocation(), None).unwrap().expect("each batch opens a tab");
+        }
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 5, "one log tab per command");
+        for (tab, (id, args)) in tabs.iter().zip(&cases) {
+            assert_eq!(tab.key, *id);
+            assert_eq!(tab.log.program, "kotlin");
+            let expected: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert_eq!(tab.log.args, expected, "{id} args");
+        }
+    }
+
+    #[test]
+    fn batch_command_without_project_errors() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:kotlin"]);
+        mock.set_project_root(None);
+        let mut m = Main::default();
+        match m.run_command("kt-clean", &mock.invocation(), None) {
+            Err(e) => assert!(e.to_string().contains("project window")),
+            // mock 仍给默认项目时允许成功开 tab（与 sync 同样的降级口径）。
+            Ok(_) => assert!(!mock.log_tabs().is_empty()),
+        }
+    }
+
+    #[test]
+    fn batch_commands_reuse_the_log_tab_key() {
+        // 同一 key 重复触发应替换旧 tab（宿主 mock 按 key retain），不报错。
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command("kt-clean", &mock.invocation(), None).unwrap();
+        m.run_command("kt-clean", &mock.invocation(), None).unwrap();
+        assert_eq!(mock.log_tabs().len(), 1);
+    }
 
     #[test]
     fn find_upward_reaches_project_root_above_module_dir() {

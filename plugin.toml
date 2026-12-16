@@ -92,6 +92,33 @@ title = "Kotlin Toolchain: Open Location"
 category = "Kotlin Toolchain"
 
 # 编辑器右键（仅 .kt 文件时显示）。
+[[contributes.commands]]
+id = "kt-clean"
+title = "Kotlin Toolchain: Clean"
+category = "Kotlin Toolchain"
+
+# 一次性命令批（计划二 Task 2，P4②③④）：宿主 spawn + 跟随输出的日志 tab。
+[[contributes.commands]]
+id = "kt-check"
+title = "Kotlin Toolchain: Check"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-package"
+title = "Kotlin Toolchain: Package"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-convert"
+title = "Kotlin Toolchain: Convert Project"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-jaeger"
+title = "Kotlin Toolchain: Jaeger"
+category = "Kotlin Toolchain"
+
+# 编辑器右键（仅 .kt 文件时显示）。
 [[contributes.menus]]
 menu = "editor.context"
 command = "run-kotlin"
