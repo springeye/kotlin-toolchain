@@ -36,6 +36,11 @@
 
 ## 更新流程（CLI 新版本发布时）
 
-1. 权威字段表 = 发行版 schema-jvm.jar 内 org.jetbrains.amper.frontend.types.generated.DeclarationOfModule；可用临时 Toolchain 工程 + URLClassLoader 反射打印其 SchemaObjectDeclaration.properties（name/type/documentation/default/deprecated）对照。
-2. 同步本表与 src/completion.rs 的 ALL_TOP_KEYS、nested_subkeys、PRODUCT_PLATFORMS、DEP_LIST_KEYS、DEP_PLATFORM_VARIANTS 及内置 catalog 别名表。
-3. 跑 cargo test，按 AGENTS.md 构建并在 dogfood 真机验证补全。
+1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。
+2. 运行 `python scripts/extract_schema_data.py` 重新生成 `src/schema_data.rs`（幂等；`--check` 只校验不写盘）。
+3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。
+4. Since（Stable/New）判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记。
+5. 同步 src/completion.rs 的 ALL_TOP_KEYS、nested_subkeys、PRODUCT_PLATFORMS、DEP_LIST_KEYS、DEP_PLATFORM_VARIANTS 及内置 catalog 别名表（与 schema_data.rs 抽取结果对照，键名以字节级核对为准——控制台/显示层存在词污染）。
+6. 跑 cargo test，按 AGENTS.md 构建并在 dogfood 真机验证补全。
+
+> 抽取口径：事实源为 `_ref_kotlin-toolchain/sources/frontend-api/src/org/jetbrains/amper/frontend/schema/**/*.kt` 的 KDoc（@SchemaDoc）与类型声明；sealed 依赖联合（dependencies 元素）合并各子类字段并合成 Maven 坐标字段；`@HiddenFromCompletion`/`@DeprecatedSchema` 属性不入表。
