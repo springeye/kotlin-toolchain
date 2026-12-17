@@ -46,9 +46,12 @@ pub struct CatalogRename<S: CatalogRefSource> {
 /// `$catalog.` 前缀（含末尾 `.`）。
 const PREFIX: &str = "$catalog.";
 
-/// key 名允许的字符：catalog 键为 TOML 裸键风格。
+/// key 名允许的字符：catalog 键可含点（如 `ktor.client`），与
+/// catalogrefs::is_key_char 同义。P10-W2D：此前排除 `.` 导致含点键在
+/// rename 时被截断（`ktor.client` 只认到 `ktor`），与引用扫描不一致——
+/// 官方 AmperMapKeyRenameProcessor 按 key 整体处理，这里对齐。
 fn is_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
 }
 
 fn utf16_len(s: &str) -> u32 {
@@ -422,5 +425,27 @@ mod tests {
         // `x = ` 4 列 + `$catalog.` 9 列 = 13。
         assert_eq!(got.range.start, Position::new(1, 13));
         assert_eq!(got.range.end, Position::new(1, 20));
+    }
+
+    // P10-W2D：含点 key 段整体处理（与 catalogrefs::is_key_char 对齐）——
+    // `ktor.client` 不再被截断为 `ktor`；新名允许点分。
+    #[test]
+    fn dotted_key_segment_is_treated_as_whole() {
+        let text = "dependencies:\n  - $catalog.ktor.client\n";
+        let d = doc("P:/proj/app/module.yaml", text);
+        let got = provider()
+            .prepare_rename(&d, Position::new(1, 20))
+            .expect("含点 key 段内");
+        assert_eq!(got.placeholder.as_deref(), Some("ktor.client"));
+        assert_eq!(got.range.start, Position::new(1, 13));
+        assert_eq!(got.range.end, Position::new(1, 24));
+        let files = provider()
+            .rename(&d, Position::new(1, 20), "ktor.client.core")
+            .expect("点分新名合法");
+        let app = files
+            .iter()
+            .find(|(p, _)| p == "P:/proj/app/module.yaml")
+            .expect("当前文档");
+        assert_eq!(app.1[0].text, "ktor.client.core");
     }
 }

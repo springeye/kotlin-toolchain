@@ -157,6 +157,223 @@ pub fn definition_at_lsp(
     definition_at(path, text, at)
 }
 
+// ---- P10-W2D D6-3：references 纯函数核心（Toolchain yaml 侧） ----
+//
+// 官方对应（ground-truth-editor.md）：`AmperCatalogUsagesSearcher` +
+// `AmperEnumUsagesSearcher`。SDK rev 07f28f1 无 ReferencesProvider trait
+// （providers.rs 只有 Providers / RenameProvider / HoverProvider …），
+// `register_plugin!` 也无 references 臂——接线必须动 lib.rs（Wave 3），
+// 这里只交付可独立测试的纯函数核心：
+// - [`catalog_key_at`] / [`catalog_key_occurrences`]：$catalog.<key> 引用定位。
+// - [`enum_member_usages`]：枚举成员值（如 product.type 的成员）在本文档
+//   的全部使用位置。
+// - [`references_at`]：光标位置 → 引用位置集（文内 + 调用方注入的跨文件
+//   位置；跨文件收集可复用 catalogrefs::catalog_key_refs）。
+
+/// `$catalog.` 前缀（含末尾 `.`）。
+#[allow(dead_code)] // D6-3 纯函数先行落位，lib.rs 接线见 report-w2d.md
+const CAT_PREFIX: &str = "$catalog.";
+
+/// 引用 key 段允许的字符（catalog 键可含点，与 catalogrefs::is_key_char 同义）。
+#[allow(dead_code)]
+fn is_ref_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
+}
+
+/// 光标处 `$catalog.<key>` 的 key 段：`(key, 整段引用 span)`。光标落在
+/// 前缀（`$catalog.`）内也算命中——引用是整段语义单元。
+#[allow(dead_code)] // lib.rs references 接线待做（SDK 无 ReferencesProvider）
+pub fn catalog_key_at(text: &str, at: Position) -> Option<(String, Range)> {
+    let line = text.lines().nth(at.line as usize)?;
+    let line_s = line.to_string();
+    let mut from = 0usize;
+    while let Some(pos) = line_s[from..].find(CAT_PREFIX) {
+        let start_byte = from + pos;
+        let start_col = line_s[..start_byte].chars().count() as u32;
+        let prefix_cols = CAT_PREFIX.chars().count() as u32;
+        let key_col = start_col + prefix_cols;
+        let Some(key) = crate::catalogrefs::ref_key_at(&line_s, key_col) else {
+            from = start_byte + 1;
+            continue;
+        };
+        let end_col = key_col + key.encode_utf16().count() as u32;
+        if at.character >= start_col && at.character <= end_col {
+            return Some((
+                key,
+                Range::new(
+                    Position::new(at.line, start_col),
+                    Position::new(at.line, end_col),
+                ),
+            ));
+        }
+        from = start_byte + 1;
+    }
+    None
+}
+
+/// 检查一行自 `col` 之前是否处于 `#` 注释中。引用行允许任意缩进与
+/// `- ` 列表前缀；仅注释剔除。
+#[allow(dead_code)]
+fn line_is_comment(line: &str, col: u32) -> bool {
+    let mut u16_off = 0u32;
+    for ch in line.chars() {
+        if u16_off >= col {
+            break;
+        }
+        if ch == '#' {
+            return true;
+        }
+        u16_off += ch.len_utf16() as u32;
+    }
+    false
+}
+
+/// 文档内全部 `$catalog.<key>` 引用（range 覆盖整段 `$catalog.<key>`，
+/// 注释行剔除）。前缀键误配（`ktor` vs `ktor.client`）按完整 key 段
+/// 严格相等过滤。
+pub fn catalog_key_occurrences(text: &str, key: &str) -> Vec<Range> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let idx = i as u32;
+        let line_s: String = line.to_string();
+        let mut from = 0usize;
+        while let Some(pos) = line_s[from..].find(CAT_PREFIX) {
+            let start_byte = from + pos;
+            let start_col = line_s[..start_byte].chars().count() as u32;
+            if line_is_comment(&line_s, start_col) {
+                from = start_byte + 1;
+                continue;
+            }
+            let after = start_byte + CAT_PREFIX.len();
+            let key_s: String = line_s[after..]
+                .chars()
+                .take_while(|c| is_ref_key_char(*c))
+                .collect();
+            let key_len = key_s.encode_utf16().count() as u32;
+            let end_col = start_col + CAT_PREFIX.chars().count() as u32 + key_len;
+            if key_s == key {
+                out.push(Range::new(
+                    Position::new(idx, start_col),
+                    Position::new(idx, end_col),
+                ));
+            }
+            from = start_byte + 1;
+        }
+    }
+    out
+}
+
+/// 枚举成员值在文档内的使用位置：行为 `<enum_key>: <member>`（任意缩进，
+/// 值全等），range 覆盖值 token。注释行剔除。
+#[allow(dead_code)]
+pub fn enum_member_usages(text: &str, enum_key: &str, member: &str) -> Vec<Range> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let idx = i as u32;
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, _v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if k.trim() != enum_key {
+            continue;
+        }
+        let after = trimmed.find(':').unwrap() + 1;
+        let rest = &trimmed[after..];
+        let lead = rest.len() - rest.trim_start().len();
+        let value = rest.trim();
+        if value != member {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let start: u32 = line[..indent + after + lead]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        let end = start + value.encode_utf16().count() as u32;
+        out.push(Range::new(Position::new(idx, start), Position::new(idx, end)));
+    }
+    out
+}
+
+/// references 主入口：光标处是 `$catalog.<key>` 引用 → 文内全部引用 +
+/// `cross_file` 注入位置；光标处是 `product.type` 类枚举成员值 → 文内
+/// 全部同值使用 + 注入位置。其余位置返回空集。
+///
+/// `enum_key`：值 hover 侧判定的枚举键名（本插件当前只用 product.type，
+/// 传 "type"）。`cross_file` 由调用方提供（如 catalogrefs::catalog_key_refs
+/// 的结果，Wave 3 接线时在 lib.rs 组装）。
+#[allow(dead_code)] // lib.rs references 接线待做（SDK 无 ReferencesProvider）
+pub fn references_at(
+    doc_path: &str,
+    text: &str,
+    at: Position,
+    enum_key: &str,
+    cross_file: &[Location],
+) -> Vec<Location> {
+    let mut ranges: Vec<Range> = Vec::new();
+    let mut cursor_range: Option<Range> = None;
+    if let Some((key, span)) = catalog_key_at(text, at) {
+        cursor_range = Some(span);
+        ranges = catalog_key_occurrences(text, &key);
+    } else {
+        // 枚举成员：光标须落在 `key: member` 的值 token 上且成员合法
+        //（合法与否的判定在 hover/调用方；此处按"值全等即用"收集）。
+        if let Some(line) = text.lines().nth(at.line as usize) {
+            let trimmed = line.trim_start();
+            if let Some((k, _v)) = trimmed.split_once(':') {
+                let after = trimmed.find(':').unwrap() + 1;
+                let rest = &trimmed[after..];
+                let lead = rest.len() - rest.trim_start().len();
+                let value = rest.trim();
+                let indent = line.len() - trimmed.len();
+                let base: u32 = line[..indent + after + lead]
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum();
+                let end = base + value.encode_utf16().count() as u32;
+                if !value.is_empty()
+                    && at.character >= base
+                    && at.character <= end
+                    && k.trim() == enum_key
+                {
+                    cursor_range = Some(Range::new(
+                        Position::new(at.line, base),
+                        Position::new(at.line, end),
+                    ));
+                    ranges = enum_member_usages(text, enum_key, value);
+                }
+            }
+        }
+    }
+    let Some(cursor) = cursor_range else {
+        return Vec::new();
+    };
+    let mut out: Vec<Location> = ranges
+        .into_iter()
+        .map(|r| Location {
+            path: doc_path.to_string(),
+            range: r,
+        })
+        .collect();
+    for loc in cross_file {
+        if !out.iter().any(|l| l.path == loc.path && l.range == loc.range) {
+            out.push(loc.clone());
+        }
+    }
+    // 光标处引用显式并入（防文内扫描遗漏，如行内多引用的边界情况）。
+    let here = Location {
+        path: doc_path.to_string(),
+        range: cursor,
+    };
+    if !out.contains(&here) {
+        out.push(here);
+    }
+    out
+}
+
 /// 拒授 hover 降级文案：宿主语义服务 Err（`code.semantics` 未授予、无
 /// server 等）时作为 hover 返回，引导用户去 设置 › 插件 › 权限 授予
 /// （`host::open_permissions()` 打开的就是这一页）。
@@ -318,10 +535,79 @@ mod tests {
         );
     }
 
+    // ---- P10-W2D D6-3：references 纯函数 ----
+
+    const REF_DOC: &str = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - $catalog.ktor.client\n  - module:lib\n  # - $catalog.ktor\n";
+
+    #[test]
+    fn catalog_key_at_finds_key_segment_and_prefix() {
+        // 行 2：`  - $catalog.ktor`（$ 在列 4，key 段 13..17）。
+        let (key, span) = catalog_key_at(REF_DOC, Position::new(2, 15)).expect("key 段内");
+        assert_eq!(key, "ktor");
+        assert_eq!(span.start, Position::new(2, 4));
+        assert_eq!(span.end, Position::new(2, 17));
+        // 前缀内（列 5 = `c`）也算命中——整段语义单元。
+        let (key2, _) = catalog_key_at(REF_DOC, Position::new(2, 5)).expect("前缀内");
+        assert_eq!(key2, "ktor");
+        // 非 $catalog 行。
+        assert!(catalog_key_at(REF_DOC, Position::new(0, 3)).is_none());
+    }
+
+    #[test]
+    fn catalog_key_occurrences_filters_prefix_keys_and_comments() {
+        let got = catalog_key_occurrences(REF_DOC, "ktor");
+        assert_eq!(got.len(), 1, "ktor.client 与注释行不得混入: {got:?}");
+        assert_eq!(got[0].start.line, 2);
+        let dotted = catalog_key_occurrences(REF_DOC, "ktor.client");
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(dotted[0].start.line, 3);
+    }
+
+    #[test]
+    fn enum_member_usages_finds_value_positions() {
+        let text = "product:\n  type: jvm/app\nproduct2:\n  type: jvm/app\ntype: jvm/app\n";
+        let got = enum_member_usages(text, "type", "jvm/app");
+        assert_eq!(got.len(), 3, "三处 type: jvm/app 全收集: {got:?}");
+        assert_eq!(got[0].start, Position::new(1, 8));
+        assert_eq!(got[2].start.line, 4);
+        assert!(enum_member_usages(text, "type", "lib").is_empty());
+    }
+
+    #[test]
+    fn references_at_catalog_merges_cross_file_and_cursor() {
+        let cross = vec![Location {
+            path: "/proj/lib/module.yaml".into(),
+            range: Range::new(Position::new(5, 4), Position::new(5, 17)),
+        }];
+        let got = references_at("/proj/app/module.yaml", REF_DOC, Position::new(2, 15), "type", &cross);
+        // 文内 1 处 + 跨文件 1 处（同位置去重后仍 2）。
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().any(|l| l.path == "/proj/app/module.yaml"));
+        assert!(got.iter().any(|l| l.path == "/proj/lib/module.yaml"));
+    }
+
+    #[test]
+    fn references_at_enum_value_collects_usages() {
+        let text = "product:\n  type: jvm/app\n";
+        let got = references_at("/p/module.yaml", text, Position::new(1, 9), "type", &[]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range.start, Position::new(1, 8));
+        assert_eq!(got[0].range.end, Position::new(1, 15));
+    }
+
+    #[test]
+    fn references_at_off_target_is_empty() {
+        assert!(
+            references_at("/p/module.yaml", REF_DOC, Position::new(0, 3), "type", &[]).is_empty()
+        );
+    }
+
     #[test]
     fn lsp_references_wrapper_deleted_no_callers() {
-        // 裁定（YAGNI）：该 LSP references 包装 dead code 删除后，源文件里
-        // 不得再有任何引用（含定义与调用）。needle 动态拼装，避免测试自身命中。
+        // 裁定（YAGNI，保留防回归）：该 LSP references 包装 dead code 删除后，
+        // 源文件里不得再有任何引用（含定义与调用）。needle 动态拼装，避免
+        // 测试自身命中；D6-3 的纯函数 references_at / catalog_key_at 均不含
+        // `_lsp` 后缀，不与本守卫冲突。
         let src = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/kotlinnav.rs"),
         )

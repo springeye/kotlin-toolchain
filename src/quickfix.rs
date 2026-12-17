@@ -9,14 +9,22 @@
 //! `TextEdit { range: Range, text: String }`（UTF-16 列）。编辑随动作直接给出，
 //! 无需 `data`/resolve_code_action 延迟解析。
 //!
-//! 两个 quick-fix：
+//! quick-fix 集（P10-W2D 起 5 项，全部与既有诊断码配对）：
 //! ① unknown-key → 编辑距离 ≤2 的最近 schema 键 rename（>2 不猜，不给动作）；
 //! ② module.yaml 缺 product（诊断码 missing-product）→ 第 0 行前插入
-//!    `product: jvm/lib`。
+//!    `product: jvm/lib`；
+//! ③ 依赖列表里的原始 Maven 坐标反查 catalog 词表 → $catalog.<key> 替换
+//!    （沿用既有 GAV→catalog 机制）；
+//! ④ invalid-product-type（D6-1）→ 每个 schema 合法 product.type 一个
+//!    "Change product type to '<v>'" 改写动作（枚举取自 schema_keys::
+//!    product_types，派生自 schema_data 事实源）；
+//! ⑤ bad-dependency（D6-1）→ 非法列表项与 catalog 词表键归一化全等时
+//!    建议替换为 $catalog.<key>（只用全等命中，不做前缀猜测）。
 
 use crate::completion::{DEP_LIST_KEYS, declared_catalog_keys, declared_toml_library_keys};
 use crate::model;
 use crate::schema_data::{self, SchemaFile};
+use crate::schema_keys::product_types;
 use openidea_plugin::providers::CodeAction;
 use openidea_plugin::{Position, Range, TextEdit};
 
@@ -316,7 +324,176 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
 
     // ③ 依赖列表里的原始 Maven 坐标反查 catalog 词表 → $catalog.<key> 替换。
     out.extend(catalog_replace_actions(path, text, selection));
+    // ④ invalid-product-type → 合法 product.type 改写（每个枚举值一个动作）。
+    out.extend(product_type_actions(path, text, selection));
+    // ⑤ bad-dependency → 非法依赖项的 catalog 全等替换建议。
+    out.extend(bad_dependency_catalog_actions(path, text, selection));
 
+    out
+}
+
+// ---- D6-1 ④：invalid-product-type → 合法值改写 ----
+
+/// 依赖项是否为 bad-dependency 形态（与 `diagnostics_check::
+/// dependencie_problem` 同语义）：非引用、非合法坐标/官方简写。
+fn is_bad_dependency_item(item: &str) -> bool {
+    if item.is_empty() || item.starts_with('#') {
+        return false;
+    }
+    if item.starts_with("$catalog.")
+        || item.starts_with("$libs.")
+        || item.starts_with("module:")
+    {
+        return false;
+    }
+    !is_maven_coordinate(item)
+}
+
+/// invalid-product-type 的值位置：`(行, 值起列 UTF-16, 值终列, 值)`。
+/// 覆盖两种形态：顶层标量 `product: <v>` 与 product 块内 `type: <v>`
+/// （与 diagnostics_check 的两路诊断一一对应）。只列非法值。
+fn invalid_product_type_values(text: &str, selection: Range) -> Vec<(u32, u32, u32, String)> {
+    let legal = product_types();
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        let idx = i as u32;
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+        }
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        // 形态一：顶层标量 `product: <v>`。
+        // 形态二：product 块内的 `type: <v>`。
+        let is_target = match top_key(line) {
+            Some(k) => k == "product",
+            None => current_top == Some("product")
+                && trimmed.split_once(':')
+                    .is_some_and(|(k, _)| k.trim() == "type"),
+        };
+        if !is_target {
+            continue;
+        }
+        let Some((colon, _)) = trimmed.find(':').map(|p| (p, ())) else {
+            continue;
+        };
+        let after = colon + 1;
+        let rest = &trimmed[after..];
+        let lead = rest.len() - rest.trim_start().len();
+        let value = rest.trim();
+        if value.is_empty() || legal.contains(&value) {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let start = line[..indent + after + lead]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum::<u32>();
+        let end = start + value.encode_utf16().count() as u32;
+        out.push((idx, start, end, value.to_string()));
+    }
+    out
+}
+
+/// 每个 schema 合法 product.type 一个改写动作（官方按枚举全集提供
+/// "Replace with …" 类修复；这里逐值一动作，编辑只替换值段）。
+fn product_type_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    let mut out = Vec::new();
+    for (line, start, end, _) in invalid_product_type_values(text, selection) {
+        for legal in product_types() {
+            out.push(CodeAction {
+                title: format!("Change product type to '{legal}'"),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![(
+                    path.to_string(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(line, start),
+                            end: Position::new(line, end),
+                        },
+                        text: (*legal).to_string(),
+                    }],
+                )],
+                data: None,
+            });
+        }
+    }
+    out
+}
+
+// ---- D6-1 ⑤：bad-dependency → catalog 全等替换 ----
+
+/// 非法依赖项（bad-dependency 形态）与 catalog 词表键归一化全等时，
+/// 建议替换为 `$catalog.<key>`。只做全等命中（非法项形状任意，前缀
+/// 猜测噪声过大；GAV 形态的前缀匹配仍走 ③ 的既有机制）。
+fn bad_dependency_catalog_actions(
+    doc_path: &str,
+    doc_text: &str,
+    selection: Range,
+) -> Vec<CodeAction> {
+    let vocabulary = catalog_vocabulary(doc_path, doc_text);
+    if vocabulary.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let item = item.trim();
+        // `@` 后缀（非法版本标注之类）不参与键匹配。
+        let candidate = item.split('@').next().unwrap_or(item).trim();
+        if !is_bad_dependency_item(item) {
+            continue;
+        }
+        let Some(hit) = vocabulary
+            .iter()
+            .find(|k| norm_catalog_key(k) == norm_catalog_key(candidate))
+        else {
+            continue;
+        };
+        let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]);
+        let end_col = utf16_len(line.trim_end());
+        out.push(CodeAction {
+            title: format!("Use catalog key '$catalog.{hit}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                doc_path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: format!("$catalog.{hit}"),
+                }],
+            )],
+            data: None,
+        });
+    }
     out
 }
 

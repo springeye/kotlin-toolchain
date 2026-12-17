@@ -13,7 +13,11 @@
 //! *since 0.15+*              ← 仅 Since::New 键
 //! ```
 //!
-//! 光标不在键名上（值中间 / 空行 / 注释 / 列表项 / 未知键）返回 None，
+//! P10-W2D D6-2 值级 hover：光标落在 Enum 键的值 token 上（如
+//! `type: lib` 的 `lib`，含顶层标量 `product: jvm/app` 的简写值）时，
+//! 返回值级文档——键的 KDoc + 全枚举成员列表（当前值加粗标出）。
+//!
+//! 仍不在任何可 hover 位置（空行 / 注释 / 列表项 / 未知键）时返回 None，
 //! 不弹空卡片（Review Focus 4）。
 
 use crate::schema_data::{self, Kind, Since};
@@ -102,6 +106,14 @@ pub(crate) fn hover_markdown(key: &str, entry: &schema_data::Entry) -> String {
 /// resolve it in the generated module schema. Unknown keys and keys with no
 /// schema entry return None.
 pub(crate) fn hover_at(text: &str, at: Position) -> Option<Hover> {
+    if let Some(h) = key_hover_at(text, at) {
+        return Some(h);
+    }
+    value_hover_at(text, at)
+}
+
+/// 键名 hover（原 `hover_at` 主体，语义不变）。
+fn key_hover_at(text: &str, at: Position) -> Option<Hover> {
     let (key, start_col, end_col) = key_at(text, at)?;
     let parent = crate::completion::key_path_at(text, at.line as usize);
     let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
@@ -117,6 +129,101 @@ pub(crate) fn hover_at(text: &str, at: Position) -> Option<Hover> {
         },
     };
     Some(Hover::new(hover_markdown(&key, &entry)).range(range))
+}
+
+/// 值 token 位置：`(值起列, 值终列, 值)`。值为 `key: <value>` 形态的
+/// 冒号后 trimmed 标量；光标必须落在值内（含两端）。
+fn value_token_at(line: &str, at_col: u32) -> Option<(u32, u32, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("- ") {
+        return None;
+    }
+    let colon = trimmed.find(':')?;
+    let after = colon + 1;
+    let rest = &trimmed[after..];
+    if rest.is_empty() {
+        return None;
+    }
+    let lead = rest.len() - rest.trim_start().len();
+    let value = rest.trim();
+    if value.is_empty() || value.contains(':') {
+        return None;
+    }
+    let indent = line.len() - trimmed.len();
+    let base: u32 = line[..indent + after + lead]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    let end = base + value.encode_utf16().count() as u32;
+    if at_col < base || at_col > end {
+        return None;
+    }
+    Some((base, end, value))
+}
+
+/// 行内的映射键（冒号前 trimmed token）；顶层与缩进行都接受。
+fn line_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("- ") {
+        return None;
+    }
+    let key = trimmed.split(':').next()?.trim();
+    (!key.is_empty()).then_some(key)
+}
+
+/// Enum 值 hover：光标落在 Enum 键的值上 → 值级文档（键的 KDoc + 全
+/// 枚举成员，当前值加粗）。顶层标量简写 `product: <v>` 的值按
+/// `product.type` 的枚举解释（与 diagnostics_check 同一双路语义）。
+fn value_hover_at(text: &str, at: Position) -> Option<Hover> {
+    let line = text.lines().nth(at.line as usize)?;
+    let (base, end, value) = value_token_at(line, at.character)?;
+    let key = line_key(line)?;
+    let parent = crate::completion::key_path_at(text, at.line as usize);
+    let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+    let entry = if refs.is_empty() && key == "product" {
+        schema_data::find(&["product"], "type")?
+    } else {
+        schema_data::find(&refs, key)?
+    };
+    let Kind::Enum(values) = &entry.kind else {
+        return None;
+    };
+    let range = Range {
+        start: Position {
+            line: at.line,
+            character: base,
+        },
+        end: Position {
+            line: at.line,
+            character: end,
+        },
+    };
+    Some(Hover::new(value_hover_markdown(key, value, values)).range(range))
+}
+
+/// 值级 hover 渲染：`### \`<值>\`` + 所属键说明 + KDoc + 全成员列表
+/// （当前值加粗）。仅 Enum 键的值走到这里。
+fn value_hover_markdown(key: &str, value: &str, values: &[&str]) -> String {
+    let mut out = format!("### `{value}`\n\nValue of `{key}`");
+    if !values.contains(&value) {
+        out.push_str(" (**invalid**)");
+    }
+    out.push_str(".\n\nAllowed values: ");
+    out.push_str(
+        &values
+            .iter()
+            .map(|v| {
+                if *v == value {
+                    format!("**`{v}`**")
+                } else {
+                    format!("`{v}`")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -163,12 +270,45 @@ mod tests {
 
     #[test]
     fn hover_off_key_returns_none() {
-        // Cursor inside the value string.
-        assert!(hover_at(DOC, Position::new(1, 9)).is_none(), "inside value");
+        // D6-2：值位置不再返回 None，而是值级 hover（下方单独测）。
         // Empty line.
         assert!(hover_at(DOC, Position::new(2, 0)).is_none(), "empty line");
         // Comment line.
         assert!(hover_at(DOC, Position::new(3, 4)).is_none(), "comment");
+    }
+
+    #[test]
+    fn hover_on_enum_value_shows_value_doc() {
+        // `product:\n  type: lib`：lib 是 product.type 枚举成员 → 值级文档。
+        let hover = hover_at(DOC, Position::new(1, 9)).expect("enum value must hover");
+        assert!(hover.markdown.contains("### `lib`"), "{}", hover.markdown);
+        assert!(
+            hover.markdown.contains("Value of `type`"),
+            "{}",
+            hover.markdown
+        );
+        // Range covers the value token on line 1 (cols 8..11).
+        let range = hover.range.expect("range");
+        assert_eq!(range.start.character, 8);
+        assert_eq!(range.end.character, 11);
+    }
+
+    #[test]
+    fn hover_on_scalar_product_shorthand_value_uses_product_type_enum() {
+        let text = "product: jvm/app\n";
+        let hover = hover_at(text, Position::new(0, 10)).expect("scalar shorthand value");
+        assert!(
+            hover.markdown.contains("### `jvm/app`"),
+            "{}",
+            hover.markdown
+        );
+    }
+
+    #[test]
+    fn hover_on_non_enum_value_returns_none() {
+        // `description: x` 的键无 Enum kind → 值不 hover。
+        let text = "description: x\n";
+        assert!(hover_at(text, Position::new(0, 14)).is_none());
     }
 
     #[test]
