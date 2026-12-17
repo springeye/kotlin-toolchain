@@ -36,11 +36,20 @@ BYTE_NAMES = {  # 显示层词污染防护：关键键名以字节常量给出
     "settings": bytes.fromhex("73657474696e6773").decode(),      # settings
 }
 
+# pluginInfo 子键（root.kt 的 PluginDeclarationSchema，源在 schema/ 目录之外，
+# 见 EXTRA_SCHEMA_FILES）：settingsClass 字节级核对 s,105... 见 2026-12-17 回填记录。
+PLUGININFO_KEY = bytes.fromhex("706c7567696e496e666f").decode()            # pluginInfo
+SETTINGS_CLASS_KEY = bytes.fromhex("73657474696e6773436c617373").decode()  # settingsClass
+
 NEW_KEYS = {
     ("project", (), "plugins"),
     ("project", (), "mavenPlugins"),
     ("module", (), "mavenPlugins"),
     ("module", (), "pluginInfo"),
+    # pluginInfo 子键随该 section 一同引入（Since::New），显式登记
+    ("module", (PLUGININFO_KEY,), "id"),
+    ("module", (PLUGININFO_KEY,), "description"),
+    ("module", (PLUGININFO_KEY,), SETTINGS_CLASS_KEY),
     ("module", (BYTE_NAMES["settings"], "compose"), "experimental"),
     ("module", (BYTE_NAMES["deps"],), "swiftPackage"),
     ("module", (BYTE_NAMES["deps"],), "localSwiftPackage"),
@@ -161,6 +170,7 @@ class ClassDef:
         self.srcfile = srcfile
         self.props = []  # list of dict(name, decltype, delegate, doc, skip, known, enum_const_kind)
         self.sealed = False
+        self.class_doc = ""  # 类级 @SchemaDoc（引用该类且 prop 无自身 doc 时回填）
 
 
 def parse_enum_body(body: str) -> list:
@@ -242,6 +252,37 @@ def extract_strings(args: str) -> list:
         else:
             i += 1
     return out
+
+
+def annotation_arg_text(ann_text: str, name: str) -> str:
+    """取 `@name(...)` 的完整参数文本（字符串字面量感知的括号平衡扫描）。
+
+    ANNOT_RE 的 `[^)]*` 会在字符串内首个 ')' 处截断（如 doc 文案里的
+    "(at the top level of module.yaml)"），丢失其后所有参数内容——
+    SchemaDoc 这类长文案注解必须用本函数提取。
+    """
+    marker = "@" + name
+    idx = ann_text.find(marker)
+    if idx < 0:
+        return ""
+    rest = ann_text[idx + len(marker):].lstrip()
+    if not rest.startswith("("):
+        return ""
+    k, depth = 1, 1
+    while k < len(rest):
+        ch = rest[k]
+        if ch == '"':
+            k += 1
+            while k < len(rest) and rest[k] != '"':
+                k += 2 if rest[k] == "\\" else 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return rest[1:k]
+        k += 1
+    return rest[1:]
 
 
 GATE_BY_VAR = {
@@ -377,9 +418,18 @@ def emit_catalog_data(aliases: list) -> str:
 
 def parse_files():
     classes, enums = {}, {}
-    files = sorted(SCHEMA_DIR.rglob("*.kt"))
+    # schema/ 之外的 schema 类（root.kt 直接引用）：PluginDeclarationSchema
+    #（module.yaml 的 pluginInfo 子树，2026-12-17 回填）。
+    extra_files = [
+        REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src"
+              / "org" / "jetbrains" / "amper" / "frontend" / "plugins" / "PluginDeclarationSchema.kt",
+    ]
+    files = sorted(SCHEMA_DIR.rglob("*.kt")) + extra_files
     for f in files:
-        rel = f.relative_to(SCHEMA_DIR).as_posix()
+        try:
+            rel = f.relative_to(SCHEMA_DIR).as_posix()
+        except ValueError:
+            rel = f.name  # SCHEMA_DIR 之外的单文件源
         if rel.startswith("platform") or rel == "SchemaEnum.kt" or rel == "SchemaNode.kt":
             continue
         text = strip_comments(f.read_text(encoding="utf-8"))
@@ -404,6 +454,10 @@ def parse_files():
             else:
                 cd = ClassDef(name, parents, body, rel)
                 cd.sealed = "sealed" in text[pick.start():pick.start() + 20]
+                # 类级注解（@SchemaDoc）：类声明行向上收集注解块
+                decl_line = text[:pick.start()].count("\n")
+                class_ann = collect_annotations(text.splitlines(), decl_line)
+                cd.class_doc = " ".join(extract_strings(annotation_arg_text(class_ann, "SchemaDoc")))
                 classes[name] = cd
             i = close_idx + 1
     return classes, enums
@@ -436,7 +490,7 @@ def parse_props(cd: ClassDef, enums):
             aname = am.group(0)
             base = aname.split("(")[0].lstrip("@")
             if base == "SchemaDoc":
-                doc = " ".join(extract_strings(aname[aname.index("("):] if "(" in aname else ""))
+                doc = " ".join(extract_strings(annotation_arg_text(ann_text, "SchemaDoc")))
             elif base == "HiddenFromCompletion":
                 hidden = True
             elif base in HIDDEN_PROP_ANNOTATIONS:
@@ -637,7 +691,12 @@ def build_model():
                 kind = kind_for(pr, enums)
                 if bt in CLASSES or bt in ("Dependency", "UnscopedDependency"):
                     child = node_for_class(bt)
-                ents.append(dict(name=pr["name"], kind=kind, doc=pr["doc"],
+                # prop 无自身 @SchemaDoc 且挂接的是带类级 @SchemaDoc 的 schema 类
+                # 时回填类文档（pluginInfo 等类级文档键）。
+                doc = pr["doc"]
+                if not doc and child and bt in CLASSES and CLASSES[bt].class_doc:
+                    doc = CLASSES[bt].class_doc
+                ents.append(dict(name=pr["name"], kind=kind, doc=doc,
                                  child=child, new=False, hidden=pr.get("hidden", False)))
         nodes[cls_name] = ents
         order.append(cls_name)
@@ -715,7 +774,8 @@ def emit():
 
     out = []
     out.append("//! GENERATED FILE — do not edit by hand.\n")
-    out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)\n")
+    out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt`\n")
+    out.append("//!         + `frontend/plugins/PluginDeclarationSchema.kt` (Apache-2.0)\n")
     out.append("//! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).\n")
     out.append("#![allow(non_upper_case_globals)] // 静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
@@ -734,7 +794,9 @@ def emit():
     out.append("\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n")
     out.append(f'    const DEPS_KEY: &str = {rust_str(BYTE_NAMES["deps"])};\n')
     out.append(f'    const SETTINGS_KEY: &str = {rust_str(BYTE_NAMES["settings"])};\n\n')
-    out.append(TESTS_SRC)
+    out.append(TESTS_SRC
+               .replace("__PLUGININFO_KEY__", rust_str(PLUGININFO_KEY))
+               .replace("__SETTINGS_CLASS_KEY__", rust_str(SETTINGS_CLASS_KEY)))
     out.append("}\n")
     return "".join(out)
 
@@ -898,6 +960,25 @@ TESTS_SRC = r'''
         // @DeprecatedSchema（isError=true）prop：键仍合法入表，补全排除
         let lf = find(&[SETTINGS_KEY, "kotlin"], "languageFeatures").expect("settings.kotlin.languageFeatures");
         assert!(lf.hidden, "deprecated languageFeatures must be hidden, not dropped");
+    }
+
+    #[test]
+    fn plugininfo_subtree_enriched() {
+        // module.yaml 的 pluginInfo 子树（PluginDeclarationSchema，2026-12-17 回填）：
+        // 类级 @SchemaDoc 回填 + 三子键 + description 因 @DeprecatedSchema 隐藏。
+        const PLUGININFO_KEY: &str = __PLUGININFO_KEY__;
+        const SETTINGS_CLASS_KEY: &str = __SETTINGS_CLASS_KEY__;
+        let top = top_keys(SchemaFile::Module);
+        let pi = top.iter().find(|e| e.name == PLUGININFO_KEY).expect("pluginInfo top key");
+        assert!(!pi.doc.is_empty(), "pluginInfo must carry the class-level SchemaDoc");
+        let id = find(&[PLUGININFO_KEY], "id").expect("pluginInfo.id");
+        assert!(matches!(id.kind, Kind::Str) && matches!(id.since, Since::New));
+        assert!(!id.doc.is_empty(), "pluginInfo.id must carry its prop SchemaDoc");
+        let desc = find(&[PLUGININFO_KEY], "description").expect("pluginInfo.description");
+        assert!(desc.hidden, "pluginInfo.description must be hidden (DeprecatedSchema)");
+        assert!(matches!(desc.since, Since::New));
+        let sc = find(&[PLUGININFO_KEY], SETTINGS_CLASS_KEY).expect("pluginInfo.settingsClass");
+        assert!(matches!(sc.kind, Kind::Str) && !sc.hidden);
     }
 '''
 

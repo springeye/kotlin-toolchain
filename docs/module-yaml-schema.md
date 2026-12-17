@@ -68,4 +68,6 @@
 - **③ 文档有但 schema hidden：1 条**——module 层 mavenPlugins（文档标注 prototype、仅指向 project.yaml，印证 HIDDEN_OVERRIDES/D3-2 判定）。
 - **④ 空 doc 回填候选：1 条**——module.pluginInfo（Since::New，文档有完整属性表而 schema doc 为空，属增强非缺陷）；其余 12 条空 doc 键文档亦无标题覆盖（dependencies.bom/swiftPackage/localSwiftPackage、settings.jvm.release 等）。
 
-pluginInfo 文档回填留待后续裁定。
+**④ 已回填（2026-12-17 用户裁定）**：pluginInfo 子树整体自 .kt 主源补齐——根因是 `PluginDeclarationSchema`（源在 `frontend/plugins/`，schema/ 目录之外）被生成器当标量叶子（`Kind::Str, child: None`，doc 空）。生成器改动：纳入该文件解析、类级 `@SchemaDoc` 回填（prop 无自身 doc 且挂接 schema 类时取类文档）、`@SchemaDoc` 参数提取改字符串感知括号平衡（修 34 条 doc 在文案内首个 `)` 截断，如 `(Only for [native targets]...)`）、NEW_KEYS 登记 pluginInfo 三子键。生成后 pluginInfo = `Kind::Object` + 类 doc "Current plugin manifest information" + 子键 id/description/settingsClass（description 因 @DeprecatedSchema 隐藏=true）。测试 `plugininfo_subtree_enriched` 锁定契约；wasm 已同步。
+
+已知缺口（未建模）：root.kt 的 `@ProductTypeSpecific(ProductType.JVM_AMPER_PLUGIN)` 产品类型门控——生成器不建模该注解，pluginInfo 会对所有 module.yaml 建议（官方插件仅在 product.type = jvm/amper-plugin 模块显示）。键合法（诊断不报 unknown-key），门控偏差留待后续裁定。
