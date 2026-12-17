@@ -217,6 +217,10 @@ fn schema_subkeys(
     let mut stable = Vec::new();
     let mut fresh = Vec::new();
     for entry in entries_at(&refs) {
+        // hidden 键（@HiddenFromCompletion / 废弃键）：合法但不建议（D3-2）。
+        if entry.hidden {
+            continue;
+        }
         if !subkey_allowed_by_platform(&normalized, entry.name, module_platforms) {
             continue;
         }
@@ -434,24 +438,22 @@ pub fn module_yaml_completions_with_context(
                 .iter()
                 // Since::New 键（随 schema_data 派生进表，Module+Project）不进
                 // 基础表：CLI >= 0.15 时 Module New 另行以 "0.15+" 标记追加。
-                // mavenPlugins 官方 @HiddenFromCompletion（module+project 两层，
-                // D3-2）：合法键但永不建议；诊断侧 schema_data 仍接受它。
+                // hidden 键（mavenPlugins 等，D3-2）已由 all_top_keys 排除。
                 .filter(|k| {
-                    **k != "mavenPlugins"
-                        && !schema_data::top_keys(SchemaFile::Module)
-                            .into_iter()
-                            .chain(schema_data::top_keys(SchemaFile::Project))
-                            .any(|e| matches!(e.since, Since::New) && e.name == **k)
+                    !schema_data::top_keys(SchemaFile::Module)
+                        .into_iter()
+                        .chain(schema_data::top_keys(SchemaFile::Project))
+                        .any(|e| matches!(e.since, Since::New) && e.name == **k)
                         && !written.iter().any(|w| w == **k)
                 })
                 .map(|k| item(k, CompletionKind::Property, None))
                 .collect();
-            // Since::New 顶层键（如 pluginInfo）：CLI >= 0.15 才追加到尾部；
-            // mavenPlugins 同为 HiddenFromCompletion，被排除（D3-2）。
+            // Since::New 顶层键（如 pluginInfo）：CLI >= 0.15 才追加到尾部。
+            // hidden 键（mavenPlugins，D3-2）永不建议。
             if new_keys_allowed(cli) {
                 for entry in schema_data::top_keys(SchemaFile::Module) {
                     if matches!(entry.since, Since::New)
-                        && entry.name != "mavenPlugins"
+                        && !entry.hidden
                         && !items.iter().any(|i| i.label == entry.name)
                     {
                         items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
@@ -1212,14 +1214,11 @@ mod tests {
     #[test]
     fn top_level_indent_gives_full_key_table() {
         // 0.14.1 默认口径：Stable 键全量给出（New 键按 Since 过滤，见
-        // new_keys_filtered_on_0_14_and_shown_on_0_16）。
+        // new_keys_filtered_on_0_14_and_shown_on_0_16）。hidden 键（D3-2）
+        // 已由 all_top_keys 排除，期望集与实际列表天然一致。
         let items = module_yaml_completions("  ", true, &[]);
         let ls = labels(&items);
         for k in all_top_keys() {
-            // mavenPlugins 官方 HiddenFromCompletion（D3-2），从期望集剔除。
-            if k == "mavenPlugins" {
-                continue;
-            }
             if !schema_data::top_keys(SchemaFile::Module)
                 .into_iter()
                 .chain(schema_data::top_keys(SchemaFile::Project))
@@ -1237,7 +1236,6 @@ mod tests {
                     .any(|e| matches!(e.since, Since::New) && e.name == *k)
             })
             .count();
-        // mavenPlugins is already a New key, excluding it at 0.14.1 is a no-op.
         assert_eq!(ls.len(), all_top_keys().len() - new_cnt);
     }
 
@@ -1245,7 +1243,8 @@ mod tests {
     fn maven_plugins_hidden_from_completion_but_legal() {
         // D3-2：mavenPlugins 官方 @HiddenFromCompletion——0.16 顶层补全也不
         // 建议（module/project 两层共用此顶层路径）；D2-1：schema 键表仍
-        // 收录（诊断侧不得报 unknown-key）。
+        // 收录（诊断侧不得报 unknown-key）。hidden 标记由生成器产出
+        // （project 层源自注解，module 层经 HIDDEN_OVERRIDES）。
         use crate::schema_data::SchemaFile;
         let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
         assert!(
@@ -1253,18 +1252,16 @@ mod tests {
             "HiddenFromCompletion keys must never be suggested: {:?}",
             labels(&top16)
         );
-        assert!(
-            crate::schema_data::top_keys(SchemaFile::Project)
-                .iter()
-                .any(|e| e.name == "mavenPlugins"),
-            "D2-1: project.yaml mavenPlugins is a legal key for diagnostics"
-        );
-        assert!(
-            crate::schema_data::top_keys(SchemaFile::Module)
-                .iter()
-                .any(|e| e.name == "mavenPlugins"),
-            "module.yaml mavenPlugins stays in the schema table"
-        );
+        let pm = crate::schema_data::top_keys(SchemaFile::Project)
+            .into_iter()
+            .find(|e| e.name == "mavenPlugins")
+            .expect("D2-1: project.yaml mavenPlugins is a legal key for diagnostics");
+        assert!(pm.hidden, "project mavenPlugins carries hidden flag");
+        let mm = crate::schema_data::top_keys(SchemaFile::Module)
+            .into_iter()
+            .find(|e| e.name == "mavenPlugins")
+            .expect("module.yaml mavenPlugins stays in the schema table");
+        assert!(mm.hidden, "module mavenPlugins carries hidden flag (D3-2)");
     }
 
     #[test]
@@ -1479,16 +1476,22 @@ mod tests {
             ls.len() > 2,
             "schema subkeys must exceed the old hardcoded list: {ls:?}"
         );
-        // brief 原例的 languageFeatures 实际在 settings.kotlin 下（schema 口径）。
+        // brief 原例的 languageFeatures 实际在 settings.kotlin 下（schema 口径）；
+        // 它官方 @DeprecatedSchema(isError=true) → hidden，不建议（与 D3-2
+        // 同口径）：断言稳定键在列、languageFeatures 不在列。
         let kotlin = module_yaml_completions(
             "    ",
             true,
             &["settings".to_string(), "kotlin".to_string()],
         );
+        let ks = labels(&kotlin);
         assert!(
-            labels(&kotlin).contains(&"languageFeatures".to_string()),
-            "kotlin settings subkeys: {:?}",
-            labels(&kotlin)
+            ks.contains(&"progressiveMode".to_string()),
+            "kotlin settings subkeys: {ks:?}"
+        );
+        assert!(
+            !ks.contains(&"languageFeatures".to_string()),
+            "deprecated languageFeatures must not be suggested: {ks:?}"
         );
     }
 
@@ -1575,11 +1578,11 @@ mod tests {
                 .any(|i| i.label == "swiftPackage" && i.detail.as_deref() == Some("0.15+")),
             "New keys carry the 0.15+ marker"
         );
-        // 顶层：mavenPlugins（Since::New）在 0.14.1 不出现，0.16 出现在尾部带标记。
-        // all_top_keys 派生自 schema_data（含 New 键），0.14.1 过滤后剩 Stable 数。
+        // 顶层：mavenPlugins（Since::New 且 hidden，D3-2）永不出现；
+        // all_top_keys 派生自 schema_data（过滤 hidden 与 New 键口径见各处）。
         let new_top: Vec<&str> = schema_data::top_keys(SchemaFile::Module)
             .into_iter()
-            .filter(|e| matches!(e.since, Since::New) && e.name != "mavenPlugins")
+            .filter(|e| matches!(e.since, Since::New) && !e.hidden)
             .map(|e| e.name)
             .collect();
         // all_top_keys 派生自 schema_data，含全部 New 键（Module+Project）；

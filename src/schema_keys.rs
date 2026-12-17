@@ -16,6 +16,10 @@
 /// 消除双源。P10-B/D2-5：移除人为补入的隐式键 `name`——官方 Module/Project
 /// 键模型均无 `name`（自创键会引导用户写出非法键，诊断侧随即报 unknown-key，
 /// 自相矛盾）。防回归测试锁定派生生效（schema_data 新增键自动进入本表）。
+///
+/// hidden 键（官方 @HiddenFromCompletion / HIDDEN_OVERRIDES，见
+/// extract_schema_data.py）不进本表：合法键（诊断不报 unknown-key）但补全
+/// 永不建议（D3-2）。
 pub fn all_top_keys() -> Vec<&'static str> {
     use crate::schema_data::{SchemaFile, top_keys};
     let mut keys: Vec<&'static str> = Vec::new();
@@ -23,6 +27,9 @@ pub fn all_top_keys() -> Vec<&'static str> {
         .into_iter()
         .chain(top_keys(SchemaFile::Project))
     {
+        if e.hidden {
+            continue;
+        }
         if !keys.contains(&e.name) {
             keys.push(e.name);
         }

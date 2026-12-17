@@ -44,7 +44,21 @@ NEW_KEYS = {
     ("module", (BYTE_NAMES["deps"],), "localSwiftPackage"),
 }
 
-SKIP_PROP_ANNOTATIONS = ("HiddenFromCompletion", "DeprecatedSchema", "Deprecated")
+# HiddenFromCompletion 注解之外的补全隐藏判定（路径锚定，语义同 NEW_KEYS）：
+# module 层 mavenPlugins——schema 源（root.kt Base）无 @HiddenFromCompletion，
+# 但官方 JetBrains 插件对 module.yaml 顶层同样不建议该键（D3-2 实测结论，
+# 见 docs/module-yaml-schema.md「补全对齐」）。显式登记；CLI 实测有反证时移除。
+HIDDEN_OVERRIDES = {
+    ("module", (), "mavenPlugins"),
+}
+
+# prop 级「补全隐藏」注解：键一律照常入表（合法键，诊断不得报 unknown-key），
+# hidden=true 供补全侧排除。官方语义依据：
+# - @HiddenFromCompletion：合法键，官方补全不建议；
+# - @DeprecatedSchema / @Deprecated（prop 级，当前仅 kotlin.languageFeatures /
+#   android.maxSdk / publishing.name 三处）：解析仍接受并报废弃诊断（本插件
+#   暂不实现废弃诊断，容忍不报），官方补全不建议。
+HIDDEN_PROP_ANNOTATIONS = ("HiddenFromCompletion", "DeprecatedSchema", "Deprecated")
 CLASS_RE = re.compile(r"^[ \t]*(?:(?:abstract|open|sealed)[ \t]+)?class[ \t]+(\w+)[ \t]*(?::[ \t]*([^\{\n]+))?\{", re.M)
 ENUM_RE = re.compile(r"^[ \t]*enum[ \t]+class[ \t]+(\w+)[ \t]*[^{]*\{", re.M)  # 头部可跨行（枚举构造参数）
 PROP_RE = re.compile(r"^\s*val\s+(\w+)\s*(?::\s*([^=\n]+?))?\s+by\s+(value|nullableValue|nested|referenceValue|optionalValue)\b")
@@ -170,8 +184,13 @@ def parse_enum_body(body: str) -> list:
     return out
 
 
-def collect_annotation(lines, idx):
-    """从 idx 行向上收集紧邻的注解块，返回注解文本。"""
+def collect_annotations(lines, idx):
+    """从 idx 行向上收集紧邻注解块：支持堆叠单行注解与多行参数续行。
+
+    与旧实现的差异：旧实现遇到第一个单行 @ 注解即 break，导致其上方的
+    堆叠注解（如 @SchemaDoc 上的 @HiddenFromCompletion）被漏采。
+    终止条件：空行（已收集到内容时）、上一属性（val）、嵌套类/对象边界。
+    """
     buf = []
     j = idx - 1
     while j >= 0:
@@ -181,16 +200,14 @@ def collect_annotation(lines, idx):
                 break
             j -= 1
             continue
-        if line.startswith("@") or line.startswith("\"") or ")" == line[-1:] and "(" in line and "@" in "".join(buf[-1:]):
+        if line.startswith("@"):
             buf.insert(0, line)
-            if not line.startswith("@") and not any(p.rstrip().endswith(",") or p.rstrip().endswith("(") for p in buf[1:]):
-                pass
             j -= 1
-            # 继续向上直到上一行不是注解的一部分
-            if not (line.startswith("@") or line.startswith("\"") or buf and buf[0].startswith("@")):
-                break
             continue
-        if buf and (line.endswith(",") or line.endswith("(")):
+        if line.startswith(("val ", "class ", "enum class", "object ", "fun ", "}")):
+            break
+        if line.startswith(("\"", "+", ")")) or line.endswith((",", "(", "+")):
+            # 多行注解参数的续行：字符串换行、参数逗号、括号开闭、+ 拼接
             buf.insert(0, line)
             j -= 1
             continue
@@ -409,39 +426,23 @@ def parse_props(cd: ClassDef, enums):
             i += 1
             continue
         # 收集注解（向上扫描）
-        ann_text = ""
-        j = i - 1
-        buf = []
-        while j >= 0:
-            line = lines[j].strip()
-            if line == "" and not buf:
-                j -= 1
-                continue
-            if line.startswith("@") or (buf and (line.endswith(",") or line.endswith("(") or line.startswith("\""))):
-                buf.insert(0, line)
-                j -= 1
-                if line.startswith("@") or not line.endswith(","):
-                    if not line.endswith(",") and not line.endswith("("):
-                        break
-                continue
-            break
-        ann_text = "\n".join(buf)
+        ann_text = collect_annotations(lines, i)
         doc = ""
         known = []
-        skip = False
+        hidden = False
         for am in ANNOT_RE.finditer(ann_text):
             aname = am.group(0)
             base = aname.split("(")[0].lstrip("@")
             if base == "SchemaDoc":
                 doc = " ".join(extract_strings(aname[aname.index("("):] if "(" in aname else ""))
-            elif base in SKIP_PROP_ANNOTATIONS:
-                skip = True
+            elif base == "HiddenFromCompletion":
+                hidden = True
+            elif base in HIDDEN_PROP_ANNOTATIONS:
+                hidden = True
             elif base == "KnownStringValues":
                 known = extract_strings(aname)
-        if skip or name == "internal":
-            i += 1
-            continue
-        cd.props.append(dict(name=name, decltype=decltype, delegate=delegate, doc=doc, known=known))
+        cd.props.append(dict(name=name, decltype=decltype, delegate=delegate, doc=doc, known=known,
+                             hidden=hidden))
         i += 1
     # 合并父类属性（父在前）
     merged = []
@@ -598,13 +599,14 @@ def emit():
                     bt = base_type(bt[5:])
                 child = node_for_class(bt) if bt in CLASSES else None
                 dep_entries.append(dict(name=pr["name"], kind=kind_for(pr, enums),
-                                        doc=pr["doc"], child=child, new=False))
+                                        doc=pr["doc"], child=child, new=False,
+                                        hidden=pr.get("hidden", False)))
         for fname, ftype in DEP_UNION_SYNTHETIC:
             if fname not in seen:
                 dep_entries.append(dict(name=fname,
                                         kind="Kind::%s" % rust_kind_name(ftype, enums),
                                         doc="Maven coordinate part of the dependency notation.",
-                                        child=None, new=False))
+                                        child=None, new=False, hidden=False))
         nodes["__deps__"] = dep_entries
         order.append("__deps__")
         return "N___deps__"
@@ -629,7 +631,7 @@ def emit():
                 if bt in CLASSES or bt in ("Dependency", "UnscopedDependency"):
                     child = node_for_class(bt)
                 ents.append(dict(name=pr["name"], kind=kind, doc=pr["doc"],
-                                 child=child, new=False))
+                                 child=child, new=False, hidden=pr.get("hidden", False)))
         nodes[cls_name] = ents
         order.append(cls_name)
         return "N_" + cls_name
@@ -640,19 +642,21 @@ def emit():
 
     build_deps_union()
 
-    # 应用 NEW 判定：递归遍历 child 节点链，使嵌套路径可达
-    def apply_new(root_key, root_name):
+    # 应用 NEW / HIDDEN 判定：递归遍历 child 节点链，使嵌套路径可达
+    def apply_flags(root_key, root_name, flag_set, attr):
         def walk(node_key, path):
             for ent in nodes[node_key]:
-                if not ent["new"] and (root_name, path, ent["name"]) in NEW_KEYS:
-                    ent["new"] = True
+                if not ent[attr] and (root_name, path, ent["name"]) in flag_set:
+                    ent[attr] = True
                 if ent["child"]:
                     # Node 的 Rust 名 = "N_" + nodes 字典键
                     walk(ent["child"][2:], path + (ent["name"],))
         walk(root_key, ())
 
-    apply_new("Module", "module")
-    apply_new("Project", "project")
+    apply_flags("Module", "module", NEW_KEYS, "new")
+    apply_flags("Project", "project", NEW_KEYS, "new")
+    apply_flags("Module", "module", HIDDEN_OVERRIDES, "hidden")
+    apply_flags("Project", "project", HIDDEN_OVERRIDES, "hidden")
 
     # ---------- 生成 Rust ----------
     def rust_str(s):
@@ -662,18 +666,21 @@ def emit():
         pad = " " * indent
         child = "Some(&%s)" % ent["child"] if ent["child"] else "None"
         since = "Since::New" if ent["new"] else "Since::Stable"
+        hidden = "true" if ent["hidden"] else "false"
         return (f'{pad}Def {{ name: {rust_str(ent["name"])}, kind: {ent["kind"]}, '
-                f'doc: {rust_str(ent["doc"])}, since: {since}, child: {child} }},\n')
+                f'doc: {rust_str(ent["doc"])}, since: {since}, hidden: {hidden}, '
+                f'child: {child} }},\n')
 
     out = []
     out.append("//! GENERATED FILE — do not edit by hand.\n")
     out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)\n")
-    out.append("//! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).\n\n")
+    out.append("//! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).\n")
+    out.append("#![allow(non_upper_case_globals)] // 静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
-    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n}\n\n")
+    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n}\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum SchemaFile {\n    Module,\n    Project,\n}\n\n")
-    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub child: Option<&'static Node>,\n}\n\n")
+    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub child: Option<&'static Node>,\n}\n\n")
     out.append("pub(crate) struct Node {\n    pub entries: &'static [Def],\n}\n\n")
     for cls in order:
         ent_txt = "".join(emit_entry(e, 4) for e in nodes[cls])
@@ -698,7 +705,7 @@ pub fn top_keys(file: SchemaFile) -> Vec<Entry> {
     };
     node.entries
         .iter()
-        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since })
+        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden })
         .collect()
 }
 
@@ -715,7 +722,7 @@ pub fn entries_at(path: &[&str]) -> Vec<Entry> {
         Some(node) => node
             .entries
             .iter()
-            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since })
+            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden })
             .collect(),
         None => Vec::new(),
     }
@@ -723,6 +730,34 @@ pub fn entries_at(path: &[&str]) -> Vec<Entry> {
 
 pub fn find(path: &[&str], name: &str) -> Option<Entry> {
     entries_at(path).into_iter().find(|e| e.name == name)
+}
+
+fn root_of(file: SchemaFile) -> &'static Node {
+    match file {
+        SchemaFile::Module => &MODULE_ROOT,
+        SchemaFile::Project => &PROJECT_ROOT,
+    }
+}
+
+/// Whether `path` dereferences to a schema node under `file`'s root.
+pub fn resolves_in(file: SchemaFile, path: &[&str]) -> bool {
+    resolve(root_of(file), path).is_some()
+}
+
+/// Whether `name` is a known key of the node at `path` under `file`'s root.
+/// Unknown when the path itself fails to resolve.
+pub fn known_in(file: SchemaFile, path: &[&str], name: &str) -> bool {
+    resolve(root_of(file), path).is_some_and(|node| node.entries.iter().any(|d| d.name == name))
+}
+
+/// Whether the entry `name` at `path` has a child node (a branch worth
+/// descending into while walking nested YAML mappings).
+pub fn branch_in(file: SchemaFile, path: &[&str], name: &str) -> bool {
+    resolve(root_of(file), path).is_some_and(|node| {
+        node.entries
+            .iter()
+            .any(|d| d.name == name && d.child.is_some())
+    })
 }
 '''
 
@@ -795,6 +830,33 @@ TESTS_SRC = r'''
         let d = find(&[DEPS_KEY], "swiftPackage").expect("deps.swiftPackage");
         assert!(matches!(d.since, Since::New), "swiftPackage must be Since::New");
     }
+
+    #[test]
+    fn hidden_keys_contract() {
+        // @HiddenFromCompletion（官方注解）与 HIDDEN_OVERRIDES（D3-2）：
+        // 合法键照常入表（诊断不报 unknown-key），hidden=true 供补全侧排除。
+        let pm = top_keys(SchemaFile::Project)
+            .into_iter()
+            .find(|e| e.name == "mavenPlugins")
+            .expect("project mavenPlugins");
+        assert!(pm.hidden, "project mavenPlugins must be hidden");
+        assert!(matches!(pm.since, Since::New), "project mavenPlugins must be Since::New");
+        let mm = top_keys(SchemaFile::Module)
+            .into_iter()
+            .find(|e| e.name == "mavenPlugins")
+            .expect("module mavenPlugins");
+        assert!(mm.hidden, "module mavenPlugins hidden via HIDDEN_OVERRIDES (D3-2)");
+        let internal = find(&[SETTINGS_KEY], "internal").expect("settings.internal");
+        assert!(internal.hidden, "settings.internal must be hidden");
+        let dbg = find(&[SETTINGS_KEY, "ktor", "openApi"], "debug").expect("settings.ktor.openApi.debug");
+        assert!(dbg.hidden, "ktor openApi debug must be hidden");
+        assert!(!dbg.doc.is_empty(), "hidden keys keep their SchemaDoc");
+        let ld = find(&[SETTINGS_KEY, "ktor", "openApi"], "logDir").expect("settings.ktor.openApi.logDir");
+        assert!(ld.hidden, "ktor openApi logDir must be hidden");
+        // @DeprecatedSchema（isError=true）prop：键仍合法入表，补全排除
+        let lf = find(&[SETTINGS_KEY, "kotlin"], "languageFeatures").expect("settings.kotlin.languageFeatures");
+        assert!(lf.hidden, "deprecated languageFeatures must be hidden, not dropped");
+    }
 '''
 
 
@@ -834,11 +896,12 @@ def main():
         n_defs = content.count("Def {")
         n_enum = content.count("Kind::Enum(&[")
         n_new = content.count("Since::New")
+        n_hidden = content.count("hidden: true")
         print(f"written {OUT_FILE}")
         by_gate = {}
         for (_, g, _) in aliases:
             by_gate[g or "(unconditional)"] = by_gate.get(g or "(unconditional)", 0) + 1
-        print(f"stats: Def entries={n_defs}, Enum kinds={n_enum}, Since::New={n_new}")
+        print(f"stats: Def entries={n_defs}, Enum kinds={n_enum}, Since::New={n_new}, hidden={n_hidden}")
         print(f"written {CATALOG_OUT_FILE} aliases={len(aliases)} by_gate={by_gate}")
 
 

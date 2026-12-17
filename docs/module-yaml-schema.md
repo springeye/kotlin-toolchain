@@ -37,6 +37,9 @@
 ## 补全对齐（P10-B，2026-12-17）
 
 - **project.yaml mavenPlugins（D2-1/D3-2）**：顶层 3 键 modules/plugins/mavenPlugins；mavenPlugins 官方 `@HiddenFromCompletion`——是合法键（诊断不报 unknown-key），但补全两层（module+project）永不建议。
+- **HiddenFromCompletion / 废弃键入表建模（2026-12-17 漂移对齐轮）**：生成器不再跳过 `@HiddenFromCompletion` 与 prop 级 `@DeprecatedSchema`/`@Deprecated`——键照常入表并带 `hidden: true`（Def/Entry 新字段）。合法键（诊断不报 unknown-key），补全侧统一过滤：`all_top_keys`（schema_keys.rs）与 `schema_subkeys`（completion.rs）排除 hidden，按名硬编码排除已退役。hidden 共 9 处：module/project 层 mavenPlugins（module 层经生成器 `HIDDEN_OVERRIDES` 显式登记——schema 源仅 project 层带注解）、settings internal、ktor openApi debug/logDir、废弃键 kotlin.languageFeatures / android.maxSdk / publishing.name。开放点：`@DeprecatedSchema(isError=false)` 键（serialization.format、publishing.name）官方插件语义疑为删除线降级展示而非排除，当前从简排除，待官方插件实测后细分。
+- **注解收集器修复（同轮）**：旧实现遇首个单行 @ 注解即截断，漏采其上方堆叠注解——后果：147 个键的 @SchemaDoc 文档丢失、`@KnownStringValues` 值表丢失（LicenseInfo.name/url、serialization.format 等）、`@HiddenFromCompletion` 漏判。修复后注解块完整上采（堆叠注解 + 多行参数）。
+- **生成器回灌纪律**：提交版 schema_data.rs 曾被手工润色（多行格式、allow 头、手补 project mavenPlugins）未回灌生成器，导致 `--check` MISMATCH。本轮全部回灌后 `--check` 恢复幂等；今后提交前必须 `python scripts/extract_schema_data.py --check` 通过。
 - **deprecated 枚举值（D2-2/D2-3）**：`layout: amper` 已废弃（→default/maven-like）；`product.type: lib` 已废弃（→kmp/lib）。判定权属 CLI：值保持合法（诊断不报错），补全侧降级为"弃用提示 detail + 排到列表末尾"，对应官方删除线语义。
 - **补全过滤链（D3-1）**：已实现两级——①按模块 `product.platforms` 过滤 settings 二级平台专属键（android 需 android 平台、native 需 ios；platforms 未知则不过滤）；②排除已写键（`written_keys_under`，变体形态归一后比对）。入口 `module_yaml_completions_with_context`（lib.rs 侧接线传 doc_text=光标前行 + platforms）。
 - **修饰/test- 变体解析（D3-3）**：`normalize_schema_path`——段尾 `@<platform>` 剥离、首段 `test-`/`test_` 前缀解析到基键（官方 test- 变体是基键的修饰，schema 只建模基键）。
@@ -48,7 +51,7 @@
 1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。
 2. 运行 `python scripts/extract_schema_data.py` 重新生成 `src/schema_data.rs`（幂等；`--check` 只校验不写盘）。
 3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。
-4. Since（Stable/New）判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记。
+4. Since（Stable/New）与 hidden 判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记；官方 `@HiddenFromCompletion` 注解自动产 hidden 标记，注解之外的补全隐藏判定（module 层 mavenPlugins，D3-2）登记在 `HIDDEN_OVERRIDES`。
 5. 同步 src/completion.rs 的 ALL_TOP_KEYS、nested_subkeys、PRODUCT_PLATFORMS、DEP_LIST_KEYS、DEP_PLATFORM_VARIANTS（键名以字节级核对为准——控制台/显示层存在词污染）。内建目录别名的事实源是 catalog.kt `BuiltInCatalog`（`sources/frontend/schema/src/org/jetbrains/amper/frontend/catalogs/catalog.kt`；yaml 只是测试夹具），由生成器抽取为 src/catalog_data.rs（含按 settings feature 门控与 compose 版本门控），随生成管线升级；schema_data.rs 不再含别名表。
 6. 跑 cargo test，按 AGENTS.md 构建并在 dogfood 真机验证补全。
 
