@@ -15,7 +15,7 @@
 //! - `product.type` kmp/lib (alias `lib`) without `platforms` → Warning
 //!   (official: ProductPlatformsShouldNotBeEmpty /
 //!   ProductTypeHasNoDefaultPlatforms)
-//! - dependencies item that is neither a `$catalog.` reference, a `module:` ref,
+//! - dependencies item that is neither a `$catalog.`/`$libs.` reference, a `module:` ref,
 //!   nor a legal Maven coordinate / official shorthand → Warning (offline;
 //!   official has no syntax whitelist — see D4-7)
 //!
@@ -200,7 +200,7 @@ fn dependencie_problem(item: &str) -> Option<String> {
     if item.is_empty() || item.starts_with('#') {
         return None;
     }
-    if item.starts_with("$catalog.") || item.starts_with("module:") {
+    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return None;
     }
     if is_legal_coordinate(item) {
@@ -654,6 +654,14 @@ mod tests {
     #[test]
     fn shorthand_dependencies_are_accepted() {
         let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n  - kotlin-stdlib\n  - ch.qos.logback:logback-classic\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn libs_refs_are_accepted() {
+        // Official Toolchain accepts `$libs.<key>` catalog references
+        // (dsm_mobile's real module.yaml uses `$libs.androidx.activity.compose`).
+        let text = "product: jvm/app\ndependencies:\n  - $libs.androidx.activity.compose\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
