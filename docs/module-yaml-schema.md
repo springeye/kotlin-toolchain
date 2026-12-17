@@ -56,3 +56,16 @@
 6. 跑 cargo test，按 AGENTS.md 构建并在 dogfood 真机验证补全。
 
 > 抽取口径：事实源为 `_ref_kotlin-toolchain/sources/frontend-api/src/org/jetbrains/amper/frontend/schema/**/*.kt` 的 KDoc（@SchemaDoc）与类型声明；sealed 依赖联合（dependencies 元素）合并各子类字段并合成 Maven 坐标字段；`@HiddenFromCompletion`/`@DeprecatedSchema` 属性不入表。
+
+## docs 键面交叉校验（2026-12-17）
+
+工具：`scripts/check_docs_coverage.py`（生成器新增只读 `--dump-paths` 导出两树全部可达键路径）。口径：官方文档标题级键路径（`##`/`###`/`####` 反引号内容；组合标题拆多键；`test-`/`@<platform>` 按 `normalize_schema_path` 同口径归一）↔ schema 可达路径。已知口径限制：文档在小节表格内详述的叶子键（如 product.type、repositories.url）不计入文档覆盖面。
+
+结论（module.md 40 键面 vs schema 218 路径；project.md 2 vs 4）：
+
+- **① 文档有而 schema 不可达：0 条**——标题粒度键面无抽取遗漏，无需改 schema 数据。
+- **② schema 有而文档标题未覆盖**：visible 172 条属预期（叶子键写在表格非标题）；hidden 7 条属预期（hidden 键官方不进文档：kotlin.languageFeatures、kotlin.serialization.format、android.maxSdk、publishing.name、ktor.openApi.debug/logDir、settings.internal 及其子键）。
+- **③ 文档有但 schema hidden：1 条**——module 层 mavenPlugins（文档标注 prototype、仅指向 project.yaml，印证 HIDDEN_OVERRIDES/D3-2 判定）。
+- **④ 空 doc 回填候选：1 条**——module.pluginInfo（Since::New，文档有完整属性表而 schema doc 为空，属增强非缺陷）；其余 12 条空 doc 键文档亦无标题覆盖（dependencies.bom/swiftPackage/localSwiftPackage、settings.jvm.release 等）。
+
+pluginInfo 文档回填留待后续裁定。

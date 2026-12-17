@@ -9,7 +9,9 @@ extract_schema_data.py — 从开源参考仓库 KDoc（@SchemaDoc）生成 src/
 用法:
     python scripts/extract_schema_data.py            # 校验 + 生成
     python scripts/extract_schema_data.py --check    # 只校验输出与磁盘一致（幂等检查）
+    python scripts/extract_schema_data.py --dump-paths  # 只读：JSON 输出全部可达键路径（供 check_docs_coverage.py）
 """
+import json
 import os
 import re
 import sys
@@ -573,7 +575,12 @@ DEP_UNION_SYNTHETIC = [
 ]
 
 
-def emit():
+def build_model():
+    """构建 schema 节点模型（emit 与 --dump-paths 共用）。返回 (nodes, order)。
+
+    节点构建与 NEW/HIDDEN 判定必须与历史 emit() 行为逐字节一致——
+    --check 幂等锁保证任何重构漂移立即显形。
+    """
     nodes = {}       # name -> list[dict(name, kind_expr, doc, child_name_or_None, new)]
     order = []
 
@@ -637,8 +644,8 @@ def emit():
         return "N_" + cls_name
 
     # Module root = class Module；Project root = class Project
-    module_node = node_for_class("Module")
-    project_node = node_for_class("Project")
+    node_for_class("Module")
+    node_for_class("Project")
 
     build_deps_union()
 
@@ -657,6 +664,41 @@ def emit():
     apply_flags("Project", "project", NEW_KEYS, "new")
     apply_flags("Module", "module", HIDDEN_OVERRIDES, "hidden")
     apply_flags("Project", "project", HIDDEN_OVERRIDES, "hidden")
+    return nodes, order
+
+
+def dump_paths() -> str:
+    """--dump-paths：以 JSON 输出 Module/Project 两棵树全部可达键路径。
+
+    只读（不写盘、不触碰生成产物），供 scripts/check_docs_coverage.py
+    做官方文档键面 ↔ schema 键集交叉校验。路径为点号连接；每条含
+    hidden / new 标记、kind 表达式与 doc 是否为空。
+    """
+    nodes, _order = build_model()
+    out = {}
+    for file_key in ("Module", "Project"):
+        rows = []
+
+        def walk(node_key, prefix):
+            for ent in nodes[node_key]:
+                path = prefix + [ent["name"]]
+                rows.append({
+                    "path": ".".join(path),
+                    "hidden": bool(ent["hidden"]),
+                    "new": bool(ent["new"]),
+                    "kind": ent["kind"],
+                    "doc_empty": ent["doc"] == "",
+                })
+                if ent["child"]:
+                    walk(ent["child"][2:], path)
+
+        walk(file_key, [])
+        out[file_key.lower()] = rows
+    return json.dumps(out, ensure_ascii=False)
+
+
+def emit():
+    nodes, order = build_model()
 
     # ---------- 生成 Rust ----------
     def rust_str(s):
@@ -878,6 +920,10 @@ def main():
     missing = [r for r in required if r not in classes]
     if missing:
         raise SystemExit(f"FATAL: required schema classes not found: {missing}")
+    if "--dump-paths" in sys.argv:
+        # 只读导出：不需要 catalog.kt，也不触碰任何生成产物。
+        print(dump_paths())
+        return
     content = emit()
     byte_validate(content)
     aliases = parse_catalog_kt()
