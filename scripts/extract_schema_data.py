@@ -17,8 +17,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA_DIR = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "schema"
-BUILTIN_CATALOG_YAML = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend" / "schema" / "testResources" / "catalogs" / "built-in-catalogue.yaml"
+CATALOG_KT = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend" / "schema" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "catalogs" / "catalog.kt"
+CATALOG_KT_REV = "7b88bba"
 OUT_FILE = REPO / "src" / "schema_data.rs"
+CATALOG_OUT_FILE = REPO / "src" / "catalog_data.rs"
 
 USER_GUIDE_URL = "https://www.jetbrains.com/help/amper"
 
@@ -223,20 +225,135 @@ def extract_strings(args: str) -> list:
     return out
 
 
-def parse_builtin_catalog_aliases() -> list:
-    """内建目录别名（catalogs/built-in-catalogue.yaml）：`- $compose.ui` 形态的
-    依赖项，剥掉 `$` 前缀返回（`bom:` 映射形态不收）。事实源与 schema KDoc
-    同仓库同版本，CLI 升级时随 schema_data 再生成一并更新。"""
-    if not BUILTIN_CATALOG_YAML.exists():
-        raise SystemExit(f"FATAL: builtin catalogue not found: {BUILTIN_CATALOG_YAML}")
+GATE_BY_VAR = {
+    "dataframeVersion": "kotlin.dataframe",
+    "serializationVersion": "kotlin.serialization",
+    "rpcVersion": "kotlin.rpc",
+    "composeVersion": "compose",
+    "ktorVersion": "ktor",
+    "springBootVersion": "springBoot",
+}
+
+
+def parse_catalog_kt() -> list:
+    """内建目录别名的事实源是 catalog.kt 的 BuiltInCatalog（built-in-catalogue.yaml
+    只是测试夹具）。解析 buildMap 块内每个 put("<alias>", library(...))：
+    - 缩进 8 的 put = 无条件；
+    - 缩进 12 的 put 位于 `if (XxxVersion != null) { ... }` 内 = feature 门控；
+    - 缩进 16 的 put 位于 materialIcons 版本比较块内 = feature + 版本门控。
+    用外层 if 行变量映射 gate；任何不符合上述结构的行显式报错退出，不静默。
+    """
+    if not CATALOG_KT.exists():
+        raise SystemExit(f"FATAL: catalog.kt not found: {CATALOG_KT}")
+    text = CATALOG_KT.read_text(encoding="utf-8")
+    open_m = re.search(r"buildMap \{", text)
+    if not open_m:
+        raise SystemExit("FATAL: buildMap block not found in catalog.kt")
+    depth = 0
+    body_start = None
+    body_end = None
+    for i in range(open_m.end() - 1, len(text)):
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                body_start = open_m.end()
+                body_end = i
+                break
+    if body_start is None:
+        raise SystemExit("FATAL: unbalanced braces after buildMap in catalog.kt")
+    body = text[body_start:body_end]
+
+    stack = []  # (indent, gate, version_rule)
     aliases = []
-    for line in BUILTIN_CATALOG_YAML.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^\s*-\s+(\$[A-Za-z][\w.]*)\s*$", line)
-        if m:
-            aliases.append(m.group(1)[1:])
-    if not aliases:
-        raise SystemExit("FATAL: no builtin catalogue aliases parsed")
+    seen = set()
+    for raw in body.splitlines():
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not stripped:
+            continue
+        if stripped.startswith("//"):
+            continue
+        if "//" in stripped:
+            raise SystemExit(f"FATAL: inline comment inside buildMap: {stripped!r}")
+        m_if = re.match(r"if \((\w+Version) != null\) \{$", stripped)
+        m_ic = re.match(
+            r'if \(ComparableVersion\(composeVersion\.value\) < ComparableVersion\("([^"]+)"\)\) \{$',
+            stripped,
+        )
+        m_put = re.match(r'put\("([A-Za-z][\w.-]*)", library\(', stripped)
+        if stripped == "}":
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            continue
+        if m_if:
+            gate = GATE_BY_VAR.get(m_if.group(1))
+            if gate is None:
+                raise SystemExit(f"FATAL: unknown gating variable: {m_if.group(1)}")
+            if stack and stack[-1][2] is not None:
+                raise SystemExit(f"FATAL: nested gating under version rule: {stripped}")
+            stack.append((indent, gate, None))
+            continue
+        if m_ic:
+            if stack and stack[-1][2] is not None:
+                raise SystemExit(f"FATAL: nested version gating: {stripped}")
+            stack.append((indent, "compose", ("compose", "<", m_ic.group(1))))
+            continue
+        if m_put:
+            gate = None
+            version_rule = None
+            for (ind, g, vr) in reversed(stack):
+                if ind < indent:
+                    gate, version_rule = g, vr
+                    break
+            if indent not in (8, 12, 16):
+                raise SystemExit(f"FATAL: unexpected put indent {indent}: {stripped}")
+            if indent == 8 and (gate is not None or version_rule is not None):
+                raise SystemExit(f"FATAL: gated put at top level: {stripped}")
+            if indent == 12 and (gate is None or version_rule is not None):
+                raise SystemExit(f"FATAL: put without single feature gate: {stripped}")
+            if indent == 16 and (gate is None or version_rule is None):
+                raise SystemExit(f"FATAL: put without version rule: {stripped}")
+            name = m_put.group(1)
+            if name in seen:
+                # catalog.kt 对 compose.preview 重复 put 相同条目：取首次，忽略重复。
+                continue
+            seen.add(name)
+            if version_rule is not None and version_rule != ("compose", "<", "1.8.0"):
+                raise SystemExit(f"FATAL: unexpected version rule: {version_rule}")
+            if version_rule is not None and not name.startswith("compose.materialIcons"):
+                raise SystemExit(f"FATAL: version rule on non-materialIcons alias: {name}")
+            aliases.append((name, gate, version_rule))
+            continue
+        raise SystemExit(f"FATAL: unrecognized line inside buildMap: {stripped!r}")
+    if len(aliases) < 20:
+        raise SystemExit(f"FATAL: implausibly few aliases parsed: {len(aliases)}")
+    if not any(g is None for (_, g, _) in aliases):
+        raise SystemExit("FATAL: no unconditional aliases parsed")
     return aliases
+
+
+def emit_catalog_data(aliases: list) -> str:
+    out = []
+    out.append("//! GENERATED FILE — do not edit by hand.\n")
+    out.append(f"//! Generator: `scripts/extract_schema_data.py`（catalog.kt @ {CATALOG_KT_REV}）。勿手改。\n")
+    out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend/schema/src/org/jetbrains/amper/frontend/catalogs/catalog.kt`\n")
+    out.append("//! BuiltInCatalog（Apache-2.0）。gate = feature 的 module.yaml settings 路径（去尾部 enabled）；\n")
+    out.append("//! version_rule = Some((feature, op, bound)) 版本门控（当前仅 materialIcons 两条）。\n\n")
+    out.append("pub struct BuiltinAlias {\n")
+    out.append("    pub name: &'static str,\n")
+    out.append("    pub gate: Option<&'static str>,\n")
+    out.append("    pub version_rule: Option<(&'static str, &'static str, &'static str)>,\n")
+    out.append("}\n\n")
+    out.append("pub const BUILTIN_ALIASES: &[BuiltinAlias] = &[\n")
+    for (name, gate, vr) in aliases:
+        gate_txt = "None" if gate is None else ('Some("%s")' % gate)
+        vr_txt = "None" if vr is None else ('Some(("%s", "%s", "%s"))' % vr)
+        out.append('    BuiltinAlias { name: "%s", gate: %s, version_rule: %s },\n' % (name, gate_txt, vr_txt))
+    out.append("];\n")
+    return "".join(out)
 
 
 def parse_files():
@@ -552,12 +669,6 @@ def emit():
     out.append("//! GENERATED FILE — do not edit by hand.\n")
     out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)\n")
     out.append("//! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).\n\n")
-    out.append("/// Built-in catalogue aliases for dependency list items (without the leading\n")
-    out.append('/// `$`): e.g. `$compose.ui` -> "compose.ui". From built-in-catalogue.yaml.\n')
-    out.append("pub const BUILTIN_CATALOG_ALIASES: &[&str] = &[\n")
-    for alias in BUILTIN_ALIASES:
-        out.append('    "%s",\n' % alias)
-    out.append("];\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
     out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n}\n\n")
@@ -696,10 +807,9 @@ def byte_validate(content: str):
 
 
 def main():
-    global CLASSES, enums, BUILTIN_ALIASES
+    global CLASSES, enums
     classes, enums = parse_files()
     CLASSES = classes
-    BUILTIN_ALIASES = parse_builtin_catalog_aliases()
     for cd in classes.values():
         parse_props(cd, enums)
     required = ["Module", "Project", "FragmentBase", "Base"]
@@ -708,20 +818,28 @@ def main():
         raise SystemExit(f"FATAL: required schema classes not found: {missing}")
     content = emit()
     byte_validate(content)
+    aliases = parse_catalog_kt()
+    catalog_content = emit_catalog_data(aliases)
     if "--check" in sys.argv:
         current = OUT_FILE.read_text(encoding="utf-8") if OUT_FILE.exists() else None
-        if current == content:
+        current_cat = CATALOG_OUT_FILE.read_text(encoding="utf-8") if CATALOG_OUT_FILE.exists() else None
+        if current == content and current_cat == catalog_content:
             print("check: OK (idempotent)")
         else:
             print("check: MISMATCH")
             sys.exit(1)
     else:
         OUT_FILE.write_text(content, encoding="utf-8", newline="\n")
+        CATALOG_OUT_FILE.write_text(catalog_content, encoding="utf-8", newline="\n")
         n_defs = content.count("Def {")
         n_enum = content.count("Kind::Enum(&[")
         n_new = content.count("Since::New")
         print(f"written {OUT_FILE}")
+        by_gate = {}
+        for (_, g, _) in aliases:
+            by_gate[g or "(unconditional)"] = by_gate.get(g or "(unconditional)", 0) + 1
         print(f"stats: Def entries={n_defs}, Enum kinds={n_enum}, Since::New={n_new}")
+        print(f"written {CATALOG_OUT_FILE} aliases={len(aliases)} by_gate={by_gate}")
 
 
 if __name__ == "__main__":

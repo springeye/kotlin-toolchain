@@ -195,16 +195,17 @@ fn is_mapping_form_item(item: &str) -> bool {
 
 /// A `dependencies` list item: `$catalog.` ref, `module:` ref, or Maven
 /// coordinate / official shorthand.
-fn dependencie_problem(item: &str) -> Option<String> {
+fn dependencie_problem(item: &str, compose_enabled: bool) -> Option<String> {
     let item = item.trim();
     if item.is_empty() || item.starts_with('#') {
         return None;
     }
-    if item.starts_with("$catalog.")
-        || item.starts_with("$libs.")
-        || item.starts_with("$compose.")
-        || item.starts_with("module:")
-    {
+    // $compose.* 仅在 compose 启用时放行（与 CLI 门控一致）；
+    // 未启用时落 bad-dependency 警告。
+    if item.starts_with("$compose.") && compose_enabled {
+        return None;
+    }
+    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return None;
     }
     if is_legal_coordinate(item) {
@@ -351,6 +352,7 @@ fn check(
     file: SchemaFile,
     top_keys: &[String],
     require_product: bool,
+    compose_enabled: bool,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -467,7 +469,7 @@ fn check(
 
         if in_dependencies
             && let Some(item) = trimmed.strip_prefix("- ")
-            && let Some(problem) = dependencie_problem(item)
+            && let Some(problem) = dependencie_problem(item, compose_enabled)
         {
             out.push(line_diagnostic(
                 i,
@@ -522,11 +524,26 @@ fn check(
 
 /// Structural diagnostics for one `module.yaml` text.
 pub fn check_module_yaml(text: &str) -> Vec<Diagnostic> {
+    compose_gated_check_module_yaml(
+        text,
+        matches!(
+            crate::completion::text_feature_state(text, "compose"),
+            crate::completion::FeatureState::Enabled
+        ),
+    )
+}
+
+/// apply 链感知入口（lib.rs 接线）：`compose_enabled` 由调用方沿 apply 链求值。
+pub fn check_module_yaml_with_compose(text: &str, compose_enabled: bool) -> Vec<Diagnostic> {
+    compose_gated_check_module_yaml(text, compose_enabled)
+}
+
+fn compose_gated_check_module_yaml(text: &str, compose_enabled: bool) -> Vec<Diagnostic> {
     let keys: Vec<String> = schema_data::top_keys(SchemaFile::Module)
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(text, SchemaFile::Module, &keys, true)
+    check(text, SchemaFile::Module, &keys, true, compose_enabled)
 }
 
 /// Structural diagnostics for one `project.yaml` text (no `product` rule).
@@ -535,7 +552,9 @@ pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(text, SchemaFile::Project, &keys, false)
+    // project.yaml 无 settings，compose 门控不适用：$compose.* 保守放行，
+    // 不在 project 层引入新警告。
+    check(text, SchemaFile::Project, &keys, false, true)
 }
 
 #[cfg(test)]
@@ -673,8 +692,19 @@ mod tests {
     fn compose_builtins_are_accepted() {
         // Compose-enabled modules provide the `$compose.preview` / `$compose.uiTooling`
         // built-in aliases; `kotlin check` passes on a real project using them.
-        let text = "product: jvm/app\ndependencies:\n  - $compose.preview\n  - $compose.uiTooling\n";
+        let text = "settings:\n  compose: enabled\nproduct: jvm/app\ndependencies:\n  - $compose.preview\n  - $compose.uiTooling\n";
         assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn compose_builtins_warn_when_compose_disabled() {
+        // compose 未启用 → `$compose.*` 与 CLI 一致不再放行，落 bad-dependency 警告。
+        let text = "product: jvm/app\ndependencies:\n  - $compose.preview\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["bad-dependency"]);
+        // 显式关闭同样警告。
+        let off = "settings:\n  compose:\n    enabled: false\nproduct: jvm/app\ndependencies:\n  - $compose.ui\n";
+        assert_eq!(codes(&check_module_yaml(off)), ["bad-dependency"]);
     }
 
     #[test]

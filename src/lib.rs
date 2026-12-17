@@ -31,6 +31,10 @@ mod schema_keys;
 #[allow(dead_code)]
 mod schema_data;
 
+// 内建目录别名生成表（catalog.kt BuiltInCatalog → scripts/extract_schema_data.py）。
+#[allow(dead_code)]
+mod catalog_data;
+
 // `kotlin build` diagnostic output → editor diagnostics (Task 7).
 #[allow(dead_code)]
 mod problems;
@@ -285,6 +289,7 @@ impl Providers for Main {
             completion::cached_cli_version(),
             Some(&doc.text),
             &module_platforms,
+            Some((root.as_str(), doc.path.as_str(), &read)),
         );
         items.extend(completion::catalog_completions(&keys, &prefix));
         // On a bare `- ` list-item line in a dependency section the refs are
@@ -545,7 +550,28 @@ impl DiagnosticsProvider for Main {
         // `my-module.yaml` must not be treated as `module.yaml`.
         let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
         if file == "module.yaml" {
-            let mut out = diagnostics_check::check_module_yaml(&doc.text);
+            // compose 门控沿 apply 链求值（与 CLI 判定权一致）。
+            let dir = std::path::Path::new(&doc.path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_root_of(&doc.path, &read);
+            let mut visited = std::collections::HashSet::new();
+            let compose_enabled = matches!(
+                runconfigs::feature_state_via_chain(
+                    &root,
+                    &dir,
+                    &doc.text,
+                    "compose",
+                    &read,
+                    &mut visited,
+                ),
+                Some(true)
+            );
+            let mut out =
+                diagnostics_check::check_module_yaml_with_compose(&doc.text, compose_enabled);
             // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
             // whole-document error instead of dropping them silently.
             if model::parse_module_yaml(&doc.text, &doc.path).is_err() {

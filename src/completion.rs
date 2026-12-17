@@ -25,9 +25,10 @@ const DEP_PLATFORM_VARIANTS: [&str; 3] = ["android", "ios", "jvm"];
 /// The two reference prefixes understood inside dependency lists.
 pub const REF_PREFIXES: [&str; 2] = ["$catalog.", "$libs."];
 
-/// Compose built-in dependency aliases: generated from the official
-/// `built-in-catalogue.yaml` of the reference checkout (see
-/// `schema_data::BUILTIN_CATALOG_ALIASES` / docs/module-yaml-schema.md).
+/// Built-in catalogue aliases: generated from catalog.kt `BuiltInCatalog`
+/// (`src/catalog_data.rs`) and evaluated against the document's `settings:`
+/// section — a feature's aliases are only offered when that feature is
+/// enabled (see `text_feature_state` / docs/module-yaml-schema.md).
 
 fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionItem {
     let mut it = CompletionItem::new(label, kind);
@@ -397,7 +398,15 @@ pub fn module_yaml_completions_with_cli(
     parent_path: &[String],
     cli: (u32, u32, u32),
 ) -> Vec<CompletionItem> {
-    module_yaml_completions_with_context(line_prefix, at_line_start, parent_path, cli, None, &[])
+    module_yaml_completions_with_context(
+        line_prefix,
+        at_line_start,
+        parent_path,
+        cli,
+        None,
+        &[],
+        None,
+    )
 }
 
 /// Same as [`module_yaml_completions_with_cli`] with the module context
@@ -413,6 +422,7 @@ pub fn module_yaml_completions_with_context(
     cli: (u32, u32, u32),
     doc_text: Option<&str>,
     module_platforms: &[String],
+    chain: Option<(&str, &str, &dyn Fn(&str) -> Option<String>)>,
 ) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
     let written: Vec<String> = doc_text
@@ -468,14 +478,19 @@ pub fn module_yaml_completions_with_context(
             .iter()
             .map(|p| item(p, CompletionKind::Constant, Some("catalog reference")))
             .collect();
-        // Compose built-in aliases from the official built-in catalogue
-        // (generated data; `kotlin check` accepted them on a real project).
-        for alias in crate::schema_data::BUILTIN_CATALOG_ALIASES {
-            items.push(item(
-                &format!("${alias}"),
-                CompletionKind::Constant,
-                Some("built-in catalogue alias"),
-            ));
+        // Built-in aliases from the official BuiltInCatalog, filtered by the
+        // feature gates evaluated on the current document (and, when wired,
+        // its apply-template chain).
+        match chain {
+            Some((root, doc_path, read)) => {
+                items.extend(builtin_alias_items_chain(
+                    doc_text.unwrap_or(""),
+                    root,
+                    doc_path,
+                    read,
+                ));
+            }
+            None => items.extend(builtin_alias_items(doc_text)),
         }
         return items;
     }
@@ -818,6 +833,285 @@ pub fn declared_toml_library_keys(toml_text: &str) -> Vec<String> {
     keys
 }
 
+// ---- 条件化内建目录补全模型（事实源 catalog.kt BuiltInCatalog）----
+
+/// `settings:` 节内一个键的扫描结果：缩进、从 `settings` 起的点路径、
+/// 键名与冒号后的原始值（已剥行尾注释）。
+struct SettingsKv {
+    indent: usize,
+    path: Vec<String>,
+    key: String,
+    value: String,
+}
+
+/// `key: value` 切分（首个冒号；值剥行尾 ` #` 注释）。无冒号 → None。
+fn split_yaml_kv(t: &str) -> Option<(String, String)> {
+    let (k, v) = t.split_once(':')?;
+    let mut value = v.trim();
+    if let Some(pos) = value.find(" #") {
+        value = value[..pos].trim();
+    }
+    Some((k.trim().to_string(), value.to_string()))
+}
+
+/// 逐行展开 `settings:` 节（块式映射；流式 `{ ... }` 不展开，按缺席处理）。
+fn settings_kv_lines(text: &str) -> Vec<SettingsKv> {
+    const SETTINGS_KEY: &str = "settings";
+    let mut in_section = false;
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - t.len();
+        let Some((key, value)) = split_yaml_kv(t) else {
+            continue;
+        };
+        if indent == 0 {
+            if in_section {
+                break; // `settings:` 节结束（下一个顶层键）。
+            }
+            if key == SETTINGS_KEY && value.is_empty() {
+                in_section = true;
+                stack.clear();
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+            stack.pop();
+        }
+        let mut path: Vec<String> = stack.iter().map(|(_, k)| k.clone()).collect();
+        path.push(key.clone());
+        out.push(SettingsKv {
+            indent,
+            path,
+            key,
+            value,
+        });
+        stack.push((indent, out.last().unwrap().key.clone()));
+    }
+    out
+}
+
+/// feature 门控的文本判定结果（`settings:` 节扫描）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FeatureState {
+    /// 单行式 `<feature>: enabled` 或块式内 `enabled: true`。
+    Enabled,
+    /// `enabled: false`、feature 块内没有 enabled 行，或 feature 完全未提及。
+    Disabled,
+    /// 提及了 feature 但取值无法判定（解析异常）——调用方保守降级。
+    Unknown,
+    /// `settings:` 节内完全未提及该 feature（未配置 ≠ 显式关闭）。
+    Absent,
+}
+
+/// 扫描 `settings:` 节判定 `<feature>`（点路径，如 "kotlin.dataframe"）的
+/// 启用状态。习语对齐 runconfigs 的 compose 判定：单行式 `<feature>: enabled`、
+/// 块式 `<feature>:`（enabled true/false 或缺省缺省=未启用）。
+pub fn text_feature_state(text: &str, feature: &str) -> FeatureState {
+    let mut seen_block = false;
+    for kv in settings_kv_lines(text) {
+        let joined = kv.path.join(".");
+        if joined == feature {
+            match kv.value.as_str() {
+                "" => seen_block = true, // 块式：等待子键 enabled。
+                "enabled" => return FeatureState::Enabled,
+                _ => return FeatureState::Unknown, // 其他内联值（版本串等）无法判定。
+            }
+        } else if joined == format!("{feature}.enabled") {
+            match kv.value.as_str() {
+                "true" => return FeatureState::Enabled,
+                "false" => return FeatureState::Disabled,
+                _ => return FeatureState::Unknown,
+            }
+        }
+    }
+    if seen_block {
+        FeatureState::Disabled // 块内无 enabled 行 → 未启用。
+    } else {
+        FeatureState::Absent // 未提及 → 未配置（由调用方定夺，apply 链可续查）。
+    }
+}
+
+/// `settings:` 节内 `<feature>` 块的 `version:` 子键值（剥引号）；无 → None。
+pub fn text_feature_version(text: &str, feature: &str) -> Option<String> {
+    let kvs = settings_kv_lines(text);
+    let depth = feature.split('.').count();
+    for (i, kv) in kvs.iter().enumerate() {
+        if kv.path.len() == depth && kv.path.join(".") == feature && kv.value.is_empty() {
+            for next in &kvs[i + 1..] {
+                if next.path.len() <= kv.path.len() {
+                    break; // 离开 feature 块。
+                }
+                if next.path.len() == depth + 1 && next.key == "version" {
+                    let v = next.value.trim_matches('"').trim_matches('\'');
+                    return if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 版本比较 `<`：逐段取前导数字；带 qualifier 的版本（如 1.8.0-beta01）
+/// 小于无 qualifier 的同数值版本（ComparableVersion 语义）。首段无数字 → None。
+fn version_lt(value: &str, bound: &str) -> Option<bool> {
+    fn parse(s: &str) -> Option<(Vec<u32>, bool)> {
+        let mut nums = Vec::new();
+        let mut qualified = false;
+        for seg in s.split('.') {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                if nums.is_empty() {
+                    return None;
+                }
+                qualified = true;
+                nums.push(0);
+            } else {
+                nums.push(digits.parse::<u32>().ok()?);
+                if seg.len() > digits.len() {
+                    qualified = true;
+                }
+            }
+        }
+        Some((nums, qualified))
+    }
+    let (a, a_qual) = parse(value)?;
+    let (b, _) = parse(bound)?;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return Some(x < y);
+        }
+    }
+    Some(a_qual)
+}
+
+fn alias_item(name: &str) -> CompletionItem {
+    item(
+        &format!("${name}"),
+        CompletionKind::Constant,
+        Some("built-in catalogue alias"),
+    )
+}
+
+/// 按门控过滤后的内建目录别名补全项。任一 feature 无法判定（Unknown）→
+/// 保守降级：只提供无门控的 4 个 kotlin.* 别名；materialIcons 两条还需
+/// compose 版本 < 1.8.0，版本解析不到或比较失败 → 排除。
+fn builtin_alias_items_impl(
+    gate: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Vec<CompletionItem> {
+    use crate::catalog_data::BUILTIN_ALIASES;
+    let mut gates: Vec<&str> = BUILTIN_ALIASES.iter().filter_map(|a| a.gate).collect();
+    gates.sort_unstable();
+    gates.dedup();
+    if gates.iter().any(|g| gate(g).is_none()) {
+        return BUILTIN_ALIASES
+            .iter()
+            .filter(|a| a.gate.is_none())
+            .map(|a| alias_item(a.name))
+            .collect();
+    }
+    BUILTIN_ALIASES
+        .iter()
+        .filter(|a| {
+            let Some(g) = a.gate else {
+                return true;
+            };
+            if !gate(g).unwrap_or(false) {
+                return false;
+            }
+            match a.version_rule {
+                None => true,
+                Some((_, _, bound)) => matches!(
+                    compose_version().and_then(|v| version_lt(&v, bound)),
+                    Some(true)
+                ),
+            }
+        })
+        .map(|a| alias_item(a.name))
+        .collect()
+}
+
+fn text_gate_bool(text: &str, feature: &str) -> Option<bool> {
+    match text_feature_state(text, feature) {
+        FeatureState::Enabled => Some(true),
+        FeatureState::Disabled | FeatureState::Absent => Some(false),
+        FeatureState::Unknown => None,
+    }
+}
+
+/// 纯文本（无 apply 链）求值入口：`doc_text` 为当前文档全文。
+pub fn builtin_alias_items(doc_text: Option<&str>) -> Vec<CompletionItem> {
+    let text = doc_text.unwrap_or("");
+    builtin_alias_items_impl(&|f| text_gate_bool(text, f), &|| {
+        text_feature_version(text, "compose")
+    })
+}
+
+/// compose 版本值的 apply 链查找：本体 → 沿 `apply:` 模板递归，首个命中即返回。
+fn feature_version_via_chain(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(v) = text_feature_version(text, "compose") {
+        return Some(v);
+    }
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            let pdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(v) = feature_version_via_chain(&t, root, &pdir, read) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// apply 链感知入口（lib.rs 接线）：`root` 项目根、`doc_path` 文档路径、
+/// `read` 宿主读文件。feature 判定先看本体，再沿 apply 链；链上任一文件
+/// 出现 Unknown → 保守降级。
+pub fn builtin_alias_items_chain(
+    doc_text: &str,
+    root: &str,
+    doc_path: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<CompletionItem> {
+    let dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    builtin_alias_items_impl(
+        &|f| {
+            let mut visited = std::collections::HashSet::new();
+            crate::runconfigs::feature_state_via_chain(root, &dir, doc_text, f, read, &mut visited)
+        },
+        &|| feature_version_via_chain(doc_text, root, &dir, read),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,10 +1259,108 @@ mod tests {
 
     #[test]
     fn under_deps_offers_compose_builtins() {
+        // compose 未启用 → 不提供 $compose.*（门控求值）。
         let items = module_yaml_completions("  - $compo", false, &["dependencies".to_string()]);
         let ls = labels(&items);
-        assert!(ls.contains(&"$compose.preview".to_string()));
-        assert!(ls.contains(&"$compose.uiTooling".to_string()));
+        assert!(!ls.iter().any(|l| l.starts_with("$compose.")));
+    }
+
+    fn alias_labels(doc: &str) -> Vec<String> {
+        module_yaml_completions_with_context(
+            "  - ",
+            false,
+            &["dependencies".to_string()],
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+        )
+        .into_iter()
+        .map(|i| i.label)
+        .collect()
+    }
+
+    #[test]
+    fn builtin_aliases_gated_by_compose() {
+        let on = alias_labels("settings:\n  compose: enabled\n");
+        assert!(on.contains(&"$compose.preview".to_string()));
+        assert!(on.contains(&"$compose.uiTooling".to_string()));
+        // catalog.kt 全量：测试夹具 yaml 里没有的条目也在列。
+        assert!(on.contains(&"$compose.uiTest".to_string()));
+        assert!(on.contains(&"$compose.uiBackHandler".to_string()));
+        assert!(on.contains(&"$compose.desktop.common".to_string()));
+        assert!(on.contains(&"$compose.desktop.currentOs".to_string()));
+        assert!(on.contains(&"$compose.hotReload.runtimeApi".to_string()));
+        let off = alias_labels("settings:\n  compose:\n    enabled: false\n");
+        assert!(!off.iter().any(|l| l.starts_with("$compose.")));
+        // 块式缺省（无 enabled 行）→ 未启用。
+        let default_off = alias_labels("settings:\n  compose:\n    experimental: true\n");
+        assert!(!default_off.iter().any(|l| l.starts_with("$compose.")));
+    }
+
+    #[test]
+    fn builtin_aliases_unconditional_kotlin_always_offered() {
+        for doc in ["", "settings:\n  ktor: enabled\n"] {
+            let ls = alias_labels(doc);
+            for a in [
+                "$kotlin.test",
+                "$kotlin.test.junit",
+                "$kotlin.test.junit5",
+                "$kotlin.reflect",
+            ] {
+                assert!(
+                    ls.contains(&a.to_string()),
+                    "unconditional {a} missing: {ls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_aliases_gated_by_ktor_and_nested_kotlin_features() {
+        let on = alias_labels("settings:\n  ktor: enabled\n");
+        assert!(on.contains(&"$ktor.client".to_string()));
+        assert!(on.contains(&"$ktor.server.netty".to_string()));
+        let off = alias_labels("");
+        assert!(!off.iter().any(|l| l.starts_with("$ktor.")));
+
+        let df = alias_labels("settings:\n  kotlin:\n    dataframe: enabled\n");
+        assert!(df.contains(&"$kotlin.dataframe.json".to_string()));
+        assert!(df.contains(&"$kotlin.serialization.json".to_string()) == false);
+        let ser = alias_labels("settings:\n  kotlin:\n    serialization:\n      enabled: true\n");
+        assert!(ser.contains(&"$kotlin.serialization.protobuf".to_string()));
+        let rpc = alias_labels("settings:\n  kotlin:\n    rpc: enabled\n");
+        assert!(rpc.contains(&"$kotlin.rpc.krpc.serialization.json".to_string()));
+        let spring = alias_labels("settings:\n  springBoot: enabled\n");
+        assert!(spring.contains(&"$spring.boot.starter.web".to_string()));
+        let spring_off = alias_labels("");
+        assert!(!spring_off.iter().any(|l| l.starts_with("$spring.")));
+    }
+
+    #[test]
+    fn material_icons_gated_by_compose_version() {
+        let old = alias_labels("settings:\n  compose:\n    enabled: true\n    version: 1.7.3\n");
+        assert!(old.contains(&"$compose.materialIconsCore".to_string()));
+        assert!(old.contains(&"$compose.materialIconsExtended".to_string()));
+        let new = alias_labels("settings:\n  compose:\n    enabled: true\n    version: 1.8.0\n");
+        assert!(!new.iter().any(|l| l.starts_with("$compose.materialIcons")));
+        assert!(new.contains(&"$compose.ui".to_string()));
+        // beta 里程碑 < 正式版（ComparableVersion 语义）。
+        let beta =
+            alias_labels("settings:\n  compose:\n    enabled: true\n    version: 1.8.0-beta01\n");
+        assert!(beta.contains(&"$compose.materialIconsCore".to_string()));
+        // 版本解析不到 → 排除两条。
+        let nov = alias_labels("settings:\n  compose: enabled\n");
+        assert!(!nov.iter().any(|l| l.starts_with("$compose.materialIcons")));
+    }
+
+    #[test]
+    fn parse_failure_degrades_to_unconditional_only() {
+        // 取值无法判定 → 保守降级：只给 4 个无条件 kotlin.*。
+        let ls = alias_labels("settings:\n  compose: banana\n  ktor: whatever\n");
+        assert!(ls.contains(&"$kotlin.reflect".to_string()));
+        assert!(!ls.iter().any(|l| l.starts_with("$compose.")));
+        assert!(!ls.iter().any(|l| l.starts_with("$ktor.")));
     }
 
     #[test]
@@ -1312,7 +1704,8 @@ mod tests {
         // D3-1：settings 二级键按模块 platforms 过滤——android 键需 android
         // 平台、native 需 ios；platforms 未知（空）不过滤。
         let path = ["settings".to_string()];
-        let all = module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[]);
+        let all =
+            module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[], None);
         let jvm_only = module_yaml_completions_with_context(
             "    ",
             true,
@@ -1320,6 +1713,7 @@ mod tests {
             (0, 14, 1),
             None,
             &["jvm".to_string()],
+            None,
         );
         let jvm_android = module_yaml_completions_with_context(
             "    ",
@@ -1328,6 +1722,7 @@ mod tests {
             (0, 14, 1),
             None,
             &["jvm".to_string(), "android".to_string()],
+            None,
         );
         assert!(
             labels(&all).contains(&"android".to_string()),
@@ -1350,7 +1745,7 @@ mod tests {
         // D3-1：排除已写键（doc_text 取光标之前的行）。
         let doc = "product:\n  type: jvm/app\ndependencies:\n  - $libs.ktor\n";
         let items =
-            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[]);
+            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[], None);
         let ls = labels(&items);
         assert!(
             !ls.contains(&"product".to_string()),
@@ -1366,8 +1761,15 @@ mod tests {
         );
         // 已写的变体形态（@<platform> 前缀变体）同样排除基键建议。
         let doc2 = "dependencies@android:\n  - $libs.ktor\n";
-        let items =
-            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc2), &[]);
+        let items = module_yaml_completions_with_context(
+            "  ",
+            true,
+            &[],
+            (0, 14, 1),
+            Some(doc2),
+            &[],
+            None,
+        );
         assert!(
             !labels(&items).contains(&"dependencies".to_string()),
             "written variant hides base key"

@@ -364,15 +364,15 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
 
 /// 依赖项是否为 bad-dependency 形态（与 `diagnostics_check::
 /// dependencie_problem` 同语义）：非引用、非合法坐标/官方简写。
-fn is_bad_dependency_item(item: &str) -> bool {
+fn is_bad_dependency_item(item: &str, compose_enabled: bool) -> bool {
     if item.is_empty() || item.starts_with('#') {
         return false;
     }
-    if item.starts_with("$catalog.")
-        || item.starts_with("$libs.")
-        || item.starts_with("$compose.")
-        || item.starts_with("module:")
-    {
+    // $compose.* 仅在 compose 启用时放行（与诊断门控一致）。
+    if item.starts_with("$compose.") && compose_enabled {
+        return false;
+    }
+    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return false;
     }
     !is_maven_coordinate(item)
@@ -469,6 +469,7 @@ fn bad_dependency_catalog_actions(
     doc_text: &str,
     selection: Range,
 ) -> Vec<CodeAction> {
+    let compose_enabled = doc_compose_enabled(doc_path, doc_text);
     let vocabulary = catalog_vocabulary(doc_path, doc_text);
     if vocabulary.is_empty() {
         return Vec::new();
@@ -498,7 +499,7 @@ fn bad_dependency_catalog_actions(
         let item = item.trim();
         // `@` 后缀（非法版本标注之类）不参与键匹配。
         let candidate = item.split('@').next().unwrap_or(item).trim();
-        if !is_bad_dependency_item(item) {
+        if !is_bad_dependency_item(item, compose_enabled) {
             continue;
         }
         let Some(hit) = vocabulary
@@ -527,6 +528,47 @@ fn bad_dependency_catalog_actions(
         });
     }
     out
+}
+
+/// 文档的 compose 启用状态（apply 链感知，快照判定——code actions 稀少）。
+fn doc_compose_enabled(doc_path: &str, doc_text: &str) -> bool {
+    let dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let root = find_project_root(doc_path);
+    let mut visited = std::collections::HashSet::new();
+    matches!(
+        crate::runconfigs::feature_state_via_chain(
+            &root,
+            &dir,
+            doc_text,
+            "compose",
+            &read_doc_text,
+            &mut visited,
+        ),
+        Some(true)
+    )
+}
+
+/// 向上查找项目根（project.yaml / libs.versions.toml 所在目录）；找不到 → 文档目录。
+fn find_project_root(doc_path: &str) -> String {
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        for name in ["project.yaml", "libs.versions.toml"] {
+            let p = d.join(name).to_string_lossy().replace('\\', "/");
+            if read_doc_text(&p).is_some() {
+                return d.to_string_lossy().replace('\\', "/");
+            }
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
 }
 
 // ---- P10-W4I ⑥：AmperExpandShorthandPropertyIntention ----

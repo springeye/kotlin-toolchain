@@ -119,33 +119,16 @@ pub fn config_id_kind(module: &str, kind: &str) -> String {
 /// 两种官方习语：`compose: enabled`（`settings:` 下的单行式）与
 /// `compose:` 块内紧跟 `enabled: true`（dsm_mobile templates/ 模板实测形）。
 fn text_compose_enabled(text: &str) -> bool {
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t == "compose: enabled" {
-            return true;
-        }
-        if t == "compose:" {
-            // `compose:` 块的首个非空非注释行是 `enabled: true` → 启用。
-            let enabled = lines[i + 1..]
-                .iter()
-                .find(|l| {
-                    let s = l.trim();
-                    !s.is_empty() && !s.starts_with('#')
-                })
-                .is_some_and(|next| next.trim() == "enabled: true");
-            if enabled {
-                return true;
-            }
-        }
-    }
-    false
+    matches!(
+        crate::completion::text_feature_state(text, "compose"),
+        crate::completion::FeatureState::Enabled
+    )
 }
 
 /// 解析 `apply:` 引用清单（Amper 模板机制）：块式
 /// `apply:\n  - //templates/x.module-template.yaml` 与内联
 /// `apply: [//a, //b]` 两种形态。无 `apply:` → 空。
-fn apply_entries(text: &str) -> Vec<String> {
+pub(crate) fn apply_entries(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_list = false;
     for line in text.lines() {
@@ -183,7 +166,7 @@ fn apply_entries(text: &str) -> Vec<String> {
 }
 
 /// `//path` 相对项目根解析；其余条目相对当前文件所在目录解析。
-fn resolve_apply_path(root: &str, dir: &str, entry: &str) -> String {
+pub(crate) fn resolve_apply_path(root: &str, dir: &str, entry: &str) -> String {
     let root = root.trim_end_matches(['/', '\\']);
     if let Some(rest) = entry.strip_prefix("//") {
         if rest.is_empty() {
@@ -205,9 +188,32 @@ fn compose_via_chain(
     read: &dyn Fn(&str) -> Option<String>,
     visited: &mut std::collections::HashSet<String>,
 ) -> bool {
-    if text_compose_enabled(text) {
-        return true;
+    matches!(
+        feature_state_via_chain(root, dir, text, "compose", read, visited),
+        Some(true)
+    )
+}
+
+/// 泛化的 feature（点路径，如 "kotlin.dataframe"）启用状态 apply 链判定。
+/// 返回：Some(true/false) = 判定成立；None = 链上出现「无法判定」
+/// （解析异常），调用方应保守降级。本体与全链都未提及 → Some(false)。
+pub(crate) fn feature_state_via_chain(
+    root: &str,
+    dir: &str,
+    text: &str,
+    feature: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<bool> {
+    use crate::completion::FeatureState;
+    match crate::completion::text_feature_state(text, feature) {
+        FeatureState::Enabled => return Some(true),
+        // 本体显式 enabled: false / 块内缺省 = 覆盖模板，直接否定。
+        FeatureState::Disabled => return Some(false),
+        FeatureState::Unknown => return None,
+        FeatureState::Absent => {}
     }
+    let mut unknown = false;
     for entry in apply_entries(text) {
         let path = resolve_apply_path(root, dir, &entry);
         if path.is_empty() || !visited.insert(path.clone()) {
@@ -218,12 +224,14 @@ fn compose_via_chain(
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if compose_via_chain(root, &pdir, &t, read, visited) {
-                return true;
+            match feature_state_via_chain(root, &pdir, &t, feature, read, visited) {
+                Some(true) => return Some(true),
+                None => unknown = true,
+                Some(false) => {}
             }
         }
     }
-    false
+    if unknown { None } else { Some(false) }
 }
 
 /// P8：判定模块是否启用 Compose——先看 module.yaml 本体，再沿 `apply:`
