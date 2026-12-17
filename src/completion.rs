@@ -763,31 +763,50 @@ fn ordered_candidates(doc_path: &str, prefix: &str) -> Vec<String> {
 
 /// Location (0-based line, UTF-16 columns) of a YAML declaration of `key`:
 /// any indented `key:` line, preferring one inside the top-level `catalog:`
-/// section over same-named keys elsewhere (e.g. under `defaults:`).
+/// section over same-named keys elsewhere (e.g. under `defaults:`), and an
+/// exact key over a Gradle-folded alias (`androidx-activity-compose`
+/// matches the `$libs.androidx.activity.compose` reference).
 fn yaml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
     let catalog_section_at = content
         .lines()
         .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
-    let mut fallback: Option<(usize, &str)> = None;
+    let mut exact_in_section: Option<(usize, u32, u32)> = None;
+    let mut exact_fallback: Option<(usize, u32, u32)> = None;
+    let mut folded: Option<(usize, u32, u32)> = None;
     for (i, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(key)
-            && rest.starts_with(':')
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        let name = &trimmed[..colon];
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
         {
-            let in_catalog_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
-            if in_catalog_section {
-                let col = utf16_col(line, line.len() - trimmed.len());
-                return Some((i, col, col + key.encode_utf16().count() as u32));
+            continue;
+        }
+        let exact = name == key;
+        if !exact && catalog_segments(name) != catalog_segments(key) {
+            continue;
+        }
+        let col = utf16_col(line, line.len() - trimmed.len());
+        let span = name.encode_utf16().count() as u32;
+        let hit = (i, col, col + span);
+        let in_catalog_section = catalog_section_at.map(|s| i > s).unwrap_or(false);
+        if exact && in_catalog_section {
+            if exact_in_section.is_none() {
+                exact_in_section = Some(hit);
             }
-            if fallback.is_none() {
-                fallback = Some((i, line));
+        } else if exact {
+            if exact_fallback.is_none() {
+                exact_fallback = Some(hit);
             }
+        } else if folded.is_none() {
+            folded = Some(hit);
         }
     }
-    fallback.map(|(i, line)| {
-        let col = utf16_col(line, line.len() - line.trim_start().len());
-        (i, col, col + key.encode_utf16().count() as u32)
-    })
+    exact_in_section.or(exact_fallback).or(folded)
 }
 
 /// Whether `name` looks like a version-catalog entry name (alnum plus the
@@ -799,10 +818,28 @@ fn is_catalog_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
+/// Gradle-style catalog alias segments: `-`, `_` and `.` inside an alias are
+/// all segment separators, and a `$libs.`/`$catalog.` reference spells the
+/// segments joined with dots. Official CLI semantics —
+/// simple-gradle-version-catalog{.toml,.yaml,.result.txt} in the reference
+/// sources resolve `my-lib` and `my_lib_with_underscores` from
+/// `$libs.my.lib` / `$libs.my.lib.with.underscores`.
+fn catalog_segments(name: &str) -> Vec<&str> {
+    name.split(|c| c == '-' || c == '_' || c == '.')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Exact alias match first, then Gradle-style segment folding
+/// (`my-lib` matches the `$libs.my.lib` reference).
+fn catalog_name_matches(name: &str, key: &str) -> bool {
+    name == key || catalog_segments(name) == catalog_segments(key)
+}
+
 /// Location of a TOML declaration of `key` in a `libs.versions.toml`:
 /// either an inline assignment `name = …` (the `[versions]` table style) or
 /// a section header `[libraries.<key>]` / `[versions.<key>]`. Scanned
-/// linearly; the first match wins.
+/// linearly; an exact alias match wins over a Gradle-folded one.
 fn toml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
     for (i, line) in content.lines().enumerate() {
         let trimmed = line.trim();
@@ -813,7 +850,7 @@ fn toml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
                 let segs: Vec<&str> = inner.split('.').collect();
                 if segs.len() >= 2
                     && (segs[0] == "libraries" || segs[0] == "versions")
-                    && segs[1..].join(".") == key
+                    && catalog_name_matches(&segs[1..].join("."), key)
                 {
                     let col = utf16_col(line, line.len() - line.trim_start().len());
                     let span = trimmed[..=end].encode_utf16().count() as u32;
@@ -828,7 +865,7 @@ fn toml_declaration(content: &str, key: &str) -> Option<(usize, u32, u32)> {
         // Inline assignment: `name = …` (value may be a string or a table).
         if let Some(eq) = trimmed.find('=') {
             let name = trimmed[..eq].trim().trim_matches('"');
-            if name == key && is_catalog_name(name) {
+            if catalog_name_matches(name, key) && is_catalog_name(name) {
                 let col = utf16_col(line, line.len() - line.trim_start().len());
                 return Some((i, col, col + name.encode_utf16().count() as u32));
             }
@@ -866,6 +903,75 @@ pub fn catalog_definition(
                 range: Range {
                     start: Position::new(i as u32, col),
                     end: Position::new(i as u32, end),
+                },
+            });
+        }
+    }
+    None
+}
+
+/// The `//project-root-relative` path referenced at `at`: any `//`-prefixed
+/// word on the line (`//templates/foo.module-template.yaml` in `apply`,
+/// `//shared` in dependency lists — the official plugin navigates these
+/// through AmperPathReference / AmperTemplateFileReference /
+/// AmperModuleDependencyReference). Returns the path text and its UTF-16 span.
+/// A `//` inside a URL scheme (`https://…`) is not a reference.
+fn path_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
+    let line = text.lines().nth(at.line as usize)?;
+    let mut u16_off = 0u32;
+    let mut byte_off = 0usize;
+    for ch in line.chars() {
+        if u16_off + ch.len_utf16() as u32 > at.character {
+            break;
+        }
+        u16_off += ch.len_utf16() as u32;
+        byte_off += ch.len_utf8();
+    }
+    let is_path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@');
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("//") {
+        let start = from + rel;
+        // URL scheme guard: the `//` of `https://…` has a `:` directly before it.
+        if start > 0 && line[..start].ends_with(':') {
+            from = start + 2;
+            continue;
+        }
+        let path_end = line[start..]
+            .find(|c: char| !is_path_char(c))
+            .map(|r| start + r)
+            .unwrap_or(line.len());
+        if path_end > start + 2 && byte_off >= start && byte_off <= path_end {
+            let col = utf16_col(line, start);
+            let word = line[start..path_end].to_string();
+            let end_col = col + word.encode_utf16().count() as u32;
+            return Some((word, col, end_col));
+        }
+        from = path_end.max(start + 2);
+    }
+    None
+}
+
+/// Definition of the `//…` project-root-relative path at `at` (`root` is the
+/// project.yaml root, matching the `//path` resolution semantics): the file
+/// itself when it exists, else `<dir>/module.yaml` for a module directory.
+pub fn path_reference_definition(
+    root: &str,
+    text: &str,
+    at: Position,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<Location> {
+    let (path, _col, _end) = path_at(text, at)?;
+    let rel = path.trim_start_matches('/');
+    let base = root.trim_end_matches('/');
+    let target = format!("{base}/{rel}");
+    let module = format!("{target}/module.yaml");
+    for candidate in [target, module] {
+        if read(&candidate).is_some() {
+            return Some(Location {
+                path: candidate,
+                range: Range {
+                    start: Position::new(0, 0),
+                    end: Position::new(0, 0),
                 },
             });
         }
@@ -1981,6 +2087,129 @@ mod tests {
                 &read
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn definition_toml_folds_gradle_alias_segments() {
+        // Official Gradle-catalog semantics (simple-gradle-version-catalog.* in
+        // the reference sources): `androidx-activity-compose` in the TOML is
+        // referenced as `$libs.androidx.activity.compose`.
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/libs.versions.toml" => Some(
+                    "[versions]\nandroidx-lifecycle = \"2.11.0\"\n\n[libraries]\nandroidx-activity-compose = { module = \"androidx.activity:activity-compose\", version.ref = \"androidx-lifecycle\" }\n".to_string(),
+                ),
+                _ => None,
+            }
+        };
+        let doc_path = "/proj/androidApp/module.yaml";
+        let text = "dependencies:\n  - $libs.androidx.activity.compose\n";
+        let at = Position::new(1, 10);
+        let loc = catalog_definition(doc_path, text, at, &read).expect("folded definition found");
+        assert!(loc.path.replace('\\', "/").ends_with("/libs.versions.toml"));
+        assert_eq!(loc.range.start.line, 4);
+        assert_eq!(loc.range.start.character, 0);
+        assert_eq!(
+            loc.range.end.character,
+            "androidx-activity-compose".encode_utf16().count() as u32
+        );
+        // Section-header form folds too.
+        let read2 = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/libs.versions.toml" => Some(
+                    "[libraries.androidx-activity-compose]\nmodule = \"androidx.activity:activity-compose\"\n".to_string(),
+                ),
+                _ => None,
+            }
+        };
+        let loc2 =
+            catalog_definition(doc_path, text, at, &read2).expect("section definition found");
+        assert_eq!(loc2.range.start.line, 0);
+        // Underscore alias folds to the dotted reference.
+        let read3 = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/libs.versions.toml" => Some("[libraries]\nmy_lib_with_underscores = \"g:a:1\"\n".to_string()),
+                _ => None,
+            }
+        };
+        let text3 = "dependencies:\n  - $libs.my.lib.with.underscores\n";
+        let loc3 = catalog_definition(doc_path, text3, Position::new(1, 8), &read3)
+            .expect("underscore definition found");
+        assert_eq!(loc3.range.start.line, 1);
+    }
+
+    #[test]
+    fn definition_toml_fold_does_not_match_different_segments() {
+        // `mylib` ([mylib]) and `my-lib` ([my, lib]) are distinct accessors.
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/libs.versions.toml" => Some("[libraries]\nmylib = \"g:a:1\"\n".to_string()),
+                _ => None,
+            }
+        };
+        let doc_path = "/proj/app/module.yaml";
+        let text = "dependencies:\n  - $libs.my.lib\n";
+        assert!(
+            catalog_definition(doc_path, text, Position::new(1, 8), &read).is_none()
+        );
+    }
+
+    #[test]
+    fn definition_yaml_catalog_folds_alias() {
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/catalog.yaml" => Some(
+                    "catalog:\n  androidx-activity-compose: androidx.activity:activity-compose:1.13.0\n".to_string(),
+                ),
+                _ => None,
+            }
+        };
+        let doc_path = "/proj/app/module.yaml";
+        let text = "dependencies:\n  - $catalog.androidx.activity.compose\n";
+        let loc = catalog_definition(doc_path, text, Position::new(1, 8), &read)
+            .expect("folded yaml definition found");
+        assert!(loc.path.replace('\\', "/").ends_with("/catalog.yaml"));
+        assert_eq!(loc.range.start.line, 1);
+    }
+
+    #[test]
+    fn path_reference_definition_resolves_template_and_module() {
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/project.yaml" => Some("modules:\n  - //app\n".to_string()),
+                "/proj/templates/compose.module-template.yaml" => {
+                    Some("product: jvm/app\n".to_string())
+                }
+                "/proj/shared/module.yaml" => Some("product: kmp/lib\n".to_string()),
+                _ => None,
+            }
+        };
+        // apply 模板行：光标在 //templates/compose.module-template.yaml 内。
+        let text = "apply:\n  - //templates/compose.module-template.yaml\n";
+        let loc = path_reference_definition("/proj", text, Position::new(1, 10), &read)
+            .expect("template found");
+        assert_eq!(
+            loc.path.replace('\\', "/"),
+            "/proj/templates/compose.module-template.yaml"
+        );
+        // 模块目录：//shared → shared/module.yaml。
+        let text2 = "dependencies:\n  - //shared\n";
+        let loc2 = path_reference_definition("/proj", text2, Position::new(1, 6), &read)
+            .expect("module dir found");
+        assert_eq!(loc2.path.replace('\\', "/"), "/proj/shared/module.yaml");
+        // 目标不存在 → None。
+        let text3 = "dependencies:\n  - //nowhere\n";
+        assert!(path_reference_definition("/proj", text3, Position::new(1, 6), &read).is_none());
+    }
+
+    #[test]
+    fn path_reference_definition_skips_url_scheme() {
+        // repositories 的 URL 行（https://…）不是路径引用。
+        let read = |_p: &str| -> Option<String> { None };
+        let text = "repositories:\n  - id: mavenCentral\n    url: https://maven.aliyun.com/repository/public\n";
+        assert!(
+            path_reference_definition("/proj", text, Position::new(2, 15), &read).is_none()
         );
     }
 

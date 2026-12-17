@@ -347,9 +347,15 @@ impl Providers for Main {
             // Task 13 + 计划二 Task 4：LSP-first——宿主 language server 命中即
             // 用；空集/不可用（无 code.semantics、无 server）落自研正则路线。
             let handle = host::project_of(&doc.path);
-            return kotlinnav::definition_at_lsp(handle.as_ref(), &doc.path, &doc.text, at)
-                .into_iter()
-                .collect();
+            let locs = kotlinnav::definition_at_lsp(handle.as_ref(), &doc.path, &doc.text, at);
+            eprintln!(
+                "[kc-def] path={} at={}:{} kotlin hit={}",
+                doc.path,
+                at.line,
+                at.character,
+                locs.is_some()
+            );
+            return locs.into_iter().collect();
         }
         if !is_toolchain_yaml(doc) {
             return Vec::new();
@@ -358,9 +364,27 @@ impl Providers for Main {
         // the open project, host::fs::read_file would refuse them.
         let handle = host::project_of(&doc.path);
         let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        completion::catalog_definition(&doc.path, &doc.text, at, &read)
-            .into_iter()
-            .collect()
+        let cat = completion::catalog_definition(&doc.path, &doc.text, at, &read);
+        let locs = match cat {
+            Some(loc) => vec![loc],
+            None => {
+                // Not a `$catalog.`/`$libs.` reference — try a `//project-root`
+                // path reference (`apply` templates, `//module` dependency dirs).
+                let root = project_yaml_root_of(&doc.path, &read);
+                completion::path_reference_definition(&root, &doc.text, at, &read)
+                    .into_iter()
+                    .collect()
+            }
+        };
+        eprintln!(
+            "[kc-def] path={} at={}:{} yaml locs={} first={}",
+            doc.path,
+            at.line,
+            at.character,
+            locs.len(),
+            locs.first().map(|l| l.path.as_str()).unwrap_or("-")
+        );
+        locs
     }
 }
 
