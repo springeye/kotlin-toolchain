@@ -9,6 +9,21 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Version-upgrade inlay arrows** — when the versions catalog declares the
+  same Maven artifact under several keys with different versions, references
+  to the outdated key now show an official-shaped `/* 1.0 → 1.1 */` arrow
+  instead of the plain GAV (tooltip carries the full coordinate and the key
+  holding the newer version). Catalog hints now also build the catalog index
+  in a single pass per call instead of re-reading catalog files per
+  reference. References inside the `plugins` block keep their GAV hints
+  (pinned by a dedicated test).
+
+> 中文对照：**版本升级 inlay 箭头**——版本目录内同一 Maven 构件被多个 key
+> 以不同版本声明时，旧版本 key 的引用改显官方形态的 `/* 1.0 → 1.1 */` 箭头
+> （tooltip 携带完整坐标与持有新版本的 key 名）。catalog 提示改为每次调用
+> 单趟构建索引，不再逐引用重读 catalog 文件。`plugins` 块内引用的 GAV 提示
+> 由专门测试钉住。
+
 - **Project tree icons** — `module.yaml` and `*.module-template.yaml` files
   show the upstream Kotlin Toolchain logo (JetBrains, Apache-2.0), and every
   module directory shows the platform icon of its run configuration type
@@ -34,6 +49,17 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > run 配置——库模块不能运行，不得出现在运行配置列表中；test 配置保留（库
 > 可测试）。UI 入口对齐官方 JetBrains 插件 producer 行为，不再以「CLI 接受」
 > 为由提供库模块 run 入口。
+
+- A bare single-segment artifact in `dependencies` (e.g. `kotlin-stdlib`) is now
+  flagged as `bad-dependency`: the CLI rejects it with "should contain at
+  least two parts" (verified against CLI v0.14.1), but the diagnostics
+  accepted 1..=5 segments as official shorthand. `group:artifact` shorthand
+  and full GAVs remain accepted.
+
+> 中文对照：`dependencies` 内的裸单段 artifact（如 `kotlin-stdlib`）现在按
+> `bad-dependency` 报警——CLI 实测以 "should contain at least two parts"
+> 拒绝该形态（CLI v0.14.1 终裁），而此前诊断把 1..=5 段一律当作官方
+> shorthand 放行。`group:artifact` 两段简写与完整 GAV 仍然放行。
 
 ## [0.1.0] - 2026-12-17
 

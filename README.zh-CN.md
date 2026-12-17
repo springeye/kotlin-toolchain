@@ -14,7 +14,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **导航**——catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件的跳转定义；`.kt` 源码经宿主 LSP 跳转。
 - **诊断**——YAML 结构校验（unknown-key、missing-product、invalid-product-type、bad-dependency 等），另有 `kotlin build` 输出解析为逐文件编辑器诊断。
 - **Hover 文档**——键的 schema KDoc、catalog 引用解析出的 GAV。
-- **Inlay 提示**——catalog 引用解析的 `group:artifact:version` 与 product 平台展开。
+- **Inlay 提示**——catalog 引用解析的 `group:artifact:version`、product 平台展开，以及 catalog 内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
 - **重命名**——`libs.versions.toml` catalog 键的跨文件重命名。
 - **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。
 - **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。

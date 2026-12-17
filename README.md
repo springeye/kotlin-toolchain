@@ -33,7 +33,8 @@ plugin itself does no compiler integration (see
 - **Hover documentation** — schema KDoc for keys, parsed GAV for catalog
   references.
 - **Inlay hints** — resolved `group:artifact:version` for catalog references
-  and product platform expansion.
+  and product platform expansion, plus `/* 1.0 → 1.1 */` version-upgrade
+  arrows when the catalog declares a newer version of the same artifact.
 - **Rename** — cross-file rename of `libs.versions.toml` catalog keys.
 - **Run/test configurations** — per-module `kotlin run` / `kotlin test`
   configurations exported from `project.yaml` / `module.yaml`, with

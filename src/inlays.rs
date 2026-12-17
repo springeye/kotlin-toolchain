@@ -28,6 +28,8 @@ use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{Position, host};
 
+use std::collections::HashMap;
+
 /// `$catalog.` 前缀（含末尾 `.`）。
 const PREFIX: &str = "$catalog.";
 
@@ -202,6 +204,164 @@ pub fn gav_from_catalog(catalog_text: &str, catalog_path: &str, key: &str) -> Op
     }
 }
 
+/// Gradle 语义归一 key：`-`/`_`/`.` 都是段分隔符，折叠为点分形态
+/// （与 alias_matches 同语义，1c0811c 官方证据）。
+fn norm_key(s: &str) -> String {
+    s.split(['-', '_', '.'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// 三段数字版本键：`1.2.3` → (1,2,3)，`1.2` → (1,2,0)；`-suffix`/`+meta`
+/// 截断后解析。已写段非数字（`1.x`、`RELEASE`）返回 None——不做升级
+/// 提示，不发明语义。
+fn version_key(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = match parts.next() {
+        Some(s) => s.parse::<u64>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(s) => s.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.any(|s| s.parse::<u64>().is_err()) {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// catalog 内的一条声明：原始 key + 完整 GAV（或 group:artifact 两段形态）。
+struct CatalogEntry {
+    key: String,
+    gav: String,
+}
+
+/// 收集 catalog 文本中的全部 `key = "g:a[:v]"` 声明（内联字符串形态）。
+/// `{ module = ... }` 表形式与无值行跳过；YAML 形态下 `catalog:` 节内
+/// 条目带 in_section 标记（节内优先于节外 fallback）。
+fn catalog_entries(catalog_text: &str, catalog_path: &str) -> Vec<(CatalogEntry, bool)> {
+    let is_toml = catalog_path.ends_with(".toml");
+    let catalog_section_at = if is_toml {
+        None
+    } else {
+        catalog_text
+            .lines()
+            .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace))
+    };
+    let mut out = Vec::new();
+    for (i, line) in catalog_text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let eq_or_colon = if is_toml { '=' } else { ':' };
+        let Some(sep) = trimmed.find(eq_or_colon) else {
+            continue;
+        };
+        let name = if is_toml {
+            trimmed[..sep].trim().trim_matches('"')
+        } else {
+            trimmed[..sep].trim()
+        };
+        if name.is_empty() || name.contains(' ') {
+            continue;
+        }
+        let value = clean_yaml_value(&trimmed[sep + 1..]);
+        if value.starts_with('{') || value.matches(':').count() < 2 {
+            continue;
+        }
+        // TOML 顶层条目即正式声明；YAML 以 `catalog:` 节为正式声明，节外
+        // 条目仅作 fallback（与 gav_from_yaml 的优先级语义一致）。
+        let in_section = catalog_section_at.map(|s| i > s).unwrap_or(true);
+        out.push((CatalogEntry { key: name.to_string(), gav: value }, in_section));
+    }
+    out
+}
+
+/// catalog 一次索引：全部 key → GAV + 同 Maven module 的版本组。
+/// 一次调用读一遍 catalog 文本建全量索引（原先逐引用逐文件重读，
+/// 258 别名级 catalog 是 IPC 放大——8fdcfc8 教训）。
+#[derive(Default)]
+pub struct CatalogIndex {
+    /// 归一 key → GAV。
+    gav_by_key: HashMap<String, String>,
+    /// (group, artifact) → [(归一 key, 版本串)]；仅完整 GAV（≥3 段）入组。
+    versions_by_module: HashMap<(String, String), Vec<(String, String)>>,
+}
+
+impl CatalogIndex {
+    /// 合并一份 catalog 文本的条目；同 key 冲突时节内（YAML `catalog:` 节 /
+    /// TOML 顶层条目）覆盖节外 fallback。
+    pub fn build_from(&mut self, catalog_text: &str, catalog_path: &str) {
+        let entries = catalog_entries(catalog_text, catalog_path);
+        for (entry, in_section) in entries {
+            let norm = norm_key(&entry.key);
+            let segs: Vec<&str> = entry.gav.split(':').collect();
+            if segs.len() >= 3 {
+                let module = (segs[0].to_string(), segs[1].to_string());
+                self.versions_by_module
+                    .entry(module)
+                    .or_default()
+                    .push((norm.clone(), segs[2].to_string()));
+            }
+            match self.gav_by_key.get(&norm) {
+                Some(_) if !in_section => {}
+                _ => {
+                    self.gav_by_key.insert(norm, entry.gav);
+                }
+            }
+        }
+    }
+
+    /// 解析 `key` 的 GAV（归一匹配）。
+    pub fn gav_of(&self, key: &str) -> Option<&str> {
+        self.gav_by_key.get(&norm_key(key)).map(|s| s.as_str())
+    }
+
+    /// 版本升级对（round3 #4 官方形态 `$libs.old.lib /* 1.0 → 1.1 */`）：
+    /// 同一 Maven module 在 catalog 内被多个 key 声明且版本不同时，
+    /// 低版本 key 返回 `(当前版本, 更高版本, 更高版本所在 key)`。
+    /// 版本任一不可解析为数字段时不提示（不发明语义）。
+    pub fn upgrade_of(&self, key: &str) -> Option<(String, String, String)> {
+        let gav = self.gav_of(key)?;
+        let segs: Vec<&str> = gav.split(':').collect();
+        if segs.len() < 3 {
+            return None;
+        }
+        let cur = version_key(segs[2])?;
+        let module = (segs[0], segs[1]);
+        let group = module.0.to_string();
+        let artifact = module.1.to_string();
+        let mut best: Option<((u64, u64, u64), &str, String)> = None;
+        for (other_key, other_ver) in self
+            .versions_by_module
+            .get(&(group, artifact))
+            .into_iter()
+            .flatten()
+        {
+            if other_key == &norm_key(key) {
+                continue;
+            }
+            let Some(vk) = version_key(other_ver) else {
+                continue;
+            };
+            let better = match &best {
+                None => vk > cur,
+                Some((bvk, _, _)) => vk > *bvk,
+            };
+            if better {
+                best = Some((vk, other_ver, other_key.clone()));
+            }
+        }
+        let (_, higher_ver, higher_key) = best?;
+        Some((segs[2].to_string(), higher_ver.to_string(), higher_key))
+    }
+}
+
 /// catalog 词表查找器：向上找 catalog 文件并按 key 解析 GAV。
 /// `read` 注入（wasm 侧传 Project::read_file 包装；测试传内存表）。
 /// 项目内文件读取回调（共享形态，避免重复书写复杂类型）。
@@ -219,20 +379,7 @@ impl GavLookup {
     /// （Task 7 接线修正：原实现从 start_dir 的 parent 开始，漏掉文档
     /// 所在目录本身——根级 module.yaml 旁的 catalog 因此查不到。）
     fn candidates(&self) -> Vec<String> {
-        let mut dirs = Vec::new();
-        let mut dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from(&self.start_dir));
-        while let Some(d) = dir {
-            dirs.push(d.to_string_lossy().replace('\\', "/"));
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
-        let mut out = Vec::new();
-        for d in &dirs {
-            out.push(format!("{d}/catalog.yaml"));
-        }
-        for d in &dirs {
-            out.push(format!("{d}/libs.versions.toml"));
-        }
-        out
+        catalog_candidates(&self.start_dir)
     }
 
     /// 解析 `key` 的 GAV；找不到 catalog 文件或键未声明时 None。
@@ -248,10 +395,36 @@ impl GavLookup {
     }
 }
 
+/// 候选 catalog 文件路径：`start_dir` 及其每个祖先目录，先 YAML 后 TOML。
+fn catalog_candidates(start_dir: &str) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from(start_dir));
+    while let Some(d) = dir {
+        dirs.push(d.to_string_lossy().replace('\\', "/"));
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    let mut out = Vec::new();
+    for d in &dirs {
+        out.push(format!("{d}/catalog.yaml"));
+    }
+    for d in &dirs {
+        out.push(format!("{d}/libs.versions.toml"));
+    }
+    out
+}
+
 /// 纯函数核心：扫描 `text` 全部 `$catalog.<key>` / `$libs.<key>` 引用，
-/// 逐处产出行内 hint（label = `gav_of(key)`，position = 引用末尾，
-/// padding_left）。键无 GAV 时跳过；注释行跳过；引用内的子串不重复匹配。
-pub fn catalog_ref_hints(text: &str, gav_of: &dyn Fn(&str) -> Option<String>) -> Vec<InlayHint> {
+/// 逐处产出行内 hint（position = 引用末尾，padding_left）：
+/// - 键有 GAV 且 catalog 内存在同 module 更高版本 → 升级箭头形态
+///   `/* cur → higher */`（官方 inlayProviders/amper.catalog.dependency
+///   preview 实证形态），tooltip 带完整 GAV 与更高版本所在 key；
+/// - 无升级对 → label = GAV（tooltip = 引用原文）。
+/// 键无 GAV 时跳过；注释行跳过；引用内的子串不重复匹配。
+pub fn catalog_ref_hints(
+    text: &str,
+    gav_of: &dyn Fn(&str) -> Option<String>,
+    upgrade_of: &dyn Fn(&str) -> Option<(String, String, String)>,
+) -> Vec<InlayHint> {
     let mut hints = Vec::new();
     for (i, line) in text.lines().enumerate() {
         for prefix in REF_PREFIXES {
@@ -267,16 +440,23 @@ pub fn catalog_ref_hints(text: &str, gav_of: &dyn Fn(&str) -> Option<String>) ->
                     skip_u16 = col + 1;
                     continue;
                 };
-                let gav = if in_comment(line, col) {
-                    None
-                } else {
-                    gav_of(&key)
-                };
+                let referenced = !in_comment(line, col);
+                let gav = if referenced { gav_of(&key) } else { None };
                 if let Some(gav) = gav {
+                    let (label, tooltip) = if referenced
+                        && let Some((cur, higher, other_key)) = upgrade_of(&key)
+                    {
+                        (
+                            format!("/* {cur} → {higher} */"),
+                            format!("{prefix}{key} — {gav} · {other_key} has {higher}"),
+                        )
+                    } else {
+                        (gav.clone(), format!("{prefix}{key}"))
+                    };
                     hints.push(
-                        InlayHint::new(Position::new(i as u32, end), gav)
+                        InlayHint::new(Position::new(i as u32, end), label)
                             .kind(InlayKind::Other)
-                            .tooltip(format!("{prefix}{key}"))
+                            .tooltip(tooltip)
                             .padding_left(),
                     );
                 }
@@ -355,17 +535,25 @@ pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
     hints
 }
 
-/// Task 7 入口：provider 侧纯集合（catalog 引用 GAV 提示 + product 平台提示）。
+/// Task 7 入口：provider 侧纯集合（catalog 引用 GAV/升级提示 + product 平台提示）。
 /// 本文件不注册进 lib.rs；Task 7 在 Main 上实现 SDK `InlayHints` 并委托这里。
+///
+/// catalog 读取一次建 `CatalogIndex`（全部候选文件各读一遍，逐引用查表），
+/// 不再逐引用逐文件重读——258 别名级 catalog 的 IPC 放大是 8fdcfc8 教训。
 pub fn hints_for(doc: &Document, read: ReadFn) -> Vec<InlayHint> {
-    let lookup = GavLookup {
-        start_dir: std::path::Path::new(&doc.path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default(),
-        read,
-    };
-    let mut hints = catalog_ref_hints(&doc.text, &|k| lookup.gav_of(k));
+    let start_dir = std::path::Path::new(&doc.path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let mut index = CatalogIndex::default();
+    for path in catalog_candidates(&start_dir) {
+        if let Some(text) = (read)(&path) {
+            index.build_from(&text, &path);
+        }
+    }
+    let gav_of = |k: &str| index.gav_of(k).map(|s| s.to_string());
+    let upgrade_of = |k: &str| index.upgrade_of(k);
+    let mut hints = catalog_ref_hints(&doc.text, &gav_of, &upgrade_of);
     hints.extend(product_platform_hints(&doc.text));
     hints
 }
@@ -405,7 +593,7 @@ mod tests {
                 None
             }
         };
-        let hints = catalog_ref_hints(text, &gav);
+        let hints = catalog_ref_hints(text, &gav, &|_| None);
         assert_eq!(hints.len(), 1, "{hints:?}");
         let h = &hints[0];
         assert_eq!(
@@ -419,7 +607,7 @@ mod tests {
         assert_eq!(h.tooltip.as_deref(), Some("$catalog.ktor"));
         // UTF-16 越界安全：中文注释行后的引用按码元定位。
         let text2 = "# \u{4e2d}\u{6587}\n  - $catalog.ktor\n";
-        let hints2 = catalog_ref_hints(text2, &gav);
+        let hints2 = catalog_ref_hints(text2, &gav, &|_| None);
         assert_eq!(hints2[0].position, Position::new(1, 17));
     }
 
@@ -434,7 +622,7 @@ mod tests {
                 None
             }
         };
-        let hints = catalog_ref_hints(text, &gav);
+        let hints = catalog_ref_hints(text, &gav, &|_| None);
         assert!(hints.is_empty(), "{hints:?}");
         // product hint 独立工作：行 6 的 product: jvm/app（行长 16）。
         let p = product_platform_hints(text);
@@ -459,7 +647,7 @@ mod tests {
                 None
             }
         };
-        let hints = catalog_ref_hints(text, &gav);
+        let hints = catalog_ref_hints(text, &gav, &|_| None);
         assert_eq!(hints.len(), 1, "{hints:?}");
         assert_eq!(hints[0].position, Position::new(1, 14));
         assert_eq!(hints[0].label, "io.ktor:ktor-core:3.2.0");
@@ -526,5 +714,108 @@ mod tests {
             gav_from_catalog(yaml, "x.yaml", "ktor.client.core").as_deref(),
             Some("io.ktor:ktor-client-core:3.2.0")
         );
+    }
+
+    // round3 #4 官方形态 `$libs.old.lib /* 1.0 → 1.1 */`：catalog 内同一
+    // Maven module 被多个 key 声明且版本不同 → 低版本引用给升级箭头，
+    // tooltip 带完整 GAV 与更高版本所在 key；高版本引用保持 GAV。
+    #[test]
+    fn upgrade_arrow_when_catalog_has_newer_version_of_same_module() {
+        let toml = "[libraries]\nold.lib = \"g:a:1.0\"\nnew.lib = \"g:a:1.2\"\n";
+        let mut index = CatalogIndex::default();
+        index.build_from(toml, "x.toml");
+        let gav_of = |k: &str| index.gav_of(k).map(|s| s.to_string());
+        let upgrade_of = |k: &str| index.upgrade_of(k);
+        let text = "dependencies:\n  - $libs.old.lib\n  - $libs.new.lib\n";
+        let hints = catalog_ref_hints(text, &gav_of, &upgrade_of);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        let old = &hints[0];
+        assert_eq!(old.label, "/* 1.0 → 1.2 */");
+        assert_eq!(
+            old.tooltip.as_deref(),
+            Some("$libs.old.lib — g:a:1.0 · new.lib has 1.2")
+        );
+        assert_eq!(old.position, Position::new(1, 17));
+        // 高版本引用无箭头，保持 GAV。
+        assert_eq!(hints[1].label, "g:a:1.2");
+        assert_eq!(hints[1].tooltip.as_deref(), Some("$libs.new.lib"));
+    }
+
+    // 版本任一不可解析为数字段（RELEASE / 纯文字）→ 不提示升级，
+    // GAV 照旧（不发明语义）。
+    #[test]
+    fn no_upgrade_arrow_for_non_numeric_versions() {
+        let toml = "[libraries]\nold.lib = \"g:a:RELEASE\"\nnew.lib = \"g:a:1.2\"\n";
+        let mut index = CatalogIndex::default();
+        index.build_from(toml, "x.toml");
+        let gav_of = |k: &str| index.gav_of(k).map(|s| s.to_string());
+        let upgrade_of = |k: &str| index.upgrade_of(k);
+        let hints = catalog_ref_hints("dependencies:\n  - $libs.old.lib\n", &gav_of, &upgrade_of);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].label, "g:a:RELEASE");
+        assert_eq!(hints[0].tooltip.as_deref(), Some("$libs.old.lib"));
+    }
+
+    // round3 #4 覆盖核查：plugins 块内的 `$libs.*` 引用同样得到 GAV hint
+    // （官方 preview: `libToUse: $libs.lib` 行尾 GAV）。
+    #[test]
+    fn plugins_block_refs_get_gav_hints() {
+        let catalog = "[libraries]\nktor = \"io.ktor:ktor-core:3.2.0\"\n";
+        let text = "product: jvm/app\nplugins:\n  libToUse: $libs.ktor\n";
+        let doc = Document {
+            path: "/ktc-ih/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let read = |p: &str| {
+            if p == "/ktc-ih/libs.versions.toml" {
+                Some(catalog.to_string())
+            } else {
+                None
+            }
+        };
+        let hints = hints_for(&doc, Box::new(read));
+        let gav = hints.iter().find(|h| h.label == "io.ktor:ktor-core:3.2.0");
+        assert!(gav.is_some(), "plugins 块 hint：{hints:?}");
+        assert_eq!(gav.unwrap().tooltip.as_deref(), Some("$libs.ktor"));
+    }
+
+    // IPC 预算钉：多引用时每个 catalog 候选文件只读一次（8fdcfc8 教训——
+    // 原实现逐引用逐文件重读）。
+    #[test]
+    fn hints_for_reads_each_catalog_once() {
+        let catalog = "[libraries]\nk1 = \"g:a:1\"\nk2 = \"g:a:2\"\nk3 = \"g:a:3\"\n";
+        let text = "dependencies:\n  - $libs.k1\n  - $libs.k2\n  - $libs.k3\n";
+        let doc = Document {
+            path: "/ktc-ih/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let reads = std::rc::Rc::new(std::cell::RefCell::new(0u32));
+        let counter = std::rc::Rc::clone(&reads);
+        let read = move |p: &str| {
+            if p == "/ktc-ih/libs.versions.toml" {
+                *counter.borrow_mut() += 1;
+                return Some(catalog.to_string());
+            }
+            None
+        };
+        let hints = hints_for(&doc, Box::new(read));
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        assert_eq!(*reads.borrow(), 1, "catalog must be read once");
+    }
+
+    // version_key / norm_key 单元行为。
+    #[test]
+    fn version_key_parses_numeric_segments_only() {
+        assert_eq!(version_key("1.0"), Some((1, 0, 0)));
+        assert_eq!(version_key("2.1.3"), Some((2, 1, 3)));
+        assert_eq!(version_key("1.2.3-beta01"), Some((1, 2, 3)));
+        assert_eq!(version_key("RELEASE"), None);
+        assert_eq!(version_key("1.x"), None);
+        assert_eq!(norm_key("androidx-activity-compose"), "androidx.activity.compose");
+        assert_eq!(norm_key("my_lib"), "my.lib");
     }
 }
