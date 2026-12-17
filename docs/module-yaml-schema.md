@@ -34,6 +34,15 @@
 - compose: enabled；compose.resources: packageName、exposedAccessors
 - 其余（java、publishing、ksp、serialization 等）随官方模型按需补充
 
+## 补全对齐（P10-B，2026-12-17）
+
+- **project.yaml mavenPlugins（D2-1/D3-2）**：顶层 3 键 modules/plugins/mavenPlugins；mavenPlugins 官方 `@HiddenFromCompletion`——是合法键（诊断不报 unknown-key），但补全两层（module+project）永不建议。
+- **deprecated 枚举值（D2-2/D2-3）**：`layout: amper` 已废弃（→default/maven-like）；`product.type: lib` 已废弃（→kmp/lib）。判定权属 CLI：值保持合法（诊断不报错），补全侧降级为"弃用提示 detail + 排到列表末尾"，对应官方删除线语义。
+- **补全过滤链（D3-1）**：已实现两级——①按模块 `product.platforms` 过滤 settings 二级平台专属键（android 需 android 平台、native 需 ios；platforms 未知则不过滤）；②排除已写键（`written_keys_under`，变体形态归一后比对）。入口 `module_yaml_completions_with_context`（lib.rs 侧接线传 doc_text=光标前行 + platforms）。
+- **修饰/test- 变体解析（D3-3）**：`normalize_schema_path`——段尾 `@<platform>` 剥离、首段 `test-`/`test_` 前缀解析到基键（官方 test- 变体是基键的修饰，schema 只建模基键）。
+- **detail 文档（D3-4）**：非空 schema doc 填充补全 detail（与 hover 同源）。
+- **name 隐式键（D2-5/U6）**：`schema_keys::all_top_keys` 已删除人为补入的 `name`。
+
 ## 更新流程（CLI 新版本发布时）
 
 1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。

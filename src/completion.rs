@@ -5,10 +5,10 @@
 //! this machine via `kotlin init --from-template=jvm-cli` output (top-level
 //! `product`) and the project fixtures generated against the same template.
 
-use crate::schema_data::{self, entries_at, find as schema_find, Kind, SchemaFile, Since};
+use crate::schema_data::{self, Kind, SchemaFile, Since, entries_at, find as schema_find};
 use crate::schema_keys::all_top_keys;
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
-use openidea_plugin::{host, Location, Position, Range};
+use openidea_plugin::{Location, Position, Range, host};
 
 /// Values accepted by `product.type` (0.14.1).
 const PRODUCT_TYPES: [&str; 3] = ["jvm/app", "jvm/lib", "kmp/lib"];
@@ -31,6 +31,120 @@ fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionIt
     it
 }
 
+/// Officially deprecated enum values, keyed by (schema key, value) with the
+/// official replacement hint. The values stay legal (diagnostics must not
+/// flag them — P10-B red line); completion degrades them to a hint + last
+/// position, mirroring the official editor's strike-out on deprecated
+/// properties (ground-truth-editor §2 / productType.kt / module layout).
+const DEPRECATED_ENUM_VALUES: [(&str, &str, &str); 2] = [
+    (
+        "layout",
+        "amper",
+        "deprecated: use `default` or `maven-like`",
+    ),
+    ("type", "lib", "deprecated: use `kmp/lib`"),
+];
+
+/// Detail text for an enum value at schema key `path_key`: the deprecated
+/// hint when the value is officially deprecated, `fallback` otherwise.
+fn enum_value_detail(path_key: &str, value: &str, fallback: &str) -> String {
+    for (k, v, hint) in DEPRECATED_ENUM_VALUES {
+        if k == path_key && v == value {
+            return hint.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+/// Sorts deprecated enum values to the tail of the suggestion list
+/// (stable: relative order of the rest is preserved).
+fn deprecated_last(mut items: Vec<CompletionItem>) -> Vec<CompletionItem> {
+    items.sort_by_key(|i| DEPRECATED_ENUM_VALUES.iter().any(|(_, v, _)| *v == i.label));
+    items
+}
+
+/// Schema lookup path for a YAML path carrying modifier variants: a
+/// trailing `@<platform>` on any segment (e.g. the platform-suffixed
+/// dependency key) is dropped, and a leading `test-`/`test_` on the first
+/// segment resolves to the base key (officially the `test-` variant is a
+/// modifier of the base key; the schema models only the base — D3-3).
+pub fn normalize_schema_path(path: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = path
+        .iter()
+        .map(|seg| seg.split('@').next().unwrap_or(seg).to_string())
+        .collect();
+    if let Some(first) = out.first_mut()
+        && let Some(rest) = first
+            .strip_prefix("test-")
+            .or_else(|| first.strip_prefix("test_"))
+    {
+        *first = rest.to_string();
+    }
+    out
+}
+
+/// Keys already written in `doc_text` (lines above the caret) at the given
+/// parent path. Variant suffixes are normalized away (see
+/// [`normalize_schema_path`]) so a written platform-suffixed or `test-`
+/// variant hides the base-key suggestion, mirroring the official
+/// exclude-already-set-properties step of the completion chain (D3-1).
+pub fn written_keys_under(doc_text: &str, path: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for line in doc_text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        let key = trimmed[..colon].trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '@' || c == '.')
+        {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        let cur: Vec<String> = stack.iter().map(|(_, k)| k.clone()).collect();
+        // Normalize each written key on its own: a `test-` prefixed or
+        // platform-suffixed variant can sit at any position of the written
+        // list, not only first.
+        let norm_key = normalize_schema_path(&[key.to_string()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| key.to_string());
+        if cur == path && !out.contains(&norm_key) {
+            out.push(norm_key.clone());
+        }
+        stack.push((indent, norm_key));
+    }
+    out
+}
+
+/// Whether a second-level `settings` subkey is applicable to a module with
+/// `platforms`: a subkey named like a platform requires that platform, and
+/// `native` requires `ios`. An empty `platforms` list (platforms unknown)
+/// never filters — the chain must not hide keys it cannot prove irrelevant
+/// (D3-1, judgment stays with the CLI schema, no invented rules).
+fn subkey_allowed_by_platform(path: &[String], name: &str, platforms: &[String]) -> bool {
+    if path.len() != 1 || path[0] != "settings" || platforms.is_empty() {
+        return true;
+    }
+    match name {
+        "android" => platforms.iter().any(|p| p == "android"),
+        "ios" => platforms.iter().any(|p| p == "ios"),
+        "jvm" => platforms.iter().any(|p| p == "jvm"),
+        "native" => platforms.iter().any(|p| p == "ios"),
+        _ => true,
+    }
+}
+
 /// The chain of ancestor mapping keys above `up_to_line` (0-based, exclusive):
 /// lines `key:` with the smallest unclaimed indentation stack as parents.
 /// List items, comments and lines at or after `up_to_line` are ignored.
@@ -44,7 +158,9 @@ pub fn key_path_at(text: &str, up_to_line: usize) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
             continue;
         }
-        let Some(colon) = trimmed.find(':') else { continue };
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
         let key = &trimmed[..colon];
         if key.is_empty()
             || !key
@@ -72,13 +188,35 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
 /// schema (`schema_data::entries_at`). Stable keys come first in schema
 /// order; `Since::New` keys (CLI >= 0.15 only) are appended with a "0.15+"
 /// detail marker so the main list stays Stable-only on 0.14.1.
-fn schema_subkeys(path: &[String], cli: (u32, u32, u32)) -> Vec<CompletionItem> {
-    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+///
+/// P10-B filter chain: modifier/test variants in `path` are normalized to
+/// the base schema path (D3-3), platform-bound keys are filtered by the
+/// module platforms (D3-1), already-written keys are dropped (D3-1), and
+/// non-empty schema docs fill the item detail (D3-4).
+fn schema_subkeys(
+    path: &[String],
+    cli: (u32, u32, u32),
+    module_platforms: &[String],
+    written: &[String],
+) -> Vec<CompletionItem> {
+    let normalized = normalize_schema_path(path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
     let mut stable = Vec::new();
     let mut fresh = Vec::new();
     for entry in entries_at(&refs) {
+        if !subkey_allowed_by_platform(&normalized, entry.name, module_platforms) {
+            continue;
+        }
+        if written.iter().any(|w| w == entry.name) {
+            continue;
+        }
+        let detail = if entry.doc.is_empty() {
+            None
+        } else {
+            Some(entry.doc)
+        };
         match entry.since {
-            Since::Stable => stable.push(item(entry.name, CompletionKind::Field, None)),
+            Since::Stable => stable.push(item(entry.name, CompletionKind::Field, detail)),
             Since::New if new_keys_allowed(cli) => {
                 fresh.push(item(entry.name, CompletionKind::Field, Some("0.15+")))
             }
@@ -93,15 +231,24 @@ fn schema_subkeys(path: &[String], cli: (u32, u32, u32)) -> Vec<CompletionItem> 
 /// schema kind: enums give their values, bools give true/false. String and
 /// other kinds suggest nothing (no guessed values).
 fn value_completions(path: &[String], key: &str) -> Vec<CompletionItem> {
-    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    let normalized = normalize_schema_path(path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
     let Some(entry) = schema_find(&refs, key) else {
         return Vec::new();
     };
     match entry.kind {
-        Kind::Enum(values) => values
-            .iter()
-            .map(|v| item(v, CompletionKind::Value, Some("enum value")))
-            .collect(),
+        Kind::Enum(values) => deprecated_last(
+            values
+                .iter()
+                .map(|v| {
+                    item(
+                        v,
+                        CompletionKind::Value,
+                        Some(&enum_value_detail(key, v, "enum value")),
+                    )
+                })
+                .collect(),
+        ),
         Kind::Bool => ["true", "false"]
             .iter()
             .map(|v| item(v, CompletionKind::Value, Some("bool")))
@@ -119,10 +266,18 @@ fn product_type_values() -> Vec<CompletionItem> {
     if let Some(entry) = schema_find(&["product"], "type")
         && let Kind::Enum(values) = entry.kind
     {
-        return values
-            .iter()
-            .map(|v| item(v, CompletionKind::Value, Some("product type")))
-            .collect();
+        return deprecated_last(
+            values
+                .iter()
+                .map(|v| {
+                    item(
+                        v,
+                        CompletionKind::Value,
+                        Some(&enum_value_detail("type", v, "product type")),
+                    )
+                })
+                .collect(),
+        );
     }
     PRODUCT_TYPES
         .iter()
@@ -187,10 +342,11 @@ pub fn cached_cli_version() -> (u32, u32, u32) {
         if let Some(v) = cache.get() {
             return v;
         }
-        let detected = host::run_command(&crate::cli::kotlin_host_command(&["--version"]), None, None)
-            .ok()
-            .and_then(|out| parse_cli_version(&format!("{}{}", out.stdout, out.stderr)))
-            .unwrap_or((0, 14, 1));
+        let detected =
+            host::run_command(&crate::cli::kotlin_host_command(&["--version"]), None, None)
+                .ok()
+                .and_then(|out| parse_cli_version(&format!("{}{}", out.stdout, out.stderr)))
+                .unwrap_or((0, 14, 1));
         cache.set(Some(detected));
         detected
     })
@@ -229,25 +385,51 @@ pub fn module_yaml_completions_with_cli(
     parent_path: &[String],
     cli: (u32, u32, u32),
 ) -> Vec<CompletionItem> {
+    module_yaml_completions_with_context(line_prefix, at_line_start, parent_path, cli, None, &[])
+}
+
+/// Same as [`module_yaml_completions_with_cli`] with the module context
+/// injected (P10-B/D3-1): `doc_text` carries the lines above the caret (for
+/// the exclude-already-written-keys step) and `module_platforms` the
+/// module's `product.platforms` values (for the platform-applicability
+/// step). `None`/empty keeps the historical unfiltered behavior; the
+/// lib.rs wiring passes the real context.
+pub fn module_yaml_completions_with_context(
+    line_prefix: &str,
+    at_line_start: bool,
+    parent_path: &[String],
+    cli: (u32, u32, u32),
+    doc_text: Option<&str>,
+    module_platforms: &[String],
+) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
+    let written: Vec<String> = doc_text
+        .map(|doc| written_keys_under(doc, parent_path))
+        .unwrap_or_default();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
             let mut items: Vec<CompletionItem> = all_top_keys()
                 .iter()
                 // Since::New 键（随 schema_data 派生进表，Module+Project）不进
                 // 基础表：CLI >= 0.15 时 Module New 另行以 "0.15+" 标记追加。
+                // mavenPlugins 官方 @HiddenFromCompletion（module+project 两层，
+                // D3-2）：合法键但永不建议；诊断侧 schema_data 仍接受它。
                 .filter(|k| {
-                    !schema_data::top_keys(SchemaFile::Module)
-                        .into_iter()
-                        .chain(schema_data::top_keys(SchemaFile::Project))
-                        .any(|e| matches!(e.since, Since::New) && e.name == **k)
+                    **k != "mavenPlugins"
+                        && !schema_data::top_keys(SchemaFile::Module)
+                            .into_iter()
+                            .chain(schema_data::top_keys(SchemaFile::Project))
+                            .any(|e| matches!(e.since, Since::New) && e.name == **k)
+                        && !written.iter().any(|w| w == **k)
                 })
                 .map(|k| item(k, CompletionKind::Property, None))
                 .collect();
-            // Since::New 顶层键（如 mavenPlugins）：CLI >= 0.15 才追加到尾部。
+            // Since::New 顶层键（如 pluginInfo）：CLI >= 0.15 才追加到尾部；
+            // mavenPlugins 同为 HiddenFromCompletion，被排除（D3-2）。
             if new_keys_allowed(cli) {
                 for entry in schema_data::top_keys(SchemaFile::Module) {
                     if matches!(entry.since, Since::New)
+                        && entry.name != "mavenPlugins"
                         && !items.iter().any(|i| i.label == entry.name)
                     {
                         items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
@@ -256,14 +438,19 @@ pub fn module_yaml_completions_with_cli(
             }
             items
         } else {
-            schema_subkeys(parent_path, cli)
+            schema_subkeys(parent_path, cli, module_platforms, &written)
         };
     }
     if t.starts_with('-') {
         // Platform values under `product.platforms`; catalog references in
         // dependency sections; unknown sections fall back to references.
-        if parent_path.last().is_some_and(|k| k == "platforms") && parent_path.iter().any(|k| k == "product") {
-            return PRODUCT_PLATFORMS.iter().map(|k| item(k, CompletionKind::Value, Some("platform"))).collect();
+        if parent_path.last().is_some_and(|k| k == "platforms")
+            && parent_path.iter().any(|k| k == "product")
+        {
+            return PRODUCT_PLATFORMS
+                .iter()
+                .map(|k| item(k, CompletionKind::Value, Some("platform")))
+                .collect();
         }
         return REF_PREFIXES
             .iter()
@@ -276,7 +463,13 @@ pub fn module_yaml_completions_with_cli(
         return DEP_PLATFORM_VARIANTS
             .iter()
             .filter(|p| p.starts_with(rest))
-            .map(|p| item(&format!("dependencies@{p}"), CompletionKind::Property, Some("platform variant")))
+            .map(|p| {
+                item(
+                    &format!("dependencies@{p}"),
+                    CompletionKind::Property,
+                    Some("platform variant"),
+                )
+            })
             .collect();
     }
     if t.starts_with("type") {
@@ -289,12 +482,15 @@ pub fn module_yaml_completions_with_cli(
         if !rest.is_empty() {
             path.push(rest.to_string());
         }
-        return schema_subkeys(&path, cli);
+        return schema_subkeys(&path, cli, module_platforms, &written);
     }
     if let Some(rest) = t.strip_prefix("product") {
-        let rest = rest.trim_start_matches(':').trim_start_matches('{').trim_start();
+        let rest = rest
+            .trim_start_matches(':')
+            .trim_start_matches('{')
+            .trim_start();
         if rest.is_empty() {
-            return schema_subkeys(&["product".to_string()], cli);
+            return schema_subkeys(&["product".to_string()], cli, module_platforms, &written);
         }
         if rest.starts_with("type") {
             return product_type_values();
@@ -324,7 +520,9 @@ pub fn module_yaml_completions_with_cli(
 /// empty list silently.
 pub fn catalog_completions(catalog_keys: &[String], typed: &str) -> Vec<CompletionItem> {
     for prefix in REF_PREFIXES {
-        let Some(idx) = typed.find(prefix) else { continue };
+        let Some(idx) = typed.find(prefix) else {
+            continue;
+        };
         let rest = &typed[idx + prefix.len()..];
         return catalog_keys
             .iter()
@@ -386,8 +584,9 @@ fn key_at(text: &str, at: Position) -> Option<(String, String, u32, u32)> {
 /// or `libs.versions.toml` in the document's directory or any ancestor.
 fn catalog_candidates(doc_path: &str) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
-    let mut dir: Option<std::path::PathBuf> =
-        std::path::Path::new(doc_path).parent().map(|p| p.to_path_buf());
+    let mut dir: Option<std::path::PathBuf> = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
     while let Some(d) = dir {
         dirs.push(d.to_string_lossy().replace('\\', "/"));
         dir = d.parent().map(|p| p.to_path_buf());
@@ -409,7 +608,10 @@ fn ordered_candidates(doc_path: &str, prefix: &str) -> Vec<String> {
     let mut out = catalog_candidates(doc_path);
     if prefix == "$libs." {
         // catalog_candidates returns [yaml…, toml…]; rotate for $libs.
-        let split = out.iter().position(|p| p.ends_with(".toml")).unwrap_or(out.len());
+        let split = out
+            .iter()
+            .position(|p| p.ends_with(".toml"))
+            .unwrap_or(out.len());
         let tomls: Vec<String> = out.drain(split..).collect();
         let mut rotated = tomls;
         rotated.append(&mut out);
@@ -509,7 +711,9 @@ pub fn catalog_definition(
 ) -> Option<Location> {
     let (prefix, key, _start_col, _end_col) = key_at(text, at)?;
     for candidate in ordered_candidates(doc_path, &prefix) {
-        let Some(content) = read(&candidate) else { continue };
+        let Some(content) = read(&candidate) else {
+            continue;
+        };
         let found = if candidate.ends_with(".toml") {
             toml_declaration(&content, &key)
         } else {
@@ -538,7 +742,9 @@ pub fn declared_catalog_keys(catalog_text: &str) -> Vec<String> {
             continue;
         }
         let trimmed = line.trim_start();
-        let Some(colon) = trimmed.find(':') else { continue };
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
         let key = &trimmed[..colon];
         if !key.is_empty()
             && key
@@ -602,7 +808,10 @@ mod tests {
     fn key_path_walks_ancestor_indentation() {
         let text = "product:\n  type: kmp/lib\nsettings:\n  compose:\n    resources:\n      packageName: x\n";
         // Above the `packageName` line: settings -> compose -> resources.
-        assert_eq!(key_path_at(text, 5), vec!["settings", "compose", "resources"]);
+        assert_eq!(
+            key_path_at(text, 5),
+            vec!["settings", "compose", "resources"]
+        );
         // Above `compose:`: just settings.
         assert_eq!(key_path_at(text, 3), vec!["settings"]);
         // `dependencies@android:` is a valid key; list items are skipped.
@@ -612,14 +821,22 @@ mod tests {
 
     #[test]
     fn nested_indent_gives_subkeys_by_path() {
-        let items = module_yaml_completions("    ", true, &["settings".to_string(), "compose".to_string()]);
+        let items = module_yaml_completions(
+            "    ",
+            true,
+            &["settings".to_string(), "compose".to_string()],
+        );
         let ls = labels(&items);
         assert!(ls.contains(&"enabled".to_string()));
         assert!(ls.contains(&"resources".to_string()));
         let items = module_yaml_completions(
             "      ",
             true,
-            &["settings".to_string(), "compose".to_string(), "resources".to_string()],
+            &[
+                "settings".to_string(),
+                "compose".to_string(),
+                "resources".to_string(),
+            ],
         );
         let ls = labels(&items);
         assert!(ls.contains(&"packageName".to_string()));
@@ -665,6 +882,10 @@ mod tests {
         let items = module_yaml_completions("  ", true, &[]);
         let ls = labels(&items);
         for k in all_top_keys() {
+            // mavenPlugins 官方 HiddenFromCompletion（D3-2），从期望集剔除。
+            if k == "mavenPlugins" {
+                continue;
+            }
             if !schema_data::top_keys(SchemaFile::Module)
                 .into_iter()
                 .chain(schema_data::top_keys(SchemaFile::Project))
@@ -682,7 +903,34 @@ mod tests {
                     .any(|e| matches!(e.since, Since::New) && e.name == *k)
             })
             .count();
+        // mavenPlugins is already a New key, excluding it at 0.14.1 is a no-op.
         assert_eq!(ls.len(), all_top_keys().len() - new_cnt);
+    }
+
+    #[test]
+    fn maven_plugins_hidden_from_completion_but_legal() {
+        // D3-2：mavenPlugins 官方 @HiddenFromCompletion——0.16 顶层补全也不
+        // 建议（module/project 两层共用此顶层路径）；D2-1：schema 键表仍
+        // 收录（诊断侧不得报 unknown-key）。
+        use crate::schema_data::SchemaFile;
+        let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
+        assert!(
+            !top16.iter().any(|i| i.label == "mavenPlugins"),
+            "HiddenFromCompletion keys must never be suggested: {:?}",
+            labels(&top16)
+        );
+        assert!(
+            crate::schema_data::top_keys(SchemaFile::Project)
+                .iter()
+                .any(|e| e.name == "mavenPlugins"),
+            "D2-1: project.yaml mavenPlugins is a legal key for diagnostics"
+        );
+        assert!(
+            crate::schema_data::top_keys(SchemaFile::Module)
+                .iter()
+                .any(|e| e.name == "mavenPlugins"),
+            "module.yaml mavenPlugins stays in the schema table"
+        );
     }
 
     #[test]
@@ -717,6 +965,34 @@ mod tests {
         assert!(ls.contains(&"android/app".to_string()));
     }
 
+    #[test]
+    fn deprecated_enum_values_hinted_and_last() {
+        // D2-3：product.type 的 lib 官方 deprecated（→kmp/lib）：保留在列
+        // 表里（合法值），但 detail 给弃用提示且排到最后。
+        let items = module_yaml_completions("  type: ", false, &["product".to_string()]);
+        let lib = items
+            .iter()
+            .find(|i| i.label == "lib")
+            .expect("lib stays suggested");
+        assert_eq!(lib.detail.as_deref(), Some("deprecated: use `kmp/lib`"));
+        assert_eq!(
+            items.last().map(|i| i.label.as_str()),
+            Some("lib"),
+            "deprecated value sorts last"
+        );
+        // D2-2：layout 的 amper 官方已废弃：保留 + 提示 + 最后。
+        let items = module_yaml_completions("  layout: ", false, &[]);
+        let amper = items
+            .iter()
+            .find(|i| i.label == "amper")
+            .expect("amper stays suggested");
+        assert_eq!(
+            amper.detail.as_deref(),
+            Some("deprecated: use `default` or `maven-like`")
+        );
+        assert_eq!(items.last().map(|i| i.label.as_str()), Some("amper"));
+    }
+
     // ---- Task 5: 深度补全下钻（schema_data 查询） ----
 
     #[test]
@@ -728,9 +1004,16 @@ mod tests {
         assert!(ls.contains(&"version".to_string()), "deps subkeys: {ls:?}");
         assert!(ls.contains(&"scope".to_string()), "deps subkeys: {ls:?}");
         assert!(ls.contains(&"groupId".to_string()), "deps subkeys: {ls:?}");
-        assert!(ls.len() > 2, "schema subkeys must exceed the old hardcoded list: {ls:?}");
+        assert!(
+            ls.len() > 2,
+            "schema subkeys must exceed the old hardcoded list: {ls:?}"
+        );
         // brief 原例的 languageFeatures 实际在 settings.kotlin 下（schema 口径）。
-        let kotlin = module_yaml_completions("    ", true, &["settings".to_string(), "kotlin".to_string()]);
+        let kotlin = module_yaml_completions(
+            "    ",
+            true,
+            &["settings".to_string(), "kotlin".to_string()],
+        );
         assert!(
             labels(&kotlin).contains(&"languageFeatures".to_string()),
             "kotlin settings subkeys: {:?}",
@@ -744,8 +1027,14 @@ mod tests {
         let items = module_yaml_completions("  type: ", false, &["product".to_string()]);
         let ls = labels(&items);
         assert!(ls.contains(&"jvm/app".to_string()));
-        assert!(ls.contains(&"android/app".to_string()), "schema enum values: {ls:?}");
-        assert!(ls.len() > 3, "schema product types exceed the old 3: {ls:?}");
+        assert!(
+            ls.contains(&"android/app".to_string()),
+            "schema enum values: {ls:?}"
+        );
+        assert!(
+            ls.len() > 3,
+            "schema product types exceed the old 3: {ls:?}"
+        );
     }
 
     #[test]
@@ -757,13 +1046,19 @@ mod tests {
             false,
             &["settings".to_string(), "kotlin".to_string()],
         );
-        assert_eq!(labels(&items), vec!["true".to_string(), "false".to_string()]);
+        assert_eq!(
+            labels(&items),
+            vec!["true".to_string(), "false".to_string()]
+        );
         let items = module_yaml_completions(
             "  enabled: ",
             false,
             &["settings".to_string(), "compose".to_string()],
         );
-        assert_eq!(labels(&items), vec!["true".to_string(), "false".to_string()]);
+        assert_eq!(
+            labels(&items),
+            vec!["true".to_string(), "false".to_string()]
+        );
         // 非布尔/非枚举键的值位置为空（普通字符串键不猜值）。
         let items = module_yaml_completions(
             "  version: ",
@@ -776,25 +1071,44 @@ mod tests {
     #[test]
     fn new_keys_filtered_on_0_14_and_shown_on_0_16() {
         // CLI=0.14.1：0.15+ 新键不进补全列表（deps 下 swiftPackage 等）。
-        let stable = module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 14, 1));
+        let stable =
+            module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 14, 1));
         let ls = labels(&stable);
-        assert!(!ls.contains(&"swiftPackage".to_string()), "0.14.1 must hide New keys: {ls:?}");
-        assert!(!ls.contains(&"localSwiftPackage".to_string()), "0.14.1 must hide New keys: {ls:?}");
-        // CLI=0.16.0：新键追加到列表尾部且 detail 带 "0.15+" 标记。
-        let fresh = module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 16, 0));
-        let ls = labels(&fresh);
-        let stable_pos = ls.iter().position(|k| k == "version").expect("stable key present");
-        let new_pos = ls.iter().position(|k| k == "swiftPackage").expect("0.16 shows New keys");
-        assert!(new_pos > stable_pos, "New keys append after stable ones: {ls:?}");
         assert!(
-            fresh.iter().any(|i| i.label == "swiftPackage" && i.detail.as_deref() == Some("0.15+")),
+            !ls.contains(&"swiftPackage".to_string()),
+            "0.14.1 must hide New keys: {ls:?}"
+        );
+        assert!(
+            !ls.contains(&"localSwiftPackage".to_string()),
+            "0.14.1 must hide New keys: {ls:?}"
+        );
+        // CLI=0.16.0：新键追加到列表尾部且 detail 带 "0.15+" 标记。
+        let fresh =
+            module_yaml_completions_with_cli("  ", true, &["dependencies".to_string()], (0, 16, 0));
+        let ls = labels(&fresh);
+        let stable_pos = ls
+            .iter()
+            .position(|k| k == "version")
+            .expect("stable key present");
+        let new_pos = ls
+            .iter()
+            .position(|k| k == "swiftPackage")
+            .expect("0.16 shows New keys");
+        assert!(
+            new_pos > stable_pos,
+            "New keys append after stable ones: {ls:?}"
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|i| i.label == "swiftPackage" && i.detail.as_deref() == Some("0.15+")),
             "New keys carry the 0.15+ marker"
         );
         // 顶层：mavenPlugins（Since::New）在 0.14.1 不出现，0.16 出现在尾部带标记。
         // all_top_keys 派生自 schema_data（含 New 键），0.14.1 过滤后剩 Stable 数。
         let new_top: Vec<&str> = schema_data::top_keys(SchemaFile::Module)
             .into_iter()
-            .filter(|e| matches!(e.since, Since::New))
+            .filter(|e| matches!(e.since, Since::New) && e.name != "mavenPlugins")
             .map(|e| e.name)
             .collect();
         // all_top_keys 派生自 schema_data，含全部 New 键（Module+Project）；
@@ -809,8 +1123,15 @@ mod tests {
             })
             .count();
         let top = module_yaml_completions_with_cli("  ", true, &[], (0, 14, 1));
-        assert!(!top.iter().any(|i| i.label == "mavenPlugins"), "0.14.1 top list must hide New keys");
-        assert_eq!(labels(&top).len(), all_top_keys().len() - new_in_all, "0.14.1 main list unchanged");
+        assert!(
+            !top.iter().any(|i| i.label == "mavenPlugins"),
+            "0.14.1 top list must hide New keys"
+        );
+        assert_eq!(
+            labels(&top).len(),
+            all_top_keys().len() - new_in_all,
+            "0.14.1 main list unchanged"
+        );
         let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
         // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
         // "0.15+" 标记追加，Stable 集不变。
@@ -823,7 +1144,10 @@ mod tests {
                 "0.16 top list must append {name} with marker"
             );
         }
-        assert_eq!(labels(&top16).len(), all_top_keys().len() - new_in_all + new_top.len());
+        assert_eq!(
+            labels(&top16).len(),
+            all_top_keys().len() - new_in_all + new_top.len()
+        );
     }
 
     #[test]
@@ -832,7 +1156,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("app")).unwrap();
         let catalog = "defaults:\n  jvm:\n    ktor: x\ncatalog:\n  ktor: io.ktor:ktor-server-core-jvm:3.2.0\n  mylib: y\n";
         std::fs::write(dir.join("catalog.yaml"), catalog).unwrap();
-        let doc_path = dir.join("app/module.yaml").to_string_lossy().replace('\\', "/");
+        let doc_path = dir
+            .join("app/module.yaml")
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = "dependencies:\n  - $catalog.ktor\n";
         // Cursor on the key: line 1, somewhere inside `$catalog.ktor`.
         let at = Position::new(1, 10);
@@ -843,7 +1170,10 @@ mod tests {
         assert_eq!(loc.range.start.character, 2);
         assert_eq!(loc.range.end.character, 6);
         // Cursor not on a reference -> None.
-        assert!(catalog_definition(&doc_path, "product: jvm/app\n", Position::new(0, 3), &read).is_none());
+        assert!(
+            catalog_definition(&doc_path, "product: jvm/app\n", Position::new(0, 3), &read)
+                .is_none()
+        );
         // Key absent from catalog -> None.
         let text2 = "dependencies:\n  - $catalog.nope\n";
         assert!(catalog_definition(&doc_path, text2, Position::new(1, 10), &read).is_none());
@@ -854,7 +1184,15 @@ mod tests {
     fn definition_without_catalog_file_is_none() {
         let read = |_p: &str| -> Option<String> { None };
         let text = "dependencies:\n  - $catalog.ktor\n";
-        assert!(catalog_definition("/nowhere/app/module.yaml", text, Position::new(1, 10), &read).is_none());
+        assert!(
+            catalog_definition(
+                "/nowhere/app/module.yaml",
+                text,
+                Position::new(1, 10),
+                &read
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -863,24 +1201,174 @@ mod tests {
         std::fs::create_dir_all(dir.join("app")).unwrap();
         let toml = "[versions]\nktor = \"3.2.0\"\n\n[libraries.ktor]\nmodule = \"io.ktor:ktor-server-core-jvm\"\n\n[libraries.mylib]\nmodule = \"y\"\n";
         std::fs::write(dir.join("libs.versions.toml"), toml).unwrap();
-        let doc_path = dir.join("app/module.yaml").to_string_lossy().replace('\\', "/");
+        let doc_path = dir
+            .join("app/module.yaml")
+            .to_string_lossy()
+            .replace('\\', "/");
         let read = |p: &str| std::fs::read_to_string(p).ok();
         // Inline form: `$libs.ktor` resolves to the `[versions]` entry.
         let text = "dependencies:\n  - $libs.ktor\n";
-        let loc = catalog_definition(&doc_path, text, Position::new(1, 12), &read).expect("inline definition found");
+        let loc = catalog_definition(&doc_path, text, Position::new(1, 12), &read)
+            .expect("inline definition found");
         assert!(loc.path.replace('\\', "/").ends_with("/libs.versions.toml"));
         assert_eq!(loc.range.start.line, 1);
         assert_eq!(loc.range.start.character, 0, "toml entries are unindented");
         assert_eq!(loc.range.end.character, 4, "span covers `ktor`");
         // Section form: `$libs.mylib` resolves to the `[libraries.mylib]` header.
         let text2 = "dependencies:\n  - $libs.mylib\n";
-        let loc = catalog_definition(&doc_path, text2, Position::new(1, 14), &read).expect("section definition found");
+        let loc = catalog_definition(&doc_path, text2, Position::new(1, 14), &read)
+            .expect("section definition found");
         assert_eq!(loc.range.start.line, 6);
         assert_eq!(loc.range.start.character, 0);
-        assert_eq!(loc.range.end.character, 17, "span covers `[libraries.mylib]`");
+        assert_eq!(
+            loc.range.end.character, 17,
+            "span covers `[libraries.mylib]`"
+        );
         // Key absent from the catalog -> None.
         let text3 = "dependencies:\n  - $libs.nope\n";
         assert!(catalog_definition(&doc_path, text3, Position::new(1, 12), &read).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- P10-B：过滤链 / 变体解析 / 文档 detail ----
+
+    #[test]
+    fn schema_path_normalizes_variant_suffixes() {
+        // D3-3：@<platform> 后缀剥离 + test- / test_ 前缀解析到基键。
+        let deps = crate::schema_keys::all_top_keys()
+            .into_iter()
+            .find(|k| {
+                crate::schema_data::entries_at(&[k])
+                    .iter()
+                    .any(|e| e.name == "version")
+            })
+            .expect("dependency key present in schema");
+        let variant = format!("{deps}@android");
+        assert_eq!(
+            normalize_schema_path(&[variant]),
+            vec![deps],
+            "@platform suffix stripped"
+        );
+        assert_eq!(normalize_schema_path(&[format!("test-{deps}")]), vec![deps]);
+        assert_eq!(normalize_schema_path(&[format!("test_{deps}")]), vec![deps]);
+        assert_eq!(
+            normalize_schema_path(&["product".to_string(), "type@android".to_string()]),
+            vec!["product".to_string(), "type".to_string()]
+        );
+    }
+
+    #[test]
+    fn variant_paths_resolve_schema_subkeys() {
+        // D3-3：dependencies@<platform> 与 test- 前缀路径下钻到同一 schema 子键集。
+        let deps = "dependencies".to_string();
+        let base = module_yaml_completions("  ", true, std::slice::from_ref(&deps));
+        let via_variant = module_yaml_completions("  ", true, &[format!("{deps}@android")]);
+        let via_test = module_yaml_completions("  ", true, &[format!("test_{deps}")]);
+        assert!(!base.is_empty(), "base subkeys exist");
+        assert_eq!(
+            labels(&base),
+            labels(&via_variant),
+            "variant path resolves to base subkeys"
+        );
+        assert_eq!(
+            labels(&base),
+            labels(&via_test),
+            "test- prefixed path resolves to base subkeys"
+        );
+    }
+
+    #[test]
+    fn platform_bound_settings_keys_filtered_by_module_platforms() {
+        // D3-1：settings 二级键按模块 platforms 过滤——android 键需 android
+        // 平台、native 需 ios；platforms 未知（空）不过滤。
+        let path = ["settings".to_string()];
+        let all = module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[]);
+        let jvm_only = module_yaml_completions_with_context(
+            "    ",
+            true,
+            &path,
+            (0, 14, 1),
+            None,
+            &["jvm".to_string()],
+        );
+        let jvm_android = module_yaml_completions_with_context(
+            "    ",
+            true,
+            &path,
+            (0, 14, 1),
+            None,
+            &["jvm".to_string(), "android".to_string()],
+        );
+        assert!(
+            labels(&all).contains(&"android".to_string()),
+            "unknown platforms keep all keys"
+        );
+        assert!(
+            !labels(&jvm_only).contains(&"android".to_string()),
+            "android key needs the android platform"
+        );
+        assert!(
+            !labels(&jvm_only).contains(&"native".to_string()),
+            "native needs ios"
+        );
+        assert!(labels(&jvm_only).contains(&"jvm".to_string()));
+        assert!(labels(&jvm_android).contains(&"android".to_string()));
+    }
+
+    #[test]
+    fn written_keys_excluded_from_suggestions() {
+        // D3-1：排除已写键（doc_text 取光标之前的行）。
+        let doc = "product:\n  type: jvm/app\ndependencies:\n  - $libs.ktor\n";
+        let items =
+            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[]);
+        let ls = labels(&items);
+        assert!(
+            !ls.contains(&"product".to_string()),
+            "written top key excluded: {ls:?}"
+        );
+        assert!(
+            !ls.contains(&"dependencies".to_string()),
+            "written top key excluded: {ls:?}"
+        );
+        assert!(
+            ls.contains(&"settings".to_string()),
+            "unwritten key stays: {ls:?}"
+        );
+        // 已写的变体形态（@<platform> 前缀变体）同样排除基键建议。
+        let doc2 = "dependencies@android:\n  - $libs.ktor\n";
+        let items =
+            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc2), &[]);
+        assert!(
+            !labels(&items).contains(&"dependencies".to_string()),
+            "written variant hides base key"
+        );
+    }
+
+    #[test]
+    fn written_keys_under_normalizes_variants() {
+        let doc = "dependencies@android:\n  - x\ntest_dependencies:\n  - y\n";
+        let keys = written_keys_under(doc, &[]);
+        assert!(
+            keys.contains(&"dependencies".to_string()),
+            "variant forms normalize to the base key: {keys:?}"
+        );
+        assert_eq!(keys.len(), 1, "deduped after normalization: {keys:?}");
+    }
+
+    #[test]
+    fn subkey_completion_carries_schema_doc_detail() {
+        // D3-4：非空 schema doc 填充补全 detail（与 hover 同一 doc 来源）。
+        let settings = module_yaml_completions("    ", true, &["settings".to_string()]);
+        let jvm = settings
+            .iter()
+            .find(|i| i.label == "jvm")
+            .expect("settings.jvm present");
+        assert!(
+            jvm.detail
+                .as_deref()
+                .map(|d| !d.is_empty())
+                .unwrap_or(false),
+            "doc-bearing subkeys carry a non-empty detail: {jvm:?}"
+        );
     }
 }

@@ -9,22 +9,23 @@
 //!
 //! Schema anchor: CLI 0.14.1 (see `model.rs` header).
 
-/// Union of both schema tables plus `name`, offered as completion on a
-/// top-level indent of either file. Unknown keys are simply never suggested.
+/// Union of both schema tables, offered as completion on a top-level indent
+/// of either file. Unknown keys are simply never suggested.
 ///
 /// T8 Minor：派生自 `schema_data::top_keys`（Module + Project 并集去重）
-/// 消除双源；`name` 是两种文件通用的隐式顶层键，schema 数据未收录，
-/// 在此补入。防回归测试锁定派生生效（schema_data 新增键自动进入本表）。
+/// 消除双源。P10-B/D2-5：移除人为补入的隐式键 `name`——官方 Module/Project
+/// 键模型均无 `name`（自创键会引导用户写出非法键，诊断侧随即报 unknown-key，
+/// 自相矛盾）。防回归测试锁定派生生效（schema_data 新增键自动进入本表）。
 pub fn all_top_keys() -> Vec<&'static str> {
     use crate::schema_data::{SchemaFile, top_keys};
     let mut keys: Vec<&'static str> = Vec::new();
-    for e in top_keys(SchemaFile::Module).into_iter().chain(top_keys(SchemaFile::Project)) {
+    for e in top_keys(SchemaFile::Module)
+        .into_iter()
+        .chain(top_keys(SchemaFile::Project))
+    {
         if !keys.contains(&e.name) {
             keys.push(e.name);
         }
-    }
-    if !keys.contains(&"name") {
-        keys.push("name");
     }
     keys
 }
@@ -55,9 +56,15 @@ mod tests {
     fn all_top_keys_derives_from_schema_data() {
         let keys = all_top_keys();
         assert!(keys.contains(&"modules"), "Project 独有键入表：{keys:?}");
-        assert!(keys.contains(&"plugins"), "schema_data New 键入表（派生生效）：{keys:?}");
+        assert!(
+            keys.contains(&"plugins"),
+            "schema_data New 键入表（派生生效）：{keys:?}"
+        );
         assert!(keys.contains(&"product"));
-        assert!(keys.contains(&"name"), "隐式通用键补入");
+        assert!(
+            !keys.contains(&"name"),
+            "P10-B/D2-5：隐式键 name 已删除，不得回流：{keys:?}"
+        );
         let mut sorted = keys.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -79,6 +86,9 @@ mod tests {
         };
         assert_eq!(derived, expected, "product_types 必须逐值等于 schema 枚举");
         assert_eq!(derived.len(), 13, "全集 13 值：{derived:?}");
-        assert!(derived.contains(&"android/app"), "dsm_mobile 实证值：{derived:?}");
+        assert!(
+            derived.contains(&"android/app"),
+            "dsm_mobile 实证值：{derived:?}"
+        );
     }
 }
