@@ -189,6 +189,39 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
     cli >= (0, 15, 0)
 }
 
+/// Full top-level key table (shared by the at-line-start branch and the
+/// typed-prefix branch below): keys newly added by `Since::New` stay out of
+/// the base table and are appended with a "0.15+" marker when the CLI is new
+/// enough; hidden keys (mavenPlugins, D3-2) are already excluded by
+/// `all_top_keys`. `written` drops already-written keys — the at-line-start
+/// suggestion path passes the real set, while a typed key prefix passes
+/// empty: the user may be about to re-suggest an existing key, and the
+/// official path-walk model does not exclude written keys either.
+fn top_key_items(cli: (u32, u32, u32), written: &[String]) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = all_top_keys()
+        .iter()
+        .filter(|k| {
+            !schema_data::top_keys(SchemaFile::Module)
+                .into_iter()
+                .chain(schema_data::top_keys(SchemaFile::Project))
+                .any(|e| matches!(e.since, Since::New) && e.name == **k)
+                && !written.iter().any(|w| w == **k)
+        })
+        .map(|k| item(k, CompletionKind::Property, None))
+        .collect();
+    if new_keys_allowed(cli) {
+        for entry in schema_data::top_keys(SchemaFile::Module) {
+            if matches!(entry.since, Since::New)
+                && !entry.hidden
+                && !items.iter().any(|i| i.label == entry.name)
+            {
+                items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
+            }
+        }
+    }
+    items
+}
+
 /// Sub-key completions for a nested position, queried from the generated
 /// schema (`schema_data::entries_at`). Stable keys come first in schema
 /// order; `Since::New` keys (CLI >= 0.15 only) are appended with a "0.15+"
@@ -384,7 +417,10 @@ pub fn reset_cli_version_cache() {
 /// top-level keys when empty); a `- ` list item -> `$catalog.` / `$libs.`
 /// reference items in dependency sections, platform values under
 /// `product.platforms`; `type` -> product types; a parent key with a colon
-/// -> its second-level keys.
+/// -> its second-level keys. Any other typed key prefix -> the full candidate
+/// list at the resolved path (dot-qualified segments drill down; the frontend
+/// filters by the typed word, so returning an empty list would kill the
+/// popup).
 pub fn module_yaml_completions(
     line_prefix: &str,
     at_line_start: bool,
@@ -434,33 +470,7 @@ pub fn module_yaml_completions_with_context(
         .unwrap_or_default();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            let mut items: Vec<CompletionItem> = all_top_keys()
-                .iter()
-                // Since::New 键（随 schema_data 派生进表，Module+Project）不进
-                // 基础表：CLI >= 0.15 时 Module New 另行以 "0.15+" 标记追加。
-                // hidden 键（mavenPlugins 等，D3-2）已由 all_top_keys 排除。
-                .filter(|k| {
-                    !schema_data::top_keys(SchemaFile::Module)
-                        .into_iter()
-                        .chain(schema_data::top_keys(SchemaFile::Project))
-                        .any(|e| matches!(e.since, Since::New) && e.name == **k)
-                        && !written.iter().any(|w| w == **k)
-                })
-                .map(|k| item(k, CompletionKind::Property, None))
-                .collect();
-            // Since::New 顶层键（如 pluginInfo）：CLI >= 0.15 才追加到尾部。
-            // hidden 键（mavenPlugins，D3-2）永不建议。
-            if new_keys_allowed(cli) {
-                for entry in schema_data::top_keys(SchemaFile::Module) {
-                    if matches!(entry.since, Since::New)
-                        && !entry.hidden
-                        && !items.iter().any(|i| i.label == entry.name)
-                    {
-                        items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
-                    }
-                }
-            }
-            items
+            top_key_items(cli, &written)
         } else {
             schema_subkeys(parent_path, cli, module_platforms, &written)
         };
@@ -516,12 +526,16 @@ pub fn module_yaml_completions_with_context(
     }
     let sett = "settings";
     if let Some(rest) = t.strip_prefix(sett) {
-        let rest = rest.trim_start_matches(':').trim_start_matches('.').trim();
-        let mut path = vec![sett.to_string()];
-        if !rest.is_empty() {
-            path.push(rest.to_string());
+        let rest = rest.trim_start_matches(':').trim();
+        // 点号限定前缀（`settings.kotlin.`、部分段 `settings.ko`）不在站点内
+        // 整段推 path——entries_at 会落空返回空；落到下方通用分支逐段下钻。
+        if !rest.contains('.') {
+            let mut path = vec![sett.to_string()];
+            if !rest.is_empty() {
+                path.push(rest.to_string());
+            }
+            return schema_subkeys(&path, cli, module_platforms, &written);
         }
-        return schema_subkeys(&path, cli, module_platforms, &written);
     }
     if let Some(rest) = t.strip_prefix("product") {
         let rest = rest
@@ -534,7 +548,10 @@ pub fn module_yaml_completions_with_context(
         if rest.starts_with("type") {
             return product_type_values();
         }
-        return Vec::new();
+        if !rest.contains('.') {
+            return Vec::new();
+        }
+        // 含点号的限定前缀（`product.platforms.` 等）落到通用分支下钻。
     }
     // 值位置：`key: `（冒号后无内容）→ 按键类型给枚举/布尔值。
     if let Some(colon) = t.find(':') {
@@ -547,8 +564,35 @@ pub fn module_yaml_completions_with_context(
         {
             return value_completions(parent_path, key);
         }
+        // 冒号后已有内容（标量值写了一半、flow 映射）：值位不建议键，保持空。
+        return Vec::new();
     }
-    Vec::new()
+    // 通用键名前缀补全：`t` 为正在输入的键名（未命中任何专用站点）。契约
+    // （对齐官方 AmperSchemaCompletionProvider 路径查找 + 前端过滤）：宿主
+    // 不做服务端过滤、打字每键重问插件；前端 completion.ts 以当前词
+    // （WORD_BEFORE 点号断词）对 label 做大小写不敏感子序列过滤
+    // （pruneItems），故这里返回该位置完整候选表——不按前缀过滤、不排除
+    // 已写键、不做平台过滤（这三层都交前端/上下文场景处理）。
+    let mut path: Vec<String> = parent_path.to_vec();
+    let parts: Vec<&str> = t.split('.').collect();
+    // 点号限定路径：除最后一段外的完整段逐段下钻——先归一（test-/@ 变体，
+    // D3-3），再要求 entries_at 可解析才并入；不可解析即停，垃圾段不炸。
+    for seg in &parts[..parts.len() - 1] {
+        let seg = normalize_schema_path(&[(*seg).to_string()]);
+        let Some(seg) = seg.first() else { break };
+        path.push(seg.clone());
+        let normalized = normalize_schema_path(&path);
+        let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+        if entries_at(&refs).is_empty() {
+            path.pop();
+            break;
+        }
+    }
+    if path.is_empty() {
+        top_key_items(cli, &[])
+    } else {
+        schema_subkeys(&path, cli, &[], &[])
+    }
 }
 
 /// Completions for catalog references typed on the current line.
@@ -1196,6 +1240,108 @@ mod tests {
         let items = module_yaml_completions("  dependencies@a", false, &[]);
         let ls = labels(&items);
         assert_eq!(ls, vec!["dependencies@android".to_string()]);
+    }
+
+    #[test]
+    fn typed_prefix_under_settings_gives_full_context() {
+        // 前端过滤契约：键名前缀输入时插件返回该位置完整候选表（宿主不做
+        // 服务端过滤，前端 completion.ts 按当前词子序列过滤 pruneItems）。
+        // 已写键不排除（与行首空场景相反）——用户输入前缀时可能正要补一个
+        // 已存在的键，官方路径查找模型也不排除。
+        let doc = "settings:\n  kotlin:\n    version: 1.9\n  compose:\n    enabled: true\n";
+        let items = module_yaml_completions_with_context(
+            "  kot",
+            false,
+            &["settings".to_string()],
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+        );
+        let ls = labels(&items);
+        assert!(
+            ls.contains(&"kotlin".to_string()),
+            "typed prefix must still offer already-written keys: {ls:?}"
+        );
+        assert!(ls.contains(&"jvm".to_string()), "{ls:?}");
+        // 对照：行首空场景维持排除已写键（D3-1）。
+        let items = module_yaml_completions_with_context(
+            "  ",
+            true,
+            &["settings".to_string()],
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+        );
+        let ls = labels(&items);
+        assert!(
+            !ls.contains(&"kotlin".to_string()),
+            "at-line-start excludes written keys: {ls:?}"
+        );
+        assert!(ls.contains(&"jvm".to_string()), "{ls:?}");
+    }
+
+    #[test]
+    fn typed_root_prefix_gives_top_keys() {
+        // root 下输入部分键名：返回顶层全量交前端过滤（此前直接返回空，
+        // 而官方插件在 root 也能补全）。
+        let ls = labels(&module_yaml_completions("de", false, &[]));
+        assert!(ls.contains(&"dependencies".to_string()), "{ls:?}");
+        let ls = labels(&module_yaml_completions("prod", false, &[]));
+        assert!(ls.contains(&"product".to_string()), "{ls:?}");
+        let ls = labels(&module_yaml_completions("ue", false, &[]));
+        assert!(ls.contains(&"settings".to_string()), "{ls:?}");
+    }
+
+    #[test]
+    fn dot_qualified_prefix_drills_down() {
+        // 点号限定前缀逐段下钻：完整段并入路径，最后一段（正在输入）交前端
+        // 过滤。站点不再整段吞入导致 entries_at 落空。
+        let items = module_yaml_completions("settings.ko", false, &[]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"kotlin".to_string()), "{ls:?}");
+        assert!(ls.contains(&"jvm".to_string()), "{ls:?}");
+        let items = module_yaml_completions("settings.compose.re", false, &[]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"resources".to_string()), "{ls:?}");
+        // 尾点形态（`settings.`）= 该节点子键全量。
+        let items = module_yaml_completions("settings.", false, &[]);
+        let ls = labels(&items);
+        assert!(
+            ls.contains(&"kotlin".to_string()) && ls.contains(&"jvm".to_string()),
+            "{ls:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_prefix_still_gives_context_list() {
+        // 契约：垃圾前缀也返回上下文全量（前端过滤后弹窗自然为空）；不可
+        // 解析的限定段停在上层上下文，不炸不空。
+        let ls = labels(&module_yaml_completions("zzz", false, &[]));
+        assert!(
+            !ls.is_empty(),
+            "root garbage prefix falls back to the top-level table"
+        );
+        let items = module_yaml_completions("zzz", false, &["settings".to_string()]);
+        let ls = labels(&items);
+        assert!(
+            ls.contains(&"jvm".to_string()),
+            "nested garbage prefix gives the context subkeys: {ls:?}"
+        );
+    }
+
+    #[test]
+    fn colon_with_content_stays_empty() {
+        // 冒号后已有内容是值位 / flow 形态：不建议键（保持历史行为）。
+        let items = module_yaml_completions("settings: kot", false, &[]);
+        assert!(items.is_empty());
+        let items = module_yaml_completions(
+            "  version: 1.",
+            false,
+            &["settings".to_string(), "kotlin".to_string()],
+        );
+        assert!(items.is_empty());
     }
 
     #[test]
