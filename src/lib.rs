@@ -15,6 +15,7 @@ mod completion;
 // module.yaml / project.yaml structural diagnostics (Task 4).
 #[allow(dead_code)]
 mod diagnostics_check;
+mod diag_forward;
 
 // Per-module run/test execution configurations (Task 5).
 #[allow(dead_code)]
@@ -244,12 +245,17 @@ impl Providers for Main {
         let keys = cache::catalog_keys(&root, &read);
         let parent_path = completion::key_path_at(&doc.text, at.line as usize);
         // CLI 版本（探测结果缓存）注入补全：0.14.1 只给 Stable 键，0.15+ 追加
-        // Since::New 键（Task 5 深度下钻 + Review Focus 3）。
-        let mut items = completion::module_yaml_completions_with_cli(
+        // Since::New 键（Task 5 深度下钻 + Review Focus 3）。P10-B/D3-1 补全
+        // 上下文接线：doc_text 驱动「排除已写键」，product.platforms 驱动
+        // 「平台适用过滤」（p10-b 留下的 with_context 新入口正式接管）。
+        let module_platforms = module_platforms_of(&doc.text);
+        let mut items = completion::module_yaml_completions_with_context(
             &prefix,
             at_line_start,
             &parent_path,
             completion::cached_cli_version(),
+            Some(&doc.text),
+            &module_platforms,
         );
         items.extend(completion::catalog_completions(&keys, &prefix));
         // On a bare `- ` list-item line in a dependency section the refs are
@@ -291,6 +297,83 @@ impl Providers for Main {
             .into_iter()
             .collect()
     }
+}
+
+/// Extracts the module's `product.platforms` values from a module.yaml text
+/// for the completion platform filter (P10-B/D3-1 wiring). Handles the
+/// inline-map form (`product: {type: kmp/lib, platforms: [android, jvm]}`)
+/// and the block form (`product:` followed by an indented
+/// `platforms: [..]` / list items). Empty when absent or unparseable —
+/// unknown platforms keep all keys (completion.rs filter semantics).
+fn module_platforms_of(doc_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut collect_items = false;
+    for line in doc_text.lines() {
+        let t = line.trim();
+        if in_block {
+            // Block form: stay only while lines keep deeper indentation.
+            let indented = line.starts_with(' ') || line.starts_with('\t');
+            if !indented {
+                break;
+            }
+            if let Some(rest) = t.strip_prefix("platforms:") {
+                let list = split_platform_list(rest);
+                if list.is_empty() {
+                    // `platforms:` with the values on following `- ` items.
+                    collect_items = true;
+                    continue;
+                }
+                out.extend(list);
+                break;
+            }
+            if collect_items {
+                if let Some(item) = t.strip_prefix("- ") {
+                    let p = item.trim().trim_matches('"').to_string();
+                    if !p.is_empty() {
+                        out.push(p);
+                    }
+                } else {
+                    // Next key inside the block: the platforms list ended.
+                    break;
+                }
+                continue;
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("product:") {
+            let rest = rest.trim();
+            if rest.contains('[') && rest.contains("platforms") {
+                // Inline map: take the list after `platforms`.
+                if let Some(pos) = rest.find("platforms") {
+                    out.extend(split_platform_list(&rest[pos + "platforms".len()..]));
+                }
+                break;
+            }
+            if rest.is_empty() {
+                in_block = true;
+                continue;
+            }
+            // Scalar product (`product: jvm/app`): no platforms key.
+            break;
+        }
+    }
+    out
+}
+
+/// Splits `[a, b]` / `a, b` / bare value into platform names.
+fn split_platform_list(s: &str) -> Vec<String> {
+    let mut s = s.trim();
+    // `platforms` 后剩余的键值分隔冒号（内联形态 `…platforms: [a, b]`）。
+    if let Some(r) = s.strip_prefix(':') {
+        s = r.trim();
+    }
+    let s = s.strip_prefix('[').unwrap_or(s);
+    let s = s.split(']').next().unwrap_or(s);
+    s.split(',')
+        .map(|p| p.trim().trim_matches('"').to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 impl openidea_plugin::hover::HoverProvider for Main {
@@ -578,12 +661,16 @@ impl Plugin for Main {
             "run-kotlin" => run_kotlin(ctx, false),
             "test-kotlin" => run_kotlin(ctx, true),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
-            "kt-clean" => batch_command(ctx, "kt-clean", &["clean"]),
-            "kt-check" => batch_command(ctx, "kt-check", &["check"]),
-            "kt-package" => batch_command(ctx, "kt-package", &["package"]),
+            "kt-clean" => clean_command(ctx, arg),
+            "kt-check" => passthrough_batch(ctx, "kt-check", &["check"], arg, &cli::CHECK_OPTIONS),
+            "kt-package" => {
+                passthrough_batch(ctx, "kt-package", &["package"], arg, &cli::PACKAGE_OPTIONS)
+            }
+            "kt-publish" => publish_command(ctx, arg),
             "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
             "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
             "kt-init" => kt_init_command(ctx, arg),
+            "kt-new" => kt_new_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -609,12 +696,67 @@ fn batch_command(ctx: &Invocation, id: &str, args: &[&str]) -> Result<Option<Str
     Ok(Some(format!("opened {title}")))
 }
 
-/// Task 4（P5）：`kt-init` —— `kotlin init` 薄封装。arg=模板 id（四模板
-/// 枚举校验，清单来自本机 `kotlin init --help` 实测），拼装
-/// `init --from-template <t> --target-dir <工程根> --no-git --no-ai` 后经
-/// `host::run_command` 执行（SDK host.rs:1658；cwd 由宿主按 project 决定，
-/// 故显式传 ctx.project()）。Task 2（P6）判定语义：非零退出必失败（stderr
-/// 原样透传）；零退出且 stderr 非空视为成功，stderr 原文带警告前缀并入返回文案。
+/// P10-W2C/D1-2：`kt-clean` 补官方 clean 选项。arg 约定：空 → `clean`；
+/// `old` → `clean --old --dry-run`（官方唯一 dry 语义、风险最低组合）；
+/// 其余按 [`cli::CLEAN_OPTIONS`] 官方选项表透传（--shared/--all/
+/// --older-than-days 等互斥与取值由 CLI 自身裁决）。
+fn clean_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    match arg.map(str::trim).filter(|s| !s.is_empty()) {
+        None => batch_command(ctx, "kt-clean", &["clean"]),
+        Some("old") => batch_command(ctx, "kt-clean", &["clean", "--old", "--dry-run"]),
+        Some(opts) => passthrough_batch(ctx, "kt-clean", &["clean"], Some(opts), &cli::CLEAN_OPTIONS),
+    }
+}
+
+/// P10-W2C/D1-2：`kt-check` / `kt-package` 等一次性命令批的官方选项透传。
+/// arg 为空保持原有零参数形态；非空经官方 [`cli::OptionSpec`] 校验后按序
+/// 追加在 base 子命令之后（`-m app -p jvm --format=jar` 均合法）。
+fn passthrough_batch(
+    ctx: &Invocation,
+    id: &str,
+    base: &[&str],
+    arg: Option<&str>,
+    spec: &cli::OptionSpec,
+) -> Result<Option<String>, Error> {
+    let mut args: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    if let Some(opts) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(cli::parse_options(opts, spec).map_err(Error::Invalid)?);
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, id, &refs)
+}
+
+/// P10-W2C/D1-1：`kt-publish <repository-id>` —— 官方 publish 薄封装。
+/// repository-id 直接透传（内置 `mavenCentral` / `mavenGoogle`、iOS 特殊
+/// id `testflight`、以及模块 `repositories` 自定义 id 一律由 CLI 接受）。
+/// App Store Connect 凭据（ASC 三环境变量 / 交互向导）完全不进插件：本命令
+/// 不读不设任何环境变量，凭据留宿主进程环境与 CLI 交互。
+fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let repo = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid(
+                "kt-publish needs a repository-id argument (mavenCentral | mavenGoogle | \
+                 testflight | custom repository id from module repositories)"
+                    .into(),
+            )
+        })?;
+    if repo.split_whitespace().count() != 1 {
+        return Err(Error::Invalid(format!(
+            "kt-publish：repository-id 必须是单个参数，收到 {repo:?}"
+        )));
+    }
+    batch_command(ctx, "kt-publish", &["publish", repo])
+}
+
+/// Task 4（P5）+ P10-W2C/D1-3：`kt-init` —— `kotlin init` 薄封装。arg
+/// 二选一：①模板 id（四模板枚举校验，清单来自本机 `kotlin init --help`
+/// 实测）→ `init --from-template <t> --target-dir <工程根> --no-git
+/// --no-ai`；②官方脚手架选项（--target-platform / --project-id / --agent
+/// 等，经 [`cli::SCAFFOLD_OPTIONS`] 校验透传），使 Compose MPP 参数化流程
+/// 可达。非交互合规在 [`scaffold_command`] 收口。退出码/stderr 语义见
+/// [`scaffold_result`]（Task 2/P6 判定：非零必失败、stderr 原样透传）。
 fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     const TEMPLATES: [&str; 4] = [
         "jvm-cli",
@@ -622,13 +764,14 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
         "ktor-server",
         "spring-boot-kotlin",
     ];
-    let template = arg.ok_or("kt-init needs a template id argument")?;
-    if !TEMPLATES.contains(&template) {
-        return Err(Error::Invalid(format!(
-            "kt-init：非法模板 id {template:?}，合法值：{}",
-            TEMPLATES.join(" | ")
-        )));
-    }
+    let arg = arg.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::Invalid(
+            "kt-init needs an argument: a template id (jvm-cli | kotlin-multiplatform-library \
+             | ktor-server | spring-boot-kotlin) or official scaffold options \
+             (--target-platform android --project-id org.example.x --agent claude)"
+                .into(),
+        )
+    })?;
     let project = ctx
         .project()
         .ok_or("kt-init needs an open project window")?;
@@ -636,19 +779,96 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
     if root.is_empty() {
         return Err(Error::Invalid("kt-init：无法确定工程目录".into()));
     }
-    let cmd = cli::kotlin_init_command(template, &root);
+    let cmd = if TEMPLATES.contains(&arg) {
+        cli::kotlin_init_command(arg, &root)
+    } else {
+        let extra = cli::parse_options(arg, &cli::SCAFFOLD_OPTIONS).map_err(|e| {
+            Error::Invalid(format!(
+                "kt-init：{arg:?} 既不是合法模板 id（{}）也不是官方脚手架选项（{e}）",
+                TEMPLATES.join(" | ")
+            ))
+        })?;
+        scaffold_command(&["init"], Some(&root), &extra)
+    };
     let out = host::run_command(&cmd, Some(&project), None)?;
+    scaffold_result("init", arg, &root, out)
+}
+
+/// P10-W2C/D1-3：`kt-new <project-path> [官方脚手架选项…]` —— 官方
+/// `kotlin new`（在新目录创建、目录名推导项目名）薄封装；首个 token 是
+/// project-path，其余按 [`cli::SCAFFOLD_OPTIONS`] 校验透传。与 kt-init 共用
+/// 非交互合规与结果语义。
+fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let arg = arg.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::Invalid(
+            "kt-new needs an argument: <project-path> [official scaffold options, e.g. \
+             --target-platform android --agent claude]"
+                .into(),
+        )
+    })?;
+    let project = ctx.project().ok_or("kt-new needs an open project window")?;
+    let (path, opts) = match arg.split_once(char::is_whitespace) {
+        Some((p, rest)) => (p, Some(rest.trim())),
+        None => (arg, None),
+    };
+    let extra = match opts {
+        None | Some("") => Vec::new(),
+        Some(opts) => cli::parse_options(opts, &cli::SCAFFOLD_OPTIONS)
+            .map_err(|e| Error::Invalid(format!("kt-new：{e}")))?,
+    };
+    let cmd = scaffold_command(&["new", path], None, &extra);
+    let out = host::run_command(&cmd, Some(&project), None)?;
+    scaffold_result("new", path, path, out)
+}
+
+/// `kotlin init/new` 参数收口（P10-W2C/D1-3 非交互合规）：base + --target-dir + 透传选项。
+/// 收口规则：插件恒补 no-git 抑制 git 初始化；用户未给 agent 类或 no-ai 类选项
+/// 时补 --no-ai（官方非交互模式必须给二者之一）。
+fn scaffold_command(
+    base: &[&str],
+    target_dir: Option<&str>,
+    extra: &[String],
+) -> openidea_plugin::host::Command {
+    let mut args: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    if let Some(d) = target_dir {
+        args.push("--target-dir".into());
+        args.push(d.into());
+    }
+    let has_agent = extra
+        .iter()
+        .any(|a| a == "--agent" || a.starts_with("--agent="));
+    let has_no_ai = extra.iter().any(|a| a == "--no-ai");
+    let has_no_git = extra.iter().any(|a| a == "--no-git");
+    args.extend(extra.iter().cloned());
+    if !has_no_git {
+        args.push("--no-git".into());
+    }
+    if !has_agent && !has_no_ai {
+        args.push("--no-ai".into());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    cli::kotlin_host_command(&refs)
+}
+
+/// Task 2（P6）结果判定语义，init/new 共用：非零退出必失败（stderr 原样
+/// 透传）；零退出且 stderr 非空视为成功，stderr 原文带警告前缀并入文案。
+fn scaffold_result(
+    sub: &str,
+    subject: &str,
+    target: &str,
+    out: openidea_plugin::ProcessOutput,
+) -> Result<Option<String>, Error> {
     if out.status.unwrap_or(1) != 0 {
         return Err(Error::Invalid(format!(
-            "kotlin init 失败（status {:?}）：\n{}",
+            "kotlin {sub} 失败（status {:?}）：\n{}",
             out.status, out.stderr
         )));
     }
     if out.stderr.is_empty() {
-        Ok(Some(format!("kotlin init {template} → {root} done")))
+        Ok(Some(format!("kotlin {sub} {subject} → {target} done")))
     } else {
         Ok(Some(format!(
-            "kotlin init {template} → {root} done（警告）：\n{}",
+            "kotlin {sub} {subject} → {target} done（警告）：\n{}",
             out.stderr
         )))
     }
@@ -1407,6 +1627,226 @@ mod tests {
         assert!(
             err.to_string().contains("error: target dir not empty"),
             "{err}"
+        );
+    }
+
+    /// P10-W2C/D1-3：非模板 arg 按官方脚手架选项表透传（Compose MPP
+    /// 参数化流程可达），并做非交互合规收口（--agent 已给则不再补 --no-ai）。
+    #[test]
+    fn kt_init_passes_through_official_scaffold_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "done".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        m.run_command(
+            "kt-init",
+            &mock.invocation(),
+            Some("--target-platform android --project-id org.example.x --agent claude"),
+        )
+        .unwrap()
+        .expect("scaffold passthrough succeeds");
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].args,
+            vec![
+                "init",
+                "--target-dir",
+                "/proj",
+                "--target-platform",
+                "android",
+                "--project-id",
+                "org.example.x",
+                "--agent",
+                "claude",
+                "--no-git",
+            ]
+        );
+    }
+
+    /// 空 arg / 非法选项与非法模板统一拒绝且不 spawn。
+    #[test]
+    fn kt_init_and_new_reject_empty_or_illegal_args() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        for (id, arg) in [("kt-init", None), ("kt-new", None)] {
+            let err = m.run_command(id, &mock.invocation(), arg).unwrap_err();
+            assert!(err.to_string().contains("needs an argument"), "{id}: {err}");
+        }
+        let err = m
+            .run_command("kt-init", &mock.invocation(), Some("--no-such-flag x"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--no-such-flag"), "{err}");
+        assert!(
+            mock.process_runs().is_empty(),
+            "illegal args must not spawn"
+        );
+    }
+
+    /// P10-W2C/D1-3 评估落地：`kt-new <project-path> [选项…]` 经官方 new
+    /// 透传（路径收首参，选项校验后追加，非交互合规补 --no-git --no-ai）。
+    #[test]
+    fn kt_new_passes_path_and_scaffold_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "done".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        let out = m
+            .run_command(
+                "kt-new",
+                &mock.invocation(),
+                Some("/tmp/newproj --target-platform android"),
+            )
+            .unwrap()
+            .expect("kt-new succeeds");
+        assert!(out.contains("new"), "{out}");
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].args,
+            vec![
+                "new",
+                "/tmp/newproj",
+                "--target-platform",
+                "android",
+                "--no-git",
+                "--no-ai",
+            ]
+        );
+    }
+
+    /// P10-W2C/D1-1：kt-publish 透传 repository-id（内置与自定义 id 均交
+    /// CLI 裁决），空/多 token 拒绝；ASC 凭据绝不进插件（无环境变量写入）。
+    #[test]
+    fn kt_publish_passes_repository_id_through() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        for repo in ["mavenCentral", "testflight", "my-custom-repo"] {
+            m.run_command("kt-publish", &mock.invocation(), Some(repo))
+                .unwrap()
+                .expect("opens the publish log tab");
+            let tabs = mock.log_tabs();
+            assert_eq!(
+                tabs.last().unwrap().log.args,
+                vec!["publish", repo],
+                "repository-id 逐次透传"
+            );
+        }
+        // 同 key 命令复用同一 tab（3 次调用不新增 tab）。
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        // 空 arg 拒绝。
+        let err = m.run_command("kt-publish", &mock.invocation(), None).unwrap_err();
+        assert!(err.to_string().contains("repository-id"), "{err}");
+        // 多 token 拒绝。
+        let err = m
+            .run_command("kt-publish", &mock.invocation(), Some("a b"))
+            .unwrap_err();
+        assert!(err.to_string().contains("repository-id"), "{err}");
+    }
+
+    /// P10-W2C/D1-2：clean 的 `old` 快捷形态与官方选项表透传；check/package
+    /// 官方选项透传；表外选项拒绝且不 spawn。
+    #[test]
+    fn clean_check_package_pass_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        m.run_command("kt-clean", &mock.invocation(), Some("old"))
+            .unwrap();
+        m.run_command("kt-check", &mock.invocation(), Some("-m app --skip lint"))
+            .unwrap();
+        m.run_command(
+            "kt-package",
+            &mock.invocation(),
+            Some("-p jvm -f maven-central-bundle"),
+        )
+        .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["clean", "--old", "--dry-run"]
+        );
+        assert_eq!(
+            tabs[1].log.args,
+            vec!["check", "-m", "app", "--skip", "lint"]
+        );
+        assert_eq!(
+            tabs[2].log.args,
+            vec!["package", "-p", "jvm", "-f", "maven-central-bundle"]
+        );
+        // 表外选项拒绝且不开新 tab。
+        let err = m
+            .run_command("kt-check", &mock.invocation(), Some("--nope"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--nope"), "{err}");
+        assert_eq!(mock.log_tabs().len(), 3, "rejected option opens no tab");
+    }
+
+    // ---- P10-W2C：product.platforms 提取（补全上下文接线） ----
+
+    #[test]
+    fn module_platforms_extracts_inline_and_block_forms() {
+        assert_eq!(
+            module_platforms_of("product: {type: kmp/lib, platforms: [android, jvm]}\n"),
+            vec!["android".to_string(), "jvm".to_string()]
+        );
+        assert_eq!(
+            module_platforms_of("product:\n  type: kmp/lib\n  platforms:\n    - android\n    - jvm\n"),
+            vec!["android".to_string(), "jvm".to_string()]
+        );
+        assert_eq!(
+            module_platforms_of("product:\n  type: jvm/app\n  platforms: [jvm]\n"),
+            vec!["jvm".to_string()]
+        );
+        // 标量 product / 无 product / 解析不出 → 空不过滤。
+        assert!(module_platforms_of("product: jvm/app\n").is_empty());
+        assert!(module_platforms_of("description: x\n").is_empty());
+    }
+
+    /// lib.rs 补全接线冒烟：doc_text 进入 with_context 后「已写键不再建议」
+    /// （`dependencies` 块内 version 已写，子级补全不再给 version，仍给其余子键）。
+    #[test]
+    fn completion_wiring_excludes_already_written_keys() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        let doc = Document {
+            path: "/proj/app/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "dependencies:\n  \n  version: 17\n".into(),
+        };
+        let items = m.completion(&doc, Position::new(1, 2), None);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(
+            !labels.contains(&"version"),
+            "written key must be excluded: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"scope"),
+            "unwritten subkeys stay: {labels:?}"
         );
     }
 

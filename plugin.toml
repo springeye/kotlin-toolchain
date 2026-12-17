@@ -82,6 +82,14 @@ id = "kt-package"
 title = "Kotlin Toolchain: Package"
 category = "Kotlin Toolchain"
 
+# P10-W2C/D1-1：`kotlin publish <repository-id>` 薄封装（arg=repository-id，
+# 直接透传：mavenCentral / mavenGoogle / testflight / 自定义 id）。ASC 凭据
+# 走宿主环境变量（KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
+[[contributes.commands]]
+id = "kt-publish"
+title = "Kotlin Toolchain: Publish"
+category = "Kotlin Toolchain"
+
 [[contributes.commands]]
 id = "kt-convert"
 title = "Kotlin Toolchain: Convert Project"
@@ -94,10 +102,19 @@ category = "Kotlin Toolchain"
 
 # kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
 # kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
-# 本机 `kotlin init --help` 实测）；经 process:kotlin（required 已含，无需新增）。
+# 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
+# （--target-platform/--project-id/--agent 等，P10-W2C/D1-3）。
+# 经 process:kotlin（required 已含，无需新增）。
 [[contributes.commands]]
 id = "kt-init"
 title = "Kotlin Toolchain: Init From Template"
+category = "Kotlin Toolchain"
+
+# P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
+# （新目录创建、目录名推导项目名；与 kt-init 同一选项表）。
+[[contributes.commands]]
+id = "kt-new"
+title = "Kotlin Toolchain: New Project"
 category = "Kotlin Toolchain"
 
 # 编辑器右键（仅 .kt 文件时显示）。

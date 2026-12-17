@@ -39,3 +39,112 @@ pub fn kotlin_init_command(template: &str, target_dir: &str) -> openidea_plugin:
         "--no-ai",
     ])
 }
+
+// ---- P10-W2C（D1-2/D1-3）：官方命令选项表 + 透传参数解析 ----
+// 选项清单的真源是 ground-truth-cli.md（CLI 0.15.0 `--help` 实测）；
+// 插件侧只做「按官方选项表透传」，不新增/改写任何 CLI 语义。
+
+/// One command's official option table: every accepted flag and the subset
+/// that takes a value (`--flag value` or `--flag=value`; short flags accept
+/// `-m value` or `-m=value`).
+pub struct OptionSpec {
+    pub flags: &'static [&'static str],
+    pub value_flags: &'static [&'static str],
+}
+
+/// `kotlin clean`（官方唯一带 dry 语义的清理命令）：
+/// `--shared`/`--all`（互斥，由 CLI 自身裁决）、`--old` + `--older-than-days`
+/// + `--dry-run`。
+pub const CLEAN_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["--shared", "--all", "--old", "--older-than-days", "--dry-run"],
+    value_flags: &["--older-than-days"],
+};
+
+/// `kotlin check`：`-m/--module`（可重复）、`-s/--skip`（可重复）。
+pub const CHECK_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "-s", "--skip"],
+    value_flags: &["-m", "--module", "-s", "--skip"],
+};
+
+/// `kotlin package`：`-m`、`-p/--platform`（可重复）、`-v/--variant`、
+/// `-f/--format`（可重复）、`--ipa-export-options-plist-path`。
+pub const PACKAGE_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "-m",
+        "--module",
+        "-p",
+        "--platform",
+        "-v",
+        "--variant",
+        "-f",
+        "--format",
+        "--ipa-export-options-plist-path",
+    ],
+    value_flags: &[
+        "-m",
+        "--module",
+        "-p",
+        "--platform",
+        "-v",
+        "--variant",
+        "-f",
+        "--format",
+        "--ipa-export-options-plist-path",
+    ],
+};
+
+/// `kotlin init` / `kotlin new` 共同的官方脚手架选项（ground-truth-cli.md
+/// init/new 节；非交互模式必须给 `--agent` 或 `--no-ai`——后者由调用方
+/// 作为缺省补齐，不进本表判断）。
+pub const SCAFFOLD_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--project-id",
+        "--target-platform",
+        "--from-template",
+        "--target-dir",
+        "--agent",
+        "--overwrite",
+        "--no-git",
+        "--no-ai",
+    ],
+    value_flags: &["--project-id", "--target-platform", "--from-template", "--target-dir", "--agent"],
+};
+
+/// Parses a user-supplied option string against an official [`OptionSpec`].
+/// Tokens are split on whitespace; `--flag=value` is one token, and a
+/// value-taking flag may also carry its value as the next token
+/// (`-m shared`). Unknown flags or a missing value are rejected — the
+/// plugin never invents CLI semantics.
+pub fn parse_options(arg: &str, spec: &OptionSpec) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut toks = arg.split_whitespace();
+    while let Some(tok) = toks.next() {
+        let base = tok.split('=').next().unwrap_or(tok);
+        if !spec.flags.contains(&base) {
+            return Err(format!(
+                "unsupported option {tok:?}（不在官方选项表内）"
+            ));
+        }
+        out.push(tok.to_string());
+        if tok.contains('=') {
+            continue;
+        }
+        if spec.value_flags.contains(&base) {
+            match toks.next() {
+                Some(v) => out.push(v.to_string()),
+                None => return Err(format!("option {tok} needs a value")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `kotlin new <project-path> [官方脚手架选项…]`（P10-W2C/D1-3 评估落地：
+/// `new` 在新目录创建、目录名推导项目名，与 `init` 语义几乎一致但形态
+/// 不同）。选项经 [`parse_options`] 校验后透传。
+pub fn kotlin_new_command(project_path: &str, extra: &[String]) -> openidea_plugin::host::Command {
+    let mut args: Vec<String> = vec!["new".into(), project_path.into()];
+    args.extend(extra.iter().cloned());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    kotlin_host_command(&refs)
+}
