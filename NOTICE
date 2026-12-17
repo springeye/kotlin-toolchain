@@ -15,3 +15,9 @@ src/schema_data.rs.
 This plugin targets the OpenIDEA IDE (https://github.com/l0ng-ai/openidea)
 and shells out to the Kotlin Toolchain CLI (`kotlin`), a product of
 JetBrains.
+
+The module.yaml file icon (icons/module-yaml.svg) is the Kotlin Toolchain
+logo taken verbatim from JetBrains/kotlin-toolchain (.dokka/logo-icon.svg),
+Copyright JetBrains s.r.o., licensed under the Apache License, Version 2.0.
+It is used as a descriptive file-type indicator in the project tree, not as
+an endorsement or branding of this plugin.

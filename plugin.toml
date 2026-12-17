@@ -314,3 +314,56 @@ id = "kotlin-modules"
 title = "Kotlin Modules"
 icon = "icons/run-config/kotlin.svg"
 location = "right"
+
+# Project-tree file icons (API 1.8). Two layers mirroring src/fileicons.rs:
+# 1. `kt-module-yaml` — static filename patterns: every module.yaml and
+#    *.module-template.yaml file carries the upstream Kotlin Toolchain logo
+#    (icons/module-yaml.svg, from JetBrains/kotlin-toolchain .dokka/logo-icon.svg,
+#    Apache-2.0; see NOTICE).
+# 2. `kt-*` — dynamic per-directory assignment: src/fileicons.rs pushes
+#    (module dir, icon id) pairs through `host::set_file_icons` where the icon
+#    id is the module's run-configuration type prefix (single source of truth:
+#    RUN_CONFIG_TYPES in src/runconfigs.rs; a unit test enforces the sync).
+#    Empty `patterns` = dynamic assignment (host API >= 1.8). iconDark is
+#    omitted: the run-config SVGs are theme-neutral colored, so the light asset
+#    is used in both themes.
+[[contributes.fileIcons]]
+id = "kt-module-yaml"
+patterns = ["module.yaml", "*.module-template.yaml"]
+icon = "icons/module-yaml.svg"
+
+[[contributes.fileIcons]]
+id = "kt-android"
+icon = "icons/run-config/android.svg"
+
+[[contributes.fileIcons]]
+id = "kt-ios"
+icon = "icons/run-config/ios.svg"
+
+[[contributes.fileIcons]]
+id = "kt-jvm"
+icon = "icons/run-config/jvm.svg"
+
+[[contributes.fileIcons]]
+id = "kt-macos"
+icon = "icons/run-config/macos.svg"
+
+[[contributes.fileIcons]]
+id = "kt-linux"
+icon = "icons/run-config/linux.svg"
+
+[[contributes.fileIcons]]
+id = "kt-windows"
+icon = "icons/run-config/windows.svg"
+
+[[contributes.fileIcons]]
+id = "kt-wasm-js"
+icon = "icons/run-config/wasm-js.svg"
+
+[[contributes.fileIcons]]
+id = "kt-js"
+icon = "icons/run-config/js.svg"
+
+[[contributes.fileIcons]]
+id = "kt-kotlin"
+icon = "icons/run-config/kotlin.svg"

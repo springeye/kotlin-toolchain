@@ -68,6 +68,10 @@ mod lsinstall;
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
 
+// 项目树图标（2026-12-17）：module.yaml 静态 logo + 模块目录平台图标
+// （API 1.8 fileIcons 动态指派，映射同 runconfigs::config_type）。
+mod fileicons;
+
 use openidea_plugin::{
     Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
     Plugin, PluginExecutionConfiguration, Position, Range, TextEdit,
@@ -950,6 +954,9 @@ impl Plugin for Main {
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
+        // 项目树图标：聚合全部打开工程整集推送（best-effort，宿主 <1.8 拒绝
+        // 时 eprintln 诊断不影响其余功能）。
+        fileicons::refresh_all();
         Ok(())
     }
 
@@ -971,6 +978,9 @@ impl Plugin for Main {
                         // Kotlin Modules 工具窗：树数据随配置文件变化刷新
                         // （best-effort，视图未打开时宿主忽略）。
                         let _ = host::refresh_view(moduletree::VIEW_ID);
+                        // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
+                        // 重推（内置 memo，内容未变时零宿主调用）。
+                        fileicons::refresh_all();
                     }
                 }
             }

@@ -7,6 +7,21 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Project tree icons** — `module.yaml` and `*.module-template.yaml` files
+  show the upstream Kotlin Toolchain logo (JetBrains, Apache-2.0), and every
+  module directory shows the platform icon of its run configuration type
+  (Android / iOS / JVM / …; library and unknown products keep the generic
+  Kotlin icon). Pushed through the host's API 1.8 file-icon decorations on
+  activation and on configuration-file changes.
+
+> 中文对照：**项目树图标**——`module.yaml` 与 `*.module-template.yaml` 文件
+> 显示上游 Kotlin Toolchain logo（JetBrains，Apache-2.0）；每个模块目录显示
+> 其运行配置类型对应的平台图标（Android / iOS / JVM / …，库模块与未知
+> product 保持通用 Kotlin 图标）。激活与配置文件变化时经宿主 API 1.8
+> file-icon decorations 整集推送。
+
 ### Fixed
 
 - Library modules (`kmp/lib`, `jvm/lib`, any `<x>/lib` product) no longer

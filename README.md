@@ -39,6 +39,9 @@ plugin itself does no compiler integration (see
   configurations exported from `project.yaml` / `module.yaml`, with
   platform-specific run targets for app products and Compose Hot-Reload
   entries.
+- **Project tree icons** — `module.yaml` files carry the Kotlin Toolchain
+  logo and each module directory shows its platform icon (Android, iOS,
+  JVM, …), mirroring the run configuration type mapping.
 - **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
   `Init From Template`, `New Project`, `Convert Project`, `Jaeger`, custom
   `kotlin do` commands, and a `Show Problems` diagnostic entry point.
