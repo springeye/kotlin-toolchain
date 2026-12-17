@@ -25,6 +25,9 @@ const DEP_PLATFORM_VARIANTS: [&str; 3] = ["android", "ios", "jvm"];
 /// The two reference prefixes understood inside dependency lists.
 pub const REF_PREFIXES: [&str; 2] = ["$catalog.", "$libs."];
 
+/// Compose built-in dependency aliases (offered on dependency list items).
+pub const COMPOSE_BUILTINS: [&str; 2] = ["$compose.preview", "$compose.uiTooling"];
+
 fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionItem {
     let mut it = CompletionItem::new(label, kind);
     it.detail = detail.map(str::to_string);
@@ -460,10 +463,20 @@ pub fn module_yaml_completions_with_context(
                 .map(|k| item(k, CompletionKind::Value, Some("platform")))
                 .collect();
         }
-        return REF_PREFIXES
+        let mut items: Vec<CompletionItem> = REF_PREFIXES
             .iter()
             .map(|p| item(p, CompletionKind::Constant, Some("catalog reference")))
             .collect();
+        // Compose built-in aliases (valid on any dependency list once compose
+        // is enabled; `kotlin check` accepted on a real project).
+        for alias in COMPOSE_BUILTINS {
+            items.push(item(
+                alias,
+                CompletionKind::Constant,
+                Some("compose built-in"),
+            ));
+        }
+        return items;
     }
     // `dependencies@…` variant typing.
     if let Some(rest) = t.strip_prefix("dependencies@") {
@@ -947,6 +960,14 @@ mod tests {
         let ls = labels(&items);
         assert!(ls.contains(&"$catalog.".to_string()));
         assert!(ls.contains(&"$libs.".to_string()));
+    }
+
+    #[test]
+    fn under_deps_offers_compose_builtins() {
+        let items = module_yaml_completions("  - $compo", false, &["dependencies".to_string()]);
+        let ls = labels(&items);
+        assert!(ls.contains(&"$compose.preview".to_string()));
+        assert!(ls.contains(&"$compose.uiTooling".to_string()));
     }
 
     #[test]
