@@ -1,150 +1,165 @@
-id = "springeye.kotlin-toolchain"
-name = "Kotlin Toolchain"
+id = "springeye.kotlin-toolchain"
+name = "Kotlin Toolchain"
 version = "0.1.0"
-description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
-authors = []
-# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
-# vcs, ai, frameworks, tools, other.
-categories = ["tools"]
-# 2026-12-17 用户裁定：放宽到 ^1.23 以兼容 scoop 稳定版宿主（0.1.60，
-# plugin API 1.23.0）。SDK 0.1.60 目标 API 1.24.0；若 wasm 对 1.24-only
-# 宿主函数有无条件 import 导致实例化失败，则本放宽无效，需回退 nightly
-# 宿主方案（见当日 dogfood 验证记录）。
-engines.openidea = "^1.23"
-# Built by `openidea-plugin build`. The code is loaded the first time one of
-# its contributions needs it.
-wasm = "dist/plugin.wasm"
+license = "Apache-2.0"
+icon = "icon.svg"
+description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
+authors = ["springeye"]
+change-notes = """
+## 0.1.0
 
-# What the code may do. The user approves these when installing.
-# Rationale for each entry is in README.md ("能力说明").
-[capabilities]
-required = ["project.read", "project.write", "process:kotlin", "events", "storage"]
-# LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
-# （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
-# 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
-optional = ["code.semantics"]
+### English
+First release: schema-driven YAML completion, navigation, diagnostics, hover,
+inlay hints and rename for Kotlin Toolchain projects, per-module run/test
+configurations, and Kotlin Toolchain CLI command integration.
 
-# Generate run/test configurations from project.yaml/module.yaml (API 1.4).
-[[contributes.runConfigurations]]
-files = ["project.yaml", "module.yaml"]
+### 中文
+首个版本：Kotlin Toolchain 项目的 schema 驱动 YAML 补全、导航、诊断、hover、
+inlay 提示与重命名，每模块运行/测试配置，以及 Kotlin Toolchain CLI 命令集成。
+"""
 
-# Completion + definition + hover (schema KDoc, Task 6) + quick-fix (Task 7)
-# in YAML files. 计划二 Task 7：+inlay-hints（$catalog GAV / product 平台）
-# +rename（$catalog.<key> 跨文件重命名）。
-[[contributes.providers]]
-kinds = ["completion", "definition", "hover", "code-actions", "inlay-hints", "rename"]
-languages = ["yaml"]
-
-# Diagnostics for YAML files.
-[[contributes.providers]]
-kinds = ["diagnostics"]
-languages = ["yaml"]
-
-[[contributes.providers]]
-# Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
-kinds = ["definition"]
-languages = ["kotlin"]
-
-# Run `kotlin build` and publish its per-file diagnostics (Task 7).
-[[contributes.commands]]
-id = "show-problems"
-title = "Kotlin Toolchain: Show Problems"
-category = "Kotlin Toolchain"
-
-# 快速运行（Task 14）：当前模块的 run/test 配置经 host::start_run 启动。
-[[contributes.commands]]
-id = "run-kotlin"
-title = "Run Kotlin (current module)"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "test-kotlin"
-title = "Test Kotlin (current module)"
-category = "Kotlin Toolchain"
-
-# 控制台 file:line:col 链接的点击回调（P2①）：链接规则指向本命令，
-# 宿主要求目标命令必须在 [[contributes.commands]] 中声明。
-[[contributes.commands]]
-id = "kotlin-toolchain.open-location"
-title = "Kotlin Toolchain: Open Location"
-category = "Kotlin Toolchain"
-
-# 编辑器右键（仅 .kt 文件时显示）。
-[[contributes.commands]]
-id = "kt-clean"
-title = "Kotlin Toolchain: Clean"
-category = "Kotlin Toolchain"
-
-# 一次性命令批（计划二 Task 2，P4②③④）：宿主 spawn + 跟随输出的日志 tab。
-[[contributes.commands]]
-id = "kt-check"
-title = "Kotlin Toolchain: Check"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "kt-package"
-title = "Kotlin Toolchain: Package"
-category = "Kotlin Toolchain"
-
-# P10-W4C：`kotlin do <custom-command>` 薄封装（arg=<command> [-m module…]，
-# 命令清单来自官方 `kotlin show commands`；-m/--project-dir/--build-dir
-# 官方选项透传）。
-[[contributes.commands]]
-id = "kt-do"
-title = "Kotlin Toolchain: Do Custom Command"
-category = "Kotlin Toolchain"
-
-# P10-W2C/D1-1：`kotlin publish <repository-id>` 薄封装（arg=repository-id，
-# 直接透传：mavenCentral / mavenGoogle / testflight / 自定义 id）。ASC 凭据
-# 走宿主环境变量（KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
-[[contributes.commands]]
-id = "kt-publish"
-title = "Kotlin Toolchain: Publish"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "kt-convert"
-title = "Kotlin Toolchain: Convert Project"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "kt-jaeger"
-title = "Kotlin Toolchain: Jaeger"
-category = "Kotlin Toolchain"
-
-# kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
-# kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
-# 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
-# （--target-platform/--project-id/--agent 等，P10-W2C/D1-3）。
-# 经 process:kotlin（required 已含，无需新增）。
-[[contributes.commands]]
-id = "kt-init"
-title = "Kotlin Toolchain: Init From Template"
-category = "Kotlin Toolchain"
-
-# P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
-# （新目录创建、目录名推导项目名；与 kt-init 同一选项表）。
-[[contributes.commands]]
-id = "kt-new"
-title = "Kotlin Toolchain: New Project"
-category = "Kotlin Toolchain"
-
-# 编辑器右键（仅 .kt 文件时显示）。
-[[contributes.menus]]
-menu = "editor.context"
-command = "run-kotlin"
-when = "editorLangId == kotlin"
-
-[[contributes.menus]]
-menu = "editor.context"
-command = "test-kotlin"
-when = "editorLangId == kotlin"
-
-# 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
-[[contributes.menus]]
-menu = "projectView.context"
-command = "run-kotlin"
-
-[[contributes.menus]]
-menu = "projectView.context"
-command = "test-kotlin"
+# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
+# vcs, ai, frameworks, tools, other.
+categories = ["tools"]
+# 2026-12-17 用户裁定：放宽到 ^1.23 以兼容 scoop 稳定版宿主（0.1.60，
+# plugin API 1.23.0）。SDK 0.1.60 目标 API 1.24.0；若 wasm 对 1.24-only
+# 宿主函数有无条件 import 导致实例化失败，则本放宽无效，需回退 nightly
+# 宿主方案（见当日 dogfood 验证记录）。
+engines.openidea = "^1.23"
+# Built by `openidea-plugin build`. The code is loaded the first time one of
+# its contributions needs it.
+wasm = "dist/plugin.wasm"
+
+# What the code may do. The user approves these when installing.
+# Rationale for each entry is in README.md ("能力说明").
+[capabilities]
+required = ["project.read", "project.write", "process:kotlin", "events", "storage"]
+# LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
+# （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
+# 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
+optional = ["code.semantics"]
+
+# Generate run/test configurations from project.yaml/module.yaml (API 1.4).
+[[contributes.runConfigurations]]
+files = ["project.yaml", "module.yaml"]
+
+# Completion + definition + hover (schema KDoc, Task 6) + quick-fix (Task 7)
+# in YAML files. 计划二 Task 7：+inlay-hints（$catalog GAV / product 平台）
+# +rename（$catalog.<key> 跨文件重命名）。
+[[contributes.providers]]
+kinds = ["completion", "definition", "hover", "code-actions", "inlay-hints", "rename"]
+languages = ["yaml"]
+
+# Diagnostics for YAML files.
+[[contributes.providers]]
+kinds = ["diagnostics"]
+languages = ["yaml"]
+
+[[contributes.providers]]
+# Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
+kinds = ["definition"]
+languages = ["kotlin"]
+
+# Run `kotlin build` and publish its per-file diagnostics (Task 7).
+[[contributes.commands]]
+id = "show-problems"
+title = "Kotlin Toolchain: Show Problems"
+category = "Kotlin Toolchain"
+
+# 快速运行（Task 14）：当前模块的 run/test 配置经 host::start_run 启动。
+[[contributes.commands]]
+id = "run-kotlin"
+title = "Run Kotlin (current module)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "test-kotlin"
+title = "Test Kotlin (current module)"
+category = "Kotlin Toolchain"
+
+# 控制台 file:line:col 链接的点击回调（P2①）：链接规则指向本命令，
+# 宿主要求目标命令必须在 [[contributes.commands]] 中声明。
+[[contributes.commands]]
+id = "kotlin-toolchain.open-location"
+title = "Kotlin Toolchain: Open Location"
+category = "Kotlin Toolchain"
+
+# 编辑器右键（仅 .kt 文件时显示）。
+[[contributes.commands]]
+id = "kt-clean"
+title = "Kotlin Toolchain: Clean"
+category = "Kotlin Toolchain"
+
+# 一次性命令批（计划二 Task 2，P4②③④）：宿主 spawn + 跟随输出的日志 tab。
+[[contributes.commands]]
+id = "kt-check"
+title = "Kotlin Toolchain: Check"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-package"
+title = "Kotlin Toolchain: Package"
+category = "Kotlin Toolchain"
+
+# P10-W4C：`kotlin do <custom-command>` 薄封装（arg=<command> [-m module…]，
+# 命令清单来自官方 `kotlin show commands`；-m/--project-dir/--build-dir
+# 官方选项透传）。
+[[contributes.commands]]
+id = "kt-do"
+title = "Kotlin Toolchain: Do Custom Command"
+category = "Kotlin Toolchain"
+
+# P10-W2C/D1-1：`kotlin publish <repository-id>` 薄封装（arg=repository-id，
+# 直接透传：mavenCentral / mavenGoogle / testflight / 自定义 id）。ASC 凭据
+# 走宿主环境变量（KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
+[[contributes.commands]]
+id = "kt-publish"
+title = "Kotlin Toolchain: Publish"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-convert"
+title = "Kotlin Toolchain: Convert Project"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-jaeger"
+title = "Kotlin Toolchain: Jaeger"
+category = "Kotlin Toolchain"
+
+# kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
+# kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
+# 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
+# （--target-platform/--project-id/--agent 等，P10-W2C/D1-3）。
+# 经 process:kotlin（required 已含，无需新增）。
+[[contributes.commands]]
+id = "kt-init"
+title = "Kotlin Toolchain: Init From Template"
+category = "Kotlin Toolchain"
+
+# P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
+# （新目录创建、目录名推导项目名；与 kt-init 同一选项表）。
+[[contributes.commands]]
+id = "kt-new"
+title = "Kotlin Toolchain: New Project"
+category = "Kotlin Toolchain"
+
+# 编辑器右键（仅 .kt 文件时显示）。
+[[contributes.menus]]
+menu = "editor.context"
+command = "run-kotlin"
+when = "editorLangId == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "test-kotlin"
+when = "editorLangId == kotlin"
+
+# 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "run-kotlin"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "test-kotlin"

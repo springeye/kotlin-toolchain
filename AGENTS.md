@@ -22,3 +22,7 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 构建与验证
 
 - `cargo test`（当前 119 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+
+## 文档双语规则（2026-12-17 用户裁定）
+
+- 新增给人看的文档（README、docs/、GLOSSARY）必须英文主版无后缀 + 中文版 `.zh-CN.md` 双语同步；AGENTS.md 与 AI 会话内部文件（next-session-prompt 等）除外。

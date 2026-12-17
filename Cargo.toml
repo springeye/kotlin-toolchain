@@ -3,6 +3,9 @@ name = "openidea-plugin-springeye-kotlin-toolchain"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "Apache-2.0"
+repository = "https://github.com/springeye/kotlin-toolchain"
+description = "Kotlin Toolchain plugin for OpenIDEA: schema-driven YAML editing, navigation and CLI integration"
 
 # A plugin builds on its own (target wasm32-wasip2), outside any IDE workspace.
 [workspace]

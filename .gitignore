@@ -10,3 +10,4 @@
 /META-INF/
 /messages/
 /templates/
+__pycache__/
