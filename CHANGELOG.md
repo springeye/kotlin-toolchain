@@ -5,6 +5,26 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > 中文对照段落在每个小节末尾（Chinese summaries follow each section）.
 
+## [0.1.2] - 2026-12-18
+
+### Fixed
+
+- **Marketplace compatibility: pin the SDK to the 1.23-era rev** — the
+  0.1.1 package was built against SDK rev `07f28f1`, whose wit already
+  declares `package openidea:plugin@1.24.0`; the built component was
+  rejected by the stable IDE/CLI (v0.1.60, API 1.23) during the registry
+  checks. The SDK is now pinned to `fe8cad305` (last commit with 1.23
+  wit, 2026-12-14) — no 1.24-only API was in use, so this is a
+  zero-behavior change; `cargo test` 364 green and `openidea-plugin
+  check` (CLI 0.1.60) passes on the rebuilt component.
+
+> 中文对照：0.1.1 包基于的 SDK rev `07f28f1` 的 wit 已声明
+> `package openidea:plugin@1.24.0`，构建出的组件被稳定版 IDE/CLI
+> （v0.1.60，API 1.23）在注册表校验中拒绝。现固定 SDK 到
+> `fe8cad305`（最后一个 1.23 wit 提交，2026-12-14）——未使用任何
+> 1.24-only API，属零行为变化；`cargo test` 364 全绿，重建组件通过
+> CLI 0.1.60 的 `openidea-plugin check`。
+
 ## [0.1.1] - 2026-12-17
 
 ### Added
