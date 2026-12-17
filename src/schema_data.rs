@@ -3,6 +3,35 @@
 //! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)
 //! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).
 
+/// Built-in catalogue aliases for dependency list items (without the leading
+/// `$`): e.g. `$compose.ui` -> "compose.ui". Extracted from the reference
+/// checkout's `sources/frontend/schema/testResources/catalogs/built-in-catalogue.yaml`
+/// (same source the generator reads; see docs/module-yaml-schema.md).
+pub const BUILTIN_CATALOG_ALIASES: &[&str] = &[
+    "compose.animation",
+    "compose.animationGraphics",
+    "compose.foundation",
+    "compose.material",
+    "compose.material3",
+    "compose.runtime",
+    "compose.runtimeSaveable",
+    "compose.ui",
+    "compose.uiTooling",
+    "compose.preview",
+    "compose.components.resources",
+    "compose.html.svg",
+    "compose.html.testUtils",
+    "compose.html.core",
+    "compose.desktop.components.splitPane",
+    "compose.desktop.components.animatedImage",
+    "compose.desktop.linux_x64",
+    "compose.desktop.linux_arm64",
+    "compose.desktop.windows_x64",
+    "compose.desktop.macos_x64",
+    "compose.desktop.macos_arm64",
+    "compose.desktop.uiTestJUnit4",
+];
+
 #[derive(Clone, Copy)]
 pub enum Since {
     Stable,

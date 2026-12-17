@@ -17,6 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA_DIR = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "schema"
+BUILTIN_CATALOG_YAML = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend" / "schema" / "testResources" / "catalogs" / "built-in-catalogue.yaml"
 OUT_FILE = REPO / "src" / "schema_data.rs"
 
 USER_GUIDE_URL = "https://www.jetbrains.com/help/amper"
@@ -220,6 +221,22 @@ def extract_strings(args: str) -> list:
         else:
             i += 1
     return out
+
+
+def parse_builtin_catalog_aliases() -> list:
+    """内建目录别名（catalogs/built-in-catalogue.yaml）：`- $compose.ui` 形态的
+    依赖项，剥掉 `$` 前缀返回（`bom:` 映射形态不收）。事实源与 schema KDoc
+    同仓库同版本，CLI 升级时随 schema_data 再生成一并更新。"""
+    if not BUILTIN_CATALOG_YAML.exists():
+        raise SystemExit(f"FATAL: builtin catalogue not found: {BUILTIN_CATALOG_YAML}")
+    aliases = []
+    for line in BUILTIN_CATALOG_YAML.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s*-\s+(\$[A-Za-z][\w.]*)\s*$", line)
+        if m:
+            aliases.append(m.group(1)[1:])
+    if not aliases:
+        raise SystemExit("FATAL: no builtin catalogue aliases parsed")
+    return aliases
 
 
 def parse_files():
@@ -535,6 +552,12 @@ def emit():
     out.append("//! GENERATED FILE — do not edit by hand.\n")
     out.append("//! Source: `_ref_kotlin-toolchain/sources/frontend-api/**/schema/*.kt` (Apache-2.0)\n")
     out.append("//! Generator: `scripts/extract_schema_data.py` — rerun to regenerate (idempotent).\n\n")
+    out.append("/// Built-in catalogue aliases for dependency list items (without the leading\n")
+    out.append('/// `$`): e.g. `$compose.ui` -> "compose.ui". From built-in-catalogue.yaml.\n')
+    out.append("pub const BUILTIN_CATALOG_ALIASES: &[&str] = &[\n")
+    for alias in BUILTIN_ALIASES:
+        out.append('    "%s",\n' % alias)
+    out.append("];\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
     out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n}\n\n")
@@ -668,14 +691,15 @@ def byte_validate(content: str):
     """生成内容字节级自检：所有 name 字面量必须为 ASCII 合法键名。"""
     for m in re.finditer(r'name: "([^"]*)"', content):
         n = m.group(1)
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", n):
+        if not re.fullmatch(r"[A-Za-z][\w.-]*", n):
             raise SystemExit(f"FATAL: invalid key name bytes: {n!r}")
 
 
 def main():
-    global CLASSES, enums
+    global CLASSES, enums, BUILTIN_ALIASES
     classes, enums = parse_files()
     CLASSES = classes
+    BUILTIN_ALIASES = parse_builtin_catalog_aliases()
     for cd in classes.values():
         parse_props(cd, enums)
     required = ["Module", "Project", "FragmentBase", "Base"]

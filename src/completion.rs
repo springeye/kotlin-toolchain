@@ -25,8 +25,9 @@ const DEP_PLATFORM_VARIANTS: [&str; 3] = ["android", "ios", "jvm"];
 /// The two reference prefixes understood inside dependency lists.
 pub const REF_PREFIXES: [&str; 2] = ["$catalog.", "$libs."];
 
-/// Compose built-in dependency aliases (offered on dependency list items).
-pub const COMPOSE_BUILTINS: [&str; 2] = ["$compose.preview", "$compose.uiTooling"];
+/// Compose built-in dependency aliases: generated from the official
+/// `built-in-catalogue.yaml` of the reference checkout (see
+/// `schema_data::BUILTIN_CATALOG_ALIASES` / docs/module-yaml-schema.md).
 
 fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionItem {
     let mut it = CompletionItem::new(label, kind);
@@ -467,13 +468,13 @@ pub fn module_yaml_completions_with_context(
             .iter()
             .map(|p| item(p, CompletionKind::Constant, Some("catalog reference")))
             .collect();
-        // Compose built-in aliases (valid on any dependency list once compose
-        // is enabled; `kotlin check` accepted on a real project).
-        for alias in COMPOSE_BUILTINS {
+        // Compose built-in aliases from the official built-in catalogue
+        // (generated data; `kotlin check` accepted them on a real project).
+        for alias in crate::schema_data::BUILTIN_CATALOG_ALIASES {
             items.push(item(
-                alias,
+                &format!("${alias}"),
                 CompletionKind::Constant,
-                Some("compose built-in"),
+                Some("built-in catalogue alias"),
             ));
         }
         return items;
