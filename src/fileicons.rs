@@ -327,4 +327,22 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn brand_svgs_are_packed_and_referenced() {
+        // 官方品牌三角渐变 SVG（2026-12-17 用户裁定换图案）：brand-file.svg
+        // 由 fileIcons 存在性测试覆盖，brand-cutout.svg（views 工具窗）无其他
+        // 守护——这里统一钉住「被声明引用 + 磁盘存在」两件事。
+        let toml = include_str!("../plugin.toml");
+        for path in ["icons/brand-file.svg", "icons/brand-cutout.svg"] {
+            assert!(toml.contains(path), "brand SVG not referenced in plugin.toml: {path}");
+            assert!(
+                std::path::Path::new(path).exists(),
+                "brand SVG missing on disk: {path}"
+            );
+        }
+        // run-config 九件套原 icon 声明不得被本批波及：kt-kotlin 的 run 配置
+        // 类型仍指向自绘 kotlin.svg。
+        assert!(toml.contains("icons/run-config/kotlin.svg"));
+    }
 }

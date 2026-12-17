@@ -114,6 +114,19 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > ——见 `FileUtilsKt.isAmperFile`），而此前静态声明只列了其中两类，
 > 打开 `project.yaml` 时显示的是通用 YAML 图标。
 
+- Library/unknown-product module directories and the Kotlin Modules tool
+  window now use the official Kotlin Toolchain brand triangle logo
+  (`icons/brand-file.svg` / `icons/brand-cutout.svg`, taken verbatim from
+  the upstream `icons/fileType.svg` / `icons/cutoutLogo.svg`, Apache-2.0)
+  instead of the hand-drawn purple square that reused the run-config
+  `kotlin.svg` asset. The run-configuration type icon is unchanged.
+
+> 中文对照：库模块/未知产品目录与 Kotlin Modules 工具窗现在使用官方
+> Kotlin Toolchain 品牌三角渐变 logo（`icons/brand-file.svg` /
+> `icons/brand-cutout.svg`，原样取自上游 `icons/fileType.svg` /
+> `icons/cutoutLogo.svg`，Apache-2.0），替换此前复用 run-config
+> `kotlin.svg` 资产的自绘紫方块。运行配置类型图标不变。
+
 ## [0.1.0] - 2026-12-17
 
 First complete release of the plugin (version `0.1.0`, plugin id

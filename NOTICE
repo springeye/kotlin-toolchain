@@ -21,3 +21,11 @@ logo taken verbatim from JetBrains/kotlin-toolchain (.dokka/logo-icon.svg),
 Copyright JetBrains s.r.o., licensed under the Apache License, Version 2.0.
 It is used as a descriptive file-type indicator in the project tree, not as
 an endorsement or branding of this plugin.
+
+The library/unknown-product directory icon (icons/brand-file.svg) and the
+Kotlin Modules tool window icon (icons/brand-cutout.svg) are likewise taken
+verbatim from JetBrains/kotlin-toolchain (upstream icons/fileType.svg and
+icons/cutoutLogo.svg respectively), Copyright JetBrains s.r.o., licensed
+under the Apache License, Version 2.0. They are used as descriptive
+file-type and tool-window indicators, not as an endorsement or branding of
+this plugin.

@@ -46,9 +46,11 @@ plugin itself does no compiler integration (see
   platform-specific run targets for app products and Compose Hot-Reload
   entries.
 - **Project tree icons** — Amper config files (`module.yaml`, `project.yaml`,
-  `plugin.yaml`, `*.module-template.yaml`) carry the Kotlin Toolchain logo
-  and each module directory shows its platform icon (Android, iOS,
-  JVM, …), mirroring the run configuration type mapping.
+  `plugin.yaml`, `*.module-template.yaml`) carry the Kotlin Toolchain logo;
+  each module directory shows its platform icon (Android, iOS, JVM, …),
+  mirroring the run configuration type mapping, and library/unknown-product
+  directories (e.g. KMP `shared`) carry the official brand triangle logo, as
+  does the Kotlin Modules tool window.
 - **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
   `Init From Template`, `New Project`, `New Module From Template` (a
   `module.yaml` skeleton from one of the seven official template shapes),

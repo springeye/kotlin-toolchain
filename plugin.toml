@@ -320,7 +320,7 @@ command = "test-kotlin"
 [[contributes.views]]
 id = "kotlin-modules"
 title = "Kotlin Modules"
-icon = "icons/run-config/kotlin.svg"
+icon = "icons/brand-cutout.svg"
 location = "right"
 
 # Project-tree file icons (API 1.8). Two layers mirroring src/fileicons.rs:
@@ -333,8 +333,11 @@ location = "right"
 #    id is the module's run-configuration type prefix (single source of truth:
 #    RUN_CONFIG_TYPES in src/runconfigs.rs; a unit test enforces the sync).
 #    Empty `patterns` = dynamic assignment (host API >= 1.8). iconDark is
-#    omitted: the run-config SVGs are theme-neutral colored, so the light asset
-#    is used in both themes.
+#    omitted: the SVGs are theme-neutral colored, so the light asset is used in
+#    both themes. `kt-kotlin` (library/unknown-product dirs) carries the
+#    official brand triangle (icons/brand-file.svg, from JetBrains/kotlin-toolchain
+#    upstream icons/fileType.svg, Apache-2.0; see NOTICE); the rest reuse the
+#    run-config platform SVGs.
 [[contributes.fileIcons]]
 id = "kt-module-yaml"
 patterns = ["module.yaml", "project.yaml", "plugin.yaml", "*.module-template.yaml"]
@@ -374,4 +377,4 @@ icon = "icons/run-config/js.svg"
 
 [[contributes.fileIcons]]
 id = "kt-kotlin"
-icon = "icons/run-config/kotlin.svg"
+icon = "icons/brand-file.svg"
