@@ -37,7 +37,11 @@ required = ["project.read", "project.write", "process:kotlin", "events", "storag
 # LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
 # （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
 # 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
-optional = ["code.semantics"]
+# process:powershell：kt-install-lsp 半自动安装 JetBrains Kotlin LSP——宿主
+# PowerShell 代下载/SHA-256 校验/解压官方 Apache-2.0 发行包到插件私有目录
+# （368MB 级 zip 超 wasm fs 16MiB 写上限，必须宿主进程代执行；插件不内嵌
+# 二进制，NOTICE 已披露）。未授权时命令输出手动安装指引，不影响其他功能。
+optional = ["code.semantics", "process:powershell"]
 
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]
@@ -64,6 +68,13 @@ languages = ["kotlin"]
 [[contributes.commands]]
 id = "show-problems"
 title = "Kotlin Toolchain: Show Problems"
+category = "Kotlin Toolchain"
+
+# 半自动安装 JetBrains Kotlin LSP（SDK 语义跳转）：kt-install-lsp 见
+# [capabilities] optional 注释；脚本与指引见 src/lsinstall.rs。
+[[contributes.commands]]
+id = "kt-install-lsp"
+title = "Kotlin Toolchain: Install Kotlin LSP (SDK navigation)"
 category = "Kotlin Toolchain"
 
 # 快速运行（Task 14）：当前模块的 run/test 配置经 host::start_run 启动。
