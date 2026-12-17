@@ -12,9 +12,15 @@
 
 use openidea_plugin::{Diagnostic, Position, Range, Severity};
 use crate::schema_data::{self, SchemaFile};
+use crate::schema_keys::product_types;
 
-/// Legal `product.type` values, mirroring `model::kind_from`.
-const PRODUCT_TYPES: [&str; 4] = ["jvm/app", "jvm/lib", "kmp/lib", "lib"];
+/// Legal `product.type` values, derived from the schema fact source
+/// (`schema_data` product.type Enum, 13 values) — P8-T2：原手抄 4 值表
+/// （model::kind_from 镜像）曾把 android/app 等合法类型误报为
+/// invalid-product-type，改为 schema_keys::product_types 派生消除双源。
+fn is_legal_product_type(value: &str) -> bool {
+    product_types().contains(&value)
+}
 
 /// One diagnostic covering the whole `line` (0-based).
 fn line_diagnostic(line_idx: usize, line: &str, severity: Severity, code: &str, message: String) -> Diagnostic {
@@ -103,7 +109,7 @@ fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnost
             if key == "product" {
                 seen_product = true;
                 let value = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
-                if !value.is_empty() && !PRODUCT_TYPES.contains(&value) {
+                if !value.is_empty() && !is_legal_product_type(value) {
                     out.push(line_diagnostic(
                         i,
                         line,
@@ -136,7 +142,7 @@ fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnost
         {
             product_type_found = true;
             let v = v.trim();
-            if !v.is_empty() && !PRODUCT_TYPES.contains(&v) {
+            if !v.is_empty() && !is_legal_product_type(v) {
                 out.push(line_diagnostic(
                     i,
                     line,
@@ -237,7 +243,7 @@ mod tests {
 
     #[test]
     fn legal_product_types_pass() {
-        for ty in ["jvm/app", "jvm/lib", "kmp/lib", "lib"] {
+        for ty in product_types() {
             let text = format!("product: {ty}\n");
             assert!(check_module_yaml(&text).is_empty(), "type {ty} must pass");
         }
@@ -303,5 +309,27 @@ mod tests {
     fn truly_unknown_key_still_warns() {
         let text = "product: jvm/app\nbogus: 1\n";
         assert_eq!(codes(&check_module_yaml(text)), ["unknown-key"]);
+    }
+
+    // ---- P8-T2：product.type 合法性表对齐 schema（误报修复） ----
+
+    #[test]
+    fn schema_enum_product_types_do_not_false_positive() {
+        // dsm_mobile 真机实证：product: android/app 曾被手抄 4 值表误报。
+        for ty in ["android/app", "ios/app", "wasm-js/app", "js/app"] {
+            let text = format!("product: {ty}\n");
+            assert!(check_module_yaml(&text).is_empty(), "type {ty} must pass");
+        }
+        assert!(check_module_yaml("product:\n  type: android/app\n  platforms: [android]\n").is_empty());
+    }
+
+    #[test]
+    fn illegal_product_type_outside_schema_still_errors() {
+        let text = "product: foo/bar\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["invalid-product-type"]);
+        assert_eq!(out[0].severity, Severity::Error);
+        let text_map = "product:\n  type: foo/bar\n";
+        assert_eq!(codes(&check_module_yaml(text_map)), ["invalid-product-type"]);
     }
 }

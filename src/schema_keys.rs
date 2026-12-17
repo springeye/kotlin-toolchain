@@ -29,9 +29,24 @@ pub fn all_top_keys() -> Vec<&'static str> {
     keys
 }
 
+/// Legal `product.type` values, derived from the schema fact source
+/// (`schema_data` `product.type` Enum). P8-T2：替换 diagnostics_check 里
+/// 手抄的 4 值 PRODUCT_TYPES（android/app 等曾因此误报 invalid-product-type），
+/// schema 升级后本表随 schema_data 自动更新。
+pub fn product_types() -> Vec<&'static str> {
+    use crate::schema_data::{Kind, find};
+    match find(&["product"], "type") {
+        Some(e) => match e.kind {
+            Kind::Enum(values) => values.to_vec(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::all_top_keys;
+    use super::{all_top_keys, product_types};
 
     /// 防回归：表必须派生自 schema_data——Module 独有（product / settings…）
     /// 与 Project 独有（modules）、以及 New since 的 plugins 都要在表里，
@@ -47,5 +62,23 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), keys.len(), "无重复：{keys:?}");
+    }
+
+    /// P8-T2 防漂移：派生表必须与 schema 事实源 product.type 枚举一致
+    /// （13 值全集，含 dsm_mobile 实证的 android/app）。
+    #[test]
+    fn product_types_derives_from_schema_enum() {
+        use crate::schema_data::Kind;
+        let derived = product_types();
+        let expected = match crate::schema_data::find(&["product"], "type") {
+            Some(e) => match e.kind {
+                Kind::Enum(v) => v.to_vec(),
+                _ => panic!("product.type 必须是 Enum"),
+            },
+            None => panic!("product.type 条目缺失"),
+        };
+        assert_eq!(derived, expected, "product_types 必须逐值等于 schema 枚举");
+        assert_eq!(derived.len(), 13, "全集 13 值：{derived:?}");
+        assert!(derived.contains(&"android/app"), "dsm_mobile 实证值：{derived:?}");
     }
 }
