@@ -1,0 +1,228 @@
+name: Publish
+
+# Build a signed .oiplugin from a v* tag, upload it to this repo's release, and
+# open an "Update springeye.kotlin-toolchain to <ver>" PR on the community
+# registry (l0ng-ai/openidea-plugins).
+#
+# Required secrets (Settings › Secrets › Actions):
+#   SPRINGEYE_SIGNING_KEY  publisher signing key file (from
+#                          `openidea-plugin keygen <file>`); the matching public
+#                          key must be registered as publishers/springeye.toml in
+#                          the registry, or the registry's checks will reject it.
+#   SPRINGEYE_GH_TOKEN     PAT with contents:write + pull_request on the
+#                          springeye/openidea-plugins fork. GITHUB_TOKEN cannot
+#                          create PRs on another repository.
+#
+# First-time publisher registration (publishers/springeye.toml +
+# plugins/springeye.kotlin-toolchain.toml) is done by hand, not here: the
+# initial PR needs the full review context (source repo, capability rationale).
+# This workflow only appends [[versions]] entries for tags after that.
+#
+# workflow_dispatch: pass an existing v* tag in `tag` (defaults to the latest
+# v* tag) to re-run a release. Publishing without a tag is not supported.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish (e.g. v0.1.2); empty = latest v* tag"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh api "repos/${GITHUB_REPOSITORY}/tags" --jq '.[].name | select(startswith("v"))' | head -n1)"
+          fi
+          case "$tag" in
+            v*) ;;
+            *) echo "::error::tag must start with v (got '$tag')"; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The tag is the release fact: plugin.toml's version is rewritten in
+          # the workspace below if it lags behind (never committed back to main).
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download openidea-plugin CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download --repo l0ng-ai/openidea -p "openidea-plugin-linux-x86_64.gz"
+          gunzip -f openidea-plugin-linux-x86_64.gz
+          chmod +x openidea-plugin-linux-x86_64
+          mv openidea-plugin-linux-x86_64 openidea-plugin
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - name: Build wasm
+        run: openidea-plugin build .
+
+      - name: Set plugin.toml version from tag
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" <<'EOF'
+          import re, sys
+          version = sys.argv[1]
+          text = open("plugin.toml", encoding="utf-8").read()
+          new, n = re.subn(r'(?m)^(\s*version\s*=\s*")[^"]+(")', rf'\g<1>{version}\g<2>', text)
+          if n != 1:
+              raise SystemExit(f"expected exactly one version line in plugin.toml, found {n}")
+          open("plugin.toml", "w", encoding="utf-8", newline="\n").write(new)
+          print(f"plugin.toml version set to {version}")
+          EOF
+
+      - name: Write signing key
+        env:
+          SPRINGEYE_SIGNING_KEY: ${{ secrets.SPRINGEYE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SPRINGEYE_SIGNING_KEY" ]; then
+            echo "::error::secret SPRINGEYE_SIGNING_KEY is not set (openidea-plugin keygen output)"
+            exit 1
+          fi
+          printf '%s\n' "$SPRINGEYE_SIGNING_KEY" > publisher.key
+
+      - name: Pack signed package
+        # pack reads plugin.toml at the repo root and bundles wasm + icons/ +
+        # web/ + icon.svg per its declarations into <id>-<version>.oiplugin.
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: openidea-plugin pack . --key publisher.key --publisher springeye --out "springeye.kotlin-toolchain-${VERSION}.oiplugin"
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f publisher.key
+
+      - name: Check package
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: openidea-plugin check "springeye.kotlin-toolchain-${VERSION}.oiplugin"
+
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkg="springeye.kotlin-toolchain-${VERSION}.oiplugin"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi
+
+  registry-pr:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SPRINGEYE_GH_TOKEN }}
+    steps:
+      - name: Check registry token
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::secret SPRINGEYE_GH_TOKEN is not set (PAT with contents:write + pull_request on springeye/openidea-plugins)"
+            exit 1
+          fi
+
+      - name: Append version to registry fork
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh repo clone springeye/openidea-plugins registry
+          cd registry
+          git config user.name "springeye-publish-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout -b "publish/${VERSION}" 2>/dev/null || git checkout "publish/${VERSION}"
+
+          entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
+          python3 - "$VERSION" "$entry_url" <<'EOF'
+          import sys
+          version, url = sys.argv[1], sys.argv[2]
+          path = "plugins/springeye.kotlin-toolchain.toml"
+          try:
+              text = open(path, encoding="utf-8").read()
+          except FileNotFoundError:
+              raise SystemExit(f"{path} missing: run the first-time publisher registration by hand first")
+          if f'version = "{version}"' in text:
+              raise SystemExit(f"version {version} is already registered")
+          entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\n'
+          open(path, "a", encoding="utf-8", newline="\n").write(entry)
+          print(f"appended {version}")
+          EOF
+
+          git add plugins/springeye.kotlin-toolchain.toml
+          git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
+          git push --force origin "publish/${VERSION}"
+
+      - name: Compute package SHA-256
+        # Downloaded back from the release so the PR body cites the exact bytes
+        # the registry checks will verify.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          gh release download "$TAG" --repo springeye/kotlin-toolchain \
+            -p "springeye.kotlin-toolchain-${VERSION}.oiplugin"
+          sha256sum "springeye.kotlin-toolchain-${VERSION}.oiplugin" > pkg.sha256
+          echo "SHA256=$(cut -d' ' -f1 pkg.sha256)" >> "$GITHUB_ENV"
+
+      - name: Create registry PR
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          # A re-dispatch for an already-open PR just updates its branch; don't
+          # try to open a second PR for the same head.
+          if gh pr list --repo l0ng-ai/openidea-plugins --head "springeye:publish/${VERSION}" --state open | grep -q .; then
+            echo "::notice::PR for publish/${VERSION} already open, skipping create"
+            exit 0
+          fi
+          gh pr create --repo l0ng-ai/openidea-plugins \
+            --head "springeye:publish/${VERSION}" \
+            --title "Update springeye.kotlin-toolchain to ${VERSION}" \
+            --body "$(cat <<EOF
+          Update \`springeye.kotlin-toolchain\` to **${VERSION}**.
+
+          - Package: https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin
+          - SHA-256: \`${SHA256}\`
+          - Source: https://github.com/springeye/kotlin-toolchain (Apache-2.0, built from tag ${TAG})
+          - Changes: see the [CHANGELOG](https://github.com/springeye/kotlin-toolchain/blob/main/CHANGELOG.md) for this release.
+          EOF
+          )"
