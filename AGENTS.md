@@ -26,3 +26,8 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 文档双语规则（2026-12-17 用户裁定）
 
 - 新增给人看的文档（README、docs/、GLOSSARY）必须英文主版无后缀 + 中文版 `.zh-CN.md` 双语同步；AGENTS.md 与 AI 会话内部文件（next-session-prompt 等）除外。
+
+## 文档同步规则（2026-12-17 用户裁定）
+
+- 每次任务完成时，必须判断本次改动是否使项目实际情况与现有文档产生偏差（README 功能列表、docs/ 技术文档、GLOSSARY、CI 描述、plugin.toml 注释等），有偏差就同步更新对应文档（遵守上方双语规则），保证文档始终反映项目真实现状；无偏差则在完成报告里明确「文档无需更新」。
+
