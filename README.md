@@ -95,8 +95,10 @@ Declared in `plugin.toml`, requested at install time:
 | `events` (required) | Reacting to configuration-file changes and project lifecycle |
 | `storage` (required) | Persisting published-diagnostics state between runs |
 | `code.semantics` (optional) | LSP-first definition/hover for `.kt` files via the host language server; silently degrades to a built-in single-file fallback when absent |
+| `process:powershell` (optional) | Semi-automatic install of the JetBrains Kotlin LSP (`Kotlin Toolchain: Install Kotlin LSP` command): the host's PowerShell downloads the official Apache-2.0 distribution from download.jetbrains.com, verifies its SHA-256 and extracts it into the plugin's private directory — the wasm sandbox cannot spawn processes or unzip 368MB-class archives itself. Without the grant the command prints manual install instructions and nothing else is affected |
 
-No network access. No telemetry.
+No network access from the plugin itself (the optional download above is
+performed by the host's PowerShell on the user's behalf). No telemetry.
 
 ## Schema data provenance
 

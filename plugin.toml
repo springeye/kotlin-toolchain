@@ -1,26 +1,39 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.0"
+version = "0.1.1"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
 authors = ["springeye"]
 change-notes = """
+## 0.1.1
+
+### English
+First marketplace release. Module tree phase two (node icons, refresh,
+product-line docking, lazy dependency expansion), new-module-from-template
+command, template refactoring quick fixes, version-upgrade inlay arrows,
+brand triangle icons, and library-module run exclusion.
+
+### 中文
+首次发布到插件市场。模块树阶段二（节点图标、refresh、product 行停靠、
+依赖懒加载展开）、从模板新建模块命令、模板重构 quick fix、版本升级
+inlay 箭头、品牌三角图标，以及库模块 run 排除。
+
 ## 0.1.0
 
 ### English
-First release: schema-driven YAML completion, navigation, diagnostics, hover,
-inlay hints and rename for Kotlin Toolchain projects, per-module run/test
+Schema-driven YAML completion, navigation, diagnostics, hover, inlay hints
+and rename for Kotlin Toolchain projects, per-module run/test
 configurations, and Kotlin Toolchain CLI command integration.
 
 ### 中文
-首个版本：Kotlin Toolchain 项目的 schema 驱动 YAML 补全、导航、诊断、hover、
+Kotlin Toolchain 项目的 schema 驱动 YAML 补全、导航、诊断、hover、
 inlay 提示与重命名，每模块运行/测试配置，以及 Kotlin Toolchain CLI 命令集成。
 """
 
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
-categories = ["tools"]
+categories = ["languages", "tools"]
 # 2026-12-17 用户裁定：放宽到 ^1.23 以兼容 scoop 稳定版宿主（0.1.60，
 # plugin API 1.23.0）。SDK 0.1.60 目标 API 1.24.0；若 wasm 对 1.24-only
 # 宿主函数有无条件 import 导致实例化失败，则本放宽无效，需回退 nightly

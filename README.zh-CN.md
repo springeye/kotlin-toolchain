@@ -54,8 +54,9 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `events`（必需） | 响应配置文件变动与项目生命周期 |
 | `storage`（必需） | 跨运行持久化已发布诊断的状态 |
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
+| `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 
-无网络访问，无遥测。
+插件自身无网络访问（上述可选下载由宿主 PowerShell 代用户执行），无遥测。
 
 ## Schema 数据来源
 

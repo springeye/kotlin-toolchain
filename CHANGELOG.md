@@ -5,7 +5,7 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > 中文对照段落在每个小节末尾（Chinese summaries follow each section）.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-17
 
 ### Added
 
