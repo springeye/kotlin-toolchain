@@ -38,6 +38,12 @@ New-Item -ItemType Directory -Force -Path (Join-Path $pkg "dist"), (Join-Path $p
 Copy-Item $manifestPath (Join-Path $pkg "plugin.toml") -Force
 Copy-Item $wasmSrc (Join-Path $pkg $wasm.Replace("/", "\")) -Force
 if (Test-Path $iconsSrc) { Copy-Item (Join-Path $iconsSrc "*") (Join-Path $pkg "icons") -Force }
+# plugin.toml 的 icon 字段引用的文件（相对仓库根，如 icon.svg）也进包根。
+$iconField = [regex]::Match($manifest, '(?m)^\s*icon\s*=\s*"([^"]+)"').Groups[1].Value
+if ($iconField) {
+    $iconSrc = Join-Path $repo $iconField
+    if (Test-Path $iconSrc) { Copy-Item $iconSrc (Join-Path $pkg ($iconField.Replace("/", "\"))) -Force }
+}
 
 # --- validate as the IDE would install it ---
 $check = openidea-plugin check $pkg 2>&1
