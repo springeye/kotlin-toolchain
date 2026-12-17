@@ -241,6 +241,62 @@ pub fn catalog_prefix_at(line: &str, start_col: u32) -> &'static str {
     CAT_PREFIX
 }
 
+/// 内置目录引用前缀（官方 BuiltInCatalog 引用语法）。与文件型
+/// `$libs.` / `$catalog.` 分列：内置别名无声明文件，definition/hover
+/// 走独立路径（内置引用在 catalog 文件里查无此键）。
+const BUILTIN_REF_PREFIXES: [&str; 4] = ["$compose.", "$kotlin.", "$ktor.", "$spring."];
+
+/// 光标处内置目录引用：`(alias, prefix, 引用原文 key 段, 整段引用 span)`。
+/// alias 为拼回组名的全名（坐标表键）；key 段为引用文本前缀后的原文
+/// （hover 标题按引用原文回显）。光标落前缀内也算命中。仅识别
+/// BUILTIN_REF_PREFIXES——文件型引用走 [`catalog_key_at`]。key 提取取
+/// 前缀后的完整点分别名，与 [`catalog_key_occurrences`] 同口径。
+pub fn builtin_ref_at(
+    text: &str,
+    at: Position,
+) -> Option<(String, &'static str, String, Range)> {
+    let line = text.lines().nth(at.line as usize)?;
+    let line_s = line.to_string();
+    for prefix in BUILTIN_REF_PREFIXES {
+        let mut from = 0usize;
+        while let Some(pos) = line_s[from..].find(prefix) {
+            let start_byte = from + pos;
+            let start_col = line_s[..start_byte].chars().count() as u32;
+            if line_is_comment(&line_s, start_col) {
+                from = start_byte + 1;
+                continue;
+            }
+            let after = start_byte + prefix.len();
+            let key_s: String = line_s[after..]
+                .chars()
+                .take_while(|c| is_ref_key_char(*c))
+                .collect();
+            if key_s.is_empty() {
+                from = start_byte + 1;
+                continue;
+            }
+            let end_col = start_col + prefix.chars().count() as u32 + key_s.encode_utf16().count() as u32;
+            if at.character >= start_col && at.character <= end_col {
+                // 引用文本的前缀不含组名（"$compose.uiTooling" 的别名是
+                // "compose.uiTooling"）——前缀剥 `$`/`.` 与 key 段拼回全名。
+                let base = &prefix[1..prefix.len() - 1];
+                let alias = format!("{base}.{key_s}");
+                return Some((
+                    alias,
+                    prefix,
+                    key_s,
+                    Range::new(
+                        Position::new(at.line, start_col),
+                        Position::new(at.line, end_col),
+                    ),
+                ));
+            }
+            from = start_byte + 1;
+        }
+    }
+    None
+}
+
 /// 检查一行自 `col` 之前是否处于 `#` 注释中。引用行允许任意缩进与
 /// `- ` 列表前缀；仅注释剔除。
 #[allow(dead_code)]
@@ -629,6 +685,40 @@ mod tests {
         let dotted = catalog_key_occurrences(REF_DOC, "ktor.client");
         assert_eq!(dotted.len(), 1);
         assert_eq!(dotted[0].start.line, 3);
+    }
+
+    #[test]
+    fn builtin_ref_at_hits_compose_alias_and_prefix() {
+        let text = "settings:\n  compose:\n    enabled: true\ndependencies:\n  - $compose.uiTooling\n";
+        let (alias, prefix, raw_key, span) =
+            builtin_ref_at(text, Position::new(4, 15)).expect("key 段内命中");
+        assert_eq!(alias, "compose.uiTooling");
+        assert_eq!(prefix, "$compose.");
+        assert_eq!(raw_key, "uiTooling");
+        assert_eq!(span.start, Position::new(4, 4));
+        assert_eq!(span.end, Position::new(4, 22));
+        // 前缀内也命中。
+        assert!(builtin_ref_at(text, Position::new(4, 5)).is_some());
+        // 文件型前缀不落入内置识别。
+        let libs = "dependencies:\n  - $libs.androidx.activity.compose\n";
+        assert!(builtin_ref_at(libs, Position::new(1, 8)).is_none());
+        let cat = "dependencies:\n  - $catalog.ktor\n";
+        assert!(builtin_ref_at(cat, Position::new(1, 8)).is_none());
+        // 普通词不命中。
+        assert!(builtin_ref_at("product: jvm/app\n", Position::new(0, 3)).is_none());
+    }
+
+    #[test]
+    fn builtin_ref_at_reads_kotlin_and_spring_prefixes() {
+        let text = "dependencies:\n  - $kotlin.test\n  - $spring.boot.starter.web\n";
+        let (alias, prefix, _, _) =
+            builtin_ref_at(text, Position::new(1, 8)).expect("$kotlin.test 命中");
+        assert_eq!(alias, "kotlin.test");
+        assert_eq!(prefix, "$kotlin.");
+        let (alias2, prefix2, _, _) =
+            builtin_ref_at(text, Position::new(2, 10)).expect("$spring.boot 命中");
+        assert_eq!(alias2, "spring.boot.starter.web");
+        assert_eq!(prefix2, "$spring.");
     }
 
     #[test]

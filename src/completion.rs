@@ -1261,7 +1261,7 @@ pub fn text_feature_version(text: &str, feature: &str) -> Option<String> {
 
 /// 版本比较 `<`：逐段取前导数字；带 qualifier 的版本（如 1.8.0-beta01）
 /// 小于无 qualifier 的同数值版本（ComparableVersion 语义）。首段无数字 → None。
-fn version_lt(value: &str, bound: &str) -> Option<bool> {
+pub(crate) fn version_lt(value: &str, bound: &str) -> Option<bool> {
     fn parse(s: &str) -> Option<(Vec<u32>, bool)> {
         let mut nums = Vec::new();
         let mut qualified = false;
@@ -1357,14 +1357,16 @@ pub fn builtin_alias_items(doc_text: Option<&str>) -> Vec<CompletionItem> {
     })
 }
 
-/// compose 版本值的 apply 链查找：本体 → 沿 `apply:` 模板递归，首个命中即返回。
-fn feature_version_via_chain(
+/// feature 版本值的 apply 链查找：本体 → 沿 `apply:` 模板递归，首个命中
+/// 即返回。`feature` 为 settings 点路径块名（"compose"、"kotlin.dataframe"…）。
+pub(crate) fn feature_version_via_chain(
     text: &str,
+    feature: &str,
     root: &str,
     dir: &str,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(v) = text_feature_version(text, "compose") {
+    if let Some(v) = text_feature_version(text, feature) {
         return Some(v);
     }
     for entry in crate::runconfigs::apply_entries(text) {
@@ -1377,7 +1379,7 @@ fn feature_version_via_chain(
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if let Some(v) = feature_version_via_chain(&t, root, &pdir, read) {
+            if let Some(v) = feature_version_via_chain(&t, feature, root, &pdir, read) {
                 return Some(v);
             }
         }
@@ -1421,7 +1423,7 @@ pub fn builtin_alias_items_chain(
         &|| {
             let mut cached = version_cache.borrow_mut();
             if cached.is_none() {
-                *cached = Some(feature_version_via_chain(doc_text, root, &dir, read));
+                *cached = Some(feature_version_via_chain(doc_text, "compose", root, &dir, read));
             }
             cached.as_ref().and_then(|v| v.clone())
         },

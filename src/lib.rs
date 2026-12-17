@@ -35,6 +35,11 @@ mod schema_data;
 #[allow(dead_code)]
 mod catalog_data;
 
+// 内建目录别名 → Maven 坐标手写副本（事实源官方 catalog.kt；$compose.* 等
+// 内置引用 hover 的解析值数据。别名清单关联 catalog_data::BUILTIN_ALIASES）。
+#[allow(dead_code)]
+mod builtin_coords;
+
 // `kotlin build` diagnostic output → editor diagnostics (Task 7).
 #[allow(dead_code)]
 mod problems;
@@ -554,6 +559,50 @@ impl openidea_plugin::hover::HoverProvider for Main {
         // 查找，别名按 Gradle 语义折叠），把引用展开为实际 GAV 文档
         // （值级 hover 落地；引用定位复用 kotlinnav::catalog_key_at，
         // 注释行剔除与 references 同语义）。
+        // $compose.* 等内置目录引用 hover：官方插件跳 IDE 内存虚拟文件
+        // （AmperCatalogResolver$BuiltInFileHolder / LightVirtualFile），
+        // SDK Location 仅支持磁盘 path——降级为解析值 hover（坐标 + 版本，
+        // 数据源 builtin_coords 手写表，事实源官方 catalog.kt）。门控语义
+        // 与补全一致：gate 未启用 / 无法判定 → 不显示。
+        if let Some((alias, prefix, raw_key, range)) = kotlinnav::builtin_ref_at(&doc.text, at)
+            && let Some(line) = doc.text.lines().nth(at.line as usize)
+            && !catalogrefs::in_comment(line, range.start.character)
+        {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            let dir = match doc.path.rfind(['/', '\\']) {
+                Some(i) => doc.path[..i].to_string(),
+                None => String::new(),
+            };
+            let alias_entry =
+                crate::catalog_data::BUILTIN_ALIASES.iter().find(|a| a.name == alias);
+            let gate_ok = match alias_entry.and_then(|a| a.gate) {
+                None => true,
+                Some(g) => {
+                    let mut visited = std::collections::HashSet::new();
+                    matches!(
+                        runconfigs::feature_state_via_chain(
+                            &root, &dir, &doc.text, g, &read, &mut visited,
+                        ),
+                        Some(true)
+                    )
+                }
+            };
+            if gate_ok {
+                let gav = crate::builtin_coords::builtin_gav(&alias, &|f: &str| {
+                    completion::feature_version_via_chain(&doc.text, f, &root, &dir, &read)
+                });
+                if let Some(gav) = gav {
+                    // 标题按用户引用原文回显（prefix + key 段）；alias 是
+                    // 拼回组名的全名，仅供坐标表查键。
+                    let md = format!(
+                        "### `{prefix}{raw_key}`\n\nBuilt-in catalog entry: `{gav}`\n\nDeclared by the Toolchain CLI's BuiltInCatalog — no project catalog file.\n"
+                    );
+                    return Some(openidea_plugin::hover::Hover::new(md).range(range));
+                }
+            }
+        }
         if let Some((key, range)) = kotlinnav::catalog_key_at(&doc.text, at)
             && let Some(line) = doc.text.lines().nth(at.line as usize)
             && !catalogrefs::in_comment(line, range.start.character)
@@ -2232,6 +2281,53 @@ mod tests {
         assert!(
             m.hover(&doc, Position::new(4, 8)).is_none(),
             "undeclared key"
+        );
+    }
+
+    /// 内置目录引用 hover：$compose.uiTooling 展开为 BuiltInCatalog 解析值
+    /// （官方跳 LightVirtualFile，SDK 无虚拟文档 → hover 降级）；compose
+    /// 门控未启用 → None；注释行 → None。
+    #[test]
+    fn hover_expands_builtin_compose_reference() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-bc1"));
+        let text = "product: jvm/app\nsettings:\n  compose:\n    enabled: true\n    version: 1.7.0\ndependencies:\n  - $compose.uiTooling\n#  - $compose.uiTooling\n  - $compose.goneAlias\n";
+        mock.add_file("/ktc-bc1/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-bc1/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main;
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m
+            .hover(&doc, Position::new(6, 15))
+            .expect("builtin ref hover");
+        assert!(h.markdown.contains("### `$compose.uiTooling`"), "{}", h.markdown);
+        assert!(
+            h.markdown.contains("org.jetbrains.compose.ui:ui-tooling:1.7.0"),
+            "{}",
+            h.markdown
+        );
+        let range = h.range.expect("range");
+        assert_eq!(range.start, Position::new(6, 4));
+        assert_eq!(range.end, Position::new(6, 22));
+        // 注释行：不弹卡片。
+        assert!(m.hover(&doc, Position::new(7, 15)).is_none(), "comment builtin ref");
+        // 未知内置别名（表无坐标）→ 无内置 hover。
+        assert!(m.hover(&doc, Position::new(8, 15)).is_none(), "unknown alias");
+        // compose 未启用：门控不显示。
+        let off_text = "product: jvm/app\nsettings:\n  compose:\n    enabled: false\ndependencies:\n  - $compose.uiTooling\n";
+        let off_doc = Document {
+            path: "/ktc-bc1/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: off_text.into(),
+        };
+        assert!(
+            m.hover(&off_doc, Position::new(5, 15)).is_none(),
+            "compose disabled"
         );
     }
 
