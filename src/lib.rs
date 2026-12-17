@@ -358,9 +358,13 @@ fn module_platforms_of(doc_text: &str) -> Vec<String> {
             }
             if collect_items {
                 if let Some(item) = t.strip_prefix("- ") {
-                    let p = item.trim().trim_matches('"').to_string();
+                    // 去引号与空白（`"android"` / `'jvm'` / 裸值）。
+                    let mut p = item.trim();
+                    for q in ['"', '\''] {
+                        p = p.trim_matches(q).trim();
+                    }
                     if !p.is_empty() {
-                        out.push(p);
+                        out.push(p.to_string());
                     }
                 } else {
                     // Next key inside the block: the platforms list ended.
@@ -400,7 +404,14 @@ fn split_platform_list(s: &str) -> Vec<String> {
     let s = s.strip_prefix('[').unwrap_or(s);
     let s = s.split(']').next().unwrap_or(s);
     s.split(',')
-        .map(|p| p.trim().trim_matches('"').to_string())
+        .map(|p| {
+            // 去引号与空白：`"android"` / `'jvm'` / 裸值均归一为平台名。
+            let mut p = p.trim();
+            for q in ['"', '\''] {
+                p = p.trim_matches(q).trim();
+            }
+            p.to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -416,6 +427,29 @@ impl openidea_plugin::hover::HoverProvider for Main {
         }
         if !is_toolchain_yaml(doc) {
             return None;
+        }
+        // P10-W4C/D6-2：$catalog.<key> 引用 hover——宿主 project read 向上
+        // 找 catalog 文件（复用 inlays::GavLookup 词表查找），把引用展开为
+        // 实际 GAV 文档（值级 hover 落地；引用定位复用
+        // kotlinnav::catalog_key_at，注释行剔除与 references 同语义）。
+        if let Some((key, range)) = kotlinnav::catalog_key_at(&doc.text, at)
+            && let Some(line) = doc.text.lines().nth(at.line as usize)
+            && !catalogrefs::in_comment(line, range.start.character)
+        {
+            let handle = host::project_of(&doc.path);
+            let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let start_dir = match doc.path.rfind(['/', '\\']) {
+                Some(i) => doc.path[..i].to_string(),
+                None => String::new(),
+            };
+            let lookup = inlays::GavLookup {
+                start_dir,
+                read: Box::new(read),
+            };
+            if let Some(gav) = lookup.gav_of(&key) {
+                let md = format!("### `$catalog.{key}`\n\nCatalog entry: `{gav}`\n");
+                return Some(openidea_plugin::hover::Hover::new(md).range(range));
+            }
         }
         hover::hover_at(&doc.text, at)
     }
@@ -695,6 +729,7 @@ impl Plugin for Main {
             "kt-package" => {
                 passthrough_batch(ctx, "kt-package", &["package"], arg, &cli::PACKAGE_OPTIONS)
             }
+            "kt-do" => kt_do_command(ctx, arg),
             "kt-publish" => publish_command(ctx, arg),
             "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
             "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
@@ -755,6 +790,42 @@ fn passthrough_batch(
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     batch_command(ctx, id, &refs)
+}
+
+/// P10-W4C：`kt-do <command> [官方选项…]` —— `kotlin do <command>`（Run a
+/// custom command）薄封装。首个 token 是自定义命令的（qualified）名称：
+/// 单 token、不以 `-` 开头（清单由官方 `kotlin show commands` 给出，存在性
+/// 由 CLI 自身裁决，插件不维护命令表）；其余 token 按 [`cli::DO_OPTIONS`]
+/// 官方选项表透传（-m/--module 可重复，--project-dir/--build-dir）。
+fn kt_do_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let arg = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid(
+                "kt-do needs an argument: <command> [-m module] (command list: `kotlin show \
+             commands`)"
+                    .into(),
+            )
+        })?;
+    let (name, opts) = match arg.split_once(char::is_whitespace) {
+        Some((n, rest)) => (n, Some(rest.trim())),
+        None => (arg, None),
+    };
+    if name.starts_with('-') {
+        return Err(Error::Invalid(format!(
+            "kt-do：{name:?} 必须是自定义命令名（不带 - 前缀；清单见 `kotlin show commands`）"
+        )));
+    }
+    let extra = match opts {
+        None | Some("") => Vec::new(),
+        Some(o) => cli::parse_options(o, &cli::DO_OPTIONS)
+            .map_err(|e| Error::Invalid(format!("kt-do：{e}")))?,
+    };
+    let mut args: Vec<String> = vec!["do".into(), name.into()];
+    args.extend(extra);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, "kt-do", &refs)
 }
 
 /// P10-W2C/D1-1：`kt-publish <repository-id>` —— 官方 publish 薄封装。
@@ -1300,7 +1371,18 @@ mod tests {
             text: "product: jvm/lib\n".into(),
             ..doc
         };
-        assert!(m.code_actions(&ok, sel).is_empty());
+        // 官方 AmperExpandShorthandPropertyIntention：标量 product 上 Expand 动作。
+        let ok_actions = m.code_actions(&ok, sel);
+        let expand = ok_actions
+            .iter()
+            .find(|a| a.title == "Expand 'product' to full form");
+        let edit = &expand
+            .expect("scalar product must offer official ExpandShorthand")
+            .edits[0]
+            .1[0];
+        assert_eq!(edit.range.start, Position::new(0, 0));
+        assert_eq!(edit.range.end, Position::new(0, 16));
+        assert_eq!(edit.text, "product:\n  type: jvm/lib");
     }
 
     #[test]
@@ -1860,6 +1942,112 @@ mod tests {
         // 标量 product / 无 product / 解析不出 → 空不过滤。
         assert!(module_platforms_of("product: jvm/app\n").is_empty());
         assert!(module_platforms_of("description: x\n").is_empty());
+    }
+
+    /// P10-W4C：三形态补测——列表项去引号、块形态被同层兄弟键截断、
+    /// 空列表不过滤、tab 缩进块形态。
+    #[test]
+    fn module_platforms_handles_list_items_and_block_termination() {
+        // 块形态 + `- ` 列表项（带引号）。
+        assert_eq!(
+            module_platforms_of(
+                "product:\n  type: kmp/lib\n  platforms:\n    - \"android\"\n    - 'jvm'\n"
+            ),
+            vec!["android".to_string(), "jvm".to_string()]
+        );
+        // 空列表（`platforms: []`）→ 不给平台过滤词。
+        assert!(module_platforms_of("product:\n  type: kmp/lib\n  platforms: []\n").is_empty());
+        // 块内 `platforms:` 列表被同层兄弟键截断（只收前面的列表项）。
+        assert_eq!(
+            module_platforms_of(
+                "product:\n  type: kmp/lib\n  platforms:\n    - jvm\n  apply: true\n"
+            ),
+            vec!["jvm".to_string()]
+        );
+        // `product:` 块在无缩进行处结束（platforms 未声明 → 空）。
+        assert!(module_platforms_of("product:\n  type: lib\ndependencies:\n").is_empty());
+        // tab 缩进的块形态同样识别。
+        assert_eq!(
+            module_platforms_of("product:\n\ttype: kmp/lib\n\tplatforms: [jvm]\n"),
+            vec!["jvm".to_string()]
+        );
+    }
+
+    /// P10-W4C：`kt-do` 薄封装——命令名 + 官方选项透传；表外选项、
+    /// `-` 前缀命令名、缺参拒绝且不 spawn。
+    #[test]
+    fn kt_do_passes_command_name_and_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        m.run_command(
+            "kt-do",
+            &mock.invocation(),
+            Some("myCustomCommand -m app --module lib"),
+        )
+        .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["do", "myCustomCommand", "-m", "app", "--module", "lib"]
+        );
+        // 表外选项拒绝。
+        let err = m
+            .run_command("kt-do", &mock.invocation(), Some("cmd --bogus"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--bogus"), "{err}");
+        // `-` 前缀不算命令名。
+        let err = m
+            .run_command("kt-do", &mock.invocation(), Some("-m"))
+            .unwrap_err();
+        assert!(err.to_string().contains("命令名"), "{err}");
+        // 缺参拒绝。
+        assert!(m.run_command("kt-do", &mock.invocation(), None).is_err());
+        assert_eq!(mock.log_tabs().len(), 1, "rejected kt-do opens no tab");
+    }
+
+    /// P10-W4C/D6-2：hover 接线——$catalog.<key> 引用展开为实际 GAV 文档；
+    /// 注释行引用不弹卡片；catalog 未声明该键回落到普通 hover（None）。
+    #[test]
+    fn hover_expands_catalog_reference_to_gav_document() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-hv2"));
+        mock.add_file(
+            "/ktc-hv2/catalog.yaml",
+            "catalog:\n  ktor: io.ktor:ktor-core:1.0\n",
+        );
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n#  - $catalog.ktor\n  - $catalog.gone\n";
+        mock.add_file("/ktc-hv2/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-hv2/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main;
+        use openidea_plugin::hover::HoverProvider as _;
+        // 光标落在引用上（行 2，列 6）：markdown 带实际 GAV，range 覆盖整段引用。
+        let h = m
+            .hover(&doc, Position::new(2, 6))
+            .expect("catalog ref hover");
+        assert!(h.markdown.contains("### `$catalog.ktor`"), "{}", h.markdown);
+        assert!(
+            h.markdown.contains("io.ktor:ktor-core:1.0"),
+            "{}",
+            h.markdown
+        );
+        let range = h.range.expect("range");
+        assert_eq!(range.start, Position::new(2, 4));
+        assert_eq!(range.end, Position::new(2, 17));
+        // 注释行引用：不弹卡片。
+        assert!(m.hover(&doc, Position::new(3, 8)).is_none(), "comment ref");
+        // 未声明的键：无 GAV，回落普通 hover（该位置为 None）。
+        assert!(
+            m.hover(&doc, Position::new(4, 8)).is_none(),
+            "undeclared key"
+        );
     }
 
     /// lib.rs 补全接线冒烟：doc_text 进入 with_context 后「已写键不再建议」

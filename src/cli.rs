@@ -122,6 +122,14 @@ pub const SCAFFOLD_OPTIONS: OptionSpec = OptionSpec {
     ],
 };
 
+/// `kotlin do <command>`（P10-W4C，官方 `kotlin do --help` 实测
+/// 2026-12-17）：`-m/--module`（可重复）、`--project-dir`、`--build-dir`。
+/// 自定义命令名本身由调用方校验后透传，不进本表。
+pub const DO_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "--project-dir", "--build-dir"],
+    value_flags: &["-m", "--module", "--project-dir", "--build-dir"],
+};
+
 /// Parses a user-supplied option string against an official [`OptionSpec`].
 /// Tokens are split on whitespace; `--flag=value` is one token, and a
 /// value-taking flag may also carry its value as the next token

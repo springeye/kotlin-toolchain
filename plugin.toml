@@ -82,6 +82,14 @@ id = "kt-package"
 title = "Kotlin Toolchain: Package"
 category = "Kotlin Toolchain"
 
+# P10-W4C：`kotlin do <custom-command>` 薄封装（arg=<command> [-m module…]，
+# 命令清单来自官方 `kotlin show commands`；-m/--project-dir/--build-dir
+# 官方选项透传）。
+[[contributes.commands]]
+id = "kt-do"
+title = "Kotlin Toolchain: Do Custom Command"
+category = "Kotlin Toolchain"
+
 # P10-W2C/D1-1：`kotlin publish <repository-id>` 薄封装（arg=repository-id，
 # 直接透传：mavenCentral / mavenGoogle / testflight / 自定义 id）。ASC 凭据
 # 走宿主环境变量（KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
