@@ -72,6 +72,10 @@ mod moduletree;
 // （API 1.8 fileIcons 动态指派，映射同 runconfigs::config_type）。
 mod fileicons;
 
+// 「新建 module.yaml 模板文件」（round3 #5，近似官方 fileTemplates 单文件
+// 形态）：pick 选 7 个官方模板骨架 → pick_directory 选目录 → project.write。
+mod newmodule;
+
 use openidea_plugin::{
     Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
     Plugin, PluginExecutionConfiguration, Position, Range, TextEdit,
@@ -1010,6 +1014,7 @@ impl Plugin for Main {
             "kt-init" => kt_init_command(ctx, arg),
             "kt-new" => kt_new_command(ctx, arg),
             "kt-install-lsp" => lsinstall::install_command(),
+            "kt-new-module" => newmodule::new_module_command(ctx),
             _ => Err(format!("unknown command {id}").into()),
         }
     }

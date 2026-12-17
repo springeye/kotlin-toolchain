@@ -278,6 +278,14 @@ id = "kt-init"
 title = "Kotlin Toolchain: Init From Template"
 category = "Kotlin Toolchain"
 
+# 「新建 module.yaml 模板文件」（round3 #5，近似官方 fileTemplates 的单文件
+# 形态）：pick 选 7 个官方模板骨架 → pick_directory 选目录 → project.write。
+# 骨架逐字节对照官方解包模板原文，见 src/newmodule.rs。
+[[contributes.commands]]
+id = "kt-new-module"
+title = "Kotlin Toolchain: New Module From Template"
+category = "Kotlin Toolchain"
+
 # P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
 # （新目录创建、目录名推导项目名；与 kt-init 同一选项表）。
 [[contributes.commands]]

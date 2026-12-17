@@ -9,6 +9,25 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **New module from template** — the new `Kotlin Toolchain: New Module From
+  Template` command creates a `module.yaml` skeleton from one of the seven
+  official template shapes (compose-android, compose-desktop, jvm-cli,
+  Kotlin Multiplatform Compose module, Kotlin Multiplatform library,
+  ktor-server, spring-boot-kotlin). Pick the shape, pick the target
+  directory (starting at the project root), the file is written through the
+  project API and opened in the editor. An existing `module.yaml` at the
+  target is never overwritten. Skeletons are byte-identical to the upstream
+  template files (the app-template variant drops the wizard placeholders
+  and project-catalog references a single file cannot rely on).
+
+> 中文对照：**从模板新建模块**——新增命令 `Kotlin Toolchain: New Module From
+> Template`：从七个官方模板形态（compose-android、compose-desktop、jvm-cli、
+> KMP Compose 模块、KMP library、ktor-server、spring-boot-kotlin）之一生成
+> `module.yaml` 骨架。选形态、选目标目录（起始为项目根），文件经 project
+> API 写入并在编辑器中打开。目标已有 `module.yaml` 时拒绝覆盖。骨架与上游
+> 模板文件逐字节一致（app 模板形态剔除向导占位符与单文件无法依赖的工程
+> catalog 引用）。
+
 - **Template refactoring quick-fixes** — the cursor-driven intention set now
   covers the official Amper template refactoring surface: move a section from
   `module.yaml` into an applied template (`Move to template`), inline a

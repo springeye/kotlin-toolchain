@@ -50,8 +50,10 @@ plugin itself does no compiler integration (see
   and each module directory shows its platform icon (Android, iOS,
   JVM, …), mirroring the run configuration type mapping.
 - **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
-  `Init From Template`, `New Project`, `Convert Project`, `Jaeger`, custom
-  `kotlin do` commands, and a `Show Problems` diagnostic entry point.
+  `Init From Template`, `New Project`, `New Module From Template` (a
+  `module.yaml` skeleton from one of the seven official template shapes),
+  `Convert Project`, `Jaeger`, custom `kotlin do` commands, and a
+  `Show Problems` diagnostic entry point.
 
 ## Installation
 
