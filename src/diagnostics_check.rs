@@ -157,6 +157,30 @@ fn top_key(line: &str) -> Option<&str> {
     Some(key)
 }
 
+/// Official `parsePropertyKeyContexts` semantics (parseObject.kt:300-332,
+/// CLI-verified 2026-12-17): a top-level key may carry a `@<qualifier>`
+/// suffix (platform context); schema lookup uses the bare key. Exactly two
+/// aliases fold before lookup — `test-settings` → `settings` and
+/// `test-deps` → `dependencies`; any other key keeps its name (a `test-bogus-`
+/// prefix stays unknown). Multiple `+` qualifiers are a separate official
+/// error (MultipleQualifiers) and unknown qualifier values another
+/// (UnknownQualifier); we don't model those yet, so `+` forms return `None`
+/// to skip the unknown-key check instead of false-flagging.
+fn normalize_top_key(key: &str) -> Option<&str> {
+    let (bare, qualifier) = match key.split_once('@') {
+        Some((bare, q)) => (bare, Some(q)),
+        None => (key, None),
+    };
+    if qualifier.is_some_and(|q| q.contains('+')) {
+        return None;
+    }
+    match bare {
+        "test-settings" => Some("settings"),
+        "test-deps" => Some("dependencies"),
+        _ => Some(bare),
+    }
+}
+
 fn is_legal_coordinate(item: &str) -> bool {
     let segments: Vec<&str> = item.split(':').collect();
     // D4-7: the official model accepts dependencies shorthand forms — a bare
@@ -206,6 +230,12 @@ fn dependencie_problem(item: &str, compose_enabled: bool) -> Option<String> {
         return None;
     }
     if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+        return None;
+    }
+    // `//<module>: <scope>` module references — a `//`-prefixed mapping key.
+    // Official parseObject accepts the form; a self-dependency is a separate
+    // semantic check (CLI-verified 2026-12-17), so the form itself is legal.
+    if item.starts_with("//") {
         return None;
     }
     if is_legal_coordinate(item) {
@@ -370,9 +400,12 @@ fn check(
 
     for (i, line) in lines.iter().copied().enumerate() {
         if let Some(key) = top_key(line) {
-            in_product_block = key == "product" && line.trim_end() == "product:";
-            in_dependencies = key == "dependencies" && line.trim_end() == "dependencies:";
-            if key == "product" {
+            let norm = normalize_top_key(key);
+            let t = line.trim_end();
+            let blank_value = t.len() == key.len() + 1 && t.starts_with(key) && t.ends_with(':');
+            in_product_block = norm == Some("product") && blank_value;
+            in_dependencies = norm == Some("dependencies") && blank_value;
+            if norm == Some("product") {
                 seen_product = true;
                 let (byte_start, value) = value_after_colon(line);
                 if !value.is_empty() {
@@ -410,7 +443,7 @@ fn check(
                 }
                 continue;
             }
-            if !top_keys.iter().any(|k| k == key) {
+            if norm.is_some_and(|n| !top_keys.iter().any(|k| k == n)) {
                 out.push(line_diagnostic(
                     i,
                     line,
@@ -970,5 +1003,56 @@ mod tests {
         let text = "product: jvm/app\ndependencies:\n  - a::b\n";
         let out = check_module_yaml(text);
         assert_eq!(codes(&out), ["bad-dependency"]);
+    }
+
+    // ---- @qualifier keys & test- aliases (official parsePropertyKeyContexts,
+    // CLI-verified 2026-12-17) ----
+
+    #[test]
+    fn platform_qualified_deps_key_is_not_unknown() {
+        let text = "product:\n  type: kmp/lib\n  platforms: [android]\ndependencies@android:\n  - ch.qos.logback:logback-classic:1.5.38\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+    }
+
+    #[test]
+    fn test_deps_alias_is_not_unknown() {
+        let text = "product: jvm/app\ntest-deps:\n  - kotlin-test:kotlin-test\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+    }
+
+    #[test]
+    fn test_settings_alias_is_not_unknown() {
+        let text = "product: jvm/app\ntest-settings:\n  jvm:\n    release: 21\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+    }
+
+    #[test]
+    fn test_bogus_prefix_is_still_unknown() {
+        // Official folding is an exact two-key mapping; arbitrary test-
+        // prefixes do NOT fold.
+        let text = "product: jvm/app\ntest-bogus-prefix:\n  - x\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+    }
+
+    #[test]
+    fn multiple_qualifiers_skip_unknown_key() {
+        // Official reports MultipleQualifiers (not modeled here); the check
+        // must not false-flag unknown-key.
+        let text = "product: jvm/app\ndependencies@android+jvm:\n  - ch.qos.logback:logback-classic:1.5.38\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+    }
+
+    #[test]
+    fn module_reference_mapping_form_is_accepted() {
+        // `//<module>: <scope>` — official accepts the form; a
+        // self-dependency is a separate semantic check we don't model.
+        let text = "product: jvm/app\ndependencies:\n  - //dsm-sdk: exported\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
     }
 }
