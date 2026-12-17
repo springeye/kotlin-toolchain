@@ -44,10 +44,9 @@ jobs:
       - name: Schema pipeline idempotency
         run: python scripts/extract_schema_data.py --check
 
-      - name: Generated files rustfmt
-        # 生成文件必须与 rustfmt 零 diff（生成器管线内嵌 rustfmt 归一）。
-        # 手写源文件的 fmt 归一另行处理，暂不纳入本检查。
-        run: rustfmt --check --edition 2024 src/schema_data.rs src/catalog_data.rs
+      - name: rustfmt check
+        # 全仓 fmt 检查（生成文件由生成器管线内嵌 rustfmt 归一，手写源已于收尾批归一）。
+        run: cargo fmt --check
 
       - name: Wasm build
         run: cargo build --release --target wasm32-wasip2
