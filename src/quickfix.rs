@@ -368,7 +368,11 @@ fn is_bad_dependency_item(item: &str) -> bool {
     if item.is_empty() || item.starts_with('#') {
         return false;
     }
-    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+    if item.starts_with("$catalog.")
+        || item.starts_with("$libs.")
+        || item.starts_with("$compose.")
+        || item.starts_with("module:")
+    {
         return false;
     }
     !is_maven_coordinate(item)

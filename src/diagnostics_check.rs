@@ -200,7 +200,11 @@ fn dependencie_problem(item: &str) -> Option<String> {
     if item.is_empty() || item.starts_with('#') {
         return None;
     }
-    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+    if item.starts_with("$catalog.")
+        || item.starts_with("$libs.")
+        || item.starts_with("$compose.")
+        || item.starts_with("module:")
+    {
         return None;
     }
     if is_legal_coordinate(item) {
@@ -662,6 +666,14 @@ mod tests {
         // Official Toolchain accepts `$libs.<key>` catalog references
         // (dsm_mobile's real module.yaml uses `$libs.androidx.activity.compose`).
         let text = "product: jvm/app\ndependencies:\n  - $libs.androidx.activity.compose\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn compose_builtins_are_accepted() {
+        // Compose-enabled modules provide the `$compose.preview` / `$compose.uiTooling`
+        // built-in aliases; `kotlin check` passes on a real project using them.
+        let text = "product: jvm/app\ndependencies:\n  - $compose.preview\n  - $compose.uiTooling\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
