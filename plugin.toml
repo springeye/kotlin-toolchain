@@ -47,6 +47,136 @@ optional = ["code.semantics", "process:powershell"]
 [[contributes.runConfigurations]]
 files = ["project.yaml", "module.yaml"]
 
+# Per-platform run configuration types (API 1.20+): each one declares the
+# platform icon shown for the matching configurations in the Run/Debug tool
+# window and a web form that replaces the default editor (the raw command
+# line stays plugin-managed and hidden). `matchConfigPrefix` must equal the
+# exported configuration id prefix built by src/runconfigs.rs
+# (`<prefix>.<module>.<kind>`; the host prepends `plugin:<pluginId>:` and the
+# frontend attributes a configuration by that prefix). The id rules are the
+# host's validate_item_id: no colons, so the separators are dots.
+# Keep these blocks in sync with RUN_CONFIG_TYPES in src/runconfigs.rs — a
+# unit test (plugin_toml_run_config_types_match_runconfigs_prefixes) enforces it.
+
+[[contributes.runConfigTypes]]
+id = "kt-android"
+label = "Kotlin Android"
+description = "Run or test a Kotlin Toolchain Android module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/android.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-android"
+
+[[contributes.runConfigTypes]]
+id = "kt-ios"
+label = "Kotlin iOS"
+description = "Run or test a Kotlin Toolchain iOS module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/ios.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-ios"
+
+[[contributes.runConfigTypes]]
+id = "kt-jvm"
+label = "Kotlin JVM"
+description = "Run or test a Kotlin Toolchain JVM application module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/jvm.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-jvm"
+
+[[contributes.runConfigTypes]]
+id = "kt-macos"
+label = "Kotlin macOS"
+description = "Run or test a Kotlin Toolchain macOS app module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/macos.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-macos"
+
+[[contributes.runConfigTypes]]
+id = "kt-linux"
+label = "Kotlin Linux"
+description = "Run or test a Kotlin Toolchain Linux app module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/linux.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-linux"
+
+[[contributes.runConfigTypes]]
+id = "kt-windows"
+label = "Kotlin Windows"
+description = "Run or test a Kotlin Toolchain Windows app module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/windows.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-windows"
+
+[[contributes.runConfigTypes]]
+id = "kt-wasm-js"
+label = "Kotlin Wasm JS"
+description = "Run or test a Kotlin Toolchain Kotlin/Wasm JS app module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/wasm-js.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-wasm-js"
+
+[[contributes.runConfigTypes]]
+id = "kt-js"
+label = "Kotlin JS"
+description = "Run or test a Kotlin Toolchain Kotlin/JS app module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/js.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-js"
+
+# Generic type for modules whose runnable platform the CLI decides at run
+# time (kmp/lib, jvm/lib, unknown or absent product): no platform is guessed.
+[[contributes.runConfigTypes]]
+id = "kt-kotlin"
+label = "Kotlin Module"
+description = "Run or test any Kotlin Toolchain module; the command line is managed by the plugin."
+group = "Kotlin Toolchain"
+icon = "icons/run-config/kotlin.svg"
+web = "web/run-config/index.html"
+layout = "embedded"
+height = 176
+command = "kotlin"
+args = ["run"]
+matchConfigPrefix = "kt-kotlin"
+
 # Completion + definition + hover (schema KDoc, Task 6) + quick-fix (Task 7)
 # in YAML files. 计划二 Task 7：+inlay-hints（$catalog GAV / product 平台）
 # +rename（$catalog.<key> 跨文件重命名）。

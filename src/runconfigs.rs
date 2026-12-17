@@ -20,13 +20,48 @@ use openidea_plugin::{
 /// Host-side safety cap: configurations are limited to 1000 / 4 MiB.
 pub const MAX_CONFIGS: usize = 900;
 
+/// 运行配置类型前缀（P9 2026-12-17：平台图标 + 隐藏命令行表单）。与
+/// plugin.toml `[[contributes.runConfigTypes]]` 的 `matchConfigPrefix`
+/// 一一对应：宿主把插件导出的裸 id 拼成 `plugin:<pluginId>:<id>`
+/// （ide-host run_detectors.rs `config_id`），前端 RunConfigForm 按该前缀
+/// 把配置归属到声明类型，从而展示平台图标并换用自绘表单。前缀约束：
+/// - 宿主 `validate_configurations` 对导出 id 逐条跑 `validate_item_id`
+///   （execution.rs:535）：`[a-z0-9][a-z0-9._-]*` ≤64 → 冒号非法，
+///   分隔一律用 `.`（Task 15 教训的推广）；
+/// - 九个前缀两两互不为前缀，前端 `startsWith` 归属无歧义；
+/// - `kt-kotlin` 为通用兜底：kmp/lib、jvm/lib、未知 product 的可运行
+///   平台由 CLI 判定，插件不臆断（P8 裁定的延伸）。
+pub const RUN_CONFIG_TYPES: &[&str] = &[
+    "kt-android", "kt-ios", "kt-jvm", "kt-macos", "kt-linux", "kt-windows", "kt-wasm-js", "kt-js", "kt-kotlin",
+];
+
+/// 模块的配置类型前缀：按 product 映射平台；映射面以 CLI `kotlin init`
+/// 实测存在的 app product 为准（android/ios/macos/linux/windows/wasm-js/js
+/// + jvm/app），与 [`crate::model`] 的解析结果对应。
+pub fn config_type(m: &ToolchainModule) -> &'static str {
+    match m.product.as_ref() {
+        Some(ProductKind::JvmApp) => "kt-jvm",
+        Some(ProductKind::JvmLib) | Some(ProductKind::Kmp) => "kt-kotlin",
+        Some(ProductKind::Other(t)) => match t.as_str() {
+            "android/app" => "kt-android",
+            "ios/app" => "kt-ios",
+            "macos/app" => "kt-macos",
+            "linux/app" => "kt-linux",
+            "windows/app" => "kt-windows",
+            "wasm-js/app" => "kt-wasm-js",
+            "js/app" => "kt-js",
+            _ => "kt-kotlin",
+        },
+        None => "kt-kotlin",
+    }
+}
+
 /// Task 15：配置 id 合规化。宿主 `validate_item_id`（ide-extension/src/
-/// manifest.rs:669-677）要求 `[a-z0-9][a-z0-9._-]*` 且 ≤64 字符，此前的
-/// `kt:<module>:test` 含冒号与可能的大写会被整批拒绝。格式改为
-/// `kt.<slug>.run|.test`：slug 为模块 id 小写、非 `[a-z0-9._-]` 字符替换
-/// 为 `-`；首字符不是 `[a-z0-9]` 时补 `m-` 前缀；截断保总长 ≤64。
-pub fn config_id(module: &str, test: bool) -> String {
-    let kind = if test { "test" } else { "run" };
+/// manifest.rs:669-677）要求 `[a-z0-9][a-z0-9._-]*` 且 ≤64 字符。P9 起
+/// 形态为 `<type>.<slug>.<kind>`（type 见 [`config_type`]），slug 为模块
+/// id 小写、非 `[a-z0-9._-]` 字符替换为 `-`；首字符不是 `[a-z0-9]` 时补
+/// `m-` 前缀；按 type+kind 预算截断保总长 ≤64。
+pub fn config_id_typed(ty: &str, module: &str, kind: &str) -> String {
     let mut slug: String = module
         .to_lowercase()
         .chars()
@@ -41,9 +76,15 @@ pub fn config_id(module: &str, test: bool) -> String {
     if !slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         slug = format!("m-{slug}");
     }
-    // "kt." + slug + "." + kind ≤ 64 → slug ≤ 64 - 4 - 5。
-    slug.truncate(55);
-    format!("kt.{slug}.{kind}")
+    // ty + '.' + slug + '.' + kind ≤ 64。
+    let budget = 64usize.saturating_sub(ty.len() + 2 + kind.len());
+    slug.truncate(budget);
+    format!("{ty}.{slug}.{kind}")
+}
+
+/// 一个模块的配置 id：`<config_type(m)>.<slug>.<kind>`。
+pub fn config_id_for(m: &ToolchainModule, kind: &str) -> String {
+    config_id_typed(config_type(m), &m.id, kind)
 }
 
 /// 构造一条配置：`subcommand` 起头的 args + `extra` 透传（计划二 Task 2 的
@@ -65,7 +106,7 @@ fn config_with(
     PluginExecutionConfiguration {
         launch: PluginLaunchConfiguration {
             config: PluginRunConfiguration {
-                id: config_id_kind(&m.id, kind),
+                id: config_id_for(m, kind),
                 name: format!("{} (Toolchain {})", m.id, kind.replace('.', " ")),
                 program: crate::cli::KOTLIN_PROGRAM.into(),
                 args,
@@ -91,29 +132,8 @@ fn config(
     config_with(root, m, subcommand, test, kind, &[])
 }
 
-/// [`config_id`] 泛化到任意 kind（计划二 Task 2 的 per-platform run 与
-/// hot-reload 配置）：`kt.<slug>.<kind>`，slug 截断保总长 ≤64。宿主
-/// `validate_item_id` 允许 id 内出现 `.`，kind 可含平台段（如 `run.android`）。
-pub fn config_id_kind(module: &str, kind: &str) -> String {
-    let mut slug: String = module
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if !slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
-        slug = format!("m-{slug}");
-    }
-    // "kt." + slug + "." + kind ≤ 64。
-    let budget = 64usize.saturating_sub(3 + 1 + kind.len());
-    slug.truncate(budget);
-    format!("kt.{slug}.{kind}")
-}
+/// [`config_id_typed`] 的便捷入口已并入 [`config_id_for`]：P9 起平台前缀
+/// 取自模块 product（[`config_type`]），不再有全局 `kt.` 前缀。
 
 /// compose 启用的纯文本判定（module.yaml 本体或 apply 模板链上的任一文件）。
 /// 两种官方习语：`compose: enabled`（`settings:` 下的单行式）与
@@ -355,10 +375,10 @@ pub fn configurations_for(
 }
 
 /// Task 14：从 `path`（文件）向上找最近的 `module.yaml`，返回
-/// `(module id, 配置 id)`。`test=true` → `kt.<slug>.test`；`test=false` →
-/// `kt.<slug>.run`。P8：每个模块都有 plain run 配置，两种 kind 均直接返回
-/// id（start_run 失败由调用方提示）。slug 规则见 `config_id`（Task 15）。
-/// 不在任何模块内 → `None`。
+/// `(module id, 配置 id)`。`test=true` → `<type>.<slug>.test`；`test=false`
+/// → `<type>.<slug>.run`（type 见 [`config_type`]）。P8：每个模块都有
+/// plain run 配置，两种 kind 均直接返回 id（start_run 失败由调用方提示）。
+/// slug/前缀规则见 [`config_id_typed`]。不在任何模块内 → `None`。
 ///
 /// 向上搜索不会越过项目根（`root` 之外不认），路径分隔符 `/`、`\` 均可。
 pub fn config_id_for_file(
@@ -387,7 +407,8 @@ pub fn config_id_for_file(
             // 模块必须仍在项目根内（单模块项目 dir == root 也算）。
             if root_prefix.is_empty() || dir == root || dir.starts_with(&root_prefix) {
                 if let Ok(m) = parse_module_yaml(&text, &format!("{dir}/module.yaml")) {
-                    return Some((m.id.clone(), config_id(&m.id, test)));
+                    let kind = if test { "test" } else { "run" };
+                    return Some((m.id.clone(), config_id_for(&m, kind)));
                 }
                 return None;
             }
@@ -433,7 +454,7 @@ mod tests {
         let (module, id) =
             config_id_for_file("/proj", "/proj/app/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "app");
-        assert_eq!(id, "kt.app.test");
+        assert_eq!(id, "kt-jvm.app.test");
     }
 
     #[test]
@@ -445,7 +466,7 @@ mod tests {
         let (module, id) =
             config_id_for_file("/proj", "/proj/app/module.yaml", &read, true).unwrap();
         assert_eq!(module, "app");
-        assert_eq!(id, "kt.app.test");
+        assert_eq!(id, "kt-jvm.app.test");
     }
 
     #[test]
@@ -456,7 +477,7 @@ mod tests {
         ]);
         let (module, id) = config_id_for_file("/proj", "/proj/lib/src/L.kt", &read, false).unwrap();
         assert_eq!(module, "lib");
-        assert_eq!(id, "kt.lib.run");
+        assert_eq!(id, "kt-kotlin.lib.run");
     }
 
     #[test]
@@ -470,7 +491,7 @@ mod tests {
         let (module, id) =
             config_id_for_file("/proj", "/proj/app/src/inner/A.kt", &read, true).unwrap();
         assert_eq!(module, "inner");
-        assert_eq!(id, "kt.inner.test");
+        assert_eq!(id, "kt-kotlin.inner.test");
     }
 
     #[test]
@@ -487,7 +508,7 @@ mod tests {
         let read = mem_files(&[("solo/module.yaml", "product: jvm/app\n")]);
         let (module, id) = config_id_for_file("/solo", "/solo/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "solo");
-        assert_eq!(id, "kt.solo.test");
+        assert_eq!(id, "kt-jvm.solo.test");
     }
 
     #[test]
@@ -529,18 +550,18 @@ mod tests {
 
     #[test]
     fn illegal_module_names_are_slugified() {
-        assert_eq!(config_id("My Module:1", true), "kt.my-module-1.test");
-        assert_eq!(config_id("APP", false), "kt.app.run");
-        assert_eq!(config_id("app", true), "kt.app.test");
+        assert_eq!(config_id_typed("kt-jvm", "My Module:1", "test"), "kt-jvm.my-module-1.test");
+        assert_eq!(config_id_typed("kt-jvm", "APP", "run"), "kt-jvm.app.run");
+        assert_eq!(config_id_typed("kt-jvm", "app", "test"), "kt-jvm.app.test");
         // 首字符非 [a-z0-9] 时补前缀保证合规。
-        let fixed = config_id("_hidden", true);
+        let fixed = config_id_typed("kt-jvm", "_hidden", "test");
         assert!(
             fixed.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()),
             "{fixed}"
         );
         // 截断保 ≤64。
         let long = "m".repeat(80);
-        assert!(config_id(&long, true).len() <= 64);
+        assert!(config_id_typed("kt-jvm", &long, "test").len() <= 64);
     }
 
     #[test]
@@ -552,7 +573,7 @@ mod tests {
         let (module, id) =
             config_id_for_file("/proj", "/proj/My App/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "My App");
-        assert_eq!(id, "kt.my-app.test");
+        assert_eq!(id, "kt-jvm.my-app.test");
     }
 
     /// Two modules (one jvm/app, one lib) + a no-product module.
@@ -584,7 +605,7 @@ mod tests {
         let configs = configurations_for("proj", &read);
         assert_eq!(configs.len(), 6, "3 test + 3 plain run");
         let test_app = &configs[0].launch.config;
-        assert_eq!(test_app.id, "kt.app.test");
+        assert_eq!(test_app.id, "kt-jvm.app.test");
         assert_eq!(test_app.name, "app (Toolchain test)");
         assert_eq!(test_app.program, "kotlin");
         assert_eq!(
@@ -601,7 +622,7 @@ mod tests {
         assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
 
         let run_app = &configs[1].launch.config;
-        assert_eq!(run_app.id, "kt.app.run");
+        assert_eq!(run_app.id, "kt-jvm.app.run");
         assert_eq!(run_app.name, "app (Toolchain run)");
         assert_eq!(
             run_app.args,
@@ -611,12 +632,12 @@ mod tests {
         assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
 
         // kmp/lib 与 jvm/lib 也各得 test + plain run。
-        assert_eq!(configs[2].launch.config.id, "kt.lib.test");
+        assert_eq!(configs[2].launch.config.id, "kt-kotlin.lib.test");
         assert_eq!(configs[2].output_mode, OutputMode::Pipes);
-        assert_eq!(configs[3].launch.config.id, "kt.lib.run");
+        assert_eq!(configs[3].launch.config.id, "kt-kotlin.lib.run");
         assert_eq!(configs[3].launch.config.args, vec!["run", "-m", "lib"]);
-        assert_eq!(configs[4].launch.config.id, "kt.noprod.test");
-        assert_eq!(configs[5].launch.config.id, "kt.noprod.run");
+        assert_eq!(configs[4].launch.config.id, "kt-kotlin.noprod.test");
+        assert_eq!(configs[5].launch.config.id, "kt-kotlin.noprod.run");
     }
 
     #[test]
@@ -639,7 +660,7 @@ mod tests {
             "one test + one run for the jvm/app module"
         );
         assert_eq!(configs[0].launch.config.cwd.as_deref(), Some("/repos/solo"));
-        assert_eq!(configs[0].launch.config.id, "kt.solo.test");
+        assert_eq!(configs[0].launch.config.id, "kt-jvm.solo.test");
     }
 
     #[test]
@@ -676,24 +697,25 @@ mod tests {
     }
 
     #[test]
-    fn app_product_types_emit_plain_run_without_platform_flag() {
+    fn app_product_types_emit_plain_run_with_platform_type_prefix() {
         // P8 裁定（2026-12-17）：可运行性由 CLI 自身判定，插件不做 product
         // 门控——每个模块一律产纯 `run -m <id>`，不再产 `-p` 平台条目。
+        // P9：id 前缀按 product 映射到平台类型（图标与表单归属）。
         let cases: [(&str, &str); 7] = [
-            ("android/app", "android"),
-            ("ios/app", "iosSimulatorArm64"),
-            ("macos/app", "macosArm64"),
-            ("linux/app", "linuxX64"),
-            ("windows/app", "mingwX64"),
-            ("wasm-js/app", "wasmJs"),
-            ("js/app", "js"),
+            ("android/app", "kt-android"),
+            ("ios/app", "kt-ios"),
+            ("macos/app", "kt-macos"),
+            ("linux/app", "kt-linux"),
+            ("windows/app", "kt-windows"),
+            ("wasm-js/app", "kt-wasm-js"),
+            ("js/app", "kt-js"),
         ];
-        for (ty, _platform) in cases {
+        for (ty, prefix) in cases {
             let text = format!("product: {ty}\n");
             let read = mem_one_module("mob", &text);
             let runs = run_specs("proj", &read);
             assert_eq!(runs.len(), 1, "{ty} must emit exactly one run config");
-            assert_eq!(runs[0].0, "kt.mob.run", "{ty} id must be the plain run id");
+            assert_eq!(runs[0].0, format!("{prefix}.mob.run"), "{ty} id must carry its platform type");
             assert_eq!(
                 runs[0].1,
                 vec!["run", "-m", "mob"],
@@ -707,7 +729,7 @@ mod tests {
         let read = mem_one_module("web", "product: web/app\n");
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 1, "every module gets a plain run config");
-        assert_eq!(runs[0].0, "kt.web.run");
+        assert_eq!(runs[0].0, "kt-kotlin.web.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "web"]);
     }
 
@@ -721,7 +743,7 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, "kt.lib.run");
+        assert_eq!(runs[0].0, "kt-kotlin.lib.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "lib"]);
     }
 
@@ -731,8 +753,8 @@ mod tests {
         let read = mem_one_module("app", "product: jvm/app\nsettings:\n  compose: enabled\n");
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "plain run + hot-reload");
-        assert_eq!(runs[0].0, "kt.app.run");
-        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[0].0, "kt-jvm.app.run");
+        assert_eq!(runs[1].0, "kt-jvm.app.hot-reload");
         assert_eq!(runs[1].1, vec!["run", "-m", "app", "--compose-hot-reload"]);
     }
 
@@ -746,9 +768,9 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "plain run + hot-reload");
-        assert_eq!(runs[0].0, "kt.cmp.run");
+        assert_eq!(runs[0].0, "kt-kotlin.cmp.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "cmp"]);
-        assert_eq!(runs[1].0, "kt.cmp.hot-reload");
+        assert_eq!(runs[1].0, "kt-kotlin.cmp.hot-reload");
         assert_eq!(
             runs[1].1,
             vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]
@@ -786,7 +808,7 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, "kt.server.run");
+        assert_eq!(runs[0].0, "kt-jvm.server.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "server"]);
     }
 
@@ -830,8 +852,8 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "plain run + hot-reload");
-        assert_eq!(runs[0].0, "kt.app.run");
-        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[0].0, "kt-jvm.app.run");
+        assert_eq!(runs[1].0, "kt-jvm.app.hot-reload");
         assert_eq!(runs[1].1, vec!["run", "-m", "app", "--compose-hot-reload"]);
     }
 
@@ -848,8 +870,8 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].0, "kt.app.run");
-        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[0].0, "kt-kotlin.app.run");
+        assert_eq!(runs[1].0, "kt-kotlin.app.hot-reload");
         assert_eq!(
             runs[1].1,
             vec!["run", "-m", "app", "-p", "jvm", "--compose-hot-reload"]
@@ -874,7 +896,7 @@ mod tests {
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "compose found through nested apply chain");
-        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[1].0, "kt-jvm.app.hot-reload");
     }
 
     #[test]
@@ -899,16 +921,16 @@ mod tests {
             1,
             "cycle + unreadable template → plain run only"
         );
-        assert_eq!(runs[0].0, "kt.app.run");
+        assert_eq!(runs[0].0, "kt-jvm.app.run");
     }
 
     #[test]
     fn extended_config_ids_stay_under_host_limit() {
-        // 长 slug + 最长 kind（hot-reload）仍 ≤64 且合规。
+        // 最长类型前缀 + 长 slug + 最长 kind（hot-reload）仍 ≤64 且合规。
         let long = "m".repeat(80);
-        let id = crate::runconfigs::config_id_kind(&long, "hot-reload");
+        let id = crate::runconfigs::config_id_typed("kt-windows", &long, "hot-reload");
         assert!(id.len() <= 64, "{id}");
-        assert!(id.starts_with("kt.m"));
+        assert!(id.starts_with("kt-windows.m"));
         assert!(id.ends_with(".hot-reload"));
     }
 
@@ -956,5 +978,101 @@ mod tests {
                 .any(|(level, msg)| *level == LogLevel::Warn && msg.contains("truncating")),
             "truncation must be logged"
         );
+    }
+
+    // ---- P9：平台类型映射 + plugin.toml runConfigTypes 一致性 ----
+
+    #[test]
+    fn product_types_map_to_run_config_type_prefixes() {
+        let cases: [(&str, &str); 11] = [
+            ("product: jvm/app\n", "kt-jvm"),
+            ("product: android/app\n", "kt-android"),
+            ("product: ios/app\n", "kt-ios"),
+            ("product: macos/app\n", "kt-macos"),
+            ("product: linux/app\n", "kt-linux"),
+            ("product: windows/app\n", "kt-windows"),
+            ("product: wasm-js/app\n", "kt-wasm-js"),
+            ("product: js/app\n", "kt-js"),
+            ("product: jvm/lib\n", "kt-kotlin"),
+            ("product: kmp/lib\n", "kt-kotlin"),
+            ("product: web/app\n", "kt-kotlin"),
+        ];
+        for (text, ty) in cases {
+            let m = crate::model::parse_module_yaml(text, "m/module.yaml").expect("module.yaml must parse");
+            assert_eq!(config_type(&m), ty, "{text:?}");
+        }
+        // 无 product 的模块：通用类型（可运行平台交由 CLI 判定）。
+        let bare = ToolchainModule {
+            id: "m".into(),
+            path: String::new(),
+            product: None,
+            platforms: None,
+            product_span: None,
+        };
+        assert_eq!(config_type(&bare), "kt-kotlin");
+    }
+
+    /// P9：plugin.toml 的 `[[contributes.runConfigTypes]]` 声明必须与本模块
+    /// 的类型前缀一一对应：id == matchConfigPrefix（宿主把导出 id 拼到
+    /// `plugin:<pluginId>:` 之后，前端按该前缀归属类型）、数量一致、前缀
+    /// 两两互不为前缀、id 过宿主 validate_item_id。字节级来源：
+    /// include_str! 直读仓库根 plugin.toml。
+    #[test]
+    fn plugin_toml_run_config_types_match_runconfigs_prefixes() {
+        let toml = include_str!("../plugin.toml");
+        let mut decls: Vec<(String, Option<String>)> = Vec::new();
+        let mut in_block = false;
+        let mut id = String::new();
+        let mut prefix: Option<String> = None;
+        for line in toml.lines() {
+            if line.starts_with("[[contributes.runConfigTypes]]") {
+                if in_block {
+                    decls.push((std::mem::take(&mut id), prefix.take()));
+                }
+                in_block = true;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if line.starts_with("[[") {
+                decls.push((std::mem::take(&mut id), prefix.take()));
+                in_block = false;
+                continue;
+            }
+            let t = line.trim_start();
+            if let Some(v) = t.strip_prefix("id = \"") {
+                id = v.trim_end_matches('"').to_string();
+            } else if let Some(v) = t.strip_prefix("matchConfigPrefix = \"") {
+                prefix = Some(v.trim_end_matches('"').to_string());
+            }
+        }
+        if in_block {
+            decls.push((std::mem::take(&mut id), prefix.take()));
+        }
+        let mut ids: Vec<&str> = decls.iter().map(|(i, _)| i.as_str()).collect();
+        ids.sort_unstable();
+        let mut expected: Vec<&str> = RUN_CONFIG_TYPES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(ids, expected, "plugin.toml runConfigTypes must mirror RUN_CONFIG_TYPES");
+        for (id, prefix) in &decls {
+            assert_eq!(Some(id.as_str()), prefix.as_deref(), "decl {id}: matchConfigPrefix must equal id");
+        }
+        for a in RUN_CONFIG_TYPES {
+            for b in RUN_CONFIG_TYPES {
+                if a != b {
+                    assert!(!b.starts_with(a), "prefix {a} is a prefix of {b}");
+                }
+            }
+        }
+        for id in RUN_CONFIG_TYPES {
+            let mut cs = id.chars();
+            assert!(
+                cs.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+                    && id.len() <= 64,
+                "decl id {id} violates validate_item_id"
+            );
+        }
     }
 }

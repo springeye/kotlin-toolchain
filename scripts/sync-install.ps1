@@ -37,7 +37,13 @@ $pkg = Join-Path $repo "dist\plugin"
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg "dist"), (Join-Path $pkg "icons") | Out-Null
 Copy-Item $manifestPath (Join-Path $pkg "plugin.toml") -Force
 Copy-Item $wasmSrc (Join-Path $pkg $wasm.Replace("/", "\")) -Force
-if (Test-Path $iconsSrc) { Copy-Item (Join-Path $iconsSrc "*") (Join-Path $pkg "icons") -Force }
+if (Test-Path $iconsSrc) { Copy-Item (Join-Path $iconsSrc "*") (Join-Path $pkg "icons") -Recurse -Force }
+# web/ 声明的表单页目录（contributes.runConfigTypes 的 web 页）整树进包。
+$webSrc = Join-Path $repo "web"
+if (Test-Path $webSrc) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $pkg "web") | Out-Null
+    Copy-Item (Join-Path $webSrc "*") (Join-Path $pkg "web") -Recurse -Force
+}
 # plugin.toml 的 icon 字段引用的文件（相对仓库根，如 icon.svg）也进包根。
 $iconField = [regex]::Match($manifest, '(?m)^\s*icon\s*=\s*"([^"]+)"').Groups[1].Value
 if ($iconField) {

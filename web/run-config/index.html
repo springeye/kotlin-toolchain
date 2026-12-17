@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kotlin Toolchain run configuration</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body {
+    padding: 10px 14px 12px;
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #1f2328;
+    --muted: #59636e;
+    --border: #d0d7de;
+    --field-bg: #ffffff;
+    --chip-bg: rgba(127, 82, 255, .12);
+    --chip-fg: #5a3fb8;
+  }
+  body[data-theme="dark"] {
+    color: #e6edf3;
+    --muted: #9198a1;
+    --border: #3d444d;
+    --field-bg: #0d1117;
+    --chip-bg: rgba(127, 82, 255, .25);
+    --chip-fg: #c4b5fd;
+  }
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .chip {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--chip-fg);
+    font-size: 11px; font-weight: 600; letter-spacing: .2px;
+  }
+  .kind { color: var(--muted); font-size: 12px; }
+  .module { font-weight: 600; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  label { flex: 0 0 52px; color: var(--muted); }
+  input {
+    flex: 1; min-width: 0; padding: 4px 8px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--field-bg); color: inherit; font: inherit; outline: none;
+  }
+  input:focus { border-color: #7f52ff; }
+  input.invalid { border-color: #cf222e; }
+  .note { margin-top: 10px; color: var(--muted); font-size: 11.5px; }
+  .error { margin-top: 4px; color: #cf222e; font-size: 11.5px; min-height: 1.2em; }
+  body[data-theme="dark"] .error { color: #f85149; }
+  .fallback { color: var(--muted); padding-top: 8px; }
+</style>
+</head>
+<body>
+<main id="root">
+  <div class="head">
+    <span class="chip" id="platform"></span>
+    <span class="kind" id="kind"></span>
+    <span class="module" id="module"></span>
+  </div>
+  <div class="row">
+    <label for="name">Name</label>
+    <input id="name" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="error" id="error"></div>
+  <div class="note" id="note">The command line is managed by the Kotlin Toolchain plugin and stays editable in <code>module.yaml</code>.</div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var api = window.openidea && window.openidea.runConfig;
+  var $ = function (id) { return document.getElementById(id); };
+  var PLATFORMS = {
+    "kt-android": "Android",
+    "kt-ios": "iOS",
+    "kt-jvm": "JVM",
+    "kt-macos": "macOS",
+    "kt-linux": "Linux",
+    "kt-windows": "Windows",
+    "kt-wasm-js": "Wasm JS",
+    "kt-js": "JS",
+    "kt-kotlin": "Kotlin"
+  };
+  var current = null;
+  var patchTimer = 0;
+  var input = $("name");
+
+  function kindLabel(s) {
+    var label = s.isTest ? "Test" : "Run";
+    if (!s.isTest && Array.isArray(s.args) && s.args.indexOf("--compose-hot-reload") >= 0) {
+      label = "Compose Hot Reload";
+    }
+    if (s.mode === "debug") label += " (debug)";
+    return label;
+  }
+
+  function moduleLabel(s) {
+    // The exported name is `<module> (Toolchain <kind with dots spaced>)`;
+    // fall back to the id slug when the name does not match that shape.
+    var m = /^(.*) \(Toolchain (.+)\)$/.exec(s.name || "");
+    if (m) return m[1];
+    var parts = String(s.id || "").split(":");
+    var tail = parts.slice(2).join(":");
+    var seg = tail.split(".");
+    return seg.length >= 2 ? seg[1] : tail;
+  }
+
+  function setError(text) {
+    $("error").textContent = text || "";
+    input.classList.toggle("invalid", !!text);
+    try { api.setErrors(text ? { name: text } : {}); } catch (e) { /* bridge gone */ }
+  }
+
+  function flushPatch() {
+    if (patchTimer) { clearTimeout(patchTimer); patchTimer = 0; }
+    if (!current) return;
+    var value = input.value;
+    if (value === current.name) { setError(""); return; }
+    if (!value.trim()) {
+      setError("Name is required");
+      return;
+    }
+    setError("");
+    try { api.patch({ name: value }); } catch (e) { /* bridge gone */ }
+  }
+
+  function schedulePatch() {
+    if (patchTimer) clearTimeout(patchTimer);
+    patchTimer = setTimeout(flushPatch, 350);
+  }
+
+  function render(s) {
+    current = s;
+    $("platform").textContent = PLATFORMS[s.typeId] || "Kotlin";
+    $("kind").textContent = kindLabel(s);
+    $("module").textContent = moduleLabel(s);
+    $("module").title = s.id || "";
+    if (document.activeElement !== input) {
+      input.value = s.name || "";
+      input.classList.remove("invalid");
+      $("error").textContent = "";
+    }
+  }
+
+  function fit() {
+    try {
+      var h = Math.max(140, document.documentElement.scrollHeight + 2);
+      api.setHeight(Math.min(h, 2400));
+    } catch (e) { /* bridge gone */ }
+  }
+
+  function applyTheme(theme) {
+    var dark = String(theme || "").indexOf("dark") >= 0;
+    document.body.dataset.theme = dark ? "dark" : "light";
+  }
+
+  if (!api) {
+    $("root").innerHTML = '<div class="fallback">This page is a Kotlin Toolchain run configuration form; it must be opened by the IDE.</div>';
+    return;
+  }
+
+  input.addEventListener("input", schedulePatch);
+  input.addEventListener("blur", flushPatch);
+  input.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { ev.preventDefault(); flushPatch(); }
+  });
+
+  try {
+    api.get().then(function (s) { if (s) render(s); fit(); }, function () { fit(); });
+    var stop = api.onChange(function (s) { if (s) { render(s); fit(); } });
+    if (typeof stop !== "function") { /* best effort */ }
+  } catch (e) {
+    $("root").innerHTML = '<div class="fallback">Run configuration bridge is unavailable.</div>';
+    return;
+  }
+
+  if (window.openidea.onThemeChange) {
+    window.openidea.onThemeChange(applyTheme);
+    applyTheme(window.openidea.theme);
+  } else {
+    applyTheme("light");
+  }
+})();
+</script>
+</body>
+</html>

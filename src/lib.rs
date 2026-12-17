@@ -2557,7 +2557,7 @@ mod tests {
         };
         let app_configs: Vec<_> = runconfigs::configurations_for("/proj", &read)
             .into_iter()
-            .filter(|c| c.launch.config.id.starts_with("kt.app."))
+            .filter(|c| c.launch.config.id.starts_with("kt-jvm.app."))
             .collect();
         mock.set_execution_configurations(app_configs);
         mock
@@ -2603,10 +2603,10 @@ mod tests {
         let out = m
             .run_command("test-kotlin", &mock.invocation(), None)
             .unwrap();
-        assert_eq!(out.as_deref(), Some("started kt.app.test (mock-run-0)"));
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.test (mock-run-0)"));
         let runs = mock.configuration_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].1, "kt.app.test");
+        assert_eq!(runs[0].1, "kt-jvm.app.test");
         assert!(!runs[0].3, "must not be a debug launch");
     }
 
@@ -2619,8 +2619,8 @@ mod tests {
         let out = m
             .run_command("run-kotlin", &mock.invocation(), None)
             .unwrap();
-        assert_eq!(out.as_deref(), Some("started kt.app.run (mock-run-0)"));
-        assert_eq!(mock.configuration_runs()[0].1, "kt.app.run");
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.run (mock-run-0)"));
+        assert_eq!(mock.configuration_runs()[0].1, "kt-jvm.app.run");
     }
 
     #[test]
