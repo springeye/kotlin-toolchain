@@ -5,7 +5,10 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 关键事实（勿再踩坑）
 
 - 读文件必须用 `Project::read_file`（`host::project_of(&doc.path)` 取工程后读）。SDK 的 `host::fs::read_file` 只服务项目外文件且需 `fs.read:<path>` 授权，项目内用它会静默返回空——2026-12-16 补全失效的真根因。
-- 向上找工程根用 `src/lib.rs::find_upward`（project.yaml / libs.versions.toml，止于盘根）：模块自带 module.yaml 时 root 解析不能停在模块目录。
+- 宿主对插件每次调用有 500ms 硬超时，超时即杀插件进程并报 "crashed: timed out after 500ms"。每次 `Project::read_file` 是一次 IPC（≈1ms 级）：链式求值类逻辑必须缓存中间结果（2026-12-17 实证：258 别名各重走 apply 链 ≈ 上千次读 → 超时全灭；修复 = builtin_alias_items_chain 单次求值内 memoize gate/version，8fdcfc8）。
+- `//path` 相对引用以 **project.yaml 所在的项目根**解析（`src/lib.rs::project_yaml_root_of`）：root 停在自带 module.yaml 的模块目录会让模板链全部落空——2026-12-17 补全消失的根因之一（补全与诊断门控两处都修）。
+- dogfood 实例从工作区源码目录加载插件（`%APPDATA%/ai.l0ng.openidea/plugins/links.json` 指向本仓库），安装副本会被去重忽略；同步 wasm 时两处 `plugins/springeye.kotlin-toolchain/dist/plugin.wasm` 都要覆盖，且 `.cache/components/*.cwasm` 按哈希自动重编译无需手删。
+- 排查插件运行时问题直接读宿主日志 `%LOCALAPPDATA%/ai.l0ng.openidea/logs/openidea.<date>.log`：插件 `eprintln!` 的 stderr 会以 `ide_plugin::runtime: stderr:` 前缀完整落盘，是分步打点定位超时/panic 的可靠手段。
 - `libs.versions.toml` 词表来源：completion::declared_toml_library_keys（支持 inline 与 `[libraries.name]` 节两种形式）。
 - 显示层词污染（会话已多次出现）：module.yaml 的真实键名是 dependencies（显示为 dependencies）、test-dependencies、settings、product（可为映射 {type, platforms}，dsm_mobile 实测 type: kmp/lib）。终裁一律用字节级核对（char 码拼装比对），不采信任何单次文本显示。
 - 官方 JetBrains 插件（marketplace 263.9005.22）实现方式：无预生成 JSON Schema、不接 yaml-language-server；自带 19.6MB frontend 模型 jar，`AmperSchemaCompletionProvider` 沿光标路径在类型声明模型上逐级解引用取补全。`jsonSchemaString` 生成器不开源也不随 CLI 发布。CLI 的 `kotlin run` 只跑工程应用，无独立脚本模式。
