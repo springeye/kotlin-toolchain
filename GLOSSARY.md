@@ -1,25 +1,34 @@
-# OpenIDEA Kotlin Toolchain 插件
+# OpenIDEA Kotlin Toolchain Plugin
 
-为 OpenIDEA 提供 Kotlin Toolchain（JetBrains 统一构建工具，前身 Amper）项目支持的插件。
+An OpenIDEA plugin providing support for Kotlin Toolchain (JetBrains'
+unified build tool, formerly Amper) projects.
+
+> The Chinese version of this glossary is at
+> [GLOSSARY.zh-CN.md](GLOSSARY.zh-CN.md).
 
 ## Language
 
-**Kotlin Toolchain 项目**:
-根目录含 `project.yaml` 或任一 `module.yaml` 的项目，由 Kotlin Toolchain CLI 构建。
-_Avoid_: Amper 项目、Gradle 项目
+**Kotlin Toolchain project**:
+a project whose root contains `project.yaml` or any `module.yaml`, built by
+the Kotlin Toolchain CLI.
+_Avoid_: Amper project, Gradle project
 
 **Toolchain CLI**:
-JetBrains 的 `kotlin` 命令行（wrapper 为 `kotlin.bat`/`kotlin`），提供 build/run/test/show 子命令。
-_Avoid_: kotlin 编译器、kotlinc
+JetBrains' `kotlin` command line (wrapper `kotlin.bat` / `kotlin`), providing
+build/run/test/show subcommands.
+_Avoid_: the Kotlin compiler, kotlinc
 
-**执行配置（Execution Configuration）**:
-插件向 OpenIDEA 动态导出的可运行条目，映射一条 Toolchain CLI 调用（run 或 test）。
-_Avoid_: run configuration（泛指时）、launch config
+**Execution configuration**:
+a runnable entry the plugin exports to OpenIDEA, mapping one Toolchain CLI
+invocation (run or test).
+_Avoid_: run configuration (in the generic sense), launch config
 
-**Config 智能**:
-对 `module.yaml`/`project.yaml`/catalog 的补全、诊断与导航，由静态 schema 提供。
-_Avoid_: 语言服务（本项目无 LSP）
+**Config intelligence**:
+completion, diagnostics and navigation for `module.yaml` / `project.yaml` /
+the catalog, powered by the static schema.
+_Avoid_: language service (this project has no LSP of its own)
 
-**项目识别（Root Marker）**:
-OpenIDEA 判定项目类型所依据的标记文件（`project.yaml`/`module.yaml`）。
+**Project detection (root marker)**:
+the marker file OpenIDEA uses to classify a project's type
+(`project.yaml` / `module.yaml`).
 _Avoid_: project file

@@ -1,0 +1,68 @@
+# Kotlin Toolchain for OpenIDEA
+
+[![CI](https://github.com/springeye/kotlin-toolchain/actions/workflows/ci.yml/badge.svg)](https://github.com/springeye/kotlin-toolchain/actions/workflows/ci.yml)
+
+[English](README.md) | **简体中文**
+
+OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑体验——识别使用 Kotlin Toolchain（声明式构建，`project.yaml` / `module.yaml` / `libs.versions.toml`）的 Kotlin 项目，提供 YAML 补全、导航、诊断、hover 文档、inlay 提示、重命名、每模块 run/test 执行配置，以及 Kotlin Toolchain CLI 命令集成。
+
+本插件是 **CLI 的薄壳包装**：编译、测试执行与构建诊断来自 Kotlin Toolchain CLI（`kotlin`）子进程，插件本身不做编译器集成（见 [ADR 0001](docs/adr/0001-thin-cli-wrapper.zh-CN.md)）。
+
+## 功能
+
+- **Schema 补全**——`module.yaml` / `project.yaml` 的键补全，schema 数据从上游 JetBrains schema 源生成（hidden 键、平台与产品类型门控、`Since` 版本门控、已写键排除），另有 `$libs.*` / `$catalog.*` 引用补全（含 Gradle 别名归一）。
+- **导航**——catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件的跳转定义；`.kt` 源码经宿主 LSP 跳转。
+- **诊断**——YAML 结构校验（unknown-key、missing-product、invalid-product-type、bad-dependency 等），另有 `kotlin build` 输出解析为逐文件编辑器诊断。
+- **Hover 文档**——键的 schema KDoc、catalog 引用解析出的 GAV。
+- **Inlay 提示**——catalog 引用解析的 `group:artifact:version` 与 product 平台展开。
+- **重命名**——`libs.versions.toml` catalog 键的跨文件重命名。
+- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。
+- **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。
+
+## 安装
+
+构建或下载插件包后在 OpenIDEA 中加载（`Settings › Plugins`），开发期可 link 本仓库目录：
+
+```sh
+openidea-plugin link .
+```
+
+需要插件 API `^1.23` 的 OpenIDEA 宿主。
+
+## 从源码构建
+
+```sh
+cargo test                                # 单元测试（mock host）
+python scripts/extract_schema_data.py --check   # schema 管线幂等校验
+openidea-plugin build .                   # -> dist/plugin.wasm
+openidea-plugin check .                   # 清单与贡献校验
+pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
+```
+
+## 权限
+
+声明于 `plugin.toml`，安装时请求授权：
+
+| 能力 | 用途 |
+| --- | --- |
+| `project.read`（必需） | 读取 `project.yaml` / `module.yaml` / `libs.versions.toml` 及项目文件：补全、导航、诊断、项目识别 |
+| `project.write`（必需） | 在打开的项目内创建/修改文件 |
+| `process:kotlin`（必需） | 运行 Kotlin Toolchain CLI 子进程（`run`、`test`、`build`、`check`、`package` 等） |
+| `events`（必需） | 响应配置文件变动与项目生命周期 |
+| `storage`（必需） | 跨运行持久化已发布诊断的状态 |
+| `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
+
+无网络访问，无遥测。
+
+## Schema 数据来源
+
+`src/schema_data.rs` 在构建时由 `scripts/extract_schema_data.py` 从上游 [JetBrains/kotlin-toolchain](https://github.com/JetBrains/kotlin-toolchain) 的 schema 定义源（Apache-2.0）生成，见 [NOTICE](NOTICE)。升级 CLI 版本需对新源重跑生成器——见 [docs/module-yaml-schema.md](docs/module-yaml-schema.zh-CN.md)。
+
+## 许可
+
+[Apache License 2.0](LICENSE)。来自 JetBrains kotlin-toolchain 仓库的衍生 schema 数据遵循其上游 Apache-2.0 许可。
+
+## 致谢
+
+- [JetBrains/kotlin-toolchain](https://github.com/JetBrains/kotlin-toolchain)——官方 Kotlin Toolchain CLI 与 schema，本插件复刻其行为，其 Apache-2.0 源为 schema 数据来源。
+- [OpenIDEA](https://github.com/l0ng-ai/openidea)——宿主 IDE 与插件 SDK。

@@ -1,18 +1,51 @@
-# ADR 0001: 薄壳包 CLI（Thin CLI Wrapper）
+# ADR 0001: Thin CLI Wrapper
 
 ## Context
 
-JetBrains 的 Kotlin Toolchain plugin（31850）深度集成 IDE 平台的编译器、运行器与调试器。OpenIDEA 插件生态没有等价的编译器集成 API；但 Toolchain 官方 CLI（`kotlin`，本项目锚定 0.14.1）已经提供完整的语义能力：`build`（编译 + 逐文件错误输出）、`run` / `test`（按模块执行，`--format=teamcity` 提供机器可读事件流）。插件要复刻 31850 的用户体验，必须决定语义能力的来源。
+JetBrains' Kotlin Toolchain plugin (31850) deeply integrates the IDE
+platform's compiler, runner and debugger. The OpenIDEA plugin ecosystem has
+no equivalent compiler-integration API; but the Toolchain official CLI
+(`kotlin`, anchored at 0.14.1 in this project) already provides the full
+semantic surface: `build` (compile + per-file error output), `run` / `test`
+(per module, with `--format=teamcity` for a machine-readable event stream).
+To replicate the 31850 user experience, the plugin must decide where its
+semantic abilities come from.
 
 ## Decision
 
-插件做成 CLI 的**薄壳包装**：不做任何编译器/工具链集成，所有语义信息都来自 `kotlin` 子进程的输出，由插件解析后映射到插件 API（诊断、测试树、执行配置）。插件自身的代码只做四件事：YAML 结构级补全/诊断/导航（纯文本解析，无语义）、把 `project.yaml`/`module.yaml` 导出为 run/test 配置、解析 CLI 输出为诊断与测试树、项目识别与状态刷新。
+The plugin is a **thin CLI wrapper**: no compiler/toolchain integration of
+its own — every piece of semantic information comes from the `kotlin`
+subprocess output, which the plugin parses and maps onto the plugin API
+(diagnostics, test tree, execution configurations). The plugin's own code
+does four things only: YAML structure-level completion/diagnostics/navigation
+(plain-text parsing, no semantics), exporting `project.yaml` / `module.yaml`
+into run/test configurations, parsing CLI output into diagnostics and the
+test tree, and project detection with status refresh.
 
-代价与对策：
-- **输出格式漂移风险**：CLI 升级改变 boxed 错误输出或 teamcity 事件格式会静默破坏诊断/测试树。对策：用真实采集的 fixture 锚定 0.14.1（`docs/fixtures/kotlin-test/`，含 `--format=teamcity` 采样），CLI 版本升级时以 fixture 对比回归；README 已知限制中如实注明。
-- **CLI 子命令缺失**（如 0.14.1 无 `show problems`）不视为插件缺陷，改用可用子命令（解析 `kotlin build` boxed 输出）并在文档注明。
+Costs and mitigations:
+
+- **Output-format drift risk**: a CLI upgrade that changes the boxed error
+  output or the teamcity event format would silently break
+  diagnostics/test-tree parsing. Mitigation: anchor 0.14.1 with fixtures
+  captured from the real CLI (`docs/fixtures/kotlin-test/`, including a
+  `--format=teamcity` sample); on CLI upgrades, regression against the
+  fixtures; note this honestly in the known-limitations list.
+- **Missing CLI subcommands** (e.g. 0.14.1 has no `show problems`) are not
+  treated as plugin defects: use an available subcommand instead (parse
+  `kotlin build` boxed output) and document it.
 
 ## Consequences
 
-- 优点：零编译器集成成本；插件行为与官方 CLI 严格一致（用户终端里能跑的，插件也能跑）；CLI 升级只需更新解析与 fixture。
-- 限制：`.kt` 源码无语义 LSP（只有 YAML 结构级）；诊断/测试树质量受 CLI 输出格式约束（多文件 boxed 输出、模块名特殊字符等形态未完全实测）；调试只能手动 attach（先 run 配置启动，再 IDE Attach to Process 选 `kotlin-debug-adapter`）。
+- Pros: zero compiler-integration cost; plugin behavior strictly matches the
+  official CLI (whatever runs in the user's terminal runs in the plugin); a
+  CLI upgrade only requires parser and fixture updates.
+- Limits: no semantic LSP for `.kt` sources (YAML structure-level only);
+  diagnostics/test-tree quality is bounded by the CLI output format (some
+  shapes — multi-file boxed output, special characters in module names — not
+  fully exercised); debugging only via manual attach (start with a run
+  configuration, then IDE Attach to Process and pick `kotlin-debug-adapter`).
+
+---
+
+> The original Chinese version of this ADR is at
+> [0001-thin-cli-wrapper.zh-CN.md](0001-thin-cli-wrapper.zh-CN.md).
