@@ -50,7 +50,7 @@
 
 1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。
 2. 运行 `python scripts/extract_schema_data.py` 重新生成 `src/schema_data.rs`（幂等；`--check` 只校验不写盘）。
-3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。
+3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。生成器管线内嵌 rustfmt 归一（`rustfmt_normalize`）：写盘的 `schema_data.rs`/`catalog_data.rs` 即为 rustfmt 干净形态，`--check` 同时守护 fmt 一致性（CI 对两个生成文件强制 `rustfmt --check`）。
 4. Since（Stable/New）与 hidden 判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记；官方 `@HiddenFromCompletion` 注解自动产 hidden 标记，注解之外的补全隐藏判定（module 层 mavenPlugins，D3-2）登记在 `HIDDEN_OVERRIDES`。
 5. 同步 src/completion.rs 的 ALL_TOP_KEYS、nested_subkeys、PRODUCT_PLATFORMS、DEP_LIST_KEYS、DEP_PLATFORM_VARIANTS（键名以字节级核对为准——控制台/显示层存在词污染）。内建目录别名的事实源是 catalog.kt `BuiltInCatalog`（`sources/frontend/schema/src/org/jetbrains/amper/frontend/catalogs/catalog.kt`；yaml 只是测试夹具），由生成器抽取为 src/catalog_data.rs（含按 settings feature 门控与 compose 版本门控），随生成管线升级；schema_data.rs 不再含别名表。
 6. 跑 cargo test，按 AGENTS.md 构建并在 dogfood 真机验证补全。

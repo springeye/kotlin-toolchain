@@ -115,6 +115,10 @@ byte-level verification results.
 3. Independently verify the generated file:
    `rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`
    (delete the exe afterwards, never commit it).
+   The generator pipeline embeds a rustfmt pass (`rustfmt_normalize`): the
+   written `schema_data.rs`/`catalog_data.rs` are already rustfmt-clean, so
+   `--check` also guards fmt consistency (CI enforces `rustfmt --check` on
+   both generated files).
 4. Since (Stable/New) and hidden decisions: when the reference repo's git
    history is available, use the version where the key/type was first
    introduced (0.14.1 and earlier = Stable); with a shallow clone, cross-check

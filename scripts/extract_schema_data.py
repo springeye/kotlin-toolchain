@@ -1056,6 +1056,36 @@ TESTS_SRC = r'''
 '''
 
 
+def rustfmt_normalize(text: str, hint: str) -> str:
+    """经 rustfmt 归一生成内容，使生成文件与 `rustfmt --check` 零 diff。
+
+    直接在 Python 里模拟 rustfmt 规则不可行；这里写临时文件后用
+    `rustfmt --emit stdout` 拿归一结果，写盘与 --check 比较都用归一后的
+    内容，保证重新生成不会把 fmt 形态打回去。
+    """
+    import subprocess
+    import tempfile
+
+    tmp = Path(tempfile.gettempdir()) / f"_extract_schema_fmt_{hint}"
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    try:
+        # 注意：rustfmt 1.11 的 `--emit stdout` 会在输出头混入 `\\?\路径:` 诊断行，
+        # 不可直接采用；改用默认 --emit files 原地格式化后再读回 tmp。
+        subprocess.run(
+            ["rustfmt", "--edition", "2024", "--config", "newline_style=Unix", str(tmp)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = tmp.read_text(encoding="utf-8")
+    finally:
+        tmp.unlink(missing_ok=True)
+    out = out.replace("\r\n", "\n")
+    if out and not out.endswith("\n"):
+        out += "\n"
+    return out
+
+
 def byte_validate(content: str):
     """生成内容字节级自检：所有 name 字面量必须为 ASCII 合法键名。"""
     for m in re.finditer(r'name: "([^"]*)"', content):
@@ -1079,10 +1109,10 @@ def main():
         # 只读导出：不需要 catalog.kt，也不触碰任何生成产物。
         print(dump_paths())
         return
-    content = emit()
+    content = rustfmt_normalize(emit(), "schema_data.rs")
     byte_validate(content)
     aliases = parse_catalog_kt()
-    catalog_content = emit_catalog_data(aliases)
+    catalog_content = rustfmt_normalize(emit_catalog_data(aliases), "catalog_data.rs")
     if "--check" in sys.argv:
         current = OUT_FILE.read_text(encoding="utf-8") if OUT_FILE.exists() else None
         current_cat = CATALOG_OUT_FILE.read_text(encoding="utf-8") if CATALOG_OUT_FILE.exists() else None
