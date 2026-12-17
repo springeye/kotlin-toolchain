@@ -107,8 +107,14 @@ pub(crate) fn hover_at(text: &str, at: Position) -> Option<Hover> {
     let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
     let entry = schema_data::find(&refs, &key)?;
     let range = Range {
-        start: Position { line: at.line, character: start_col },
-        end: Position { line: at.line, character: end_col },
+        start: Position {
+            line: at.line,
+            character: start_col,
+        },
+        end: Position {
+            line: at.line,
+            character: end_col,
+        },
     };
     Some(Hover::new(hover_markdown(&key, &entry)).range(range))
 }
@@ -123,12 +129,28 @@ mod tests {
     fn hover_on_known_key_returns_kdoc_markdown() {
         // Top-level `product:` carries a non-empty KDoc in the schema.
         let hover = hover_at(DOC, Position::new(0, 3)).expect("product key must hover");
-        assert!(hover.markdown.contains("### `product`"), "{}", hover.markdown);
+        assert!(
+            hover.markdown.contains("### `product`"),
+            "{}",
+            hover.markdown
+        );
         assert!(!extract_doc_paragraph(&hover.markdown).is_empty());
         // The hover names the key's own range on line 0 (cols 0..7).
         let range = hover.range.expect("range");
-        assert_eq!(range.start, Position { line: 0, character: 0 });
-        assert_eq!(range.end, Position { line: 0, character: 7 });
+        assert_eq!(
+            range.start,
+            Position {
+                line: 0,
+                character: 0
+            }
+        );
+        assert_eq!(
+            range.end,
+            Position {
+                line: 0,
+                character: 7
+            }
+        );
     }
 
     /// The doc body between the heading and any trailer lines.
@@ -153,7 +175,11 @@ mod tests {
     fn hover_on_enum_key_appends_allowed_values() {
         let text = "settings:\n  kotlin:\n    explicitApi: keep\n";
         let hover = hover_at(text, Position::new(2, 6)).expect("explicitApi key");
-        assert!(hover.markdown.contains("### `explicitApi`"), "{}", hover.markdown);
+        assert!(
+            hover.markdown.contains("### `explicitApi`"),
+            "{}",
+            hover.markdown
+        );
         assert!(
             hover.markdown.contains("Allowed values:"),
             "enum key must list values: {}",
@@ -177,7 +203,15 @@ mod tests {
         // must still name the key rather than popping an empty card.
         let text = "description: x\n";
         let hover = hover_at(text, Position::new(0, 3)).expect("description key");
-        assert!(hover.markdown.starts_with("### `description`\n"), "{}", hover.markdown);
-        assert!(!hover.markdown.contains("Allowed values"), "{}", hover.markdown);
+        assert!(
+            hover.markdown.starts_with("### `description`\n"),
+            "{}",
+            hover.markdown
+        );
+        assert!(
+            !hover.markdown.contains("Allowed values"),
+            "{}",
+            hover.markdown
+        );
     }
 }

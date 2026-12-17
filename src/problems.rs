@@ -185,6 +185,8 @@ mod tests {
 
     #[test]
     fn recognized_clean_build() {
-        assert!(output_recognized("✓ Compilation successful for 'probe' [jvm]\nBuild successful\n"));
+        assert!(output_recognized(
+            "✓ Compilation successful for 'probe' [jvm]\nBuild successful\n"
+        ));
     }
 }

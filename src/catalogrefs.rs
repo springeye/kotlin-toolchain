@@ -20,21 +20,13 @@
 //! 路径换算：search_text 返回工程相对路径；Location 需要绝对路径，统一
 //! 拼接 root（已是绝对路径的保持不变）。
 
-use openidea_plugin::{host, Location, Position, Range, TextMatch, TextQuery};
+use openidea_plugin::{Location, Position, Range, TextMatch, TextQuery, host};
 
 /// 检索范围：只搜 Toolchain 配置文件（include 为工程相对 glob）。
 pub const CATALOG_REF_INCLUDES: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
 
 /// search_text 结果上限（逐键反查路径）。
 pub const SEARCH_LIMIT: u32 = 1000;
-
-/// 锚点 compute 全量查询（`$catalog.` 前缀一次查全部引用）的结果上限
-/// （P7 遗留 #3）：逐键反查只关心单键匹配，1000 足够；全量查询要覆盖
-/// 整个词表的所有引用，沿用 1000 会在极端大词表下截断，靠后键落回
-/// line-0 回退锚点。SDK search_text 无分页/offset 参数，无法分批续查，
-/// 故单独放大该路径上限；超过此上限仍截断（极端词表精度退化，见
-/// cache.rs 模块注释）。
-pub const ANCHOR_SEARCH_LIMIT: u32 = 100_000;
 
 /// `$catalog.` 前缀（含末尾 `.`）。
 pub const PREFIX: &str = "$catalog.";
@@ -74,7 +66,11 @@ pub fn ref_key_at(line: &str, col_u16: u32) -> Option<String> {
         u16_off += ch.len_utf16() as u32;
     }
     (u16_off == col_u16)
-        .then(|| line.chars().take_while(|c| is_key_char(*c)).collect::<String>())
+        .then(|| {
+            line.chars()
+                .take_while(|c| is_key_char(*c))
+                .collect::<String>()
+        })
         .filter(|k| !k.is_empty())
 }
 
@@ -128,7 +124,9 @@ pub fn filter_ref_matches(root: &str, key: &str, matches: &[TextMatch]) -> Vec<L
         if in_comment(&m.line, start.character) {
             continue;
         }
-        let Some((s, e)) = key_span(&m.line, start.character) else { continue };
+        let Some((s, e)) = key_span(&m.line, start.character) else {
+            continue;
+        };
         if !ref_matches_key(&m.line, start.character, key) {
             continue;
         }
@@ -167,7 +165,10 @@ mod tests {
         assert!(!q.regex, "literal match only");
         assert!(q.case_sensitive);
         assert!(!q.whole_word);
-        assert_eq!(q.include, vec!["**/module.yaml".to_string(), "**/project.yaml".to_string()]);
+        assert_eq!(
+            q.include,
+            vec!["**/module.yaml".to_string(), "**/project.yaml".to_string()]
+        );
         assert!(q.exclude.is_empty());
     }
 
@@ -196,7 +197,10 @@ mod tests {
         let m = TextMatch {
             location: Location {
                 path: "app/module.yaml".to_string(),
-                range: Range { start: Position::new(1, 4), end: Position::new(1, 8) },
+                range: Range {
+                    start: Position::new(1, 4),
+                    end: Position::new(1, 8),
+                },
             },
             line: line.clone(),
         };
@@ -219,8 +223,17 @@ mod tests {
 
     #[test]
     fn resolve_ref_path_passthrough_absolute() {
-        assert_eq!(resolve_ref_path("/proj", "app/module.yaml"), "/proj/app/module.yaml");
-        assert_eq!(resolve_ref_path("/proj", "/other/module.yaml"), "/other/module.yaml");
-        assert_eq!(resolve_ref_path("C:/proj", "C:/proj/app/module.yaml"), "C:/proj/app/module.yaml");
+        assert_eq!(
+            resolve_ref_path("/proj", "app/module.yaml"),
+            "/proj/app/module.yaml"
+        );
+        assert_eq!(
+            resolve_ref_path("/proj", "/other/module.yaml"),
+            "/other/module.yaml"
+        );
+        assert_eq!(
+            resolve_ref_path("C:/proj", "C:/proj/app/module.yaml"),
+            "C:/proj/app/module.yaml"
+        );
     }
 }

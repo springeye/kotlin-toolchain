@@ -115,7 +115,9 @@ fn platforms_from(raw: &RawProduct) -> Option<Vec<String>> {
 fn product_span(text: &str) -> Option<Span> {
     for (line_idx, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("product") else { continue };
+        let Some(rest) = trimmed.strip_prefix("product") else {
+            continue;
+        };
         let first_non_space = rest.trim_start().chars().next();
         if first_non_space == Some(':') {
             let indent = &line[..line.len() - trimmed.len()];
@@ -209,7 +211,10 @@ pub fn read_project(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Toolch
         match serde_yaml::from_str::<RawProject>(&project) {
             Ok(raw) => {
                 for rel in raw.modules.unwrap_or_default() {
-                    let rel = rel.trim_start_matches("//").trim_end_matches('/').to_string();
+                    let rel = rel
+                        .trim_start_matches("//")
+                        .trim_end_matches('/')
+                        .to_string();
                     let module_path = format!("{rel}/module.yaml");
                     if let Some(text) = read(&join(root, &module_path)) {
                         texts.push(text.clone());
@@ -286,7 +291,10 @@ mod tests {
         let m = parse_module_yaml(LIB_YAML, "lib/module.yaml").unwrap();
         assert_eq!(m.id, "lib");
         assert_eq!(m.product, Some(ProductKind::Kmp));
-        assert_eq!(m.platforms, Some(vec!["jvm".into(), "android".into(), "ios".into()]));
+        assert_eq!(
+            m.platforms,
+            Some(vec!["jvm".into(), "android".into(), "ios".into()])
+        );
     }
 
     #[test]
@@ -329,7 +337,10 @@ mod tests {
             keys,
             vec![
                 ("ktor".to_string(), APP_YAML.find("$catalog.").unwrap()),
-                ("mylib".to_string(), APP_YAML.len() + LIB_YAML.find("$libs.").unwrap()),
+                (
+                    "mylib".to_string(),
+                    APP_YAML.len() + LIB_YAML.find("$libs.").unwrap()
+                ),
             ]
         );
     }
@@ -348,12 +359,18 @@ mod tests {
         // Chinese comment before the reference: byte-stepping must stay
         // char-boundary safe and the key must still be found with its offset.
         let text = "# \u{4e2d}\u{6587}\u{6ce8}\u{91ca}\n dependencies:\n  - $catalog.ktor\n";
-        assert_eq!(parse_catalog_keys(text), vec![("ktor".to_string(), text.find("$catalog.").unwrap())]);
+        assert_eq!(
+            parse_catalog_keys(text),
+            vec![("ktor".to_string(), text.find("$catalog.").unwrap())]
+        );
         // Full-width dollar lookalike must not match either prefix.
         assert!(parse_catalog_keys("\u{ff04}catalog.ktor").is_empty());
         // No panic on a reference split across a multi-byte char boundary.
         let utf8 = "\u{4e2d}\u{6587}$libs.a";
-        assert_eq!(parse_catalog_keys(utf8), vec![("a".to_string(), utf8.find("$libs.").unwrap())]);
+        assert_eq!(
+            parse_catalog_keys(utf8),
+            vec![("a".to_string(), utf8.find("$libs.").unwrap())]
+        );
     }
 
     #[test]
@@ -410,7 +427,10 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(p.catalog_keys, vec!["ktor".to_string(), "mylib".to_string()]);
+        assert_eq!(
+            p.catalog_keys,
+            vec!["ktor".to_string(), "mylib".to_string()]
+        );
         assert!(p.errors.is_empty());
     }
 

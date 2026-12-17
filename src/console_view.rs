@@ -38,9 +38,11 @@ pub fn rules() -> Vec<ConsoleRule> {
 
 /// 链接规则：`path:line:col` → open-location 命令。
 pub fn links() -> Vec<ConsoleLinkRule> {
-    vec![ConsoleLinkRule::new(LINK_PATTERN, OPEN_LOCATION_COMMAND)
-        .argument(LINK_ARGUMENT)
-        .tooltip("在编辑器中打开")]
+    vec![
+        ConsoleLinkRule::new(LINK_PATTERN, OPEN_LOCATION_COMMAND)
+            .argument(LINK_ARGUMENT)
+            .tooltip("在编辑器中打开"),
+    ]
 }
 
 /// 注册着色与链接规则（activate 调用一次；best-effort 调用方忽略错误）。

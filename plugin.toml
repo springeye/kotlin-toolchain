@@ -36,51 +36,15 @@ languages = ["yaml"]
 kinds = ["diagnostics"]
 languages = ["yaml"]
 
-
-# Minimal Kotlin tokenizer for editor highlighting (Task 12).
 [[contributes.providers]]
-kinds = ["semantic-tokens"]
+# Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
+kinds = ["definition"]
 languages = ["kotlin"]
-
-# Kotlin 源码识别（Task 13，降级自研）：宿主提供语法符号，插件补
-# definitions/references 边与 definition/diagnostics provider。
-[[contributes.documentIndexers]]
-extensions = ["kt"]
-
-[[contributes.providers]]
-kinds = ["definition", "diagnostics"]
-languages = ["kotlin"]
-
-# "Kotlin Toolchain" tool-window tree (Task 11): project → modules → product.
-[[contributes.views]]
-id = "kotlin-structure"
-title = "Kotlin Toolchain"
-
-# Search Everywhere 自定义类目（计划二 Task 7）：模块名 / catalog 键 / yaml 键。
-[[contributes.searchCategories]]
-id = "kotlin-toolchain"
-title = "Kotlin Toolchain"
-
-# Icons applied by path to module.yaml / project.yaml (Task 11).
-[[contributes.fileIcons]]
-id = "kt-project"
-icon = "icons/project.svg"
-
-[[contributes.fileIcons]]
-id = "kt-module"
-icon = "icons/module.svg"
 
 # Run `kotlin build` and publish its per-file diagnostics (Task 7).
 [[contributes.commands]]
 id = "show-problems"
 title = "Kotlin Toolchain: Show Problems"
-category = "Kotlin Toolchain"
-
-# Manual re-scan: re-reads project.yaml/module.yaml, refreshes the status item
-# and the kotlinToolchain.active context key (Task 10).
-[[contributes.commands]]
-id = "sync"
-title = "Sync Kotlin Toolchain Project"
 category = "Kotlin Toolchain"
 
 # 快速运行（Task 14）：当前模块的 run/test 配置经 host::start_run 启动。
@@ -134,27 +98,6 @@ category = "Kotlin Toolchain"
 [[contributes.commands]]
 id = "kt-init"
 title = "Kotlin Toolchain: Init From Template"
-category = "Kotlin Toolchain"
-
-# show 家族视图（计划二 Task 3，P2②）：`kotlin show` 输出的工具窗口树
-# （modules / tasks / dependencies），kt-show-* 命令 reveal + 重拉。
-[[contributes.views]]
-id = "kotlin-show"
-title = "Kotlin Show"
-
-[[contributes.commands]]
-id = "kt-show-modules"
-title = "Kotlin Toolchain: Show Modules"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "kt-show-tasks"
-title = "Kotlin Toolchain: Show Tasks"
-category = "Kotlin Toolchain"
-
-[[contributes.commands]]
-id = "kt-show-deps"
-title = "Kotlin Toolchain: Show Dependencies"
 category = "Kotlin Toolchain"
 
 # 编辑器右键（仅 .kt 文件时显示）。

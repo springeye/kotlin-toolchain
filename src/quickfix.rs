@@ -14,11 +14,11 @@
 //! ② module.yaml 缺 product（诊断码 missing-product）→ 第 0 行前插入
 //!    `product: jvm/lib`。
 
+use crate::completion::{DEP_LIST_KEYS, declared_catalog_keys, declared_toml_library_keys};
+use crate::model;
+use crate::schema_data::{self, SchemaFile};
 use openidea_plugin::providers::CodeAction;
 use openidea_plugin::{Position, Range, TextEdit};
-use crate::schema_data::{self, SchemaFile};
-use crate::completion::{declared_catalog_keys, declared_toml_library_keys, DEP_LIST_KEYS};
-use crate::model;
 
 /// 编辑距离阈值：>2 的拼写差异不猜。
 const MAX_EDIT_DISTANCE: usize = 2;
@@ -75,7 +75,9 @@ fn is_maven_coordinate(item: &str) -> bool {
     let segments: Vec<&str> = item.split(':').collect();
     segments.len() >= 3
         && segments.iter().all(|s| {
-            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
         })
 }
 
@@ -153,10 +155,15 @@ fn catalog_vocabulary(doc_path: &str, doc_text: &str) -> Vec<String> {
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    let mut dir = std::path::Path::new(doc_path).parent().map(|p| p.to_path_buf());
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
     while let Some(d) = dir {
         for (name, extract) in [
-            ("catalog.yaml", &declared_catalog_keys as &dyn Fn(&str) -> Vec<String>),
+            (
+                "catalog.yaml",
+                &declared_catalog_keys as &dyn Fn(&str) -> Vec<String>,
+            ),
             ("libs.versions.toml", &declared_toml_library_keys),
         ] {
             let path = d.join(name).to_string_lossy().replace('\\', "/");
@@ -177,11 +184,7 @@ fn catalog_vocabulary(doc_path: &str, doc_text: &str) -> Vec<String> {
 /// coordinate whose GAV reverse-resolves to a catalog key becomes
 /// `Use catalog key '$catalog.<key>'` (whole item replaced). Unknown keys are
 /// never guessed.
-fn catalog_replace_actions(
-    doc_path: &str,
-    doc_text: &str,
-    selection: Range,
-) -> Vec<CodeAction> {
+fn catalog_replace_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
     let vocabulary = catalog_vocabulary(doc_path, doc_text);
     if vocabulary.is_empty() {
         return Vec::new();
@@ -197,13 +200,22 @@ fn catalog_replace_actions(
         if idx < selection.start.line || idx > selection.end.line {
             continue;
         }
-        if !current_top.is_some_and(|k| DEP_LIST_KEYS.contains(&k) || k.starts_with("dependencies@") || k.starts_with("test-dependencies@")) {
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
             continue;
         }
         let trimmed = line.trim_start();
-        let Some(item) = trimmed.strip_prefix("- ") else { continue };
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
         let item = item.trim();
-        if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+        if item.starts_with("$catalog.")
+            || item.starts_with("$libs.")
+            || item.starts_with("module:")
+        {
             continue;
         }
         if !is_maven_coordinate(item) {
@@ -313,7 +325,10 @@ mod tests {
     use super::*;
 
     fn sel(line: u32) -> Range {
-        Range { start: Position::new(line, 0), end: Position::new(line, 10) }
+        Range {
+            start: Position::new(line, 0),
+            end: Position::new(line, 10),
+        }
     }
 
     const PATH: &str = "/p/module.yaml";
@@ -339,10 +354,19 @@ mod tests {
         let actions = code_actions_for(PATH, text, sel(0));
         // rename 修复 + missing-product 插入修复（该文本也缺 product）。
         assert_eq!(actions.len(), 2);
-        let rename = actions.iter().find(|a| a.title == "Rename to 'product'").unwrap();
+        let rename = actions
+            .iter()
+            .find(|a| a.title == "Rename to 'product'")
+            .unwrap();
         let edits = &rename.edits[0].1;
         assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].range, Range { start: Position::new(0, 0), end: Position::new(0, 8) });
+        assert_eq!(
+            edits[0].range,
+            Range {
+                start: Position::new(0, 0),
+                end: Position::new(0, 8)
+            }
+        );
         assert_eq!(edits[0].text, "product");
         assert_eq!(actions[0].edits[0].0, PATH);
     }
@@ -386,14 +410,15 @@ mod tests {
     /// mock 是线程本地的，句柄必须由测试持有否则宿主被卸载。
     fn catalog_project(catalog: &str) -> (openidea_plugin::mock::MockHost, String) {
         let mock = mock_host("/proj");
-        mock.add_file("/proj/project.yaml", &crate::testing::project_yaml(&["//app"]));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.add_file("/proj/catalog.yaml", catalog);
         (mock, "/proj/app/module.yaml".to_string())
     }
 
     #[test]
     fn raw_gav_reverse_lookup_suggests_catalog_key() {
-        let (_mock, path) = catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let (_mock, path) =
+            catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         let actions = code_actions_for(&path, text, sel(2));
         let fix = actions
@@ -412,7 +437,9 @@ mod tests {
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:1.0\n";
         let actions = code_actions_for(&path, text, sel(2));
         assert!(
-            actions.iter().any(|a| a.title == "Use catalog key '$catalog.ktor-client-core'"),
+            actions
+                .iter()
+                .any(|a| a.title == "Use catalog key '$catalog.ktor-client-core'"),
             "artifact-segment match must hit: {:?}",
             actions.iter().map(|a| &a.title).collect::<Vec<_>>()
         );
@@ -438,6 +465,10 @@ mod tests {
         let (_mock, path) = catalog_project("catalog:\n  other: y\n");
         let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - io.ktor:ktor:1\n";
         let actions = code_actions_for(&path, text, sel(3));
-        assert!(actions.iter().any(|a| a.title == "Use catalog key '$catalog.ktor'"));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title == "Use catalog key '$catalog.ktor'")
+        );
     }
 }

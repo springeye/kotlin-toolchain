@@ -1,28 +1,10 @@
-//! Kotlin 源码识别（Task 13，降级自研路线）。
+//! Kotlin 源码识别（P10 移除面后保留面：definition / hover 的自研正则路线）。
 //!
-//! 宿主已通过 `[[contributes.documentIndexers]] extensions=["kt"]` 提供语法
-//! 层符号（name/kind/container/range），本模块在其上补全索引边与编辑器
-//! provider 数据，全部为轻量正则/逐行扫描，无外部依赖：
-//!
-//! - `index`：为 `class/interface/object/fun Name` 声明补 definitions 边
-//!   （key 为 `kt:<Name>`），并把文件内对这些名字的其它标识符出现记为
-//!   references 边（跨文件解析靠宿主索引图）。Kotlin 无 mapper 场景，
-//!   aliases 恒为空；markers 亦不产出。
+//! - `declarations`：扫描 `class/interface/object/fun Name` 声明（名字 + span）。
 //! - `definition_at`：`at` 位置的词命中本文件已知声明 → 定义 location。
-//! - `check_kotlin`：轻量语法级诊断——未闭合块注释、同名列级（无缩进）
-//!   顶层声明重复。不确定的规则不做（宁缺勿滥）。
+//! - LSP-first 包装（`definition_at_lsp` / `hover_at_lsp`）见下方。
 
-use openidea_plugin::{
-    indexing::{Anchor, Document as IndexDocument, Edges},
-    Diagnostic, Location, Position, Range, Severity,
-};
-
-/// 索引 key 前缀：`kt:<符号名>`，全项目唯一由名字决定（正则 FQN 路线）。
-pub const KEY_PREFIX: &str = "kt:";
-
-/// indexing.wit 限制：单文件 definitions+references 合计 ≤ 4096，超出视为
-/// 未索引（返回空边，宿主按未索引处理）。
-const MAX_EDGES: usize = 4096;
+use openidea_plugin::{Location, Position, Range};
 
 /// 一个源码声明：名字及其在文件中的位置（名字 span）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,49 +108,21 @@ pub fn declarations(text: &str) -> Vec<Decl> {
         let line_no = line_no as u32;
         if let Some((name, start, end)) = decl_after_keyword(line) {
             let start_col = line[..start].chars().map(|c| c.len_utf16() as u32).sum();
-            let end_col = start_col + line[start..end].chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+            let end_col = start_col
+                + line[start..end]
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum::<u32>();
             out.push(Decl {
                 name,
-                range: Range::new(Position::new(line_no, start_col), Position::new(line_no, end_col)),
+                range: Range::new(
+                    Position::new(line_no, start_col),
+                    Position::new(line_no, end_col),
+                ),
             });
         }
     }
     out
-}
-
-fn symbol_key(name: &str) -> String {
-    format!("{KEY_PREFIX}{name}")
-}
-
-/// 为一份 .kt 文档产出索引边：每个声明一条 definition（名字 span），
-/// 文件内其余同名标识符出现记为 reference。声明与引用合计超
-/// `MAX_EDGES` 时返回空边（宿主按未索引处理，与 indexing.wit 一致）。
-pub fn index(doc: &IndexDocument) -> Edges {
-    let decls = declarations(&doc.text);
-    let mut edges = Edges::default();
-    for d in &decls {
-        edges.definitions.push(Anchor { key: symbol_key(&d.name), range: d.range });
-    }
-    let names: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
-    for (line_no, line) in doc.text.lines().enumerate() {
-        let line_no = line_no as u32;
-        for (word, start, end) in words_on_line(line) {
-            if !names.contains(&word.as_str()) {
-                continue;
-            }
-            let start_col = line[..start].chars().map(|c| c.len_utf16() as u32).sum();
-            let end_col = start_col + line[start..end].chars().map(|c| c.len_utf16() as u32).sum::<u32>();
-            let range = Range::new(Position::new(line_no, start_col), Position::new(line_no, end_col));
-            if decls.iter().any(|d| d.range == range) {
-                continue; // 声明本身不是引用。
-            }
-            edges.references.push(Anchor { key: symbol_key(&word), range });
-        }
-    }
-    if edges.definitions.len() + edges.references.len() > MAX_EDGES {
-        return Edges::default();
-    }
-    edges
 }
 
 /// definition provider：`at` 位置的词命中本文件已知声明 → 返回该声明的
@@ -179,13 +133,21 @@ pub fn definition_at(path: &str, text: &str, at: Position) -> Option<Location> {
     declarations(text)
         .into_iter()
         .find(|d| d.name == word)
-        .map(|d| Location { path: path.to_string(), range: d.range })
+        .map(|d| Location {
+            path: path.to_string(),
+            range: d.range,
+        })
 }
 
 /// LSP-first definition（计划二 Task 4）：宿主 language server（`code.semantics`
 /// 授权，事件驱动 provider 内调用，50ms 预算语义）命中即用；空集 / Err
 /// （授权缺失、无 server、无项目资源）落 `definition_at` 自研正则路线。
-pub fn definition_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, text: &str, at: Position) -> Option<Location> {
+pub fn definition_at_lsp(
+    project: Option<&openidea_plugin::host::Project>,
+    path: &str,
+    text: &str,
+    at: Position,
+) -> Option<Location> {
     if let Some(pj) = project
         && let Ok(locs) = pj.lsp_definition(path, at)
         && let Some(first) = locs.into_iter().next()
@@ -198,13 +160,16 @@ pub fn definition_at_lsp(project: Option<&openidea_plugin::host::Project>, path:
 /// 拒授 hover 降级文案：宿主语义服务 Err（`code.semantics` 未授予、无
 /// server 等）时作为 hover 返回，引导用户去 设置 › 插件 › 权限 授予
 /// （`host::open_permissions()` 打开的就是这一页）。
-pub const LSP_PERMISSION_HINT: &str =
-    "Kotlin 语义 hover 不可用：需要宿主授予 `code.semantics` 能力。请在 设置 › 插件 › 权限 中授予（open_permissions）。";
+pub const LSP_PERMISSION_HINT: &str = "Kotlin 语义 hover 不可用：需要宿主授予 `code.semantics` 能力。请在 设置 › 插件 › 权限 中授予（open_permissions）。";
 
 /// LSP-first hover：宿主 hover Markdown（Kotlin server 的签名/文档）。
 /// 命中返回原文；该位置无结果（Ok(None)）或无项目资源返回 None；
 /// Err（拒授等）返回可读的 [`LSP_PERMISSION_HINT`]，不静默 None。
-pub fn hover_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str, at: Position) -> Option<String> {
+pub fn hover_at_lsp(
+    project: Option<&openidea_plugin::host::Project>,
+    path: &str,
+    at: Position,
+) -> Option<String> {
     if let Some(pj) = project {
         return match pj.lsp_hover_info(path, at) {
             Ok(Some(markdown)) => Some(markdown),
@@ -215,97 +180,12 @@ pub fn hover_at_lsp(project: Option<&openidea_plugin::host::Project>, path: &str
     None
 }
 
-/// 轻量语法级诊断（宁缺勿滥，只做确定性规则）：
-/// 1. `unclosed-block-comment`：`/*` 未闭合（带字符串字面量感知，避免
-///    字符串内的 `/*` 误报）。
-/// 2. `duplicate-declaration`：同一名字的无缩进顶层声明出现多次（第 2 次
-///    起报 Warning；嵌套声明有缩进，不会误伤）。
-pub fn check_kotlin(text: &str) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-
-    // 块注释配平：感知行注释与字符串字面量。
-    let mut block_open: Option<(u32, u32)> = None; // (line, col) of the outermost /*
-    let mut in_string = false;
-    for (line_no, line) in text.lines().enumerate() {
-        let line_no = line_no as u32;
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        let mut escaped = false;
-        while i < bytes.len() {
-            if escaped {
-                escaped = false;
-                i += 1;
-                continue;
-            }
-            match bytes[i] {
-                b'\\' if in_string => escaped = true,
-                b'"' => in_string = !in_string,
-                b'/' if !in_string && i + 1 < bytes.len() && bytes[i + 1] == b'/' => break, // 行注释
-                b'/' if !in_string && i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                    if block_open.is_none() {
-                        block_open = Some((line_no, line[..i].chars().map(|c| c.len_utf16() as u32).sum()));
-                    }
-                    i += 1;
-                }
-                b'*' if !in_string && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                    block_open = None;
-                    i += 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        // 未闭合到行尾：字符串跨行时下一行仍视作字符串内。
-        if in_string && !line.ends_with('\\') {
-            in_string = false;
-        }
-    }
-    if let Some((line, col)) = block_open {
-        out.push(
-            Diagnostic::new(
-                Range::new(Position::new(line, col), Position::new(line, col + 2)),
-                Severity::Error,
-                "块注释未闭合",
-            )
-            .code("unclosed-block-comment"),
-        );
-    }
-
-    // 无缩进顶层声明的同名重复。
-    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    for (line_no, line) in text.lines().enumerate() {
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        if let Some((name, _, _)) = decl_after_keyword(line) {
-            let count = seen.entry(name.clone()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                out.push(
-                    Diagnostic::new(
-                        Range::new(Position::new(line_no as u32, 0), Position::new(line_no as u32, 1)),
-                        Severity::Warning,
-                        format!("顶层声明 `{name}` 重复"),
-                    )
-                    .code("duplicate-declaration"),
-                );
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openidea_plugin::indexing::Document as IndexDocument;
     use openidea_plugin::mock::MockHost;
 
     const SAMPLE: &str = "class Greeter {\n    fun greet() {\n        println(greet)\n    }\n}\nfun main() {\n    val g = Greeter()\n    g.greet()\n}\n";
-
-    fn doc(text: &str) -> IndexDocument {
-        IndexDocument { path: "/proj/app/src/Main.kt".into(), text: text.into(), symbols: Vec::new() }
-    }
 
     #[test]
     fn declarations_finds_class_object_interface_fun() {
@@ -327,35 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn index_produces_definitions_and_references() {
-        let edges = index(&doc(SAMPLE));
-        let def_keys: Vec<&str> = edges.definitions.iter().map(|a| a.key.as_str()).collect();
-        assert_eq!(def_keys, vec!["kt:Greeter", "kt:greet", "kt:main"]);
-        // 引用：`println(greet)` 里的 greet、`Greeter()` 与 `g.greet()` 调用。
-        assert!(edges.references.iter().any(|a| a.key == "kt:greet" && a.range.start.line == 2));
-        assert!(edges.references.iter().any(|a| a.key == "kt:Greeter" && a.range.start.line == 6));
-        assert!(edges.references.iter().any(|a| a.key == "kt:greet" && a.range.start.line == 7));
-        // 声明行本身不算引用。
-        assert!(!edges.references.iter().any(|a| a.range == edges.definitions[0].range));
-        assert!(edges.aliases.is_empty());
-        assert!(edges.markers.is_empty());
-    }
-
-    #[test]
-    fn index_over_limit_yields_empty_edges() {
-        // 4097 个声明超出上限 → 整份文档按未索引处理（空边）。
-        let mut text = String::new();
-        for i in 0..4097 {
-            text.push_str(&format!("class C{i}\n"));
-        }
-        let edges = index(&doc(&text));
-        assert!(edges.definitions.is_empty());
-        assert!(edges.references.is_empty());
-    }
-
-    #[test]
     fn definition_at_hits_known_symbol() {
-        let loc = definition_at("/proj/app/src/Main.kt", SAMPLE, Position::new(6, 13)).expect("hit");
+        let loc =
+            definition_at("/proj/app/src/Main.kt", SAMPLE, Position::new(6, 13)).expect("hit");
         assert_eq!(loc.path, "/proj/app/src/Main.kt");
         assert_eq!(loc.range.start, Position::new(0, 6)); // `class Greeter` 的名字 span
     }
@@ -374,42 +228,6 @@ mod tests {
         assert_eq!(word, "你好");
         assert_eq!(range.start.character, 4);
         assert_eq!(range.end.character, 6);
-    }
-
-    #[test]
-    fn unclosed_block_comment_is_reported_once() {
-        let diags = check_kotlin("/* unterminated\nfun main() {}\n");
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code.as_deref(), Some("unclosed-block-comment"));
-        assert_eq!(diags[0].severity, Severity::Error);
-        assert_eq!(diags[0].range.start, Position::new(0, 0));
-    }
-
-    #[test]
-    fn closed_block_comments_are_clean() {
-        assert!(check_kotlin("/* ok */\nfun main() {}\n/* multi\nline */\n").is_empty());
-    }
-
-    #[test]
-    fn comment_markers_inside_strings_do_not_confuse_the_scan() {
-        // 字符串里的 `/*` 不开启注释；行注释里的 `*/` 不关闭。
-        let text = "val s = \"/* not a comment\"\n// */\nfun main() {}\n";
-        assert!(check_kotlin(text).is_empty());
-    }
-
-    #[test]
-    fn duplicate_top_level_declarations_warn() {
-        let text = "fun dup() {}\nclass Dup {}\nfun dup() {}\n    fun dup() {}\n";
-        let diags = check_kotlin(text);
-        assert_eq!(diags.len(), 1, "nested (indented) decl must not count: {diags:?}");
-        assert_eq!(diags[0].code.as_deref(), Some("duplicate-declaration"));
-        assert_eq!(diags[0].severity, Severity::Warning);
-        assert_eq!(diags[0].range.start.line, 2);
-    }
-
-    #[test]
-    fn clean_kotlin_has_no_diagnostics() {
-        assert!(check_kotlin(SAMPLE).is_empty());
     }
 
     // ---- 计划二 Task 4：LSP-first 语义（先 LSP 后自研） ----
@@ -468,7 +286,10 @@ mod tests {
         let at = Position::new(6, 13);
         mock.set_lsp_hover("/ktc-hover-proj", path, at, "**fun** greet(): Unit");
         let pj = openidea_plugin::host::project_of(path);
-        assert_eq!(hover_at_lsp(pj.as_ref(), path, at).as_deref(), Some("**fun** greet(): Unit"));
+        assert_eq!(
+            hover_at_lsp(pj.as_ref(), path, at).as_deref(),
+            Some("**fun** greet(): Unit")
+        );
 
         // 该位置无 hover → None（Kotlin 文档无自研 hover 落点）。
         let other = Position::new(0, 0);
@@ -487,8 +308,14 @@ mod tests {
         let at = Position::new(6, 13);
         let pj = openidea_plugin::host::project_of(path);
         let hover = hover_at_lsp(pj.as_ref(), path, at).expect("拒授应有可读降级文案");
-        assert!(hover.contains("open_permissions"), "提示须提及 open_permissions: {hover}");
-        assert!(hover.contains("code.semantics"), "提示须点名缺失的能力: {hover}");
+        assert!(
+            hover.contains("open_permissions"),
+            "提示须提及 open_permissions: {hover}"
+        );
+        assert!(
+            hover.contains("code.semantics"),
+            "提示须点名缺失的能力: {hover}"
+        );
     }
 
     #[test]
@@ -500,6 +327,9 @@ mod tests {
         )
         .expect("read kotlinnav.rs");
         let needle = ["references", "_at", "_lsp"].concat();
-        assert!(!src.contains(&needle), "LSP references 包装应已删除且无残留引用");
+        assert!(
+            !src.contains(&needle),
+            "LSP references 包装应已删除且无残留引用"
+        );
     }
 }

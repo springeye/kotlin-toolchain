@@ -11,8 +11,11 @@
 //! The export callback path must only read files: no window host API
 //! (pick/input/notify) is ever touched here.
 
-use crate::model::{parse_module_yaml, read_project, ProductKind, ToolchainModule};
-use openidea_plugin::{host, LogLevel, OutputMode, PluginExecutionConfiguration, PluginLaunchConfiguration, PluginRunConfiguration};
+use crate::model::{ProductKind, ToolchainModule, parse_module_yaml, read_project};
+use openidea_plugin::{
+    LogLevel, OutputMode, PluginExecutionConfiguration, PluginLaunchConfiguration,
+    PluginRunConfiguration, host,
+};
 
 /// Host-side safety cap: configurations are limited to 1000 / 4 MiB.
 pub const MAX_CONFIGS: usize = 900;
@@ -27,7 +30,13 @@ pub fn config_id(module: &str, test: bool) -> String {
     let mut slug: String = module
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     if !slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         slug = format!("m-{slug}");
@@ -40,7 +49,14 @@ pub fn config_id(module: &str, test: bool) -> String {
 /// 构造一条配置：`subcommand` 起头的 args + `extra` 透传（计划二 Task 2 的
 /// `-p <platform>` / `--compose-hot-reload` 等）。`kind` 同时决定 id 后缀与
 /// 展示名。
-fn config_with(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, kind: &str, extra: &[String]) -> PluginExecutionConfiguration {
+fn config_with(
+    root: &str,
+    m: &ToolchainModule,
+    subcommand: &str,
+    test: bool,
+    kind: &str,
+    extra: &[String],
+) -> PluginExecutionConfiguration {
     let mut args = vec![subcommand.into(), "-m".into(), m.id.clone()];
     args.extend(extra.iter().cloned());
     if test {
@@ -64,7 +80,13 @@ fn config_with(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, ki
     }
 }
 
-fn config(root: &str, m: &ToolchainModule, subcommand: &str, test: bool, _label: &str) -> PluginExecutionConfiguration {
+fn config(
+    root: &str,
+    m: &ToolchainModule,
+    subcommand: &str,
+    test: bool,
+    _label: &str,
+) -> PluginExecutionConfiguration {
     let kind = if test { "test" } else { "run" };
     config_with(root, m, subcommand, test, kind, &[])
 }
@@ -76,7 +98,13 @@ pub fn config_id_kind(module: &str, kind: &str) -> String {
     let mut slug: String = module
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     if !slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         slug = format!("m-{slug}");
@@ -226,11 +254,20 @@ struct RunSpec {
 /// - 不再产 `run.<platform>` 平台专用条目（`-p` 仅多 main 时由 CLI 需要，
 ///   默认自动判定）。
 fn run_specs_for(m: &ToolchainModule, compose: bool) -> Vec<RunSpec> {
-    let mut specs = vec![RunSpec { kind: "run".into(), extra: Vec::new() }];
-    let has_jvm = m.platforms.as_ref().is_some_and(|ps| ps.iter().any(|p| p == "jvm"));
+    let mut specs = vec![RunSpec {
+        kind: "run".into(),
+        extra: Vec::new(),
+    }];
+    let has_jvm = m
+        .platforms
+        .as_ref()
+        .is_some_and(|ps| ps.iter().any(|p| p == "jvm"));
     match m.product.as_ref() {
         Some(ProductKind::JvmApp) if compose => {
-            specs.push(RunSpec { kind: "hot-reload".into(), extra: vec!["--compose-hot-reload".into()] });
+            specs.push(RunSpec {
+                kind: "hot-reload".into(),
+                extra: vec!["--compose-hot-reload".into()],
+            });
         }
         Some(ProductKind::Kmp) if compose && has_jvm => {
             specs.push(RunSpec {
@@ -258,7 +295,10 @@ fn cwd_for(root: &str, m: &ToolchainModule) -> String {
 /// `read` is an injected file reader (`None` = file missing/unreadable) so
 /// this stays a pure function: wasm callers pass a host fs wrapper, tests an
 /// in-memory map. A root without project.yaml/module.yaml yields an empty list.
-pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<PluginExecutionConfiguration> {
+pub fn configurations_for(
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PluginExecutionConfiguration> {
     let project = read_project(root, read);
     let mut configs = Vec::new();
     for m in &project.modules {
@@ -281,10 +321,20 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
         // Keep every `test` configuration first, then fill the remaining
         // budget with `run` configurations: truncation must never drop a
         // test entry in favour of a run entry.
-        let mut kept: Vec<_> = configs.iter().filter(|c| c.launch.config.test).cloned().collect();
+        let mut kept: Vec<_> = configs
+            .iter()
+            .filter(|c| c.launch.config.test)
+            .cloned()
+            .collect();
         kept.truncate(MAX_CONFIGS);
         let run_budget = MAX_CONFIGS - kept.len();
-        kept.extend(configs.iter().filter(|c| !c.launch.config.test).take(run_budget).cloned());
+        kept.extend(
+            configs
+                .iter()
+                .filter(|c| !c.launch.config.test)
+                .take(run_budget)
+                .cloned(),
+        );
         let message = format!(
             "kotlin-toolchain: {} run/test configurations exceeds the {} limit; truncating (tests kept first)",
             configs.len(),
@@ -312,7 +362,11 @@ pub fn config_id_for_file(
     let norm = |p: &str| p.replace('\\', "/");
     let root = norm(root).trim_end_matches('/').to_string();
     let path = norm(path);
-    let root_prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+    let root_prefix = if root.is_empty() {
+        String::new()
+    } else {
+        format!("{root}/")
+    };
     if !root_prefix.is_empty() && !path.starts_with(&root_prefix) {
         return None;
     }
@@ -334,7 +388,10 @@ pub fn config_id_for_file(
         if dir == root || dir.is_empty() {
             return None;
         }
-        dir = std::path::Path::new(&dir).parent()?.to_string_lossy().replace('\\', "/");
+        dir = std::path::Path::new(&dir)
+            .parent()?
+            .to_string_lossy()
+            .replace('\\', "/");
     }
 }
 
@@ -352,7 +409,10 @@ mod tests {
             .collect();
         move |path: &str| {
             let norm = path.replace('\\', "/");
-            files.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, v)| v.clone())
+            files
+                .iter()
+                .find(|(p, _)| norm.ends_with(p))
+                .map(|(_, v)| v.clone())
         }
     }
 
@@ -362,7 +422,8 @@ mod tests {
             ("project.yaml", "modules:\n  - //app\n"),
             ("app/module.yaml", "product: jvm/app\n"),
         ]);
-        let (module, id) = config_id_for_file("/proj", "/proj/app/src/Main.kt", &read, true).unwrap();
+        let (module, id) =
+            config_id_for_file("/proj", "/proj/app/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "app");
         assert_eq!(id, "kt.app.test");
     }
@@ -373,7 +434,8 @@ mod tests {
             ("project.yaml", "modules:\n  - //app\n"),
             ("app/module.yaml", "product: jvm/app\n"),
         ]);
-        let (module, id) = config_id_for_file("/proj", "/proj/app/module.yaml", &read, true).unwrap();
+        let (module, id) =
+            config_id_for_file("/proj", "/proj/app/module.yaml", &read, true).unwrap();
         assert_eq!(module, "app");
         assert_eq!(id, "kt.app.test");
     }
@@ -397,7 +459,8 @@ mod tests {
             ("app/module.yaml", "product: jvm/app\n"),
             ("app/src/inner/module.yaml", "product: jvm/library\n"),
         ]);
-        let (module, id) = config_id_for_file("/proj", "/proj/app/src/inner/A.kt", &read, true).unwrap();
+        let (module, id) =
+            config_id_for_file("/proj", "/proj/app/src/inner/A.kt", &read, true).unwrap();
         assert_eq!(module, "inner");
         assert_eq!(id, "kt.inner.test");
     }
@@ -431,7 +494,8 @@ mod tests {
             ("project.yaml", "modules:\n  - //app\n"),
             ("app/module.yaml", "product: jvm/app\n"),
         ]);
-        let (module, _) = config_id_for_file("C:\\proj", "C:\\proj\\app\\src\\Main.kt", &read, true).unwrap();
+        let (module, _) =
+            config_id_for_file("C:\\proj", "C:\\proj\\app\\src\\Main.kt", &read, true).unwrap();
         assert_eq!(module, "app");
     }
 
@@ -441,8 +505,11 @@ mod tests {
     fn config_ids_pass_host_item_id_rules() {
         let ok = |id: &str| {
             let mut cs = id.chars();
-            cs.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+            cs.next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && cs.all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+                })
                 && id.len() <= 64
         };
         let read = mem_two_modules();
@@ -459,7 +526,10 @@ mod tests {
         assert_eq!(config_id("app", true), "kt.app.test");
         // 首字符非 [a-z0-9] 时补前缀保证合规。
         let fixed = config_id("_hidden", true);
-        assert!(fixed.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()), "{fixed}");
+        assert!(
+            fixed.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()),
+            "{fixed}"
+        );
         // 截断保 ≤64。
         let long = "m".repeat(80);
         assert!(config_id(&long, true).len() <= 64);
@@ -471,7 +541,8 @@ mod tests {
             ("project.yaml", "modules:\n  - //My App\n"),
             ("My App/module.yaml", "product: jvm/app\n"),
         ]);
-        let (module, id) = config_id_for_file("/proj", "/proj/My App/src/Main.kt", &read, true).unwrap();
+        let (module, id) =
+            config_id_for_file("/proj", "/proj/My App/src/Main.kt", &read, true).unwrap();
         assert_eq!(module, "My App");
         assert_eq!(id, "kt.my-app.test");
     }
@@ -510,7 +581,12 @@ mod tests {
         assert_eq!(test_app.program, "kotlin");
         assert_eq!(
             test_app.args,
-            vec!["test".to_string(), "-m".to_string(), "app".to_string(), "--format=teamcity".to_string()]
+            vec![
+                "test".to_string(),
+                "-m".to_string(),
+                "app".to_string(),
+                "--format=teamcity".to_string()
+            ]
         );
         assert!(test_app.test, "test configuration must set test: true");
         assert_eq!(test_app.framework.as_deref(), Some("plugin"));
@@ -519,7 +595,10 @@ mod tests {
         let run_app = &configs[1].launch.config;
         assert_eq!(run_app.id, "kt.app.run");
         assert_eq!(run_app.name, "app (Toolchain run)");
-        assert_eq!(run_app.args, vec!["run".to_string(), "-m".to_string(), "app".to_string()]);
+        assert_eq!(
+            run_app.args,
+            vec!["run".to_string(), "-m".to_string(), "app".to_string()]
+        );
         assert!(!run_app.test, "run configuration must set test: false");
         assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
 
@@ -546,7 +625,11 @@ mod tests {
             }
         };
         let configs = configurations_for("/repos/solo", &read);
-        assert_eq!(configs.len(), 2, "one test + one run for the jvm/app module");
+        assert_eq!(
+            configs.len(),
+            2,
+            "one test + one run for the jvm/app module"
+        );
         assert_eq!(configs[0].launch.config.cwd.as_deref(), Some("/repos/solo"));
         assert_eq!(configs[0].launch.config.id, "kt.solo.test");
     }
@@ -603,7 +686,11 @@ mod tests {
             let runs = run_specs("proj", &read);
             assert_eq!(runs.len(), 1, "{ty} must emit exactly one run config");
             assert_eq!(runs[0].0, "kt.mob.run", "{ty} id must be the plain run id");
-            assert_eq!(runs[0].1, vec!["run", "-m", "mob"], "{ty} args must not embed -p");
+            assert_eq!(
+                runs[0].1,
+                vec!["run", "-m", "mob"],
+                "{ty} args must not embed -p"
+            );
         }
     }
 
@@ -620,7 +707,10 @@ mod tests {
     fn kmp_library_gets_plain_run() {
         // P8：kmp/lib 也产纯 run（可运行性交由 CLI 判定）；非 compose 不产
         // hot-reload。
-        let read = mem_one_module("lib", "product: {type: kmp/lib, platforms: [android, iosArm64]}\n");
+        let read = mem_one_module(
+            "lib",
+            "product: {type: kmp/lib, platforms: [android, iosArm64]}\n",
+        );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "kt.lib.run");
@@ -642,13 +732,19 @@ mod tests {
     fn compose_kmp_library_hot_reload_targets_jvm() {
         // CLI --help：hot reload 适用 desktop 应用与有 JVM 平台的库。
         // P8：kmp/lib 同时保留纯 run + hot-reload 两条。
-        let read = mem_one_module("cmp", "product: {type: kmp/lib, platforms: [android, jvm]}\nsettings:\n  compose: enabled\n");
+        let read = mem_one_module(
+            "cmp",
+            "product: {type: kmp/lib, platforms: [android, jvm]}\nsettings:\n  compose: enabled\n",
+        );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "plain run + hot-reload");
         assert_eq!(runs[0].0, "kt.cmp.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "cmp"]);
         assert_eq!(runs[1].0, "kt.cmp.hot-reload");
-        assert_eq!(runs[1].1, vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]);
+        assert_eq!(
+            runs[1].1,
+            vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]
+        );
     }
 
     #[test]
@@ -663,7 +759,10 @@ mod tests {
     fn run_config_ids_stay_unique_within_a_module() {
         // compose jvm/app 产 run + hot-reload；id 不得冲突。
         let read = mem_one_module("app", "product: jvm/app\nsettings:\n  compose: enabled\n");
-        let ids: Vec<_> = run_specs("proj", &read).into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<_> = run_specs("proj", &read)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         let mut sorted = ids.clone();
         sorted.sort();
         sorted.dedup();
@@ -673,7 +772,10 @@ mod tests {
     #[test]
     fn ktor_spring_modules_are_served_by_the_generic_jvm_app_run() {
         // Ktor/Spring 模板模块声明 product: jvm/app → 通用 run 已覆盖（Task 2③）。
-        let read = mem_one_module("server", "product: jvm/app\ndependencies:\n  - $catalog.ktor\n");
+        let read = mem_one_module(
+            "server",
+            "product: jvm/app\ndependencies:\n  - $catalog.ktor\n",
+        );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "kt.server.run");
@@ -683,7 +785,10 @@ mod tests {
     // ---- P8：compose 判定跟随 apply 模板链 ----
 
     /// A project where `app/module.yaml` pulls in the given template files.
-    fn mem_module_with_templates(module_text: &str, templates: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    fn mem_module_with_templates(
+        module_text: &str,
+        templates: &[(&str, &str)],
+    ) -> impl Fn(&str) -> Option<String> {
         let module_text = module_text.to_string();
         let templates: Vec<(String, String)> = templates
             .iter()
@@ -696,7 +801,10 @@ mod tests {
             } else if norm.ends_with("proj/app/module.yaml") {
                 Some(module_text.clone())
             } else {
-                templates.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, t)| t.clone())
+                templates
+                    .iter()
+                    .find(|(p, _)| norm.ends_with(p))
+                    .map(|(_, t)| t.clone())
             }
         }
     }
@@ -707,7 +815,10 @@ mod tests {
         // 只出现在模板内容里：jvm/app 模块仍须发 hot-reload。
         let read = mem_module_with_templates(
             "product: jvm/app\napply:\n  - //templates/compose.module-template.yaml\n",
-            &[("proj/templates/compose.module-template.yaml", "settings:\n  compose:\n    enabled: true\n")],
+            &[(
+                "proj/templates/compose.module-template.yaml",
+                "settings:\n  compose:\n    enabled: true\n",
+            )],
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2, "plain run + hot-reload");
@@ -722,13 +833,19 @@ mod tests {
         // 模板引入 → 纯 run + hot-reload（-p jvm）。
         let read = mem_module_with_templates(
             "product: {type: kmp/lib, platforms: [android, jvm]}\napply:\n  - //templates/compose.module-template.yaml\n",
-            &[("proj/templates/compose.module-template.yaml", "settings:\n  compose:\n    enabled: true\n")],
+            &[(
+                "proj/templates/compose.module-template.yaml",
+                "settings:\n  compose:\n    enabled: true\n",
+            )],
         );
         let runs = run_specs("proj", &read);
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].0, "kt.app.run");
         assert_eq!(runs[1].0, "kt.app.hot-reload");
-        assert_eq!(runs[1].1, vec!["run", "-m", "app", "-p", "jvm", "--compose-hot-reload"]);
+        assert_eq!(
+            runs[1].1,
+            vec!["run", "-m", "app", "-p", "jvm", "--compose-hot-reload"]
+        );
     }
 
     #[test]
@@ -737,8 +854,14 @@ mod tests {
         let read = mem_module_with_templates(
             "product: jvm/app\napply:\n  - //templates/a.module-template.yaml\n",
             &[
-                ("proj/templates/a.module-template.yaml", "apply:\n  - //templates/b.module-template.yaml\n"),
-                ("proj/templates/b.module-template.yaml", "settings:\n  compose:\n    enabled: true\n"),
+                (
+                    "proj/templates/a.module-template.yaml",
+                    "apply:\n  - //templates/b.module-template.yaml\n",
+                ),
+                (
+                    "proj/templates/b.module-template.yaml",
+                    "settings:\n  compose:\n    enabled: true\n",
+                ),
             ],
         );
         let runs = run_specs("proj", &read);
@@ -752,12 +875,22 @@ mod tests {
         let read = mem_module_with_templates(
             "product: jvm/app\napply:\n  - //templates/a.module-template.yaml\n  - //templates/missing.yaml\n",
             &[
-                ("proj/templates/a.module-template.yaml", "apply:\n  - //templates/b.module-template.yaml\n"),
-                ("proj/templates/b.module-template.yaml", "apply:\n  - //templates/a.module-template.yaml\n"),
+                (
+                    "proj/templates/a.module-template.yaml",
+                    "apply:\n  - //templates/b.module-template.yaml\n",
+                ),
+                (
+                    "proj/templates/b.module-template.yaml",
+                    "apply:\n  - //templates/a.module-template.yaml\n",
+                ),
             ],
         );
         let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 1, "cycle + unreadable template → plain run only");
+        assert_eq!(
+            runs.len(),
+            1,
+            "cycle + unreadable template → plain run only"
+        );
         assert_eq!(runs[0].0, "kt.app.run");
     }
 
@@ -779,7 +912,10 @@ mod tests {
         let mut files: Vec<(String, String)> = Vec::new();
         for i in 0..901 {
             project.push_str(&format!("  - m{i}\n"));
-            files.push((format!("big/m{i}/module.yaml"), "product: jvm/app\n".to_string()));
+            files.push((
+                format!("big/m{i}/module.yaml"),
+                "product: jvm/app\n".to_string(),
+            ));
         }
         let files = std::rc::Rc::new(files);
         let read = move |path: &str| {
@@ -787,10 +923,17 @@ mod tests {
             if norm.ends_with("big/project.yaml") {
                 return Some(project.clone());
             }
-            files.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, v)| v.clone())
+            files
+                .iter()
+                .find(|(p, _)| norm.ends_with(p))
+                .map(|(_, v)| v.clone())
         };
         let configs = configurations_for("big", &read);
-        assert_eq!(configs.len(), MAX_CONFIGS, "must truncate to 900, not panic");
+        assert_eq!(
+            configs.len(),
+            MAX_CONFIGS,
+            "must truncate to 900, not panic"
+        );
         // 901 jvm/app modules × (test+run) = 1802: all 900 slots go to the
         // test configurations, so no run entry survives truncation.
         let run_configs = configs.iter().filter(|c| !c.launch.config.test).count();
@@ -800,7 +943,9 @@ mod tests {
             "every kept entry must be a test configuration"
         );
         assert!(
-            host.logs().iter().any(|(level, msg)| *level == LogLevel::Warn && msg.contains("truncating")),
+            host.logs()
+                .iter()
+                .any(|(level, msg)| *level == LogLevel::Warn && msg.contains("truncating")),
             "truncation must be logged"
         );
     }

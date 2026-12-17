@@ -26,7 +26,7 @@
 
 use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
 use openidea_plugin::providers::Document;
-use openidea_plugin::{host, Position};
+use openidea_plugin::{Position, host};
 
 /// `$catalog.` 前缀（含末尾 `.`）。
 const PREFIX: &str = "$catalog.";
@@ -77,7 +77,9 @@ fn in_comment(line: &str, col_u16: u32) -> bool {
 /// 引用起始列 → 引用末尾（key 之后）的 UTF-16 列。
 fn ref_end_col(line: &str, prefix_start_u16: u32) -> Option<u32> {
     let key = ref_key_at_prefix(line, prefix_start_u16)?;
-    Some(prefix_start_u16 + PREFIX.encode_utf16().count() as u32 + key.encode_utf16().count() as u32)
+    Some(
+        prefix_start_u16 + PREFIX.encode_utf16().count() as u32 + key.encode_utf16().count() as u32,
+    )
 }
 
 /// UTF-16 列 → 字节偏移（越界返回 None）。
@@ -120,8 +122,12 @@ fn gav_from_yaml(catalog_text: &str, key: &str) -> Option<String> {
         .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
     for (i, line) in catalog_text.lines().enumerate() {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix(key) else { continue };
-        let Some(value) = rest.strip_prefix(':') else { continue };
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let Some(value) = rest.strip_prefix(':') else {
+            continue;
+        };
         if !value.trim().is_empty() {
             let gav = clean_yaml_value(value);
             if !gav.is_empty() {
@@ -146,7 +152,9 @@ fn gav_from_toml(catalog_text: &str, key: &str) -> Option<String> {
         if trimmed.starts_with('[') || trimmed.starts_with('#') {
             continue;
         }
-        let Some(eq) = trimmed.find('=') else { continue };
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
         let name = trimmed[..eq].trim().trim_matches('"');
         if name != key {
             continue;
@@ -228,11 +236,16 @@ pub fn catalog_ref_hints(text: &str, gav_of: &dyn Fn(&str) -> Option<String>) ->
             let rest = &line[line_u16_to_byte(line, skip_u16).unwrap_or(line.len())..];
             let Some(off) = rest.find(PREFIX) else { break };
             let col = skip_u16 + rest[..off].encode_utf16().count() as u32;
-            let (Some(key), Some(end)) = (ref_key_at_prefix(line, col), ref_end_col(line, col)) else {
+            let (Some(key), Some(end)) = (ref_key_at_prefix(line, col), ref_end_col(line, col))
+            else {
                 skip_u16 = col + 1;
                 continue;
             };
-            let gav = if in_comment(line, col) { None } else { gav_of(&key) };
+            let gav = if in_comment(line, col) {
+                None
+            } else {
+                gav_of(&key)
+            };
             if let Some(gav) = gav {
                 hints.push(
                     InlayHint::new(Position::new(i as u32, end), gav)
@@ -260,7 +273,9 @@ fn implied_platforms(scalar: &str) -> Option<&'static str> {
 pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
     let mut hints = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let Some(trim_idx) = line.find("product") else { continue };
+        let Some(trim_idx) = line.find("product") else {
+            continue;
+        };
         // T5 Important-2：注释行（`#` 在 product 之前）不产出 hint。
         if in_comment(line, trim_idx as u32) {
             continue;
@@ -278,9 +293,13 @@ pub fn product_platform_hints(text: &str) -> Vec<InlayHint> {
         };
         let label = if let Some(list) = after.strip_prefix('{') {
             // 映射形态：提取 platforms: [...]。
-            let Some(pidx) = list.find("platforms") else { continue };
+            let Some(pidx) = list.find("platforms") else {
+                continue;
+            };
             let after_p = &list[pidx + "platforms".len()..];
-            let Some(bracket) = after_p.find('[') else { continue };
+            let Some(bracket) = after_p.find('[') else {
+                continue;
+            };
             let inner = after_p[bracket + 1..].split(']').next().unwrap_or("");
             let plats: Vec<&str> = inner
                 .split(',')
@@ -352,11 +371,21 @@ mod tests {
     fn catalog_ref_hint_position_and_label() {
         // 行 1：`  - $catalog.ktor`，`$` 在列 4，`$catalog.ktor` 长 13 → 末尾列 17。
         let text = "dependencies:\n  - $catalog.ktor\n";
-        let gav = |k: &str| if k == "ktor" { Some("io.ktor:ktor-core:3.2.0".to_string()) } else { None };
+        let gav = |k: &str| {
+            if k == "ktor" {
+                Some("io.ktor:ktor-core:3.2.0".to_string())
+            } else {
+                None
+            }
+        };
         let hints = catalog_ref_hints(text, &gav);
         assert_eq!(hints.len(), 1, "{hints:?}");
         let h = &hints[0];
-        assert_eq!(h.position, Position::new(1, 17), "hint must sit after the key");
+        assert_eq!(
+            h.position,
+            Position::new(1, 17),
+            "hint must sit after the key"
+        );
         assert_eq!(h.label, "io.ktor:ktor-core:3.2.0");
         assert_eq!(h.kind, InlayKind::Other);
         assert!(h.padding_left && !h.padding_right);
@@ -371,14 +400,24 @@ mod tests {
     #[test]
     fn non_reference_lines_have_no_hints() {
         let text = "dependencies:\n  - module:lib\n  - io.ktor:ktor:1\n  - $libs.other\n# - $catalog.ktor\n  - $catalog.gone\nproduct: jvm/app\n";
-        let gav = |k: &str| if k == "ktor" { Some("g:a:1".to_string()) } else { None };
+        let gav = |k: &str| {
+            if k == "ktor" {
+                Some("g:a:1".to_string())
+            } else {
+                None
+            }
+        };
         let hints = catalog_ref_hints(text, &gav);
         assert!(hints.is_empty(), "{hints:?}");
         // product hint 独立工作：行 6 的 product: jvm/app（行长 16）。
         let p = product_platform_hints(text);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].label, "platforms: jvm");
-        assert_eq!(p[0].position, Position::new(6, 16), "end of the product line");
+        assert_eq!(
+            p[0].position,
+            Position::new(6, 16),
+            "end of the product line"
+        );
     }
 
     #[test]
@@ -404,11 +443,20 @@ mod tests {
     #[test]
     fn gav_parsing_yaml_and_toml() {
         let yaml = "defaults:\n  jvm:\n    ktor: x\ncatalog:\n  ktor: io.ktor:ktor-core:3.2.0\n  q: \"a:b:c\" # note\n";
-        assert_eq!(gav_from_catalog(yaml, "x.yaml", "ktor").as_deref(), Some("io.ktor:ktor-core:3.2.0"));
-        assert_eq!(gav_from_catalog(yaml, "x.yaml", "q").as_deref(), Some("a:b:c"));
+        assert_eq!(
+            gav_from_catalog(yaml, "x.yaml", "ktor").as_deref(),
+            Some("io.ktor:ktor-core:3.2.0")
+        );
+        assert_eq!(
+            gav_from_catalog(yaml, "x.yaml", "q").as_deref(),
+            Some("a:b:c")
+        );
         assert_eq!(gav_from_catalog(yaml, "x.yaml", "nope"), None);
         let toml = "[libraries]\nktor = \"io.ktor:ktor-core:3.2.0\"\n";
-        assert_eq!(gav_from_catalog(toml, "x.toml", "ktor").as_deref(), Some("io.ktor:ktor-core:3.2.0"));
+        assert_eq!(
+            gav_from_catalog(toml, "x.toml", "ktor").as_deref(),
+            Some("io.ktor:ktor-core:3.2.0")
+        );
         assert_eq!(gav_from_catalog(toml, "x.toml", "other"), None);
     }
 }
