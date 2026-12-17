@@ -183,11 +183,12 @@ fn normalize_top_key(key: &str) -> Option<&str> {
 
 fn is_legal_coordinate(item: &str) -> bool {
     let segments: Vec<&str> = item.split(':').collect();
-    // D4-7: the official model accepts dependencies shorthand forms — a bare
-    // artifact ("kotlin-stdlib") or group:artifact (version from catalog/BOM)
-    // — alongside the full GAV. Keep the segment char whitelist but allow
-    // 1..=5 non-empty segments so legal shorthand is no longer false-flagged.
-    segments.len() <= 5
+    // D4-7: the official model accepts group:artifact (version from
+    // catalog/BOM) alongside the full GAV, but rejects a bare single-segment
+    // artifact — CLI v0.14.1 rejects "kotlin-stdlib" with "should contain at
+    // least two parts" (2026-12-17 verdict). Keep the segment char whitelist
+    // and require 2..=5 non-empty segments.
+    (2..=5).contains(&segments.len())
         && segments.iter().all(|s| {
             !s.is_empty()
                 && s.chars()
@@ -710,8 +711,19 @@ mod tests {
 
     #[test]
     fn shorthand_dependencies_are_accepted() {
-        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n  - kotlin-stdlib\n  - ch.qos.logback:logback-classic\n";
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n  - ch.qos.logback:logback-classic\n";
         assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn bare_artifact_dependency_is_flagged() {
+        // CLI v0.14.1 rejects a single-segment artifact ("kotlin-stdlib") with
+        // "should contain at least two parts" — 2026-12-17 verdict, previously
+        // accepted here as shorthand (false negative).
+        let text = "product: jvm/app\ndependencies:\n  - kotlin-stdlib\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["bad-dependency"]);
+        assert!(out[0].message.contains("kotlin-stdlib"));
     }
 
     #[test]
@@ -968,8 +980,9 @@ mod tests {
 
     #[test]
     fn scalar_dependency_forms_are_never_mapped_keys() {
-        // catalog refs, module refs, GAV and shorthand must stay clean.
-        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n  - kotlin-stdlib\n";
+        // catalog refs, module refs, GAV and group:artifact shorthand stay
+        // clean; a bare artifact is flagged (see bare_artifact_dependency_is_flagged).
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
