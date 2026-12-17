@@ -27,7 +27,7 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 发布流程（2026-12-17 首次收录闭环后确立）
 
 - 官方注册表 = github.com/l0ng-ai/openidea-plugins：`publishers/<publisher>.toml`（name/owners/keys=Ed25519 公钥）+ `plugins/<id>.toml`（repository + `[[versions]]` version/package URL/sha256）。包形态 `<id>-<ver>.oiplugin` = 签名 zip，挂本仓 GitHub release 资产。
-- **发版**：改 plugin.toml version → push tag `v*` → `.github/workflows/publish.yml` 全自动（构建/签名 pack/check/上传 release/注册表追加 [[versions]]/自动 PR；CI 在工作区改 version，main 无噪音提交）。0.1.2 首次收录手动提交中（PR l0ng-ai/openidea-plugins#845，条目版本 0.1.2）。
+- **发版**：改 plugin.toml version → push tag `v*` → `.github/workflows/publish.yml` 全自动（构建/签名 pack/check/上传 release/注册表追加 [[versions]]/自动 PR；CI 在工作区改 version，main 无噪音提交）。0.1.2 首次收录已完成（PR l0ng-ai/openidea-plugins#845，l0ng-ai 已 APPROVED 合并，提交 8119ad9）；fork main 已同步上游，后续 tag 的 registry-pr job 自动生效。宿主每小时拉取注册表 index.json，合并后 1 小时内 Marketplace 可搜到。
 - **SDK pin 策略（2026-12-18 裁定）**：Cargo.toml 固定 1.23 时代 SDK rev `fe8cad305`（wit `package openidea:plugin@1.23.0`）。Latest stable 宿主（v0.1.60）与其 CLI 只讲 API 1.23，1.24 组件会被 `check` 与注册表 CI 拒收（"built for plugin API 1.24, newer than this IDE's 1.23"）。仅当 stable 宿主 release 升到 1.24 后才允许升 rev。
 - 密钥：Actions secret `SPRINGEYE_SIGNING_KEY`（签名私钥，edgeever「工作」notebook 有备份 memo）+ `SPRINGEYE_GH_TOKEN`（跨仓 PR PAT）。
 - 关键命令：`openidea-plugin keygen` / `pack`（对仓库根直接 pack，读 plugin.toml 的 wasm/icons/web/icon 声明，无需先装配目录）/ `check`。
