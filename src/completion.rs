@@ -903,24 +903,25 @@ fn settings_kv_lines(text: &str) -> Vec<SettingsKv> {
 pub enum FeatureState {
     /// 单行式 `<feature>: enabled` 或块式内 `enabled: true`。
     Enabled,
-    /// `enabled: false`、feature 块内没有 enabled 行，或 feature 完全未提及。
+    /// `enabled: false`——显式覆盖模板，直接否定。
     Disabled,
     /// 提及了 feature 但取值无法判定（解析异常）——调用方保守降级。
     Unknown,
-    /// `settings:` 节内完全未提及该 feature（未配置 ≠ 显式关闭）。
+    /// feature 未提及，或块内没有 `enabled` 行（CLI 深合并语义：缺省
+    /// ≠ 显式关闭，模板链上的 `enabled: true` 仍应生效——dsm_mobile
+    /// shared/module.yaml 实测形态）。
     Absent,
 }
 
 /// 扫描 `settings:` 节判定 `<feature>`（点路径，如 "kotlin.dataframe"）的
 /// 启用状态。习语对齐 runconfigs 的 compose 判定：单行式 `<feature>: enabled`、
-/// 块式 `<feature>:`（enabled true/false 或缺省缺省=未启用）。
+/// 块式 `<feature>:`（enabled true/false；缺省=未定，交由 apply 链续查）。
 pub fn text_feature_state(text: &str, feature: &str) -> FeatureState {
-    let mut seen_block = false;
     for kv in settings_kv_lines(text) {
         let joined = kv.path.join(".");
         if joined == feature {
             match kv.value.as_str() {
-                "" => seen_block = true, // 块式：等待子键 enabled。
+                "" => {} // 块式：看子键 enabled，缺省则保持 Absent。
                 "enabled" => return FeatureState::Enabled,
                 _ => return FeatureState::Unknown, // 其他内联值（版本串等）无法判定。
             }
@@ -932,11 +933,7 @@ pub fn text_feature_state(text: &str, feature: &str) -> FeatureState {
             }
         }
     }
-    if seen_block {
-        FeatureState::Disabled // 块内无 enabled 行 → 未启用。
-    } else {
-        FeatureState::Absent // 未提及 → 未配置（由调用方定夺，apply 链可续查）。
-    }
+    FeatureState::Absent // 未提及或块内缺省 → 链上可续查。
 }
 
 /// `settings:` 节内 `<feature>` 块的 `version:` 子键值（剥引号）；无 → None。
@@ -1296,6 +1293,22 @@ mod tests {
         // 块式缺省（无 enabled 行）→ 未启用。
         let default_off = alias_labels("settings:\n  compose:\n    experimental: true\n");
         assert!(!default_off.iter().any(|l| l.starts_with("$compose.")));
+    }
+
+    #[test]
+    fn builtin_aliases_resolve_via_apply_chain() {
+        // dsm_mobile shared/module.yaml 实测形态：本体 `compose:` 块只有
+        // resources 子键（无 enabled），模板里 enabled: true —— CLI 深合并
+        // 语义下 compose 启用，$compose.* 必须提供。
+        let module = "apply:\n  - //templates/compose.module-template.yaml\ndependencies:\n  - $compose.runtime\nsettings:\n  compose:\n    resources:\n      packageName: x\n";
+        let files = std::collections::HashMap::from([(
+            "/proj/templates/compose.module-template.yaml".to_string(),
+            "settings:\n  compose:\n    enabled: true\n    version: \"1.12.2\"\n".to_string(),
+        )]);
+        let read = |p: &str| files.get(p).cloned();
+        let items = builtin_alias_items_chain(module, "/proj", "/proj/shared/module.yaml", &read);
+        let ls = items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+        assert!(ls.contains(&"$compose.runtime".to_string()));
     }
 
     #[test]

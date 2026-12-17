@@ -208,7 +208,7 @@ pub(crate) fn feature_state_via_chain(
     use crate::completion::FeatureState;
     match crate::completion::text_feature_state(text, feature) {
         FeatureState::Enabled => return Some(true),
-        // 本体显式 enabled: false / 块内缺省 = 覆盖模板，直接否定。
+        // 本体显式 enabled: false = 覆盖模板，直接否定；块内缺省走 Absent 续查。
         FeatureState::Disabled => return Some(false),
         FeatureState::Unknown => return None,
         FeatureState::Absent => {}
