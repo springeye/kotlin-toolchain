@@ -20,6 +20,23 @@
 //!    product_types，派生自 schema_data 事实源）；
 //! ⑤ bad-dependency（D6-1）→ 非法列表项与 catalog 词表键归一化全等时
 //!    建议替换为 $catalog.<key>（只用全等命中，不做前缀猜测）。
+//!
+//! P10-W4I：官方 intentionAction（ground-truth-editor.md §1.4）文本变换子集：
+//! ⑥ AmperExpandShorthandPropertyIntention → `product: <v>` 展开为
+//!    `product:\n  type: <v>`；
+//! ⑦ AmperCollapseToShorthandPropertyIntention → 单键 `product: {type}`
+//!    块收缩为 `product: <v>`；
+//! ⑧ AmperConvertCatalogDependencyIntention 反向 → `$catalog.<k>` /
+//!    `$libs.<k>` 解析回 Maven 坐标（仅目录声明值可完整解析时）；
+//! ⑨ AmperCreateCatalogIntention → GAV 无既有目录命中且工程已用 catalog.yaml
+//!    目录时，建议新建 `group.artifact` 条目并改用 $catalog 引用；
+//! ⑩ AmperInlineTemplateIntention → apply 列表项上模板可读且顶层键无冲突
+//!    时，删项并整文内联。
+//! 未实现（协议/语义限制，详见 report-w4i.md）：AmperMoveToTemplate（需
+//! 新建模板文件，CodeAction 只携带既有文件编辑）、AmperInlineTemplateElement
+//! （需 YAML 语义级合并）、AmperCreateSourceFolder（磁盘目录操作）、
+//! AmperSetMainMethodAsEntrypoint / AmperSetConfigurableClassAsSettings
+//! （触发上下文在非 YAML 文件，code_actions_for 只服务 module/project.yaml）。
 
 use crate::completion::{DEP_LIST_KEYS, declared_catalog_keys, declared_toml_library_keys};
 use crate::model;
@@ -328,6 +345,17 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(product_type_actions(path, text, selection));
     // ⑤ bad-dependency → 非法依赖项的 catalog 全等替换建议。
     out.extend(bad_dependency_catalog_actions(path, text, selection));
+    // ⑥⑦ 官方 Expand/Collapse shorthand intentions（product 标量 ↔ 块）。
+    out.extend(expand_product_actions(path, text, selection));
+    out.extend(collapse_product_actions(text, selection, |e| {
+        vec![(path.to_string(), vec![e])]
+    }));
+    // ⑧ 官方 ConvertCatalogDependency 反向：$catalog/$libs → Maven 坐标。
+    out.extend(catalog_to_gav_actions(path, text, selection));
+    // ⑨ 官方 CreateCatalog：GAV → 新建目录条目并引用。
+    out.extend(create_catalog_actions(path, text, selection));
+    // ⑩ 官方 InlineTemplate：apply 项 → 模板全文内联。
+    out.extend(inline_template_actions(path, text, selection));
 
     out
 }
@@ -497,6 +525,535 @@ fn bad_dependency_catalog_actions(
     out
 }
 
+// ---- P10-W4I ⑥：AmperExpandShorthandPropertyIntention ----
+
+/// product 标量行的值（首个 token；尾部注释忽略；空值是块形态不展开）。
+fn product_scalar_value(line: &str) -> Option<&str> {
+    if top_key(line) != Some("product") {
+        return None;
+    }
+    let rest = line.split_once(':')?.1.trim();
+    let token = rest.split_whitespace().next()?;
+    Some(token).filter(|t| !t.is_empty())
+}
+
+/// `product: jvm/app` → `product:\n  type: jvm/app`（整行替换为两行）。
+fn expand_product_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    let mut out = Vec::new();
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .skip(selection.start.line as usize)
+        .take((selection.end.line - selection.start.line + 1) as usize)
+    {
+        let Some(value) = product_scalar_value(line) else {
+            continue;
+        };
+        let idx = i as u32;
+        out.push(CodeAction {
+            title: "Expand 'product' to full form".into(),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, 0),
+                        end: Position::new(idx, utf16_len(line)),
+                    },
+                    text: format!("product:\n  type: {value}"),
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
+// ---- P10-W4I ⑦：AmperCollapseToShorthandPropertyIntention ----
+
+/// `product:` 块且唯一子键为紧跟的 `type: <v>`、块随后结束 → 收缩为
+/// `product: <v>`。多子键（platforms 等）绝不收缩（不猜合并语义）。
+fn collapse_product_actions(
+    text: &str,
+    selection: Range,
+    wrap: impl Fn(TextEdit) -> Vec<(String, Vec<TextEdit>)>,
+) -> Vec<CodeAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let last = (lines.len() - 1) as u32;
+    let lo = selection.start.line.min(last);
+    let hi = selection.end.line.min(last);
+    for i in lo..=hi {
+        let line = lines[i as usize];
+        if top_key(line) != Some("product") || !line.trim_end().ends_with(':') {
+            continue; // 标量形态走 ⑥ 展开，不是块。
+        }
+        let Some(child) = lines.get(i as usize + 1) else {
+            continue;
+        };
+        if top_key(child).is_some() || child.trim().is_empty() {
+            continue;
+        }
+        let Some((ck, cv)) = child.trim().split_once(':') else {
+            continue;
+        };
+        if ck.trim() != "type" {
+            continue;
+        }
+        let value = cv.trim();
+        if value.is_empty() || value.split_whitespace().count() != 1 {
+            continue;
+        }
+        // 块必须在此结束：下一行为空、顶层键或文件结束。
+        let ends = match lines.get(i as usize + 2) {
+            None => true,
+            Some(l) => l.trim().is_empty() || top_key(l).is_some(),
+        };
+        if !ends {
+            continue;
+        }
+        let idx = i;
+        out.push(CodeAction {
+            title: format!("Collapse 'product' to shorthand 'product: {value}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: wrap(TextEdit {
+                range: Range {
+                    start: Position::new(idx, 0),
+                    end: Position::new(idx + 1, utf16_len(child)),
+                },
+                text: format!("product: {value}"),
+            }),
+            data: None,
+        });
+    }
+    out
+}
+
+// ---- P10-W4I ⑧：AmperConvertCatalogDependencyIntention（反向） ----
+
+/// 目录声明键 → GAV 的可解析表：catalog.yaml 缩进行 `key: <gav>`（值须为合法
+/// 坐标）；libs.versions.toml `[libraries]` 的内联 `{ module = …, version = … }` 与
+/// `[libraries.name]` 节形态。version 缺失或 module 值非坐标 → 不收录
+/// （不猜版本）。
+fn catalog_gav_entries(doc_path: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        for (name, extract) in [
+            (
+                "catalog.yaml",
+                &catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+            ),
+            ("libs.versions.toml", &catalog_gav_toml),
+        ] {
+            let path = d.join(name).to_string_lossy().replace('\\', "/");
+            if let Some(text) = read_doc_text(&path) {
+                for (k, g) in extract(&text) {
+                    if !out.iter().any(|(ek, _)| ek == &k) {
+                        out.push((k, g));
+                    }
+                }
+            }
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    out
+}
+
+/// catalog.yaml 形态：缩进的 `key: <gav>` 行。
+fn catalog_gav_yaml(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if !k.is_empty() && is_maven_coordinate(v) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+/// 双引号字面量片段里 `key = "value"` 的值（逐键扫描，取首个精确键名）。
+fn toml_quoted_value(section: &str, key: &str) -> Option<String> {
+    let mut rest = section;
+    while let Some(eq) = rest.find('=') {
+        let name = rest[..eq].trim().trim_start_matches(',').trim();
+        let after = rest[eq + 1..].trim_start();
+        let (value, tail) = match after.strip_prefix('"') {
+            Some(v) => {
+                let end = v.find('"')?;
+                (&v[..end], &v[end + 1..])
+            }
+            None => {
+                let comma = after.find(',').unwrap_or(after.len());
+                (after[..comma].trim(), &after[comma..])
+            }
+        };
+        if name == key {
+            return Some(value.to_string());
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// libs.versions.toml 形态：内联 `name = { module = …, version = … }` 与
+/// `[libraries.name]` 节的 `module`/`version` 键。两者都齐才产 GAV。
+fn catalog_gav_toml(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut in_libraries = false;
+    let mut section: Option<String> = None;
+    let mut module: Option<String> = None;
+    let mut version: Option<String> = None;
+    fn flush(
+        section: &Option<String>,
+        module: &Option<String>,
+        version: &Option<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if let (Some(name), Some(m), Some(v)) = (section, module, version) {
+            let gav = format!("{m}:{v}");
+            if is_maven_coordinate(&gav) && !out.iter().any(|(k, _)| k == name) {
+                out.push((name.clone(), gav));
+            }
+        }
+    }
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            flush(&section, &module, &version, &mut out);
+            let inner = line.trim_start_matches('[').trim_end_matches(']');
+            if inner == "libraries" {
+                in_libraries = true;
+                section = None;
+            } else if let Some(name) = inner.strip_prefix("libraries.") {
+                in_libraries = true;
+                section = Some(name.trim().trim_matches('"').to_string());
+            } else {
+                in_libraries = false;
+                section = None;
+            }
+            module = None;
+            version = None;
+            continue;
+        }
+        if !in_libraries || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        let name = line[..eq].trim().trim_matches('"').to_string();
+        let rhs = line[eq + 1..].trim();
+        if rhs.starts_with('{') && rhs.ends_with('}') {
+            if let (Some(m), Some(v)) = (
+                toml_quoted_value(&rhs[1..rhs.len() - 1], "module"),
+                toml_quoted_value(&rhs[1..rhs.len() - 1], "version"),
+            ) {
+                flush(&Some(name), &Some(m), &Some(v), &mut out);
+            }
+        } else if rhs.starts_with('"') {
+            let value = rhs.trim_matches('"').to_string();
+            match name.as_str() {
+                "module" => module = Some(value),
+                "version" => version = Some(value),
+                _ => {}
+            }
+        }
+    }
+    flush(&section, &module, &version, &mut out);
+    out
+}
+
+/// `$catalog.<k>` / `$libs.<k>` 列表项 → 目录声明可完整解析的 Maven 坐标
+/// （AmperConvertCatalogDependencyIntention 反向）。
+fn catalog_to_gav_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    let entries = catalog_gav_entries(doc_path);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ").map(|s| s.trim()) else {
+            continue;
+        };
+        let key = item
+            .strip_prefix("$catalog.")
+            .or_else(|| item.strip_prefix("$libs."))
+            .map(|k| k.split('@').next().unwrap_or(k).trim());
+        let Some(key) = key else { continue };
+        let Some((_, gav)) = entries
+            .iter()
+            .find(|(k, _)| norm_catalog_key(k) == norm_catalog_key(key))
+        else {
+            continue;
+        };
+        let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]); // after "- "
+        let end_col = utf16_len(line.trim_end());
+        out.push(CodeAction {
+            title: format!("Replace with Maven coordinates '{gav}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                doc_path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: gav.clone(),
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
+// ---- P10-W4I ⑨：AmperCreateCatalogIntention ----
+
+/// 文件末尾追加编辑（自动补齐换行边界）。
+fn eof_append_edit(text: &str, addition: &str) -> TextEdit {
+    let mut add = addition.to_string();
+    if !add.ends_with('\n') {
+        add.push('\n');
+    }
+    let prefix = if text.ends_with('\n') || text.is_empty() {
+        ""
+    } else {
+        "\n"
+    };
+    let at = text.lines().count() as u32;
+    TextEdit {
+        range: Range {
+            start: Position::new(at, 0),
+            end: Position::new(at, 0),
+        },
+        text: format!("{prefix}{add}"),
+    }
+}
+
+/// 自文档目录向上找第一个 catalog.yaml（路径 + 文本）。
+fn find_catalog_file(doc_path: &str) -> Option<(String, String)> {
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let path = d.join("catalog.yaml").to_string_lossy().replace('\\', "/");
+        if let Some(text) = read_doc_text(&path) {
+            return Some((path, text));
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+/// GAV 无既有目录命中且工程已使用 catalog.yaml 目录 → 一个动作同时改两个
+/// 文件：catalog.yaml 追加 `group.artifact: <GAV>` 条目 + module.yaml 列表项
+/// 改为 `$catalog.group.artifact`。目录里 `catalog:` 节存在但后面还有
+/// 其他顶层节时放弃（纯文本追加会造出重复顶层键，不做插入式合并）。
+fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    let Some((catalog_path, catalog_text)) = find_catalog_file(doc_path) else {
+        return Vec::new();
+    };
+    let vocabulary = catalog_vocabulary(doc_path, doc_text);
+    // catalog: 顶层节存在且一直延伸到文件末尾（后面没有别的顶层节）才可追加。
+    let mut seen_catalog = false;
+    let mut catalog_section_to_eof = false;
+    for line in catalog_text.lines() {
+        if top_key(line) == Some("catalog") {
+            seen_catalog = true;
+            catalog_section_to_eof = true;
+        } else if seen_catalog && top_key(line).is_some() {
+            catalog_section_to_eof = false;
+        }
+    }
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ").map(|s| s.trim()) else {
+            continue;
+        };
+        if !is_maven_coordinate(item) || best_catalog_hit(item, &vocabulary).is_some() {
+            continue;
+        }
+        let key = gav_catalog_candidates(item)[0].clone(); // group.artifact 全形
+        let addition = if seen_catalog {
+            if !catalog_section_to_eof {
+                continue;
+            }
+            format!("  {key}: {item}\n")
+        } else {
+            format!("catalog:\n  {key}: {item}\n")
+        };
+        let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]); // after "- "
+        let end_col = utf16_len(line.trim_end());
+        out.push(CodeAction {
+            title: format!("Create catalog entry '{key}' and use '$catalog.{key}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![
+                (
+                    catalog_path.clone(),
+                    vec![eof_append_edit(&catalog_text, &addition)],
+                ),
+                (
+                    doc_path.to_string(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(idx, start_col),
+                            end: Position::new(idx, end_col),
+                        },
+                        text: format!("$catalog.{key}"),
+                    }],
+                ),
+            ],
+            data: None,
+        });
+    }
+    out
+}
+
+// ---- P10-W4I ⑩：AmperInlineTemplateIntention ----
+
+/// `//path` 相对项目根解析；其余条目相对当前文件所在目录解析
+/// （与 runconfigs::resolve_apply_path 同语义的本地副本）。
+fn resolve_apply_path_local(root: &str, dir: &str, entry: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    if let Some(rest) = entry.strip_prefix("//") {
+        if rest.is_empty() {
+            return String::new();
+        }
+        format!("{root}/{rest}")
+    } else if dir.is_empty() {
+        entry.to_string()
+    } else {
+        format!("{}/{}", dir.trim_end_matches(['/', '\\']), entry)
+    }
+}
+
+/// 选区在 `apply:` 列表项上且模板可读、模板顶层键与 module.yaml 顶层键
+/// 无冲突 → 删除该 apply 项并把模板全文追加到 module.yaml 末尾。任何
+/// 顶层键冲突（含双方都有 apply:/dependencies: 等）一律放弃，不做合并
+/// 推断（AmperMoveToTemplate / AmperInlineTemplateElement 未实现，
+/// 见模块注释）。
+fn inline_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    let read = |p: &str| read_doc_text(p);
+    let root = crate::project_root_of(doc_path, &read);
+    let dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let doc_keys: Vec<&str> = doc_text.lines().filter_map(top_key).collect();
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if current_top != Some("apply") {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(entry) = trimmed
+            .strip_prefix("- ")
+            .map(|s| s.trim().trim_matches('"'))
+        else {
+            continue;
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        let tpath = resolve_apply_path_local(&root, &dir, entry);
+        if tpath.is_empty() {
+            continue;
+        }
+        let Some(template) = read_doc_text(&tpath) else {
+            continue;
+        };
+        let t_keys: Vec<&str> = template.lines().filter_map(top_key).collect();
+        if t_keys.iter().any(|k| doc_keys.contains(k)) {
+            continue;
+        }
+        // 删除整行（含换行）；末行则删到行尾。
+        let del_end = if i + 1 < lines.len() {
+            Position::new(idx + 1, 0)
+        } else {
+            Position::new(idx, utf16_len(line))
+        };
+        out.push(CodeAction {
+            title: format!("Inline template '{entry}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                doc_path.to_string(),
+                vec![
+                    TextEdit {
+                        range: Range {
+                            start: Position::new(idx, 0),
+                            end: del_end,
+                        },
+                        text: String::new(),
+                    },
+                    eof_append_edit(doc_text, &template),
+                ],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,10 +1126,186 @@ mod tests {
     }
 
     #[test]
-    fn valid_module_yaml_has_no_actions() {
+    fn valid_module_yaml_has_no_actions_on_non_intention_line() {
         let _mock = mock_host("/p");
         let text = "product: jvm/lib\ndependencies:\n  - $catalog.stdlib\n";
-        assert!(code_actions_for(PATH, text, sel(0)).is_empty());
+        // 选区移到无 intention 触发点的行（第 0 行有官方 ExpandShorthand）。
+        assert!(code_actions_for(PATH, text, sel(2)).is_empty());
+    }
+
+    // ---- P10-W4I：官方 intentions 文本变换子集 ----
+
+    #[test]
+    fn expand_product_shorthand_offered() {
+        let _mock = mock_host("/p");
+        let text = "product: jvm/app\ndependencies:\n  - x:y:z\n";
+        let actions = code_actions_for(PATH, text, sel(0));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Expand 'product' to full form")
+            .expect("scalar product must offer official ExpandShorthand");
+        let edit = &fix.edits[0].1[0];
+        assert_eq!(edit.range.start, Position::new(0, 0));
+        assert_eq!(edit.text, "product:\n  type: jvm/app");
+    }
+
+    #[test]
+    fn collapse_product_block_to_shorthand_offered() {
+        let _mock = mock_host("/p");
+        let text = "product:\n  type: jvm/app\ndependencies:\n  - x:y:z\n";
+        let selection = Range {
+            start: Position::new(0, 0),
+            end: Position::new(1, 10),
+        };
+        let actions = code_actions_for(PATH, text, selection);
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Collapse 'product' to shorthand 'product: jvm/app'")
+            .expect("single-key type block must offer official CollapseToShorthand");
+        let edit = &fix.edits[0].1[0];
+        assert_eq!(edit.range.start, Position::new(0, 0));
+        assert_eq!(edit.range.end, Position::new(1, 15));
+        assert_eq!(edit.text, "product: jvm/app");
+    }
+
+    #[test]
+    fn collapse_rejected_when_block_has_more_keys() {
+        let _mock = mock_host("/p");
+        let text = "product:\n  type: jvm/app\n  platforms: [jvm]\n";
+        let selection = Range {
+            start: Position::new(0, 0),
+            end: Position::new(1, 10),
+        };
+        assert!(code_actions_for(PATH, text, selection).is_empty());
+    }
+
+    #[test]
+    fn catalog_reference_resolves_back_to_maven_coordinates() {
+        let (_mock, path) =
+            catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor.client\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Replace with Maven coordinates 'io.ktor:ktor-client-core:3.2.0'")
+            .expect("resolvable catalog ref must offer official ConvertCatalogDependency");
+        let edit = &fix.edits[0].1[0];
+        assert_eq!(edit.range.start, Position::new(2, 4));
+        assert_eq!(edit.text, "io.ktor:ktor-client-core:3.2.0");
+    }
+
+    #[test]
+    fn toml_lib_reference_resolves_back_to_maven_coordinates() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        let toml =
+            "[libraries]\nktor = { module = \"io.ktor:ktor-client-core\", version = \"3.2.0\" }\n";
+        mock.add_file("/proj/libs.versions.toml", toml);
+        let path = "/proj/app/module.yaml".to_string();
+        let text = "product: jvm/app\ndependencies:\n  - $libs.ktor\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title
+                    == "Replace with Maven coordinates 'io.ktor:ktor-client-core:3.2.0'"),
+            "toml-resolvable $libs ref must offer the action: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn toml_ref_without_version_gives_no_guess() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[libraries.ktor]\nmodule = \"io.ktor:ktor-client-core\"\n",
+        );
+        let path = "/proj/app/module.yaml".to_string();
+        let text = "product: jvm/app\ndependencies:\n  - $libs.ktor\n";
+        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+    }
+
+    #[test]
+    fn unresolvable_gav_offers_create_catalog_entry() {
+        let (_mock, path) = catalog_project("catalog:\n  other: y\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.title
+                    == "Create catalog entry 'io.ktor.ktor-client-core' and use '$catalog.io.ktor.ktor-client-core'"
+            })
+            .expect("unhit GAV with a catalog file must offer official CreateCatalog");
+        // 双文件编辑：catalog.yaml 追加条目 + module.yaml 列表项替换。
+        assert_eq!(fix.edits.len(), 2);
+        assert_eq!(fix.edits[0].0, "/proj/catalog.yaml");
+        // catalog: 节已存在 → 条目追加进节内，不带 "catalog:" 前缀。
+        assert_eq!(
+            fix.edits[0].1[0].text,
+            "  io.ktor.ktor-client-core: io.ktor:ktor-client-core:3.2.0\n"
+        );
+        assert_eq!(fix.edits[1].1[0].text, "$catalog.io.ktor.ktor-client-core");
+    }
+
+    #[test]
+    fn create_catalog_skipped_when_gav_already_resolves() {
+        let (_mock, path) =
+            catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Create catalog entry")),
+            "existing hit goes through the ③ replace action, not CreateCatalog"
+        );
+    }
+
+    /// 建 mock 工程：`app/module.yaml` + 模板 `templates/t.module-template.yaml`。
+    fn template_project(template: &str) -> (openidea_plugin::mock::MockHost, String) {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/templates/t.module-template.yaml", template);
+        (mock, "/proj/app/module.yaml".to_string())
+    }
+
+    #[test]
+    fn inline_template_offered_without_key_conflicts() {
+        let (_mock, path) = template_project("test-dependencies:\n  - $catalog.ktor\n");
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - x:y:z\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Inline template '//templates/t.module-template.yaml'")
+            .expect("conflict-free template must offer official InlineTemplate");
+        let edits = &fix.edits[0].1;
+        assert_eq!(edits.len(), 2);
+        // 编辑一：整行删除 apply 项。
+        assert_eq!(edits[0].range.start, Position::new(2, 0));
+        assert_eq!(edits[0].range.end, Position::new(3, 0));
+        assert_eq!(edits[0].text, "");
+        // 编辑二：模板全文追加到文件末尾。
+        assert_eq!(edits[1].range.start, Position::new(5, 0));
+        assert_eq!(edits[1].text, "test-dependencies:\n  - $catalog.ktor\n");
+    }
+
+    #[test]
+    fn inline_template_skipped_on_top_key_conflict() {
+        let (_mock, path) = template_project("product:\n  type: jvm/lib\n");
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\n";
+        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+    }
+
+    #[test]
+    fn inline_template_skipped_when_template_unreadable() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        let path = "/proj/app/module.yaml".to_string();
+        let text = "product: jvm/app\napply:\n  - //templates/missing.yaml\n";
+        assert!(code_actions_for(&path, text, sel(2)).is_empty());
     }
 
     #[test]
@@ -626,7 +1359,15 @@ mod tests {
     fn gav_without_catalog_hit_gives_no_guess() {
         let (_mock, path) = catalog_project("catalog:\n  unrelated: y\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
-        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+        let actions = code_actions_for(&path, text, sel(2));
+        // 无命中 → 不做猜测性 key 建议；但官方 CreateCatalog 会建新条目（见 ⑨）。
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Use catalog key")),
+            "no wrong-key guess: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
     }
 
     #[test]
