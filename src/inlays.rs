@@ -31,17 +31,21 @@ use openidea_plugin::{Position, host};
 /// `$catalog.` 前缀（含末尾 `.`）。
 const PREFIX: &str = "$catalog.";
 
+/// 引用前缀全集：官方 AmperCatalogDependencyInlayHintsProvider 对
+/// `$libs`/`$catalog` 两类引用都渲染行尾 GAV 提示。
+const REF_PREFIXES: [&str; 2] = [PREFIX, "$libs."];
+
 /// key 名允许的字符（catalog 键可含点，如 `ktor.client`）。
 fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
 }
 
-/// 某一行内自 `prefix_start_u16`（`$catalog.` 起始列）起的引用 → key 名。
-fn ref_key_at_prefix(line: &str, prefix_start_u16: u32) -> Option<String> {
+/// 某一行内自 `prefix_start_u16`（前缀起始列）起的引用 → key 名。
+fn ref_key_at_prefix(line: &str, prefix_start_u16: u32, prefix: &str) -> Option<String> {
     let mut u16_off = 0u32;
     for (byte_idx, ch) in line.char_indices() {
-        if u16_off == prefix_start_u16 && line[byte_idx..].starts_with(PREFIX) {
-            let key_start = byte_idx + PREFIX.len();
+        if u16_off == prefix_start_u16 && line[byte_idx..].starts_with(prefix) {
+            let key_start = byte_idx + prefix.len();
             let key: String = line[key_start..]
                 .chars()
                 .take_while(|c| is_key_char(*c))
@@ -75,10 +79,12 @@ fn in_comment(line: &str, col_u16: u32) -> bool {
 }
 
 /// 引用起始列 → 引用末尾（key 之后）的 UTF-16 列。
-fn ref_end_col(line: &str, prefix_start_u16: u32) -> Option<u32> {
-    let key = ref_key_at_prefix(line, prefix_start_u16)?;
+fn ref_end_col(line: &str, prefix_start_u16: u32, prefix: &str) -> Option<u32> {
+    let key = ref_key_at_prefix(line, prefix_start_u16, prefix)?;
     Some(
-        prefix_start_u16 + PREFIX.encode_utf16().count() as u32 + key.encode_utf16().count() as u32,
+        prefix_start_u16
+            + prefix.encode_utf16().count() as u32
+            + key.encode_utf16().count() as u32,
     )
 }
 
@@ -113,8 +119,22 @@ fn clean_yaml_value(raw: &str) -> String {
     }
 }
 
+/// Gradle 语义别名折叠：`-`/`_`/`.` 在别名内都是段分隔符，引用侧统一点
+/// 分拼写（如 TOML `androidx-activity-compose` 对引用
+/// `$libs.androidx.activity.compose`）。与 completion.rs `catalog_name_matches`
+/// 同语义（1c0811c 官方证据：simple-gradle-version-catalog.result.txt）。
+fn alias_matches(name: &str, key: &str) -> bool {
+    fn segs(s: &str) -> Vec<&str> {
+        s.split(|c| c == '-' || c == '_' || c == '.')
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    name == key || segs(name) == segs(key)
+}
+
 /// 从 YAML 版本目录文本解析 `key` 的 GAV：`key: <value>` 行的值，
-/// 去引号与行尾注释；优先顶层 `catalog:` 节内的声明。
+/// 去引号与行尾注释；优先顶层 `catalog:` 节内的声明；别名按 Gradle
+/// 语义折叠匹配。
 fn gav_from_yaml(catalog_text: &str, key: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
     let catalog_section_at = catalog_text
@@ -122,12 +142,14 @@ fn gav_from_yaml(catalog_text: &str, key: &str) -> Option<String> {
         .position(|l| l.trim() == "catalog:" && !l.starts_with(char::is_whitespace));
     for (i, line) in catalog_text.lines().enumerate() {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix(key) else {
+        let Some(colon) = trimmed.find(':') else {
             continue;
         };
-        let Some(value) = rest.strip_prefix(':') else {
+        let name = &trimmed[..colon];
+        if name.is_empty() || !alias_matches(name, key) {
             continue;
-        };
+        }
+        let value = &trimmed[colon + 1..];
         if !value.trim().is_empty() {
             let gav = clean_yaml_value(value);
             if !gav.is_empty() {
@@ -144,8 +166,9 @@ fn gav_from_yaml(catalog_text: &str, key: &str) -> Option<String> {
     fallback
 }
 
-/// 从 TOML 版本目录文本解析 `key` 的 GAV：内联 `name = "<g:a:v>"` 形式。
-/// `{ module = ... }` 表形式不支持（返回 None）。
+/// 从 TOML 版本目录文本解析 `key` 的 GAV：内联 `name = "<g:a:v>"` 形式
+/// （别名按 Gradle 语义折叠匹配）。`{ module = ... }` 表形式不支持
+/// （返回 None）。
 fn gav_from_toml(catalog_text: &str, key: &str) -> Option<String> {
     for line in catalog_text.lines() {
         let trimmed = line.trim();
@@ -156,7 +179,7 @@ fn gav_from_toml(catalog_text: &str, key: &str) -> Option<String> {
             continue;
         };
         let name = trimmed[..eq].trim().trim_matches('"');
-        if name != key {
+        if !alias_matches(name, key) {
             continue;
         }
         let value = clean_yaml_value(&trimmed[eq + 1..]);
@@ -225,36 +248,40 @@ impl GavLookup {
     }
 }
 
-/// 纯函数核心：扫描 `text` 全部 `$catalog.<key>` 引用，逐处产出行内 hint
-/// （label = `gav_of(key)`，position = 引用末尾，padding_left）。
-/// 键无 GAV 时跳过；注释行跳过；引用内的子串不重复匹配。
+/// 纯函数核心：扫描 `text` 全部 `$catalog.<key>` / `$libs.<key>` 引用，
+/// 逐处产出行内 hint（label = `gav_of(key)`，position = 引用末尾，
+/// padding_left）。键无 GAV 时跳过；注释行跳过；引用内的子串不重复匹配。
 pub fn catalog_ref_hints(text: &str, gav_of: &dyn Fn(&str) -> Option<String>) -> Vec<InlayHint> {
     let mut hints = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let mut skip_u16 = 0u32;
-        loop {
-            let rest = &line[line_u16_to_byte(line, skip_u16).unwrap_or(line.len())..];
-            let Some(off) = rest.find(PREFIX) else { break };
-            let col = skip_u16 + rest[..off].encode_utf16().count() as u32;
-            let (Some(key), Some(end)) = (ref_key_at_prefix(line, col), ref_end_col(line, col))
-            else {
-                skip_u16 = col + 1;
-                continue;
-            };
-            let gav = if in_comment(line, col) {
-                None
-            } else {
-                gav_of(&key)
-            };
-            if let Some(gav) = gav {
-                hints.push(
-                    InlayHint::new(Position::new(i as u32, end), gav)
-                        .kind(InlayKind::Other)
-                        .tooltip(format!("{PREFIX}{key}"))
-                        .padding_left(),
-                );
+        for prefix in REF_PREFIXES {
+            let mut skip_u16 = 0u32;
+            loop {
+                let rest = &line[line_u16_to_byte(line, skip_u16).unwrap_or(line.len())..];
+                let Some(off) = rest.find(prefix) else { break };
+                let col = skip_u16 + rest[..off].encode_utf16().count() as u32;
+                let (Some(key), Some(end)) = (
+                    ref_key_at_prefix(line, col, prefix),
+                    ref_end_col(line, col, prefix),
+                ) else {
+                    skip_u16 = col + 1;
+                    continue;
+                };
+                let gav = if in_comment(line, col) {
+                    None
+                } else {
+                    gav_of(&key)
+                };
+                if let Some(gav) = gav {
+                    hints.push(
+                        InlayHint::new(Position::new(i as u32, end), gav)
+                            .kind(InlayKind::Other)
+                            .tooltip(format!("{prefix}{key}"))
+                            .padding_left(),
+                    );
+                }
+                skip_u16 = end;
             }
-            skip_u16 = end;
         }
     }
     hints
@@ -420,6 +447,25 @@ mod tests {
         );
     }
 
+    // $libs 引用同渲染 hint（官方 AmperCatalogDependencyInlayHintsProvider
+    // 覆盖两类引用），tooltip 用实际前缀。
+    #[test]
+    fn libs_ref_hint_renders_with_its_prefix() {
+        let text = "dependencies:\n  - $libs.ktor\n";
+        let gav = |k: &str| {
+            if k == "ktor" {
+                Some("io.ktor:ktor-core:3.2.0".to_string())
+            } else {
+                None
+            }
+        };
+        let hints = catalog_ref_hints(text, &gav);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].position, Position::new(1, 14));
+        assert_eq!(hints[0].label, "io.ktor:ktor-core:3.2.0");
+        assert_eq!(hints[0].tooltip.as_deref(), Some("$libs.ktor"));
+    }
+
     #[test]
     fn product_map_form_hint_lists_platforms() {
         let text = "product: {type: kmp/lib, platforms: [jvm, android, ios]}\n";
@@ -458,5 +504,27 @@ mod tests {
             Some("io.ktor:ktor-core:3.2.0")
         );
         assert_eq!(gav_from_catalog(toml, "x.toml", "other"), None);
+    }
+
+    // Gradle 语义别名折叠：TOML `androidx-activity-compose` 对引用
+    // `$libs.androidx.activity.compose` 命中（1c0811c 官方证据语义）。
+    #[test]
+    fn gav_lookup_folds_gradle_alias_segments() {
+        let toml = "[versions]\nkotlin = \"2.1.0\"\n\n[libraries]\nandroidx-activity-compose = \"androidx.activity:activity-compose:1.9.0\"\nmy_lib_with_underscores = \"g:a:1\"\n";
+        assert_eq!(
+            gav_from_catalog(toml, "x.toml", "androidx.activity.compose").as_deref(),
+            Some("androidx.activity:activity-compose:1.9.0")
+        );
+        assert_eq!(
+            gav_from_catalog(toml, "x.toml", "my.lib.with.underscores").as_deref(),
+            Some("g:a:1")
+        );
+        // 折叠不跨段数：两段引用不命中三段别名。
+        assert_eq!(gav_from_catalog(toml, "x.toml", "androidx.compose"), None);
+        let yaml = "catalog:\n  ktor-client-core: io.ktor:ktor-client-core:3.2.0\n";
+        assert_eq!(
+            gav_from_catalog(yaml, "x.yaml", "ktor.client.core").as_deref(),
+            Some("io.ktor:ktor-client-core:3.2.0")
+        );
     }
 }

@@ -549,10 +549,11 @@ impl openidea_plugin::hover::HoverProvider for Main {
         if !is_toolchain_yaml(doc) {
             return None;
         }
-        // P10-W4C/D6-2：$catalog.<key> 引用 hover——宿主 project read 向上
-        // 找 catalog 文件（复用 inlays::GavLookup 词表查找），把引用展开为
-        // 实际 GAV 文档（值级 hover 落地；引用定位复用
-        // kotlinnav::catalog_key_at，注释行剔除与 references 同语义）。
+        // P10-W4C/D6-2：$catalog.<key> / $libs.<key> 引用 hover——宿主
+        // project read 向上找 catalog 文件（复用 inlays::GavLookup 词表
+        // 查找，别名按 Gradle 语义折叠），把引用展开为实际 GAV 文档
+        // （值级 hover 落地；引用定位复用 kotlinnav::catalog_key_at，
+        // 注释行剔除与 references 同语义）。
         if let Some((key, range)) = kotlinnav::catalog_key_at(&doc.text, at)
             && let Some(line) = doc.text.lines().nth(at.line as usize)
             && !catalogrefs::in_comment(line, range.start.character)
@@ -568,7 +569,9 @@ impl openidea_plugin::hover::HoverProvider for Main {
                 read: Box::new(read),
             };
             if let Some(gav) = lookup.gav_of(&key) {
-                let md = format!("### `$catalog.{key}`\n\nCatalog entry: `{gav}`\n");
+                // 前缀按引用实际形态回显（$catalog. / $libs. 都服务解析值 hover）。
+                let prefix = kotlinnav::catalog_prefix_at(&line, range.start.character);
+                let md = format!("### `{prefix}{key}`\n\nCatalog entry: `{gav}`\n");
                 return Some(openidea_plugin::hover::Hover::new(md).range(range));
             }
         }

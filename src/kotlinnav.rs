@@ -174,41 +174,71 @@ pub fn definition_at_lsp(
 #[allow(dead_code)] // D6-3 纯函数先行落位，lib.rs 接线见 report-w2d.md
 const CAT_PREFIX: &str = "$catalog.";
 
+/// `$libs.` 前缀（含末尾 `.`）——hover/inlay 同样服务该类引用。
+#[allow(dead_code)]
+const LIBS_PREFIX: &str = "$libs.";
+
+/// hover 定位的引用前缀全集：官方 AmperCatalogDocumentationTarget 对
+/// `$catalog.` 与 `$libs.` 两类引用都给 resolvedCatalogValue。
+#[allow(dead_code)]
+const REF_PREFIXES: [&str; 2] = [CAT_PREFIX, LIBS_PREFIX];
+
 /// 引用 key 段允许的字符（catalog 键可含点，与 catalogrefs::is_key_char 同义）。
 #[allow(dead_code)]
 fn is_ref_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
 }
 
-/// 光标处 `$catalog.<key>` 的 key 段：`(key, 整段引用 span)`。光标落在
-/// 前缀（`$catalog.`）内也算命中——引用是整段语义单元。
+/// 光标处 catalog 引用（`$catalog.<key>` / `$libs.<key>`）的 key 段：
+/// `(key, 整段引用 span)`。光标落在前缀内也算命中——引用是整段语义
+/// 单元。两种前缀都扫描，光标落在哪段上就返回哪段。
 #[allow(dead_code)] // lib.rs references 接线待做（SDK 无 ReferencesProvider）
 pub fn catalog_key_at(text: &str, at: Position) -> Option<(String, Range)> {
     let line = text.lines().nth(at.line as usize)?;
     let line_s = line.to_string();
-    let mut from = 0usize;
-    while let Some(pos) = line_s[from..].find(CAT_PREFIX) {
-        let start_byte = from + pos;
-        let start_col = line_s[..start_byte].chars().count() as u32;
-        let prefix_cols = CAT_PREFIX.chars().count() as u32;
-        let key_col = start_col + prefix_cols;
-        let Some(key) = crate::catalogrefs::ref_key_at(&line_s, key_col) else {
+    for prefix in REF_PREFIXES {
+        let mut from = 0usize;
+        while let Some(pos) = line_s[from..].find(prefix) {
+            let start_byte = from + pos;
+            let start_col = line_s[..start_byte].chars().count() as u32;
+            let prefix_cols = prefix.chars().count() as u32;
+            let key_col = start_col + prefix_cols;
+            let Some(key) = crate::catalogrefs::ref_key_at(&line_s, key_col) else {
+                from = start_byte + 1;
+                continue;
+            };
+            let end_col = key_col + key.encode_utf16().count() as u32;
+            if at.character >= start_col && at.character <= end_col {
+                return Some((
+                    key,
+                    Range::new(
+                        Position::new(at.line, start_col),
+                        Position::new(at.line, end_col),
+                    ),
+                ));
+            }
             from = start_byte + 1;
-            continue;
-        };
-        let end_col = key_col + key.encode_utf16().count() as u32;
-        if at.character >= start_col && at.character <= end_col {
-            return Some((
-                key,
-                Range::new(
-                    Position::new(at.line, start_col),
-                    Position::new(at.line, end_col),
-                ),
-            ));
         }
-        from = start_byte + 1;
     }
     None
+}
+
+/// 引用起始列处的前缀原文（`"$catalog."` / `"$libs."`）——hover 标题用；
+/// 非引用起始列回落 `$catalog.`。
+#[allow(dead_code)] // lib.rs hover 标题接线用
+pub fn catalog_prefix_at(line: &str, start_col: u32) -> &'static str {
+    let mut u16_off = 0u32;
+    for (byte_idx, ch) in line.char_indices() {
+        if u16_off == start_col {
+            let rest = &line[byte_idx..];
+            return if rest.starts_with(LIBS_PREFIX) { LIBS_PREFIX } else { CAT_PREFIX };
+        }
+        if u16_off > start_col {
+            break;
+        }
+        u16_off += ch.len_utf16() as u32;
+    }
+    CAT_PREFIX
 }
 
 /// 检查一行自 `col` 之前是否处于 `#` 注释中。引用行允许任意缩进与
@@ -557,6 +587,38 @@ mod tests {
         assert_eq!(key2, "ktor");
         // 非 $catalog 行。
         assert!(catalog_key_at(REF_DOC, Position::new(0, 3)).is_none());
+    }
+
+    // $libs. 引用同服务（hover 标题与解析值；AmperCatalogDocumentationTarget
+    // 对两类引用都给 resolvedCatalogValue）。
+    #[test]
+    fn catalog_key_at_covers_libs_prefix() {
+        let text = "dependencies:\n  - $libs.androidx.activity.compose\n  - $catalog.ktor\n";
+        // 光标在 $libs 键段内（列 10）。
+        let (key, span) = catalog_key_at(text, Position::new(1, 10)).expect("$libs key");
+        assert_eq!(key, "androidx.activity.compose");
+        assert_eq!(span.start, Position::new(1, 4));
+        assert_eq!(span.end, Position::new(1, 35));
+        // $libs 前缀内（列 6）也算命中。
+        let (key2, _) = catalog_key_at(text, Position::new(1, 6)).expect("$libs 前缀内");
+        assert_eq!(key2, "androidx.activity.compose");
+        // 同行两处引用互不误配：$libs 行的光标返回 $libs 键。
+        assert!(catalog_key_at(text, Position::new(1, 10)).is_some());
+        // $catalog 行照旧。
+        let (key3, _) = catalog_key_at(text, Position::new(2, 10)).expect("$catalog key");
+        assert_eq!(key3, "ktor");
+    }
+
+    // 引用起始列的前缀原文判定（hover 标题回显）。
+    #[test]
+    fn catalog_prefix_at_reads_prefix_form() {
+        let libs_line = "  - $libs.foo";
+        assert_eq!(catalog_prefix_at(libs_line, 4), "$libs.");
+        let cat_line = "  - $catalog.bar";
+        assert_eq!(catalog_prefix_at(cat_line, 4), "$catalog.");
+        // 非引用起始列回落 $catalog.。
+        assert_eq!(catalog_prefix_at(libs_line, 0), "$catalog.");
+        assert_eq!(catalog_prefix_at(libs_line, 6), "$catalog.");
     }
 
     #[test]

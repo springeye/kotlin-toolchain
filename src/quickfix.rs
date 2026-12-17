@@ -356,7 +356,123 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(create_catalog_actions(path, text, selection));
     // ⑩ 官方 InlineTemplate：apply 项 → 模板全文内联。
     out.extend(inline_template_actions(path, text, selection));
+    // ⑪ 官方 MavenCoordinatesRemove* 清理系列（Remove space/slash/trailing dots）。
+    out.extend(maven_coordinate_cleanup_actions(path, text, selection));
 
+    out
+}
+
+// ---- ⑪ 官方 MavenCoordinatesRemove* 清理系列 ----
+//
+// 官方证据（字节常量级核实）：
+// - 判定语义：_ref_kotlin_toolchain sources/frontend/schema/.../maven/
+//   validateMavenCoordinates.kt——Space → LineBreak → Slash（`/` 或 `\`）→
+//   TooFew/TooManyParts → ValidPath → PartEndingWithDot（逐条 return，
+//   一次只报一个 problem）；
+// - 类名与 bundle 标题（AmperBundle.properties 原文）：RemoveSpace=
+//   "Remove spaces"、RemoveSlash="Remove slashes"、TrailingDots=
+//   "Remove trailing dots"、LineBreak="Remove line breaks"；
+// - 修法：各类 sanitizedCoordinates 对 coordinates 做 replace/trimEnd
+//   （RemoveSlash 的 replace 目标字符未在常量池露明——按坐标语义取
+//   `.`（Maven group 分隔符），报告标注）。
+//
+// 未实现（证据不足/形态不触发，不猜）：
+// - RemoveMavenClassifierQuickFix / MavenClassifierAddMissingSpaceQuickFix：
+//   绑定的 MavenClassifiersAreNotSupported 自 AMPER-774 起已 deprecated；
+// - MavenCoordinatesRemoveLineBreakQuickFix：YAML 多行坐标在行级文本
+//   模型下不产生该形态（text.lines() 已剥 \r\n）；
+// - MavenCoordinatesRemoveBadSymbolsQuickFix：sanitizedCoordinates 的
+//   构造方式未在 class 常量池核实。
+
+/// 依赖列表项的行内 span（`- ` 后的 trimmed 坐标），UTF-16 列。
+fn dep_item_span(line: &str) -> Option<(u32, u32, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let item_raw = trimmed.strip_prefix("- ")?;
+    let lead = item_raw.len() - item_raw.trim_start().len();
+    let item = item_raw.trim();
+    if item.is_empty() {
+        return None;
+    }
+    let indent = line.len() - trimmed.len();
+    // 起列 = 缩进 + "- " + 值前导空格；UTF-16 计算（坐标本身 ASCII）。
+    let start: u32 = line[..indent + 2 + lead]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    let end = start + item.encode_utf16().count() as u32;
+    Some((start, end, item))
+}
+
+/// Maven 坐标清理动作：光标行在依赖上下文的 `- ` 字面坐标项上且坐标含
+/// 对应问题字符时给出。互斥链对齐官方 validate 顺序（Space → Slash →
+/// TrailingDots，跳过 LineBreak）；修法 = 官方 replace/trimEnd 语义。
+fn maven_coordinate_cleanup_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let Some((start_col, end_col, item)) = dep_item_span(line) else {
+            continue;
+        };
+        // 引用/模块项不属坐标问题面（官方问题只针对字面坐标）。
+        if item.starts_with("$catalog.")
+            || item.starts_with("$libs.")
+            || item.starts_with("$compose.")
+            || item.starts_with("module:")
+        {
+            continue;
+        }
+        let push = |title: &str, sanitized: String, out: &mut Vec<CodeAction>| {
+            out.push(CodeAction {
+                title: title.to_string(),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![(
+                    path.to_string(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(idx, start_col),
+                            end: Position::new(idx, end_col),
+                        },
+                        text: sanitized,
+                    }],
+                )],
+                data: None,
+            });
+        };
+        // 官方互斥链（validateMavenCoordinates.kt 逐条 return）。
+        if item.contains(' ') {
+            push("Remove spaces", item.replace(' ', ""), &mut out);
+        } else if item.contains('/') || item.contains('\\') {
+            push("Remove slashes", item.replace(['/', '\\'], "."), &mut out);
+        } else if item.split(':').any(|p| p.ends_with('.')) {
+            // 官方 trimEnd 细节未在常量池核实；按 problem 语义
+            // （PartEndingWithDot：任一段以点结尾）实现按段去尾点。
+            let sanitized = item
+                .split(':')
+                .map(|p| p.trim_end_matches('.'))
+                .collect::<Vec<_>>()
+                .join(":");
+            push("Remove trailing dots", sanitized, &mut out);
+        }
+    }
     out
 }
 
@@ -1177,6 +1293,86 @@ mod tests {
         let text = "product: jvm/lib\ndependencies:\n  - $catalog.stdlib\n";
         // 选区移到无 intention 触发点的行（第 0 行有官方 ExpandShorthand）。
         assert!(code_actions_for(PATH, text, sel(2)).is_empty());
+    }
+
+    // ---- ⑪ Maven 坐标清理系列 ----
+
+    #[test]
+    fn cleanup_removes_spaces_in_dependency_item() {
+        let _mock = mock_host("/p");
+        let text = "product: jvm/lib\ndependencies:\n  - io.ktor :ktor-core:1.0\n";
+        let actions = code_actions_for(PATH, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Remove spaces")
+            .expect("space fix");
+        let edit = &fix.edits[0].1[0];
+        // item span：缩进 2 + "- " 2 → 起列 4，item `io.ktor :ktor-core:1.0` 长 22。
+        assert_eq!(edit.range.start, Position::new(2, 4));
+        assert_eq!(edit.range.end, Position::new(2, 26));
+        assert_eq!(edit.text, "io.ktor:ktor-core:1.0");
+    }
+
+    #[test]
+    fn cleanup_removes_slashes_in_dependency_item() {
+        let _mock = mock_host("/p");
+        let text = "product: jvm/lib\ndependencies:\n  - io.ktor/ktor:1.0\n";
+        let actions = code_actions_for(PATH, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Remove slashes")
+            .expect("slash fix");
+        assert_eq!(&fix.edits[0].1[0].text, "io.ktor.ktor:1.0");
+        // 反斜杠同面。
+        let text2 = "product: jvm/lib\ndependencies:\n  - g\\a:1.0\n";
+        let fix2 = code_actions_for(PATH, text2, sel(2))
+            .into_iter()
+            .find(|a| a.title == "Remove slashes")
+            .expect("backslash fix");
+        assert_eq!(&fix2.edits[0].1[0].text, "g.a:1.0");
+    }
+
+    #[test]
+    fn cleanup_removes_trailing_dots_in_dependency_item() {
+        let _mock = mock_host("/p");
+        let text = "product: jvm/lib\ndependencies:\n  - io.ktor.:1.0\n";
+        let actions = code_actions_for(PATH, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Remove trailing dots")
+            .expect("trailing dots fix");
+        assert_eq!(&fix.edits[0].1[0].text, "io.ktor:1.0");
+    }
+
+    #[test]
+    fn cleanup_chain_is_mutually_exclusive_like_official_validate() {
+        // 官方 validate 逐条 return：含空格优先报 Space，不给 Slash/Dots。
+        let _mock = mock_host("/p");
+        let text = "product: jvm/lib\ndependencies:\n  - io.ktor /ktor .:1.0\n";
+        let actions = code_actions_for(PATH, text, sel(2));
+        let titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
+        assert!(titles.contains(&"Remove spaces"), "{titles:?}");
+        assert!(!titles.contains(&"Remove slashes"), "{titles:?}");
+        assert!(!titles.contains(&"Remove trailing dots"), "{titles:?}");
+    }
+
+    #[test]
+    fn cleanup_skips_refs_and_clean_items_and_non_dep_lines() {
+        let _mock = mock_host("/p");
+        // 引用项与干净坐标不触发；description 值含空格非依赖列表不触发。
+        let text = "product: jvm/lib\ndependencies:\n  - $catalog.stdlib\n  - io.ktor:ktor:1.0\ndescription: has space\n";
+        for line in 2..5u32 {
+            let actions = code_actions_for(PATH, text, sel(line));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| a.title.starts_with("Remove spaces")
+                        || a.title.starts_with("Remove slashes")
+                        || a.title.starts_with("Remove trailing dots")),
+                "line {line}: {:?}",
+                actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+            );
+        }
     }
 
     // ---- P10-W4I：官方 intentions 文本变换子集 ----
