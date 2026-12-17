@@ -6,7 +6,11 @@ authors = []
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
 categories = ["tools"]
-engines.openidea = "^1.24"
+# 2026-12-17 用户裁定：放宽到 ^1.23 以兼容 scoop 稳定版宿主（0.1.60，
+# plugin API 1.23.0）。SDK 0.1.60 目标 API 1.24.0；若 wasm 对 1.24-only
+# 宿主函数有无条件 import 导致实例化失败，则本放宽无效，需回退 nightly
+# 宿主方案（见当日 dogfood 验证记录）。
+engines.openidea = "^1.23"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
 wasm = "dist/plugin.wasm"
