@@ -28,15 +28,32 @@
 //!    块收缩为 `product: <v>`；
 //! ⑧ AmperConvertCatalogDependencyIntention 反向 → `$catalog.<k>` /
 //!    `$libs.<k>` 解析回 Maven 坐标（仅目录声明值可完整解析时）；
-//! ⑨ AmperCreateCatalogIntention → GAV 无既有目录命中且工程已用 catalog.yaml
-//!    目录时，建议新建 `group.artifact` 条目并改用 $catalog 引用；
+//! ⑨ AmperCreateCatalogIntention → GAV 无既有目录命中且工程已用版本目录
+//!    时，建议新建条目并改用引用（libs.versions.toml → `$libs.` + artifact 别名，
+//!    官方 after 基准；catalog.yaml → `$catalog.` + group.artifact 既有形态；
+//!    两者皆无 → 无动作，SDK 无文件创建通道）；
 //! ⑩ AmperInlineTemplateIntention → apply 列表项上模板可读且顶层键无冲突
 //!    时，删项并整文内联。
-//! 未实现（协议/语义限制，详见 report-w4i.md）：AmperMoveToTemplate（需
-//! 新建模板文件，CodeAction 只携带既有文件编辑）、AmperInlineTemplateElement
-//! （需 YAML 语义级合并）、AmperCreateSourceFolder（磁盘目录操作）、
-//! AmperSetMainMethodAsEntrypoint / AmperSetConfigurableClassAsSettings
-//! （触发上下文在非 YAML 文件，code_actions_for 只服务 module/project.yaml）。
+//!
+//! 批次2（2026-12-17 官方 intentionDescriptions/inspectionDescriptions
+//! before/after 原文提取后补齐）：
+//! ⑫ AmperMoveToTemplateIntention → 光标顶层段（非 product/apply）移入
+//!    已 apply 的模板文件（模板已有同键 → 该模板不给动作）；
+//! ⑬ AmperInlineTemplateIntention（模板文件形态）/AmperInlineTemplateElement
+//!    Intention → 光标在模板文件段头/元素上：段/元素合并进**全部**引用模块
+//!    （无键 → EOF 追加段；同键列表 → 段尾元素级追加；同键非列表 → 该模块
+//!    不可合并，任一不可合并整体放弃），模板中删除该段/元素；
+//! ⑭ Fix/RemoveTemplateReferenceFix（intention 形态，无诊断码配对）→
+//!    dangling apply 引用：Remove 总是给；Fix 只给文件名编辑距离 ≤2 的
+//!    最近似存在模板（>2 不猜）。
+//! 模板文件（`*.module-template.yaml`）现共享 module.yaml 的服务面
+//! （file_kind 放行），但 missing-product 修复仅限真 module.yaml。
+//! 未实现（协议/语义限制，详见 report-w4i.md）：AmperCreateSourceFolder
+//! （磁盘目录操作）、AmperSetMainMethodAsEntrypoint /
+//! AmperSetConfigurableClassAsSettings（触发上下文在非 YAML 文件）、
+//! RenameTemplateFileFix（SDK 无 rename 事件通道，引用侧 Fix 已覆盖改
+//! 路径语义）、新建模板/目录文件（SDK 07f28f1 CodeAction 无文件创建
+//! 通道，edits 只能指向已存在文件）。
 
 use crate::completion::{DEP_LIST_KEYS, declared_catalog_keys, declared_toml_library_keys};
 use crate::model;
@@ -50,11 +67,23 @@ const MAX_EDIT_DISTANCE: usize = 2;
 
 fn file_kind(path: &str) -> Option<SchemaFile> {
     let file = path.rsplit(['/', '\\']).next().unwrap_or("");
-    match file {
-        "module.yaml" => Some(SchemaFile::Module),
-        "project.yaml" => Some(SchemaFile::Project),
-        _ => None,
+    if file == "module.yaml" || file.ends_with(".module-template.yaml") {
+        // `*.module-template.yaml` shares the module.yaml schema (P0 放行先例)，
+        // so rename fixes etc. serve template files too.
+        return Some(SchemaFile::Module);
     }
+    if file == "project.yaml" {
+        return Some(SchemaFile::Project);
+    }
+    None
+}
+
+/// `*.module-template.yaml`：模板文件（内容 schema 与 module.yaml 同构，
+/// 但不强制 product/apply 全量结构）。
+fn is_template_path(path: &str) -> bool {
+    path.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|f| f.ends_with(".module-template.yaml"))
 }
 
 /// Levenshtein 编辑距离（小键表、短键名，O(mn) 足够）。
@@ -320,7 +349,11 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     }
 
     // ② module.yaml 缺 product → 第 0 行前插入（missing-product 诊断的修复）。
-    if matches!(file, SchemaFile::Module) && !text.lines().any(|l| top_key(l) == Some("product")) {
+    // 模板文件不强制 product（模板常是部分内容），不给该修复。
+    if matches!(file, SchemaFile::Module)
+        && !is_template_path(path)
+        && !text.lines().any(|l| top_key(l) == Some("product"))
+    {
         out.push(CodeAction {
             title: "Insert 'product: jvm/lib'".into(),
             kind: Some("quickfix".into()),
@@ -358,6 +391,14 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(inline_template_actions(path, text, selection));
     // ⑪ 官方 MavenCoordinatesRemove* 清理系列（Remove space/slash/trailing dots）。
     out.extend(maven_coordinate_cleanup_actions(path, text, selection));
+    // ⑫ 官方 AmperMoveToTemplateIntention：光标段 → 已引用模板文件。
+    out.extend(move_to_template_actions(path, text, selection));
+    // ⑬ 官方 AmperInlineTemplateIntention（模板文件形态）/
+    //    AmperInlineTemplateElementIntention：模板段/元素 → 全部引用模块。
+    out.extend(inline_from_template_actions(path, text, selection));
+    // ⑭ 官方 Fix/RemoveTemplateReferenceFix（dangling apply 引用的
+    //    intention 形态；无对应诊断码，光标触发）。
+    out.extend(template_reference_actions(path, text, selection));
 
     out
 }
@@ -1024,40 +1065,34 @@ fn eof_append_edit(text: &str, addition: &str) -> TextEdit {
 }
 
 /// 自文档目录向上找第一个 catalog.yaml（路径 + 文本）。
-fn find_catalog_file(doc_path: &str) -> Option<(String, String)> {
+fn find_catalog_file(doc_path: &str) -> Option<(String, String, bool)> {
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf());
     while let Some(d) = dir {
-        let path = d.join("catalog.yaml").to_string_lossy().replace('\\', "/");
-        if let Some(text) = read_doc_text(&path) {
-            return Some((path, text));
+        // libs.versions.toml first (official AmperCreateCatalogIntention after-template
+        // baseline = Gradle version catalog), catalog.yaml as the Amper-native
+        // fallback with the pre-existing behavior.
+        for (name, is_toml) in [("libs.versions.toml", true), ("catalog.yaml", false)] {
+            let path = d.join(name).to_string_lossy().replace('\\', "/");
+            if let Some(text) = read_doc_text(&path) {
+                return Some((path, text, is_toml));
+            }
         }
         dir = d.parent().map(|p| p.to_path_buf());
     }
     None
 }
 
-/// GAV 无既有目录命中且工程已使用 catalog.yaml 目录 → 一个动作同时改两个
-/// 文件：catalog.yaml 追加 `group.artifact: <GAV>` 条目 + module.yaml 列表项
-/// 改为 `$catalog.group.artifact`。目录里 `catalog:` 节存在但后面还有
-/// 其他顶层节时放弃（纯文本追加会造出重复顶层键，不做插入式合并）。
+/// GAV 无既有目录命中且工程已使用版本目录 → 一个动作同时改两个文件：
+/// 目录文件追加条目 + module.yaml 列表项改为引用（libs.versions.toml → `$libs.`
+/// 官方 after 基准；catalog.yaml → `$catalog.` 既有形态）。目标文件节
+/// 尾判定不满足时放弃（纯文本追加会造出重复节，不做插入式合并）。
 fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
-    let Some((catalog_path, catalog_text)) = find_catalog_file(doc_path) else {
+    let Some((catalog_path, catalog_text, is_toml)) = find_catalog_file(doc_path) else {
         return Vec::new();
     };
     let vocabulary = catalog_vocabulary(doc_path, doc_text);
-    // catalog: 顶层节存在且一直延伸到文件末尾（后面没有别的顶层节）才可追加。
-    let mut seen_catalog = false;
-    let mut catalog_section_to_eof = false;
-    for line in catalog_text.lines() {
-        if top_key(line) == Some("catalog") {
-            seen_catalog = true;
-            catalog_section_to_eof = true;
-        } else if seen_catalog && top_key(line).is_some() {
-            catalog_section_to_eof = false;
-        }
-    }
     let mut out = Vec::new();
     let mut current_top: Option<&str> = None;
     for (i, line) in doc_text.lines().enumerate() {
@@ -1083,36 +1118,86 @@ fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> V
         if !is_maven_coordinate(item) || best_catalog_hit(item, &vocabulary).is_some() {
             continue;
         }
-        let key = gav_catalog_candidates(item)[0].clone(); // group.artifact 全形
-        let addition = if seen_catalog {
-            if !catalog_section_to_eof {
+        let (catalog_addition, reference, key_label) = if is_toml {
+            // TOML branch: alias = artifact segment verbatim (official
+            // after-template baseline `kotlinx-coroutines-swing`), entry
+            // `alias = "<GAV>"` inside `[libraries]` (must run to EOF; a
+            // missing section is appended; other sections after it give up),
+            // reference = `$libs.` + separator-folded dotted alias.
+            let Some(alias) = item.split(':').nth(1).filter(|s| !s.is_empty()) else {
                 continue;
+            };
+            let mut has_libs = false;
+            let mut libs_to_eof = true;
+            for cl in catalog_text.lines() {
+                let t = cl.trim();
+                if t.starts_with('[') {
+                    let inner = t.trim_start_matches('[').trim_end_matches(']');
+                    if inner == "libraries" {
+                        has_libs = true;
+                    } else if has_libs {
+                        libs_to_eof = false;
+                    }
+                }
             }
-            format!("  {key}: {item}\n")
+            let addition = if has_libs {
+                if !libs_to_eof {
+                    continue;
+                }
+                format!("{alias} = \"{item}\"\n")
+            } else {
+                format!("\n[libraries]\n{alias} = \"{item}\"\n")
+            };
+            let reference = format!("$libs.{}", alias.replace(['-', '_'], "."));
+            (
+                eof_append_edit(&catalog_text, &addition),
+                reference,
+                alias.to_string(),
+            )
         } else {
-            format!("catalog:\n  {key}: {item}\n")
+            // YAML branch (catalog.yaml, pre-existing): `group.artifact: <GAV>`
+            // + `$catalog.` reference; the `catalog:` section must run to
+            // EOF for a text append (no insertion merge guessing).
+            let key = gav_catalog_candidates(item)[0].clone(); // group.artifact 全形
+            let mut seen_catalog = false;
+            let mut catalog_section_to_eof = false;
+            for cl in catalog_text.lines() {
+                if top_key(cl) == Some("catalog") {
+                    seen_catalog = true;
+                    catalog_section_to_eof = true;
+                } else if seen_catalog && top_key(cl).is_some() {
+                    catalog_section_to_eof = false;
+                }
+            }
+            let addition = if seen_catalog {
+                if !catalog_section_to_eof {
+                    continue;
+                }
+                format!("  {key}: {item}\n")
+            } else {
+                format!("catalog:\n  {key}: {item}\n")
+            };
+            (
+                eof_append_edit(&catalog_text, &addition),
+                format!("$catalog.{key}"),
+                key,
+            )
         };
         let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]); // after "- "
         let end_col = utf16_len(line.trim_end());
         out.push(CodeAction {
-            title: format!("Create catalog entry '{key}' and use '$catalog.{key}'"),
+            title: format!("Create catalog entry '{key_label}' and use '{reference}'"),
             kind: Some("quickfix".into()),
             preferred: false,
             edits: vec![
-                (
-                    catalog_path.clone(),
-                    vec![eof_append_edit(&catalog_text, &addition)],
-                ),
-                (
-                    doc_path.to_string(),
-                    vec![TextEdit {
-                        range: Range {
-                            start: Position::new(idx, start_col),
-                            end: Position::new(idx, end_col),
-                        },
-                        text: format!("$catalog.{key}"),
-                    }],
-                ),
+                (catalog_path.clone(), vec![catalog_addition]),
+                (doc_path.to_string(), vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: reference,
+                }]),
             ],
             data: None,
         });
@@ -1212,6 +1297,504 @@ fn inline_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> 
             )],
             data: None,
         });
+    }
+    out
+}
+
+// ---- 批次2 ⑫：AmperMoveToTemplateIntention ----
+//
+// 官方语义（intentionDescriptions/AmperMoveToTemplateIntention before/after，
+// 官方标题 "Move to template"）：光标在 module.yaml 顶层段（"a dependency or
+// a setting section"）→ 段文本移入该模块已 apply 的模板文件，module.yaml
+// 仅留 apply 引用。官方 before 的模板已存在（空内容）——SDK 07f28f1
+// CodeAction 无文件创建通道，本实现只写已存在的模板（新建模板不做）。
+
+/// 顶层段 span：从 `line_idx`（须为顶层键行）到下个顶层键行/EOF（尾部
+/// 空行剔除）。返回 `(start, end_exclusive)`。
+fn top_section_span(lines: &[&str], line_idx: usize) -> Option<(usize, usize)> {
+    let line = lines.get(line_idx)?;
+    if top_key(line).is_none() {
+        return None;
+    }
+    let mut end = line_idx + 1;
+    while end < lines.len() && top_key(lines[end]).is_none() {
+        end += 1;
+    }
+    let mut last = end;
+    while last > line_idx + 1 && lines[last - 1].trim().is_empty() {
+        last -= 1;
+    }
+    Some((line_idx, last))
+}
+
+/// 光标行所属的顶层段（光标可为段头行或段内任意行：向上找最近的顶层
+/// 键行作为段头）。返回 `(start, end_exclusive)`。
+fn section_containing(lines: &[&str], line_idx: usize) -> Option<(usize, usize)> {
+    let mut start = line_idx.min(lines.len().saturating_sub(1));
+    while top_key(lines[start]).is_none() {
+        if start == 0 {
+            return None;
+        }
+        start -= 1;
+    }
+    top_section_span(lines, start)
+}
+
+/// doc 的 apply 项 → 可读模板 `(entry, path, text)`（单趟遍历）。
+fn applied_templates_of(doc_path: &str, doc_text: &str) -> Vec<(String, String, String)> {
+    let root = find_project_root(doc_path);
+    let dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current_top: Option<&str> = None;
+    for line in doc_text.lines() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        if current_top != Some("apply") {
+            continue;
+        }
+        let Some(entry) = line
+            .trim_start()
+            .strip_prefix("- ")
+            .map(|s| s.trim().trim_matches('"').to_string())
+        else {
+            continue;
+        };
+        if entry.is_empty() || !seen.insert(entry.clone()) {
+            continue;
+        }
+        let tpath = resolve_apply_path_local(&root, &dir, &entry);
+        if tpath.is_empty() {
+            continue;
+        }
+        if let Some(text) = read_doc_text(&tpath) {
+            out.push((entry, tpath, text));
+        }
+    }
+    out
+}
+
+/// ⑫ 官方 AmperMoveToTemplateIntention：光标顶层段 → 已引用模板。
+/// product（语义核心）与 apply（引用面）不移动；模板已有同顶层键时该
+/// 模板不给动作（纯文本追加会造重复键，不猜合并）。
+fn move_to_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    if is_template_path(doc_path) {
+        return Vec::new(); // 官方语义只从 module.yaml 移出
+    }
+    let templates = applied_templates_of(doc_path, doc_text);
+    if templates.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let mut out = Vec::new();
+    for i in selection.start.line..=selection.end.line.min((lines.len().max(1) - 1) as u32) {
+        let idx_us = i as usize;
+        let Some((start, end)) = section_containing(&lines, idx_us) else {
+            continue;
+        };
+        let Some(key) = top_key(lines[start]) else { continue };
+        if key == "product" || key == "apply" {
+            continue;
+        }
+        let section = lines[start..end].join("\n");
+        for (entry, tpath, template) in &templates {
+            if template.lines().filter_map(top_key).any(|k| k == key) {
+                continue;
+            }
+            // 块删除到 EOF 用文档终点（行数位置），多删不出文件。
+            let del_end = if end < lines.len() {
+                Position::new(end as u32, 0)
+            } else {
+                Position::new(lines.len() as u32, 0)
+            };
+            out.push(CodeAction {
+                title: format!("Move to template '{entry}'"),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![
+                    (
+                        tpath.clone(),
+                        vec![eof_append_edit(template, &section)],
+                    ),
+                    (
+                        doc_path.to_string(),
+                        vec![TextEdit {
+                            range: Range {
+                                start: Position::new(start as u32, 0),
+                                end: del_end,
+                            },
+                            text: String::new(),
+                        }],
+                    ),
+                ],
+                data: None,
+            });
+        }
+    }
+    out
+}
+
+// ---- 批次2 ⑬：AmperInlineTemplateIntention（模板文件形态）/
+//      AmperInlineTemplateElementIntention ----
+//
+// 官方语义（两 intention 的 before/after）：光标在模板文件的顶层段
+// （InlineTemplate 模板文件形态）或段内单个元素（InlineTemplateElement）
+// → 内容合并进**全部引用模块**，模板中删除该段/元素。合并语义：模块无
+// 该顶层键 → 文件尾追加段；同键且双方列表 → 元素级追加（缩进对齐模块
+// 段内首项）；同键非列表 → 该模块不可合并。任一引用模块不可合并 → 整体
+// 不给动作（部分内联会让其余模块在模板删段后丢配置，语义不安全）。
+
+/// 引用模板 `tpath` 的模块（module.yaml 路径 + 文本 + 模块目录）。单趟
+/// 收集：`find_files` 一次枚举工程 module.yaml，逐个读一次并解析 apply 项
+/// （IPC 数 = 1 + 模块数，与 682d1e0 单趟索引同型纪律）。
+fn modules_referencing(tpath: &str) -> Vec<(String, String, String)> {
+    let Some(project) = openidea_plugin::host::project_of(tpath) else {
+        return Vec::new();
+    };
+    let Ok(module_paths) = project.find_files("**/module.yaml", 200) else {
+        return Vec::new();
+    };
+    let root = find_project_root(tpath);
+    let mut out = Vec::new();
+    for path in module_paths {
+        let Some(text) = read_doc_text(&path) else {
+            continue;
+        };
+        let dir = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if module_applies(&text, &root, &dir, tpath) {
+            out.push((path, text, dir));
+        }
+    }
+    out
+}
+
+/// 模块 doc 的 apply 项解析后是否含 `tpath`（//path 相对项目根、其余相对
+/// 模块目录，与 `resolve_apply_path_local` 同语义）。
+fn module_applies(doc_text: &str, root: &str, dir: &str, tpath: &str) -> bool {
+    let mut current_top: Option<&str> = None;
+    for line in doc_text.lines() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        if current_top != Some("apply") {
+            continue;
+        }
+        let Some(entry) = line
+            .trim_start()
+            .strip_prefix("- ")
+            .map(|s| s.trim().trim_matches('"'))
+        else {
+            continue;
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        let resolved = resolve_apply_path_local(root, dir, entry);
+        if !resolved.is_empty() && resolved.replace('\\', "/") == tpath.replace('\\', "/") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 光标所指的单个列表元素块（`- ` 项及其嵌套续行，止于下一个同缩进项/
+/// 空行/更浅缩进）。返回 `(start, end_exclusive, 行文本)`。
+fn list_item_span(lines: &[&str], idx: usize) -> Option<(usize, usize, Vec<String>)> {
+    let line = lines.get(idx)?;
+    if !line.trim_start().starts_with("- ") {
+        return None;
+    }
+    let indent = line.len() - line.trim_start().len();
+    let mut end = idx + 1;
+    while end < lines.len() {
+        let l = lines[end];
+        if l.trim().is_empty() {
+            break;
+        }
+        let ind = l.len() - l.trim_start().len();
+        if ind < indent || (ind == indent && l.trim_start().starts_with("- ")) {
+            break;
+        }
+        end += 1;
+    }
+    Some((idx, end, lines[idx..end].iter().map(|s| s.to_string()).collect()))
+}
+
+/// 把元素行重缩进：按首个元素行原缩进 `from` 到目标缩进 `to` 的差值平移
+/// 每行（嵌套续行同差值，不小于 0）。
+fn reindent(items: &[String], from: usize, to: usize) -> String {
+    let delta = to as isize - from as isize;
+    let mut out = String::new();
+    for (j, item) in items.iter().enumerate() {
+        if j > 0 {
+            out.push('\n');
+        }
+        let t = item.trim_start();
+        let ind = item.len() - t.len();
+        let new_ind = (ind as isize + delta).max(0) as usize;
+        for _ in 0..new_ind {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+/// 目标模块 text 的 `key` 段追加元素块：无段 → 文件尾追加 `key:` + 原样
+/// 元素；同键列表段 → 段尾按首项缩进追加；同键非列表 → None（不猜）。
+fn append_items_to_section(
+    doc_text: &str,
+    key: &str,
+    items: &[String],
+) -> Option<TextEdit> {
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let ki = lines.iter().position(|l| top_key(l) == Some(key))?;
+    let Some((_, seg_end)) = top_section_span(&lines, ki) else {
+        return None;
+    };
+    let first = lines[ki..seg_end]
+        .iter()
+        .find(|l| l.trim_start().starts_with("- "))?;
+    let target_indent = first.len() - first.trim_start().len();
+    let item_indent = items[0].len() - items[0].trim_start().len();
+    let reindented = reindent(items, item_indent, target_indent);
+    let last = seg_end - 1; // top_section_span 已剔尾部空行
+    let at = Position::new(last as u32, utf16_len(lines[last]));
+    Some(TextEdit {
+        range: Range { start: at, end: at },
+        text: format!("\n{reindented}"),
+    })
+}
+
+/// 无段模块的文件尾整段追加（`key:` + 元素原样保留模板缩进）。
+fn append_section_to_eof(doc_text: &str, key: &str, items: &[String]) -> TextEdit {
+    let mut addition = format!("{key}:\n");
+    for item in items {
+        addition.push_str(item);
+        addition.push('\n');
+    }
+    eof_append_edit(doc_text, &addition)
+}
+
+/// ⑬ 统一入口：光标在模板文件段头（段级）或 `- ` 元素行（元素级）。
+/// 删除侧：段级删 `[start, end)`；元素级删元素块，段内再无内容时连段头
+/// 一起删（官方 after 元素版模板整段消失）。
+fn inline_from_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    if !is_template_path(doc_path) {
+        return Vec::new();
+    }
+    let refs = modules_referencing(doc_path);
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let last_line = lines.len().saturating_sub(1) as u32;
+    let mut out = Vec::new();
+    for i in selection.start.line..=selection.end.line.min(last_line) {
+        let idx_us = i as usize;
+        let Some(line) = lines.get(idx_us) else { continue };
+        let Some((si, ei)) = section_containing(&lines, idx_us) else {
+            continue;
+        };
+        let Some(key) = top_key(lines[si]) else { continue };
+        let is_element = line.trim_start().starts_with("- ") && idx_us > si;
+        let (del_start, del_end, payload): (usize, usize, Vec<String>) = if is_element {
+            let Some((istart, iend, items)) = list_item_span(&lines, idx_us) else {
+                continue;
+            };
+            // 元素块盖满段内内容 → 连段头删（官方 after 模板整段消失）。
+            if istart == si + 1 && iend == ei {
+                (si, ei, items)
+            } else {
+                (istart, iend, items)
+            }
+        } else {
+            let section_lines: Vec<String> = lines[si..ei].iter().map(|s| s.to_string()).collect();
+            (si, ei, section_lines)
+        };
+        // 元素级的合并载荷是元素块；段级是整段下除段头外的行。
+        let merge_items: Vec<String> = if is_element {
+            payload
+        } else {
+            lines[si + 1..ei].iter().map(|s| s.to_string()).collect::<Vec<String>>()
+        };
+        if merge_items.iter().all(|l| l.trim().is_empty()) {
+            continue; // 空段无内容可内联
+        }
+        // 每个引用模块的合并编辑；任一不可合并 → 整体放弃。
+        let mut ref_edits: Vec<(String, TextEdit)> = Vec::new();
+        for (path, text, _) in &refs {
+            let edit = if text.lines().any(|l| top_key(l) == Some(key)) {
+                append_items_to_section(text, key, &merge_items)
+            } else if is_element {
+                Some(append_section_to_eof(text, key, &merge_items))
+            } else {
+                // 段级且模块无该键：追加 `key:` + 段内容（段头缩进原样）。
+                let body: Vec<String> = lines[si + 1..ei].iter().map(|s| s.to_string()).collect();
+                Some(append_section_to_eof(text, key, &body))
+            };
+            let Some(edit) = edit else {
+                ref_edits.clear();
+                break;
+            };
+            ref_edits.push((path.clone(), edit));
+        }
+        if ref_edits.is_empty() {
+            continue;
+        }
+        // 模板删除侧（inline_from_template 的 doc 即模板）。
+        let t_del_end = if del_end < lines.len() {
+            Position::new(del_end as u32, 0)
+        } else {
+            Position::new(lines.len() as u32, 0)
+        };
+        let ref_count = ref_edits.len();
+        let mut edits = vec![(
+            doc_path.to_string(),
+            vec![TextEdit {
+                range: Range {
+                    start: Position::new(del_start as u32, 0),
+                    end: t_del_end,
+                },
+                text: String::new(),
+            }],
+        )];
+        for (path, edit) in ref_edits {
+            edits.push((path, vec![edit]));
+        }
+        out.push(CodeAction {
+            title: if is_element {
+                format!("Inline template element into {ref_count} module(s)")
+            } else {
+                format!("Inline template section '{key}' into {ref_count} module(s)")
+            },
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits,
+            data: None,
+        });
+    }
+    out
+}
+
+// ---- 批次2 ⑭：Fix/RemoveTemplateReferenceFix（dangling apply 引用）----
+//
+// 官方 quickFixes 三件套语义按类名（无 before/after 描述）：
+// - RemoveTemplateReferenceFix：删除 dangling 引用项；
+// - FixTemplateReferenceFix：引用改指向存在的最近似模板文件（文件名
+//   编辑距离 ≤2，>2 不猜）；
+// - RenameTemplateFileFix（"Rename template file"）：模板改名时同步引用
+//   ——SDK 07f28f1 无 rename 事件通道，降级不做（引用侧 Fix 已覆盖改
+//   路径语义，报告注明）。
+// 无对应诊断码（官方配对 inspection 属未转发管线），以光标 intention
+// 形态提供：光标在 apply 项上且解析不可读时触发。
+
+fn template_reference_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+    let root = find_project_root(doc_path);
+    let dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let lines_len = doc_text.lines().count();
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if current_top != Some("apply") {
+            continue;
+        }
+        let Some(entry) = line
+            .trim_start()
+            .strip_prefix("- ")
+            .map(|s| s.trim().trim_matches('"'))
+        else {
+            continue;
+        };
+        if entry.is_empty() {
+            continue;
+        }
+        let tpath = resolve_apply_path_local(&root, &dir, entry);
+        if tpath.is_empty() || read_doc_text(&tpath).is_some() {
+            continue; // 干净引用不触发
+        }
+        // Remove：删整行。
+        let del_end = if i + 1 < lines_len {
+            Position::new(idx + 1, 0)
+        } else {
+            Position::new(idx, utf16_len(line))
+        };
+        out.push(CodeAction {
+            title: format!("Remove template reference '{entry}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                doc_path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, 0),
+                        end: del_end,
+                    },
+                    text: String::new(),
+                }],
+            )],
+            data: None,
+        });
+        // Fix：工程内文件名编辑距离 ≤2 的最近似存在模板。
+        let name = entry.rsplit('/').next().unwrap_or(entry);
+        let candidates = openidea_plugin::host::project_of(doc_path)
+            .and_then(|pj| pj.find_files("**/*.module-template.yaml", 200).ok())
+            .unwrap_or_default();
+        let best = candidates
+            .iter()
+            .filter_map(|c| {
+                let cn = c.rsplit(['/', '\\']).next()?;
+                let d = edit_distance(name, cn);
+                (d <= MAX_EDIT_DISTANCE).then_some((d, c.clone()))
+            })
+            .min_by_key(|(d, _)| *d);
+        if let Some((_, target)) = best {
+            let root_n = root.trim_end_matches(['/', '\\']).replace('\\', "/");
+            let target_n = target.replace('\\', "/");
+            let rel = target_n
+                .strip_prefix(&root_n)
+                .map(|r| r.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| target_n.clone());
+            let new_entry = format!("//{rel}");
+            if let Some((start_col, end_col, _)) = dep_item_span(line) {
+                out.push(CodeAction {
+                    title: format!("Fix template reference to '{new_entry}'"),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        doc_path.to_string(),
+                        vec![TextEdit {
+                            range: Range {
+                                start: Position::new(idx, start_col),
+                                end: Position::new(idx, end_col),
+                            },
+                            text: new_entry,
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+        }
     }
     out
 }
@@ -1542,12 +2125,26 @@ mod tests {
     }
 
     #[test]
-    fn inline_template_skipped_when_template_unreadable() {
+    fn unreadable_template_gets_reference_fixes_not_inline() {
         let mock = mock_host("/proj");
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         let path = "/proj/app/module.yaml".to_string();
         let text = "product: jvm/app\napply:\n  - //templates/missing.yaml\n";
-        assert!(code_actions_for(&path, text, sel(2)).is_empty());
+        let actions = code_actions_for(&path, text, sel(2));
+        // InlineTemplate 仍不给（模板不可读），但 dangling 引用触发官方
+        // Fix/RemoveTemplateReferenceFix 的 intention 形态（批次2 ⑭）。
+        assert!(
+            !actions.iter().any(|a| a.title.starts_with("Inline template")),
+            "unreadable template must not offer inline: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title == "Remove template reference '//templates/missing.yaml'"),
+            "dangling reference must offer Remove: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1630,5 +2227,268 @@ mod tests {
                 .iter()
                 .any(|a| a.title == "Use catalog key '$catalog.ktor'")
         );
+    }
+
+    // ---- 批次2 ⑫：AmperMoveToTemplateIntention ----
+
+    #[test]
+    fn move_to_template_offered_and_edits_both_files() {
+        let (_mock, path) = template_project("settings:\n  - x:y:1\n");
+        let text =
+            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        let actions = code_actions_for(&path, text, sel(3));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Move to template '//templates/t.module-template.yaml'")
+            .expect("cursor on a section with an applied template must offer MoveToTemplate");
+        // 编辑一：模板 EOF 追加段。
+        assert_eq!(fix.edits[0].0, "/proj/templates/t.module-template.yaml");
+        assert_eq!(fix.edits[0].1[0].text, "dependencies:\n  - a:b:1\n");
+        // 编辑二：module.yaml 删段（段尾 = EOF → 删到文档终点）。
+        assert_eq!(fix.edits[1].1[0].range.start, Position::new(3, 0));
+        assert_eq!(fix.edits[1].1[0].range.end, Position::new(5, 0));
+    }
+
+    #[test]
+    fn move_to_template_skipped_when_template_has_key() {
+        let (_mock, path) = template_project("dependencies:\n  - c:d:2\n");
+        let text =
+            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        assert!(
+            !code_actions_for(&path, text, sel(3))
+                .iter()
+                .any(|a| a.title.starts_with("Move to template")),
+            "template with the same top key must not be offered"
+        );
+    }
+
+    #[test]
+    fn move_to_template_skipped_on_product_and_apply_lines() {
+        let (_mock, path) = template_project("settings:\n  - x:y:1\n");
+        let text =
+            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        for line in 0..2u32 {
+            assert!(
+                !code_actions_for(&path, text, sel(line))
+                    .iter()
+                    .any(|a| a.title.starts_with("Move to template")),
+                "line {line}: product/apply sections must not move"
+            );
+        }
+    }
+
+    // ---- 批次2 ⑬：模板段/元素内联到引用模块 ----
+
+    /// 两模块工程，两个模块都 apply 同一模板。
+    fn two_module_template_project(template: &str, app_yaml: &str, web_yaml: &str)
+    -> openidea_plugin::mock::MockHost {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //web\n");
+        mock.add_file("/proj/app/module.yaml", app_yaml);
+        mock.add_file("/proj/web/module.yaml", web_yaml);
+        mock.add_file("/proj/templates/common.module-template.yaml", template);
+        mock
+    }
+
+    #[test]
+    fn inline_section_goes_into_all_referencing_modules() {
+        let _mock = two_module_template_project(
+            "dependencies:\n  - io.ktor:ktor-core:1.0\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\n",
+        );
+        let path = "/proj/templates/common.module-template.yaml".to_string();
+        let text = "dependencies:\n  - io.ktor:ktor-core:1.0\n";
+        let actions = code_actions_for(&path, text, sel(0));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Inline template section 'dependencies' into 2 module(s)")
+            .expect("template section must inline into both referencing modules");
+        assert_eq!(fix.edits.len(), 3); // 模板删段 + 两个模块
+        // 模板删段 [0,2)。
+        assert_eq!(fix.edits[0].0, path);
+        assert_eq!(fix.edits[0].1[0].range.start, Position::new(0, 0));
+        assert_eq!(fix.edits[0].1[0].range.end, Position::new(2, 0));
+        // 每个模块：无键 → EOF 追加整段。
+        for e in &fix.edits[1..] {
+            assert_eq!(e.1[0].text, "dependencies:\n  - io.ktor:ktor-core:1.0\n");
+        }
+    }
+
+    #[test]
+    fn inline_section_skipped_when_a_module_conflicts() {
+        // web 的 dependencies 是标量段 → 该模块不可合并 → 整体不给。
+        let _mock = two_module_template_project(
+            "dependencies:\n  - io.ktor:ktor-core:1.0\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\ndependencies: some-scalar\n",
+        );
+        let path = "/proj/templates/common.module-template.yaml".to_string();
+        let text = "dependencies:\n  - io.ktor:ktor-core:1.0\n";
+        assert!(code_actions_for(&path, text, sel(0)).is_empty());
+    }
+
+    #[test]
+    fn inline_element_appends_to_module_lists_and_keeps_section_head() {
+        let _mock = two_module_template_project(
+            "dependencies:\n  - io.ktor:ktor-core:1.0\n  - c:d:2\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\ndependencies:\n  - a:b:1\n",
+            "product: jvm/app\napply:\n  - //templates/common.module-template.yaml\n",
+        );
+        let path = "/proj/templates/common.module-template.yaml".to_string();
+        let text = "dependencies:\n  - io.ktor:ktor-core:1.0\n  - c:d:2\n";
+        // 光标在首个元素（行 1）：段内还有另一元素 → 只删元素、段头保留。
+        let actions = code_actions_for(&path, text, sel(1));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Inline template element into 2 module(s)")
+            .expect("cursor on a list element must offer InlineTemplateElement");
+        assert_eq!(fix.edits.len(), 3);
+        // 模板只删元素行 [1,2)。
+        assert_eq!(fix.edits[0].1[0].range.start, Position::new(1, 0));
+        assert_eq!(fix.edits[0].1[0].range.end, Position::new(2, 0));
+        // app 模块（已有列表）→ 段尾追加，缩进对齐首项。
+        let app_edit = fix
+            .edits
+            .iter()
+            .find(|e| e.0 == "/proj/app/module.yaml")
+            .expect("app edit");
+        assert_eq!(app_edit.1[0].range.start, Position::new(4, 9));
+        assert_eq!(app_edit.1[0].text, "\n  - io.ktor:ktor-core:1.0");
+        // web 模块（无键）→ EOF 追加整段。
+        let web_edit = fix
+            .edits
+            .iter()
+            .find(|e| e.0 == "/proj/web/module.yaml")
+            .expect("web edit");
+        assert_eq!(web_edit.1[0].text, "dependencies:\n  - io.ktor:ktor-core:1.0\n");
+    }
+
+    #[test]
+    fn inline_from_template_not_offered_on_module_yaml() {
+        // ⑬ 只在模板文件上触发；module.yaml 的 apply 项走 ⑩ 全文内联。
+        let (_mock, path) = template_project("settings:\n  - x:y:1\n");
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\n";
+        assert!(
+            !code_actions_for(&path, text, sel(2))
+                .iter()
+                .any(|a| a.title.contains("Inline template section")),
+            "module.yaml must not offer the template-file inline form"
+        );
+    }
+
+    // ---- 批次2 ⑭：dangling apply 引用修复 ----
+
+    #[test]
+    fn template_reference_fix_to_nearest_sibling() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        // 引用差一个字符（编辑距离 1）：dangling。
+        mock.add_file(
+            "/proj/app/module.yaml",
+            "product: jvm/app\napply:\n  - //templates/t.module-template.yam\n",
+        );
+        mock.add_file("/proj/templates/t.module-template.yaml", "settings:\n  - x:y:1\n");
+        let path = "/proj/app/module.yaml".to_string();
+        let actions = code_actions_for(&path, "product: jvm/app\napply:\n  - //templates/t.module-template.yam\n", sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.title
+                    == "Fix template reference to '//templates/t.module-template.yaml'"
+            })
+            .expect("nearest sibling within edit distance 2 must be offered");
+        let edit = &fix.edits[0].1[0];
+        assert_eq!(edit.range.start, Position::new(2, 4));
+        assert_eq!(edit.text, "//templates/t.module-template.yaml");
+        assert!(actions.iter().any(|a| a.title.starts_with("Remove template reference")));
+        let _ = mock;
+    }
+
+    #[test]
+    fn dangling_reference_far_from_any_template_gives_no_fix() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file(
+            "/proj/app/module.yaml",
+            "product: jvm/app\napply:\n  - //templates/zzzzzz.module-template.yaml\n",
+        );
+        mock.add_file("/proj/templates/t.module-template.yaml", "settings:\n  - x:y:1\n");
+        let path = "/proj/app/module.yaml".to_string();
+        let actions = code_actions_for(&path, "product: jvm/app\napply:\n  - //templates/zzzzzz.module-template.yaml\n", sel(2));
+        assert!(
+            !actions.iter().any(|a| a.title.starts_with("Fix template reference")),
+            "edit distance > 2 must not guess: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+        assert!(
+            actions.iter().any(|a| a.title.starts_with("Remove template reference")),
+            "Remove is always offered for a dangling reference"
+        );
+        let _ = mock;
+    }
+
+    // ---- 批次2 ⑫⑬⑭：模板文件服务面 ----
+
+    #[test]
+    fn missing_product_not_offered_in_template_file() {
+        let _mock = mock_host("/p");
+        let actions = code_actions_for("/p/t.module-template.yaml", "dependencies:\n  - a:b:1\n", sel(0));
+        assert!(
+            !actions.iter().any(|a| a.title.starts_with("Insert 'product")),
+            "templates are partial files: no missing-product fix"
+        );
+    }
+
+    #[test]
+    fn template_file_gets_unknown_key_rename() {
+        let _mock = mock_host("/p");
+        let actions = code_actions_for("/p/t.module-template.yaml", "dependenciesa:\n  - a:b:1\n", sel(0));
+        assert!(
+            actions.iter().any(|a| a.title == "Rename to 'dependencies'"),
+            "template files share the module.yaml schema: {:?}",
+            actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+        );
+    }
+
+    // ---- 批次2 ⑨ 增强：libs.versions.toml 形态 ----
+
+    #[test]
+    fn create_catalog_uses_gradle_versions_catalog_when_present() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/libs.versions.toml", "[libraries]\nother = \"y:y:1\"\n");
+        let path = "/proj/app/module.yaml".to_string();
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.title
+                    == "Create catalog entry 'ktor-client-core' and use '$libs.ktor.client.core'"
+            })
+            .expect("libs.versions.toml project must get the official toml-form CreateCatalog");
+        // 别名取 artifact 段原形，条目追加进已存在且到 EOF 的 [libraries] 节。
+        assert_eq!(fix.edits[0].0, "/proj/libs.versions.toml");
+        assert_eq!(
+            fix.edits[0].1[0].text,
+            "ktor-client-core = \"io.ktor:ktor-client-core:3.2.0\"\n"
+        );
+        assert_eq!(fix.edits[1].1[0].text, "$libs.ktor.client.core");
+        let _ = mock;
+    }
+
+    #[test]
+    fn create_catalog_skipped_without_any_catalog_file() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        let path = "/proj/app/module.yaml".to_string();
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(
+            !actions.iter().any(|a| a.title.starts_with("Create catalog entry")),
+            "SDK 07f28f1 has no file-creation channel: no catalog file, no action"
+        );
+        let _ = mock;
     }
 }
