@@ -1,9 +1,12 @@
-//! Per-module run/test execution configurations (Task 5).
+//! Per-module run/test execution configurations (Task 5; P8 2026-12-17).
 //!
-//! Pure core over an injected `read` closure: every module gets a `kotlin test
-//! -m <id>` configuration; modules whose product is `jvm/app` additionally get
-//! a `kotlin run -m <id>` configuration. The list is capped at 900 entries
-//! (the host keeps at most 1000 / 4 MiB) with a log when truncated.
+//! Pure core over an injected `read` closure: every module gets a `kotlin
+//! test -m <id>` and a plain `kotlin run -m <id>` configuration — runnability
+//! is decided by the Kotlin Toolchain CLI itself, not by product gating
+//! (measured: `kotlin run` without `-m` defaults to the app module, and the
+//! CLI accepts kmp/lib modules too). Compose modules additionally get a
+//! hot-reload configuration. The list is capped at 900 entries (the host
+//! keeps at most 1000 / 4 MiB) with a log when truncated.
 //!
 //! The export callback path must only read files: no window host API
 //! (pick/input/notify) is ever touched here.
@@ -84,32 +87,128 @@ pub fn config_id_kind(module: &str, kind: &str) -> String {
     format!("kt.{slug}.{kind}")
 }
 
-/// 计划二 Task 2：module.yaml 平台 token / product type → CLI `run -p` 值。
-///
-/// 事实源（本机 kotlin 0.14.1 实测，2026-12-16）：`-p` 只接受叶平台名，
-/// family 名被拒——`invalid choice: ios. Did you mean one of iosSimulatorArm64,
-/// iosArm64, iosX64?`；`invalid choice: desktop.`（无建议）。与 schema_data
-/// `product.type` 枚举（android/app、ios/app、macos/app、linux/app、
-/// windows/app、wasm-js/app、js/app）对齐，product type 直接给出该应用的
-/// 典型宿主平台值。`jvm`/`jvm/app` 也映射（kmp 库的 compose hot-reload 用）。
-pub fn cli_platform(token: &str) -> Option<&'static str> {
-    match token {
-        "android" | "android/app" => Some("android"),
-        "jvm" | "jvm/app" => Some("jvm"),
-        "iosArm64" | "iosSimulatorArm64" | "iosX64" | "ios/app" => Some("iosSimulatorArm64"),
-        "wasmJs" | "wasm-js/app" => Some("wasmJs"),
-        "js" | "js/app" => Some("js"),
-        "macosArm64" | "macosX64" | "macos/app" => Some("macosArm64"),
-        "linuxX64" | "linuxArm64" | "linux/app" => Some("linuxX64"),
-        "mingwX64" | "windows/app" => Some("mingwX64"),
-        _ => None,
+/// compose 启用的纯文本判定（module.yaml 本体或 apply 模板链上的任一文件）。
+/// 两种官方习语：`compose: enabled`（`settings:` 下的单行式）与
+/// `compose:` 块内紧跟 `enabled: true`（dsm_mobile templates/ 模板实测形）。
+fn text_compose_enabled(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "compose: enabled" {
+            return true;
+        }
+        if t == "compose:" {
+            // `compose:` 块的首个非空非注释行是 `enabled: true` → 启用。
+            let enabled = lines[i + 1..]
+                .iter()
+                .find(|l| {
+                    let s = l.trim();
+                    !s.is_empty() && !s.starts_with('#')
+                })
+                .is_some_and(|next| next.trim() == "enabled: true");
+            if enabled {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 解析 `apply:` 引用清单（Amper 模板机制）：块式
+/// `apply:\n  - //templates/x.module-template.yaml` 与内联
+/// `apply: [//a, //b]` 两种形态。无 `apply:` → 空。
+fn apply_entries(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_list = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("apply:") {
+            if let (Some(open), Some(close)) = (rest.find('['), rest.rfind(']')) {
+                // 内联列表形态。
+                out.extend(
+                    rest[open + 1..close]
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('"').to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+            } else if rest.trim().is_empty() {
+                in_list = true;
+            }
+            continue;
+        }
+        if in_list {
+            if let Some(item) = t.strip_prefix("- ") {
+                let item = item.trim().trim_matches('"').to_string();
+                if !item.is_empty() {
+                    out.push(item);
+                }
+            } else {
+                // 列表结束（进入下一个键）。
+                in_list = false;
+            }
+        }
+    }
+    out
+}
+
+/// `//path` 相对项目根解析；其余条目相对当前文件所在目录解析。
+fn resolve_apply_path(root: &str, dir: &str, entry: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    if let Some(rest) = entry.strip_prefix("//") {
+        if rest.is_empty() {
+            return String::new();
+        }
+        format!("{root}/{rest}")
+    } else if dir.is_empty() {
+        entry.to_string()
+    } else {
+        let dir = dir.trim_end_matches(['/', '\\']);
+        format!("{dir}/{entry}")
     }
 }
 
-/// 官方文档习语：`settings:` 下 `compose: enabled` 行（整行去空白后精确
-/// 等于）→ 该模块启用 Compose（compose hot-reload 的前提）。
-pub fn module_compose_enabled(text: &str) -> bool {
-    text.lines().any(|l| l.trim() == "compose: enabled")
+fn compose_via_chain(
+    root: &str,
+    dir: &str,
+    text: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
+    if text_compose_enabled(text) {
+        return true;
+    }
+    for entry in apply_entries(text) {
+        let path = resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue; // 防环：已访问过的模板不再展开。
+        }
+        if let Some(t) = read(&path) {
+            let pdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if compose_via_chain(root, &pdir, &t, read, visited) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// P8：判定模块是否启用 Compose——先看 module.yaml 本体，再沿 `apply:`
+/// 引用的模板链（`//path` 相对 root 解析）逐级查找 compose 标记。防环
+/// （visited 集合）；模板读失败按非 compose 处理。
+pub fn module_compose_enabled(
+    root: &str,
+    dir: &str,
+    module_yaml: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    compose_via_chain(root, dir, module_yaml, read, &mut visited)
 }
 
 /// One runnable configuration request: its id kind suffix and extra args.
@@ -118,54 +217,30 @@ struct RunSpec {
     extra: Vec<String>,
 }
 
-/// 计划二 Task 2（P2③）：一模块的 run 配置请求集（不含 test）。
-/// - `jvm/app`：通用 `run -m <id>`（Ktor/Spring 模板模块同为 jvm/app，由此
-///   覆盖）；compose 启用时追加 hot-reload 配置。
-/// - 其余 app 型 product（android/ios/macos/linux/windows/wasm-js/js）：按
-///   [`cli_platform`] 映射产一条 `-p <platform>` 配置；无映射不产配置。
-/// - `kmp/lib` 等库：不产 run；compose + jvm 平台时产 hot-reload（CLI
-///   --help：hot reload 适用 desktop 应用与有 JVM 平台的库）。
-fn run_specs_for(m: &ToolchainModule, module_yaml: Option<&str>) -> Vec<RunSpec> {
-    let compose = module_yaml.is_some_and(module_compose_enabled);
+/// P8（2026-12-17 裁定）：一模块的 run 配置请求集（不含 test）。
+/// - 每个模块一律产纯 `run -m <id>`（可运行性由 CLI 自身判定，不做 product
+///   门控；实测 `kotlin run -m` 接受 kmp/lib 等库模块）。
+/// - compose 启用时追加 hot-reload：`jvm/app` 无需 `-p`（product 即 jvm）；
+///   `kmp/lib` 需 jvm 平台且带 `-p jvm`（CLI --help：hot reload 适用 desktop
+///   应用与有 JVM 平台的库）。
+/// - 不再产 `run.<platform>` 平台专用条目（`-p` 仅多 main 时由 CLI 需要，
+///   默认自动判定）。
+fn run_specs_for(m: &ToolchainModule, compose: bool) -> Vec<RunSpec> {
+    let mut specs = vec![RunSpec { kind: "run".into(), extra: Vec::new() }];
     let has_jvm = m.platforms.as_ref().is_some_and(|ps| ps.iter().any(|p| p == "jvm"));
     match m.product.as_ref() {
-        Some(ProductKind::JvmApp) => {
-            let mut specs = vec![RunSpec { kind: "run".into(), extra: Vec::new() }];
-            if compose {
-                specs.push(RunSpec { kind: "hot-reload".into(), extra: vec!["--compose-hot-reload".into()] });
-            }
-            specs
+        Some(ProductKind::JvmApp) if compose => {
+            specs.push(RunSpec { kind: "hot-reload".into(), extra: vec!["--compose-hot-reload".into()] });
         }
-        Some(ProductKind::Other(ty)) if m.platforms.is_none() => match cli_platform(ty) {
-            Some(p) if p != "jvm" => vec![RunSpec { kind: format!("run.{p}"), extra: vec!["-p".into(), p.into()] }],
-            _ => Vec::new(),
-        },
-        Some(ProductKind::Other(ty)) => {
-            // 带 platforms 列表的 map 型 product：逐平台映射，无映射的平台跳过。
-            m.platforms
-                .as_ref()
-                .map(|ps| {
-                    ps.iter()
-                        .filter_map(|p| cli_platform(p).map(|c| (p.clone(), c)))
-                        .map(|(_, c)| RunSpec { kind: format!("run.{c}"), extra: vec!["-p".into(), c.into()] })
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    cli_platform(ty)
-                        .filter(|p| *p != "jvm")
-                        .map(|p| vec![RunSpec { kind: format!("run.{p}"), extra: vec!["-p".into(), p.into()] }])
-                        .unwrap_or_default()
-                })
+        Some(ProductKind::Kmp) if compose && has_jvm => {
+            specs.push(RunSpec {
+                kind: "hot-reload".into(),
+                extra: vec!["-p".into(), "jvm".into(), "--compose-hot-reload".into()],
+            });
         }
-        Some(ProductKind::Kmp) => {
-            if compose && has_jvm {
-                vec![RunSpec { kind: "hot-reload".into(), extra: vec!["-p".into(), "jvm".into(), "--compose-hot-reload".into()] }]
-            } else {
-                Vec::new()
-            }
-        }
-        _ => Vec::new(),
+        _ => {}
     }
+    specs
 }
 
 fn cwd_for(root: &str, m: &ToolchainModule) -> String {
@@ -188,15 +263,17 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
     let mut configs = Vec::new();
     for m in &project.modules {
         configs.push(config(root, m, "test", true, "test"));
-        // 计划二 Task 2（P2③）：读模块 module.yaml 判断 compose（纯文本判定，
-        // 读失败按非 compose 处理），再按 product/platform 发 run 配置。
+        // P8：compose 判定跟随 apply 模板链（读失败按非 compose），再发
+        // 全模块 plain run +（compose 时）hot-reload。
         let dir = if m.path.is_empty() {
             root.trim_end_matches(['/', '\\']).to_string()
         } else {
             format!("{root}/{}", m.path.replace('\\', "/"))
         };
-        let module_yaml = read(&format!("{dir}/module.yaml"));
-        for spec in run_specs_for(m, module_yaml.as_deref()) {
+        let compose = read(&format!("{dir}/module.yaml"))
+            .map(|yaml| module_compose_enabled(root, &dir, &yaml, read))
+            .unwrap_or(false);
+        for spec in run_specs_for(m, compose) {
             configs.push(config_with(root, m, "run", false, &spec.kind, &spec.extra));
         }
     }
@@ -220,9 +297,9 @@ pub fn configurations_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> 
 }
 
 /// Task 14：从 `path`（文件）向上找最近的 `module.yaml`，返回
-/// `(module id, 配置 id)`。`test=true` → `kt.<slug>.test`（任何模块都有）；
-/// `test=false` → `kt.<slug>.run`（仅 jvm/app 模块存在该配置，仍返回 id，
-/// 由调用方在 start_run 失败时提示）。slug 规则见 `config_id`（Task 15）。
+/// `(module id, 配置 id)`。`test=true` → `kt.<slug>.test`；`test=false` →
+/// `kt.<slug>.run`。P8：每个模块都有 plain run 配置，两种 kind 均直接返回
+/// id（start_run 失败由调用方提示）。slug 规则见 `config_id`（Task 15）。
 /// 不在任何模块内 → `None`。
 ///
 /// 向上搜索不会越过项目根（`root` 之外不认），路径分隔符 `/`、`\` 均可。
@@ -423,9 +500,10 @@ mod tests {
 
     #[test]
     fn two_modules_yield_three_configs() {
+        // P8：每个模块一律 test + plain run 共 6 条（可运行性交由 CLI）。
         let read = mem_two_modules();
         let configs = configurations_for("proj", &read);
-        assert_eq!(configs.len(), 4, "2 test + 1 run for jvm/app + 1 test for the other modules");
+        assert_eq!(configs.len(), 6, "3 test + 3 plain run");
         let test_app = &configs[0].launch.config;
         assert_eq!(test_app.id, "kt.app.test");
         assert_eq!(test_app.name, "app (Toolchain test)");
@@ -445,10 +523,13 @@ mod tests {
         assert!(!run_app.test, "run configuration must set test: false");
         assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
 
-        // Non-app modules get test only.
+        // kmp/lib 与 jvm/lib 也各得 test + plain run。
         assert_eq!(configs[2].launch.config.id, "kt.lib.test");
         assert_eq!(configs[2].output_mode, OutputMode::Pipes);
-        assert_eq!(configs[3].launch.config.id, "kt.noprod.test");
+        assert_eq!(configs[3].launch.config.id, "kt.lib.run");
+        assert_eq!(configs[3].launch.config.args, vec!["run", "-m", "lib"]);
+        assert_eq!(configs[4].launch.config.id, "kt.noprod.test");
+        assert_eq!(configs[5].launch.config.id, "kt.noprod.run");
     }
 
     #[test]
@@ -504,9 +585,9 @@ mod tests {
     }
 
     #[test]
-    fn app_product_types_map_to_their_cli_platform() {
-        // 实测 CLI（本机 0.14.1）：-p 只接受叶平台名（family 名如 ios/macos/
-        // desktop 被拒：invalid choice）。映射表：product type → -p 值。
+    fn app_product_types_emit_plain_run_without_platform_flag() {
+        // P8 裁定（2026-12-17）：可运行性由 CLI 自身判定，插件不做 product
+        // 门控——每个模块一律产纯 `run -m <id>`，不再产 `-p` 平台条目。
         let cases: [(&str, &str); 7] = [
             ("android/app", "android"),
             ("ios/app", "iosSimulatorArm64"),
@@ -516,27 +597,34 @@ mod tests {
             ("wasm-js/app", "wasmJs"),
             ("js/app", "js"),
         ];
-        for (ty, platform) in cases {
+        for (ty, _platform) in cases {
             let text = format!("product: {ty}\n");
             let read = mem_one_module("mob", &text);
             let runs = run_specs("proj", &read);
             assert_eq!(runs.len(), 1, "{ty} must emit exactly one run config");
-            assert_eq!(runs[0].0, format!("kt.mob.run.{platform}"), "{ty} id must embed the platform");
-            assert_eq!(runs[0].1, ["run", "-m", "mob", "-p", platform].iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{ty} args");
+            assert_eq!(runs[0].0, "kt.mob.run", "{ty} id must be the plain run id");
+            assert_eq!(runs[0].1, vec!["run", "-m", "mob"], "{ty} args must not embed -p");
         }
     }
 
     #[test]
-    fn unknown_product_type_emits_no_run_config() {
+    fn unknown_product_type_still_gets_plain_run() {
         let read = mem_one_module("web", "product: web/app\n");
-        assert!(run_specs("proj", &read).is_empty(), "no platform mapping → no run config");
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 1, "every module gets a plain run config");
+        assert_eq!(runs[0].0, "kt.web.run");
+        assert_eq!(runs[0].1, vec!["run", "-m", "web"]);
     }
 
     #[test]
-    fn kmp_library_without_jvm_app_gets_no_run_configs() {
-        // 库模块不可 run：无 platforms、有 platforms 均不产 run 配置。
+    fn kmp_library_gets_plain_run() {
+        // P8：kmp/lib 也产纯 run（可运行性交由 CLI 判定）；非 compose 不产
+        // hot-reload。
         let read = mem_one_module("lib", "product: {type: kmp/lib, platforms: [android, iosArm64]}\n");
-        assert!(run_specs("proj", &read).is_empty());
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "kt.lib.run");
+        assert_eq!(runs[0].1, vec!["run", "-m", "lib"]);
     }
 
     #[test]
@@ -553,11 +641,14 @@ mod tests {
     #[test]
     fn compose_kmp_library_hot_reload_targets_jvm() {
         // CLI --help：hot reload 适用 desktop 应用与有 JVM 平台的库。
+        // P8：kmp/lib 同时保留纯 run + hot-reload 两条。
         let read = mem_one_module("cmp", "product: {type: kmp/lib, platforms: [android, jvm]}\nsettings:\n  compose: enabled\n");
         let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, "kt.cmp.hot-reload");
-        assert_eq!(runs[0].1, vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]);
+        assert_eq!(runs.len(), 2, "plain run + hot-reload");
+        assert_eq!(runs[0].0, "kt.cmp.run");
+        assert_eq!(runs[0].1, vec!["run", "-m", "cmp"]);
+        assert_eq!(runs[1].0, "kt.cmp.hot-reload");
+        assert_eq!(runs[1].1, vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]);
     }
 
     #[test]
@@ -587,6 +678,87 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "kt.server.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "server"]);
+    }
+
+    // ---- P8：compose 判定跟随 apply 模板链 ----
+
+    /// A project where `app/module.yaml` pulls in the given template files.
+    fn mem_module_with_templates(module_text: &str, templates: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let module_text = module_text.to_string();
+        let templates: Vec<(String, String)> = templates
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        move |path: &str| {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("proj/project.yaml") {
+                Some("modules: [app]\n".to_string())
+            } else if norm.ends_with("proj/app/module.yaml") {
+                Some(module_text.clone())
+            } else {
+                templates.iter().find(|(p, _)| norm.ends_with(p)).map(|(_, t)| t.clone())
+            }
+        }
+    }
+
+    #[test]
+    fn compose_dep_only_in_apply_template_yields_hot_reload() {
+        // 模板经 `apply:` 引入（`//path` 相对 root 解析），compose enabled
+        // 只出现在模板内容里：jvm/app 模块仍须发 hot-reload。
+        let read = mem_module_with_templates(
+            "product: jvm/app\napply:\n  - //templates/compose.module-template.yaml\n",
+            &[("proj/templates/compose.module-template.yaml", "settings:\n  compose:\n    enabled: true\n")],
+        );
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 2, "plain run + hot-reload");
+        assert_eq!(runs[0].0, "kt.app.run");
+        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[1].1, vec!["run", "-m", "app", "--compose-hot-reload"]);
+    }
+
+    #[test]
+    fn kmp_lib_compose_via_template_targets_jvm_hot_reload() {
+        // dsm_mobile shared 形态：kmp/lib + jvm 平台，compose 依赖经 apply
+        // 模板引入 → 纯 run + hot-reload（-p jvm）。
+        let read = mem_module_with_templates(
+            "product: {type: kmp/lib, platforms: [android, jvm]}\napply:\n  - //templates/compose.module-template.yaml\n",
+            &[("proj/templates/compose.module-template.yaml", "settings:\n  compose:\n    enabled: true\n")],
+        );
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, "kt.app.run");
+        assert_eq!(runs[1].0, "kt.app.hot-reload");
+        assert_eq!(runs[1].1, vec!["run", "-m", "app", "-p", "jvm", "--compose-hot-reload"]);
+    }
+
+    #[test]
+    fn apply_chain_is_followed_through_nested_templates() {
+        // 模板自身再 apply 下一级模板：compose 标记在最深层也能命中。
+        let read = mem_module_with_templates(
+            "product: jvm/app\napply:\n  - //templates/a.module-template.yaml\n",
+            &[
+                ("proj/templates/a.module-template.yaml", "apply:\n  - //templates/b.module-template.yaml\n"),
+                ("proj/templates/b.module-template.yaml", "settings:\n  compose:\n    enabled: true\n"),
+            ],
+        );
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 2, "compose found through nested apply chain");
+        assert_eq!(runs[1].0, "kt.app.hot-reload");
+    }
+
+    #[test]
+    fn apply_cycle_and_missing_template_are_non_compose() {
+        // 环（a→b→a）与读失败的模板都不得 panic 或死循环：按非 compose。
+        let read = mem_module_with_templates(
+            "product: jvm/app\napply:\n  - //templates/a.module-template.yaml\n  - //templates/missing.yaml\n",
+            &[
+                ("proj/templates/a.module-template.yaml", "apply:\n  - //templates/b.module-template.yaml\n"),
+                ("proj/templates/b.module-template.yaml", "apply:\n  - //templates/a.module-template.yaml\n"),
+            ],
+        );
+        let runs = run_specs("proj", &read);
+        assert_eq!(runs.len(), 1, "cycle + unreadable template → plain run only");
+        assert_eq!(runs[0].0, "kt.app.run");
     }
 
     #[test]
