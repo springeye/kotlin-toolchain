@@ -1,12 +1,14 @@
 //! Per-module run/test execution configurations (Task 5; P8 2026-12-17).
 //!
 //! Pure core over an injected `read` closure: every module gets a `kotlin
-//! test -m <id>` and a plain `kotlin run -m <id>` configuration — runnability
-//! is decided by the Kotlin Toolchain CLI itself, not by product gating
-//! (measured: `kotlin run` without `-m` defaults to the app module, and the
-//! CLI accepts kmp/lib modules too). Compose modules additionally get a
-//! hot-reload configuration. The list is capped at 900 entries (the host
-//! keeps at most 1000 / 4 MiB) with a log when truncated.
+//! test -m <id>` configuration; app products additionally get `kotlin run`
+//! configurations. Library products (`kmp/lib`, `jvm/lib`, `<x>/lib`) get no
+//! run entry at all — 2026-12-17 user ruling: the CLI accepting a `run -m`
+//! for a library does not mean the IDE should offer a run configuration for
+//! it, and the official JetBrains producer excludes libraries from Run
+//! (tests are kept — libraries are testable). Compose-enabled app modules
+//! additionally get a hot-reload configuration. The list is capped at 900
+//! entries (the host keeps at most 1000 / 4 MiB) with a log when truncated.
 //!
 //! The export callback path must only read files: no window host API
 //! (pick/input/notify) is ever touched here.
@@ -29,8 +31,9 @@ pub const MAX_CONFIGS: usize = 900;
 ///   （execution.rs:535）：`[a-z0-9][a-z0-9._-]*` ≤64 → 冒号非法，
 ///   分隔一律用 `.`（Task 15 教训的推广）；
 /// - 九个前缀两两互不为前缀，前端 `startsWith` 归属无歧义；
-/// - `kt-kotlin` 为通用兜底：kmp/lib、jvm/lib、未知 product 的可运行
-///   平台由 CLI 判定，插件不臆断（P8 裁定的延伸）。
+/// - `kt-kotlin` 为通用兜底：kmp/lib、jvm/lib、未知 product 的 test 配置
+///   走此前缀（库模块现只产 test 不产 run——2026-12-17 裁定）；未知
+///   app 型 product 的可运行平台由 CLI 判定，插件不臆断。
 pub const RUN_CONFIG_TYPES: &[&str] = &[
     "kt-android", "kt-ios", "kt-jvm", "kt-macos", "kt-linux", "kt-windows", "kt-wasm-js", "kt-js", "kt-kotlin",
 ];
@@ -53,6 +56,19 @@ pub fn config_type(m: &ToolchainModule) -> &'static str {
             _ => "kt-kotlin",
         },
         None => "kt-kotlin",
+    }
+}
+
+/// 库模块判定（2026-12-17 用户裁定：库模块不能运行，不出现在 run 配置
+/// 中；test 配置保留）。覆盖官方 schema 的 lib product 集：`kmp/lib`
+/// （[`ProductKind::Kmp`]）、`jvm/lib`（[`ProductKind::JvmLib`]）与任意
+/// `<x>/lib`（[`ProductKind::Other`]）。`jvm/app`、平台 app 与无 product
+/// 的模块不算库（可运行性由 CLI 判定，配置仍提供）。
+fn is_library_product(m: &ToolchainModule) -> bool {
+    match m.product.as_ref() {
+        Some(ProductKind::JvmLib) | Some(ProductKind::Kmp) => true,
+        Some(ProductKind::Other(t)) => t.ends_with("/lib"),
+        Some(ProductKind::JvmApp) | None => false,
     }
 }
 
@@ -273,34 +289,27 @@ struct RunSpec {
     extra: Vec<String>,
 }
 
-/// P8（2026-12-17 裁定）：一模块的 run 配置请求集（不含 test）。
-/// - 每个模块一律产纯 `run -m <id>`（可运行性由 CLI 自身判定，不做 product
-///   门控；实测 `kotlin run -m` 接受 kmp/lib 等库模块）。
-/// - compose 启用时追加 hot-reload：`jvm/app` 无需 `-p`（product 即 jvm）；
-///   `kmp/lib` 需 jvm 平台且带 `-p jvm`（CLI --help：hot reload 适用 desktop
-///   应用与有 JVM 平台的库）。
-/// - 不再产 `run.<platform>` 平台专用条目（`-p` 仅多 main 时由 CLI 需要，
+/// 一模块的 run 配置请求集（不含 test）。
+/// - **库模块返回空**（2026-12-17 用户裁定：`kmp/lib`/`jvm/lib`/`<x>/lib`
+///   不能运行，不产任何 run 类配置——CLI 接受 ≠ IDE 提供入口，对齐官方
+///   producer 库模块排除 Run；test 不受影响，库可测试）。
+/// - 其余模块产纯 `run -m <id>`（可运行平台由 CLI 判定）。
+/// - compose 启用时追加 hot-reload：`jvm/app` 无需 `-p`（product 即 jvm）。
+/// - 不产 `run.<platform>` 平台专用条目（`-p` 仅多 main 时由 CLI 需要，
 ///   默认自动判定）。
 fn run_specs_for(m: &ToolchainModule, compose: bool) -> Vec<RunSpec> {
+    if is_library_product(m) {
+        return Vec::new();
+    }
     let mut specs = vec![RunSpec {
         kind: "run".into(),
         extra: Vec::new(),
     }];
-    let has_jvm = m
-        .platforms
-        .as_ref()
-        .is_some_and(|ps| ps.iter().any(|p| p == "jvm"));
     match m.product.as_ref() {
         Some(ProductKind::JvmApp) if compose => {
             specs.push(RunSpec {
                 kind: "hot-reload".into(),
                 extra: vec!["--compose-hot-reload".into()],
-            });
-        }
-        Some(ProductKind::Kmp) if compose && has_jvm => {
-            specs.push(RunSpec {
-                kind: "hot-reload".into(),
-                extra: vec!["-p".into(), "jvm".into(), "--compose-hot-reload".into()],
             });
         }
         _ => {}
@@ -599,11 +608,17 @@ mod tests {
     }
 
     #[test]
-    fn two_modules_yield_three_configs() {
-        // P8：每个模块一律 test + plain run 共 6 条（可运行性交由 CLI）。
+    fn libraries_get_tests_but_no_run_config() {
+        // 2026-12-17 用户裁定：库模块（kmp/lib、jvm/lib）不能运行，不出现在
+        // run conf 中（CLI 接受 ≠ IDE 提供入口，对齐官方 producer）；test
+        // 保留——库可测试。
         let read = mem_two_modules();
         let configs = configurations_for("proj", &read);
-        assert_eq!(configs.len(), 6, "3 test + 3 plain run");
+        assert_eq!(
+            configs.len(),
+            4,
+            "app: test+run；lib(kmp/lib) 与 noprod(jvm/lib)：仅 test"
+        );
         let test_app = &configs[0].launch.config;
         assert_eq!(test_app.id, "kt-jvm.app.test");
         assert_eq!(test_app.name, "app (Toolchain test)");
@@ -631,13 +646,18 @@ mod tests {
         assert!(!run_app.test, "run configuration must set test: false");
         assert_eq!(run_app.cwd.as_deref(), Some("proj/app"));
 
-        // kmp/lib 与 jvm/lib 也各得 test + plain run。
+        // 两个库模块只各得一条 test，且全表无任何指向它们的 run。
         assert_eq!(configs[2].launch.config.id, "kt-kotlin.lib.test");
         assert_eq!(configs[2].output_mode, OutputMode::Pipes);
-        assert_eq!(configs[3].launch.config.id, "kt-kotlin.lib.run");
-        assert_eq!(configs[3].launch.config.args, vec!["run", "-m", "lib"]);
-        assert_eq!(configs[4].launch.config.id, "kt-kotlin.noprod.test");
-        assert_eq!(configs[5].launch.config.id, "kt-kotlin.noprod.run");
+        assert!(configs[2].launch.config.test);
+        assert_eq!(configs[3].launch.config.id, "kt-kotlin.noprod.test");
+        assert!(configs[3].launch.config.test);
+        assert!(
+            !configs
+                .iter()
+                .any(|c| c.launch.config.id.ends_with(".lib.run")),
+            "library modules must never get a run config"
+        );
     }
 
     #[test]
@@ -698,8 +718,8 @@ mod tests {
 
     #[test]
     fn app_product_types_emit_plain_run_with_platform_type_prefix() {
-        // P8 裁定（2026-12-17）：可运行性由 CLI 自身判定，插件不做 product
-        // 门控——每个模块一律产纯 `run -m <id>`，不再产 `-p` 平台条目。
+        // P8 裁定（2026-12-17）：非库模块一律产纯 `run -m <id>`，不再产 `-p`
+        // 平台条目（库模块已被 run_specs_for 整体排除，见库模块专项测试）。
         // P9：id 前缀按 product 映射到平台类型（图标与表单归属）。
         let cases: [(&str, &str); 7] = [
             ("android/app", "kt-android"),
@@ -728,23 +748,37 @@ mod tests {
     fn unknown_product_type_still_gets_plain_run() {
         let read = mem_one_module("web", "product: web/app\n");
         let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 1, "every module gets a plain run config");
+        assert_eq!(runs.len(), 1, "non-library module gets a plain run config");
         assert_eq!(runs[0].0, "kt-kotlin.web.run");
         assert_eq!(runs[0].1, vec!["run", "-m", "web"]);
     }
 
     #[test]
-    fn kmp_library_gets_plain_run() {
-        // P8：kmp/lib 也产纯 run（可运行性交由 CLI 判定）；非 compose 不产
-        // hot-reload。
+    fn kmp_library_gets_tests_but_no_run_config() {
+        // 2026-12-17 裁定：kmp/lib 是库模块，不能运行 → 不产任何 run 类配置
+        // （含 hot-reload）；test 保留。
         let read = mem_one_module(
             "lib",
             "product: {type: kmp/lib, platforms: [android, iosArm64]}\n",
         );
-        let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, "kt-kotlin.lib.run");
-        assert_eq!(runs[0].1, vec!["run", "-m", "lib"]);
+        let configs = configurations_for("proj", &read);
+        assert_eq!(configs.len(), 1, "test only — no run for kmp/lib");
+        assert!(configs[0].launch.config.test);
+        assert_eq!(configs[0].launch.config.id, "kt-kotlin.lib.test");
+        assert!(!configs.iter().any(|c| !c.launch.config.test));
+    }
+
+    #[test]
+    fn jvm_and_unknown_lib_products_get_no_run_config() {
+        // `jvm/lib`（JvmLib）与任意 `<x>/lib`（Other，如 web/lib）同为库模块。
+        for ty in ["jvm/lib", "web/lib"] {
+            let text = format!("product: {ty}\n");
+            let read = mem_one_module("dep", &text);
+            let configs = configurations_for("proj", &read);
+            assert_eq!(configs.len(), 1, "{ty}: test only");
+            assert!(configs[0].launch.config.test, "{ty}");
+            assert_eq!(configs[0].launch.config.id, "kt-kotlin.dep.test", "{ty}");
+        }
     }
 
     #[test]
@@ -759,22 +793,18 @@ mod tests {
     }
 
     #[test]
-    fn compose_kmp_library_hot_reload_targets_jvm() {
-        // CLI --help：hot reload 适用 desktop 应用与有 JVM 平台的库。
-        // P8：kmp/lib 同时保留纯 run + hot-reload 两条。
+    fn compose_kmp_library_excluded_from_run_and_hot_reload() {
+        // CLI --help：hot reload 技术上适用有 JVM 平台的库，但 IDE 入口按
+        // 官方 producer 排除库模块（2026-12-17 裁定：CLI 接受 ≠ IDE 提供
+        // 入口）——kmp/lib + jvm + compose 只产 test。
         let read = mem_one_module(
             "cmp",
             "product: {type: kmp/lib, platforms: [android, jvm]}\nsettings:\n  compose: enabled\n",
         );
-        let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 2, "plain run + hot-reload");
-        assert_eq!(runs[0].0, "kt-kotlin.cmp.run");
-        assert_eq!(runs[0].1, vec!["run", "-m", "cmp"]);
-        assert_eq!(runs[1].0, "kt-kotlin.cmp.hot-reload");
-        assert_eq!(
-            runs[1].1,
-            vec!["run", "-m", "cmp", "-p", "jvm", "--compose-hot-reload"]
-        );
+        let configs = configurations_for("proj", &read);
+        assert_eq!(configs.len(), 1, "test only — library excluded from run");
+        assert!(configs[0].launch.config.test);
+        assert_eq!(configs[0].launch.config.id, "kt-kotlin.cmp.test");
     }
 
     #[test]
@@ -858,9 +888,10 @@ mod tests {
     }
 
     #[test]
-    fn kmp_lib_compose_via_template_targets_jvm_hot_reload() {
+    fn compose_kmp_library_via_template_excluded_from_run() {
         // dsm_mobile shared 形态：kmp/lib + jvm 平台，compose 依赖经 apply
-        // 模板引入 → 纯 run + hot-reload（-p jvm）。
+        // 模板引入 → 库模块整体排除 run/hot-reload（compose 判定链路仍被
+        // 执行，只是结果不产出 run 类配置），仅 test。
         let read = mem_module_with_templates(
             "product: {type: kmp/lib, platforms: [android, jvm]}\napply:\n  - //templates/compose.module-template.yaml\n",
             &[(
@@ -868,14 +899,10 @@ mod tests {
                 "settings:\n  compose:\n    enabled: true\n",
             )],
         );
-        let runs = run_specs("proj", &read);
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].0, "kt-kotlin.app.run");
-        assert_eq!(runs[1].0, "kt-kotlin.app.hot-reload");
-        assert_eq!(
-            runs[1].1,
-            vec!["run", "-m", "app", "-p", "jvm", "--compose-hot-reload"]
-        );
+        let configs = configurations_for("proj", &read);
+        assert_eq!(configs.len(), 1, "test only — library excluded from run");
+        assert!(configs[0].launch.config.test);
+        assert_eq!(configs[0].launch.config.id, "kt-kotlin.app.test");
     }
 
     #[test]

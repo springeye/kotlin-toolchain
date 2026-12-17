@@ -3,7 +3,22 @@
 All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-> 中文对照段落在每个小节末尾（Chinese summaries follow each section）。
+> 中文对照段落在每个小节末尾（Chinese summaries follow each section）.
+
+## [Unreleased]
+
+### Fixed
+
+- Library modules (`kmp/lib`, `jvm/lib`, any `<x>/lib` product) no longer
+  get run configurations: they cannot be run, so they must not appear in
+  the run configurations list. Test configurations are kept (libraries
+  remain testable). UI entry points now follow the official JetBrains
+  plugin producer behavior instead of raw CLI acceptance.
+
+> 中文对照：库模块（`kmp/lib`、`jvm/lib`、任意 `<x>/lib` product）不再生成
+> run 配置——库模块不能运行，不得出现在运行配置列表中；test 配置保留（库
+> 可测试）。UI 入口对齐官方 JetBrains 插件 producer 行为，不再以「CLI 接受」
+> 为由提供库模块 run 入口。
 
 ## [0.1.0] - 2026-12-17
 
