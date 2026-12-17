@@ -63,6 +63,7 @@ mod console_view;
 mod catalogrefs;
 mod inlays;
 mod rename;
+mod lsinstall;
 
 use openidea_plugin::{
     Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
@@ -929,6 +930,7 @@ impl Plugin for Main {
             "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
             "kt-init" => kt_init_command(ctx, arg),
             "kt-new" => kt_new_command(ctx, arg),
+            "kt-install-lsp" => lsinstall::install_command(),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -1453,6 +1455,58 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].program, "kotlin");
         assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+    }
+
+    /// kt-install-lsp：未装 + 授权齐 → 写脚本并 open_log_tab 委托宿主执行。
+    #[test]
+    fn lsp_installer_opens_log_tab() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["process:powershell"]);
+        let mut m = Main;
+        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let text = result.expect("hint text");
+        assert!(text.contains("369 MB archive"), "start hint: {text}");
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].key, "kt-install-lsp");
+        assert_eq!(tabs[0].log.program, "powershell");
+        assert!(
+            tabs[0]
+                .log
+                .args
+                .iter()
+                .any(|a| a.ends_with("install-kotlin-lsp.ps1"))
+        );
+    }
+
+    /// kt-install-lsp：已有当前版本标记 → 回显已装路径与注册配置，不重复下载。
+    #[test]
+    fn lsp_installer_is_idempotent() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["process:powershell"]);
+        let dir = openidea_plugin::host::fs::plugin_dir().unwrap();
+        let marker = format!("{dir}/.installed-kotlin-lsp-{}", lsinstall::LSP_VERSION);
+        openidea_plugin::host::fs::write_file(&marker, "C:\\lsp\\bin\\intellij-server.exe").unwrap();
+        let mut m = Main;
+        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let text = result.expect("echo text");
+        assert!(text.contains("already installed"), "{text}");
+        assert!(text.contains("C:\\lsp\\bin\\intellij-server.exe"));
+        assert!(text.contains("project.yaml, module.yaml"));
+        assert!(mock.log_tabs().is_empty(), "must not re-download");
+    }
+
+    /// kt-install-lsp：无 process:powershell 授权 → 输出手动指引（URL + SHA）。
+    #[test]
+    fn lsp_installer_falls_back_to_manual_hint() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        let mut m = Main;
+        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let text = result.expect("manual hint");
+        assert!(text.contains("Manual install"), "{text}");
+        assert!(text.contains(lsinstall::ZIP_URL));
+        assert!(text.contains(lsinstall::EXPECTED_SHA256));
+        assert!(mock.log_tabs().is_empty());
     }
 
     #[test]
