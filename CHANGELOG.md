@@ -9,6 +9,27 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Template refactoring quick-fixes** — the cursor-driven intention set now
+  covers the official Amper template refactoring surface: move a section from
+  `module.yaml` into an applied template (`Move to template`), inline a
+  template section or a single element into every referencing module
+  (`Inline template section/element`), and repair dangling `apply` references
+  (`Remove template reference`, plus `Fix template reference to …` for the
+  nearest existing template within edit distance 2). `*.module-template.yaml`
+  files now share the `module.yaml` fix surface (key rename and friends).
+  Catalog extraction additionally prefers the Gradle versions catalog with
+  the official artifact-alias form and `$libs.*` references, keeping the
+  yaml catalog as the fallback.
+
+> 中文对照：**模板重构 quick-fix**——光标动作集补齐官方 Amper 模板重构面：
+> 段移入已 apply 的模板（`Move to template`）、模板段/单元素内联到全部引用
+> 模块（`Inline template section/element`）、悬空 `apply` 引用修复
+> （`Remove template reference`，以及文件名编辑距离 ≤2 的最近似存在模板的
+> `Fix template reference to …`）。`*.module-template.yaml` 现共享
+> `module.yaml` 的修复面（键 rename 等）。catalog 提取优先写 Gradle 版本
+> 目录（官方 artifact 别名形态 + `$libs.*` 引用），yaml catalog 保留为
+> 回退形态。
+
 - **Version-upgrade inlay arrows** — when the versions catalog declares the
   same Maven artifact under several keys with different versions, references
   to the outdated key now show an official-shaped `/* 1.0 → 1.1 */` arrow

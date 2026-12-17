@@ -36,6 +36,11 @@ plugin itself does no compiler integration (see
   and product platform expansion, plus `/* 1.0 → 1.1 */` version-upgrade
   arrows when the catalog declares a newer version of the same artifact.
 - **Rename** — cross-file rename of `libs.versions.toml` catalog keys.
+- **Quick fixes & intentions** — nearest-key rename, product fixes, and the
+  official refactoring surface: catalog ↔ Maven coordinate conversion
+  (extract / inline), template refactoring (move a section to a template,
+  inline a template section or element into all referencing modules), and
+  dangling `apply` reference fixes, mirroring the official Amper intentions.
 - **Run/test configurations** — per-module `kotlin run` / `kotlin test`
   configurations exported from `project.yaml` / `module.yaml`, with
   platform-specific run targets for app products and Compose Hot-Reload
