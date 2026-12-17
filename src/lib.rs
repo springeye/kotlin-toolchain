@@ -309,7 +309,9 @@ impl Providers for Main {
         // Since::New 键（Task 5 深度下钻 + Review Focus 3）。P10-B/D3-1 补全
         // 上下文接线：doc_text 驱动「排除已写键」，product.platforms 驱动
         // 「平台适用过滤」（p10-b 留下的 with_context 新入口正式接管）。
+        // product.type 驱动官方 @ProductTypeSpecific 门控（pluginInfo 等）。
         let module_platforms = module_platforms_of(&doc.text);
+        let product_type = product_type_of(&doc.text);
         let mut items = completion::module_yaml_completions_with_context(
             &prefix,
             at_line_start,
@@ -317,6 +319,7 @@ impl Providers for Main {
             completion::cached_cli_version(),
             Some(&doc.text),
             &module_platforms,
+            product_type.as_deref(),
             Some((root.as_str(), doc.path.as_str(), &read)),
         );
         items.extend(completion::catalog_completions(&keys, &prefix));
@@ -433,6 +436,59 @@ fn module_platforms_of(doc_text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Extracts the module's `product.type` value for the official
+/// `@ProductTypeSpecific` completion gate (2026-12-17). Handles the same
+/// three `product:` forms as [`module_platforms_of`]: the inline map
+/// (`product: {type: kmp/lib, platforms: [android, jvm]}`), the block form
+/// (`product:` followed by an indented `type: ...`) and the shorthand
+/// scalar (`product: jvm/app` — the whole value is the type). `None` when
+/// absent or unparseable — an unknown type keeps all keys ungated, mirroring
+/// the platform filter's "unknown platforms keep all keys" semantics.
+fn product_type_of(doc_text: &str) -> Option<String> {
+    let unquote = |v: &str| -> String {
+        v.trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string()
+    };
+    let mut in_block = false;
+    for line in doc_text.lines() {
+        let t = line.trim();
+        if in_block {
+            let indented = line.starts_with(' ') || line.starts_with('\t');
+            if !indented {
+                // The `product:` block ended without a `type` key.
+                return None;
+            }
+            if let Some(rest) = t.strip_prefix("type:") {
+                let v = unquote(rest);
+                return if v.is_empty() { None } else { Some(v) };
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("product:") {
+            let rest = rest.trim();
+            if rest.starts_with('{') {
+                // Inline map: the value after the first `type` key, up to the
+                // next `,` / closing `}`.
+                let pos = rest.find("type")?;
+                let after = rest[pos + "type".len()..].trim_start();
+                let after = after.strip_prefix(':').unwrap_or(after);
+                let v = unquote(after.split([',', '}']).next().unwrap_or(""));
+                return if v.is_empty() { None } else { Some(v) };
+            }
+            if rest.is_empty() {
+                in_block = true;
+                continue;
+            }
+            // Shorthand scalar: the whole rest is the type value.
+            let v = unquote(rest);
+            return if v.is_empty() { None } else { Some(v) };
+        }
+    }
+    None
 }
 
 /// Splits `[a, b]` / `a, b` / bare value into platform names.
@@ -2004,6 +2060,46 @@ mod tests {
         // 标量 product / 无 product / 解析不出 → 空不过滤。
         assert_eq!(module_platforms_of("product: jvm/app\n"), vec!["jvm"]);
         assert!(module_platforms_of("description: x\n").is_empty());
+    }
+
+    /// @ProductTypeSpecific 门控的 product.type 提取（2026-12-17）：三形态
+    /// 与 module_platforms_of 同构——inline 映射、块式、标量 shorthand；
+    /// 缺失/无 type/解析不出 → None（未知类型不过滤）。
+    #[test]
+    fn product_type_extracts_inline_block_and_shorthand() {
+        const KMP_LIB: &str = "kmp/lib";
+        const JVM_PLUGIN: &str = "jvm/amper-plugin";
+        // inline 映射形态。
+        assert_eq!(
+            product_type_of("product: {type: kmp/lib, platforms: [android, jvm]}\n")
+                .as_deref(),
+            Some(KMP_LIB)
+        );
+        // 块式形态（type 在 platforms 之前/之后都要能取到）。
+        assert_eq!(
+            product_type_of("product:\n  type: kmp/lib\n  platforms: [jvm]\n").as_deref(),
+            Some(KMP_LIB)
+        );
+        assert_eq!(
+            product_type_of("product:\n  platforms: [jvm]\n  type: jvm/amper-plugin\n").as_deref(),
+            Some(JVM_PLUGIN)
+        );
+        // 标量 shorthand：整体即 type。
+        assert_eq!(product_type_of("product: jvm/amper-plugin\n").as_deref(), Some(JVM_PLUGIN));
+        assert_eq!(product_type_of("product: kmp/lib\n").as_deref(), Some(KMP_LIB));
+        // 带引号的值同样去引号。
+        assert_eq!(
+            product_type_of("product:\n  type: \"kmp/lib\"\n").as_deref(),
+            Some(KMP_LIB)
+        );
+        // 无 product / 块式缺 type / inline 缺 type / product 无值 → None。
+        assert!(product_type_of("description: x\n").is_none());
+        assert!(product_type_of("product:\n  platforms: [jvm]\n").is_none());
+        assert!(product_type_of("product: {platforms: [android]}\n").is_none());
+        assert!(product_type_of("product:\n").is_none());
+        assert!(product_type_of("product:\n  type:\n  platforms: [jvm]\n").is_none());
+        // `product:` 块在无缩进行处结束（type 未声明 → None）。
+        assert!(product_type_of("product:\ndependencies:\n").is_none());
     }
 
     /// P10-W4C：三形态补测——列表项去引号、块形态被同层兄弟键截断、

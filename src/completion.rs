@@ -150,6 +150,21 @@ fn subkey_allowed_by_platform(path: &[String], name: &str, platforms: &[String])
     }
 }
 
+/// Product-type gate (official `@ProductTypeSpecific` / schema `ptypes`):
+/// the annotation is a vararg OR list, so a gated key is suggested only when
+/// the module's `product.type` value is one of `ptypes`. Keys without the
+/// annotation (`ptypes` empty) and positions with an unknown product type
+/// (`None` — no `product:` yet, unparseable) are never gated, matching the
+/// "unknown platforms keep all keys" principle of the platform filter.
+fn entry_allowed_by_product_type(ptypes: &[&str], product_type: Option<&str>) -> bool {
+    match product_type {
+        // Unknown type (no `product:` yet, unparseable): keep all keys —
+        // mirroring the platform filter's "unknown platforms keep all keys".
+        None => true,
+        Some(pt) => ptypes.is_empty() || ptypes.iter().any(|p| *p == pt),
+    }
+}
+
 /// The chain of ancestor mapping keys above `up_to_line` (0-based, exclusive):
 /// lines `key:` with the smallest unclaimed indentation stack as parents.
 /// List items, comments and lines at or after `up_to_line` are ignored.
@@ -212,22 +227,39 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
 /// suggestion path passes the real set, while a typed key prefix passes
 /// empty: the user may be about to re-suggest an existing key, and the
 /// official path-walk model does not exclude written keys either.
-fn top_key_items(cli: (u32, u32, u32), written: &[String]) -> Vec<CompletionItem> {
+fn top_key_items(
+    cli: (u32, u32, u32),
+    written: &[String],
+    product_type: Option<&str>,
+) -> Vec<CompletionItem> {
+    let module_top = schema_data::top_keys(SchemaFile::Module);
+    let project_top = schema_data::top_keys(SchemaFile::Project);
+    // A name is gated out only when every same-named top entry (Module and
+    // Project trees) carries a ptypes gate that excludes the module's type.
+    let gated_out = |name: &str| -> bool {
+        module_top
+            .iter()
+            .chain(project_top.iter())
+            .filter(|e| e.name == name)
+            .all(|e| !entry_allowed_by_product_type(e.ptypes, product_type))
+    };
     let mut items: Vec<CompletionItem> = all_top_keys()
         .iter()
         .filter(|k| {
-            !schema_data::top_keys(SchemaFile::Module)
-                .into_iter()
-                .chain(schema_data::top_keys(SchemaFile::Project))
+            !module_top
+                .iter()
+                .chain(project_top.iter())
                 .any(|e| matches!(e.since, Since::New) && e.name == **k)
                 && !written.iter().any(|w| w == **k)
+                && !gated_out(k)
         })
         .map(|k| item(k, CompletionKind::Property, None))
         .collect();
     if new_keys_allowed(cli) {
-        for entry in schema_data::top_keys(SchemaFile::Module) {
+        for entry in &module_top {
             if matches!(entry.since, Since::New)
                 && !entry.hidden
+                && entry_allowed_by_product_type(entry.ptypes, product_type)
                 && !items.iter().any(|i| i.label == entry.name)
             {
                 items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
@@ -259,6 +291,7 @@ fn schema_subkeys(
     cli: (u32, u32, u32),
     module_platforms: &[String],
     written: &[String],
+    product_type: Option<&str>,
 ) -> Vec<CompletionItem> {
     let normalized = normalize_schema_path(path);
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
@@ -270,6 +303,11 @@ fn schema_subkeys(
             continue;
         }
         if !subkey_allowed_by_platform(&normalized, entry.name, module_platforms) {
+            continue;
+        }
+        // @ProductTypeSpecific（官方 specificToProducts）：键集语义——官方
+        // provider 在路径模型层即剪枝，非前端职责（前端不知道 product.type）。
+        if !entry_allowed_by_product_type(entry.ptypes, product_type) {
             continue;
         }
         if written.iter().any(|w| w == entry.name) {
@@ -461,15 +499,17 @@ pub fn module_yaml_completions_with_cli(
         None,
         &[],
         None,
+        None,
     )
 }
 
 /// Same as [`module_yaml_completions_with_cli`] with the module context
 /// injected (P10-B/D3-1): `doc_text` carries the lines above the caret (for
-/// the exclude-already-written-keys step) and `module_platforms` the
-/// module's `product.platforms` values (for the platform-applicability
-/// step). `None`/empty keeps the historical unfiltered behavior; the
-/// lib.rs wiring passes the real context.
+/// the exclude-already-written-keys step), `module_platforms` the module's
+/// `product.platforms` values (for the platform-applicability step) and
+/// `product_type` the module's `product.type` value (for the official
+/// `@ProductTypeSpecific` gate, 2026-12-17). `None`/empty keeps the
+/// historical unfiltered behavior; the lib.rs wiring passes the real context.
 pub fn module_yaml_completions_with_context(
     line_prefix: &str,
     at_line_start: bool,
@@ -477,6 +517,7 @@ pub fn module_yaml_completions_with_context(
     cli: (u32, u32, u32),
     doc_text: Option<&str>,
     module_platforms: &[String],
+    product_type: Option<&str>,
     chain: Option<(&str, &str, &dyn Fn(&str) -> Option<String>)>,
 ) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
@@ -485,9 +526,9 @@ pub fn module_yaml_completions_with_context(
         .unwrap_or_default();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            top_key_items(cli, &written)
+            top_key_items(cli, &written, product_type)
         } else {
-            schema_subkeys(parent_path, cli, module_platforms, &written)
+            schema_subkeys(parent_path, cli, module_platforms, &written, product_type)
         };
     }
     if t.starts_with('-') {
@@ -549,7 +590,7 @@ pub fn module_yaml_completions_with_context(
             if !rest.is_empty() {
                 path.push(rest.to_string());
             }
-            return schema_subkeys(&path, cli, module_platforms, &written);
+            return schema_subkeys(&path, cli, module_platforms, &written, product_type);
         }
     }
     if let Some(rest) = t.strip_prefix("product") {
@@ -558,7 +599,7 @@ pub fn module_yaml_completions_with_context(
             .trim_start_matches('{')
             .trim_start();
         if rest.is_empty() {
-            return schema_subkeys(&["product".to_string()], cli, module_platforms, &written);
+            return schema_subkeys(&["product".to_string()], cli, module_platforms, &written, product_type);
         }
         if rest.starts_with("type") {
             return product_type_values();
@@ -587,7 +628,9 @@ pub fn module_yaml_completions_with_context(
     // 不做服务端过滤、打字每键重问插件；前端 completion.ts 以当前词
     // （WORD_BEFORE 点号断词）对 label 做大小写不敏感子序列过滤
     // （pruneItems），故这里返回该位置完整候选表——不按前缀过滤、不排除
-    // 已写键、不做平台过滤（这三层都交前端/上下文场景处理）。
+    // 已写键、不做平台过滤（这三层都交前端/上下文场景处理）。产品类型门控
+    // 例外：官方在路径模型层即按 specificToProducts 剪枝，且前端无从知道
+    // product.type，故此处仍按真实类型过滤（键集语义，非前缀过滤）。
     let mut path: Vec<String> = parent_path.to_vec();
     let parts: Vec<&str> = t.split('.').collect();
     // 点号限定路径：除最后一段外的完整段逐段下钻——先归一（test-/@ 变体，
@@ -604,9 +647,9 @@ pub fn module_yaml_completions_with_context(
         }
     }
     if path.is_empty() {
-        top_key_items(cli, &[])
+        top_key_items(cli, &[], product_type)
     } else {
-        schema_subkeys(&path, cli, &[], &[])
+        schema_subkeys(&path, cli, &[], &[], product_type)
     }
 }
 
@@ -1236,15 +1279,15 @@ mod tests {
         let parent = key_path_at_indent(doc, doc.lines().count(), 0);
         assert!(parent.is_empty(), "{parent:?}");
         let de = labels(&module_yaml_completions_with_context(
-            "de", false, &parent, (0, 14, 1), Some(doc), &[], None,
+            "de", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
         ));
         assert!(de.contains(&"dependencies".to_string()), "de → dependencies: {de:?}");
         let prod = labels(&module_yaml_completions_with_context(
-            "prod", false, &parent, (0, 14, 1), Some(doc), &[], None,
+            "prod", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
         ));
         assert!(prod.contains(&"product".to_string()), "prod → product: {prod:?}");
         let set = labels(&module_yaml_completions_with_context(
-            "set", false, &parent, (0, 14, 1), Some(doc), &[], None,
+            "set", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
         ));
         assert!(set.contains(&"settings".to_string()), "set → settings: {set:?}");
     }
@@ -1258,7 +1301,7 @@ mod tests {
         assert!(parent.is_empty(), "{parent:?}");
         for prefix in ["settings.ko", "settings."] {
             let ls = labels(&module_yaml_completions_with_context(
-                prefix, false, &parent, (0, 14, 1), Some(doc), &[], None,
+                prefix, false, &parent, (0, 14, 1), Some(doc), &[], None, None,
             ));
             assert!(
                 ls.contains(&"kotlin".to_string()),
@@ -1275,7 +1318,7 @@ mod tests {
         let parent = key_path_at_indent(doc, doc.lines().count(), 0);
         assert!(parent.is_empty(), "{parent:?}");
         let ls = labels(&module_yaml_completions_with_context(
-            "", true, &parent, (0, 14, 1), Some(doc), &[], None,
+            "", true, &parent, (0, 14, 1), Some(doc), &[], None, None,
         ));
         assert!(
             ls.contains(&"repositories".to_string()),
@@ -1298,7 +1341,7 @@ mod tests {
         let parent = key_path_at_indent(doc, 3, 2);
         assert_eq!(parent, vec!["settings"]);
         let ls = labels(&module_yaml_completions_with_context(
-            "  ", true, &parent, (0, 14, 1), Some(doc), &[], None,
+            "  ", true, &parent, (0, 14, 1), Some(doc), &[], None, None,
         ));
         assert!(ls.contains(&"jvm".to_string()), "settings 子键在列: {ls:?}");
         assert!(
@@ -1380,6 +1423,7 @@ mod tests {
             Some(doc),
             &[],
             None,
+            None,
         );
         let ls = labels(&items);
         assert!(
@@ -1395,6 +1439,7 @@ mod tests {
             (0, 14, 1),
             Some(doc),
             &[],
+            None,
             None,
         );
         let ls = labels(&items);
@@ -1557,6 +1602,7 @@ mod tests {
             (0, 14, 1),
             Some(doc),
             &[],
+            None,
             None,
         )
         .into_iter()
@@ -2026,7 +2072,7 @@ mod tests {
         // 平台、native 需 ios；platforms 未知（空）不过滤。
         let path = ["settings".to_string()];
         let all =
-            module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[], None);
+            module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[], None, None);
         let jvm_only = module_yaml_completions_with_context(
             "    ",
             true,
@@ -2034,6 +2080,7 @@ mod tests {
             (0, 14, 1),
             None,
             &["jvm".to_string()],
+            None,
             None,
         );
         let jvm_android = module_yaml_completions_with_context(
@@ -2043,6 +2090,7 @@ mod tests {
             (0, 14, 1),
             None,
             &["jvm".to_string(), "android".to_string()],
+            None,
             None,
         );
         assert!(
@@ -2062,11 +2110,94 @@ mod tests {
     }
 
     #[test]
+    fn product_type_gates_plugininfo_and_specific_keys() {
+        // @ProductTypeSpecific（官方 specificToProducts，2026-12-17 门控）：
+        // pluginInfo 仅 jvm/amper-plugin 模块建议；mainClass 仅 jvm/app；
+        // native 仅桌面三类型；未知类型（None）不过滤（与平台过滤同原则）。
+        const PLUGININFO_KEY: &str = "pluginInfo";
+        const MAIN_CLASS_KEY: &str = "mainClass";
+        const NATIVE_KEY: &str = "native";
+        const NEW_CLI: (u32, u32, u32) = (0, 16, 0);
+        // 顶层（at_line_start，CLI 0.16）：kmp/lib 不含 pluginInfo。
+        let kmp = labels(&module_yaml_completions_with_context(
+            "", true, &[], NEW_CLI, None, &[], Some("kmp/lib"), None,
+        ));
+        assert!(
+            !kmp.contains(&PLUGININFO_KEY.to_string()),
+            "kmp/lib must not suggest pluginInfo: {kmp:?}"
+        );
+        // jvm/amper-plugin 模块建议 pluginInfo。
+        let plugin = labels(&module_yaml_completions_with_context(
+            "", true, &[], NEW_CLI, None, &[], Some("jvm/amper-plugin"), None,
+        ));
+        assert!(
+            plugin.contains(&PLUGININFO_KEY.to_string()),
+            "amper-plugin module must suggest pluginInfo: {plugin:?}"
+        );
+        // 未知类型（None）不过滤：pluginInfo 仍在列。
+        let unknown = labels(&module_yaml_completions_with_context(
+            "", true, &[], NEW_CLI, None, &[], None, None,
+        ));
+        assert!(
+            unknown.contains(&PLUGININFO_KEY.to_string()),
+            "unknown product type keeps all keys: {unknown:?}"
+        );
+        // settings.jvm 子键：jvm/app 出 mainClass，kmp/lib 不出。
+        let jvm_path = ["settings".to_string(), "jvm".to_string()];
+        let app = labels(&module_yaml_completions_with_context(
+            "  ", true, &jvm_path, NEW_CLI, None, &[], Some("jvm/app"), None,
+        ));
+        assert!(
+            app.contains(&MAIN_CLASS_KEY.to_string()),
+            "jvm/app must suggest mainClass: {app:?}"
+        );
+        let kmp_jvm = labels(&module_yaml_completions_with_context(
+            "  ", true, &jvm_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+        ));
+        assert!(
+            !kmp_jvm.contains(&MAIN_CLASS_KEY.to_string()),
+            "kmp/lib must not suggest mainClass: {kmp_jvm:?}"
+        );
+        // settings.native：macos/app 出，kmp/lib 不出（platforms 空不过滤平台，
+        // 隔离 ptypes 语义；与 D3-1 平台过滤的并存由既有测试覆盖）。
+        let settings_path = ["settings".to_string()];
+        let macos = labels(&module_yaml_completions_with_context(
+            "  ", true, &settings_path, NEW_CLI, None, &[], Some("macos/app"), None,
+        ));
+        assert!(
+            macos.contains(&NATIVE_KEY.to_string()),
+            "macos/app must suggest native: {macos:?}"
+        );
+        let kmp_settings = labels(&module_yaml_completions_with_context(
+            "  ", true, &settings_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+        ));
+        assert!(
+            !kmp_settings.contains(&NATIVE_KEY.to_string()),
+            "kmp/lib must not suggest native: {kmp_settings:?}"
+        );
+        // typed 通用分支同样被门控（键集语义，官方模型层剪枝）。
+        let typed_kmp = labels(&module_yaml_completions_with_context(
+            "  nat", false, &settings_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+        ));
+        assert!(
+            !typed_kmp.contains(&NATIVE_KEY.to_string()),
+            "typed branch is gated too: {typed_kmp:?}"
+        );
+        let typed_macos = labels(&module_yaml_completions_with_context(
+            "  nat", false, &settings_path, NEW_CLI, None, &[], Some("macos/app"), None,
+        ));
+        assert!(
+            typed_macos.contains(&NATIVE_KEY.to_string()),
+            "typed branch offers gated key on matching type: {typed_macos:?}"
+        );
+    }
+
+    #[test]
     fn written_keys_excluded_from_suggestions() {
         // D3-1：排除已写键（doc_text 取光标之前的行）。
         let doc = "product:\n  type: jvm/app\ndependencies:\n  - $libs.ktor\n";
         let items =
-            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[], None);
+            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[], None, None);
         let ls = labels(&items);
         assert!(
             !ls.contains(&"product".to_string()),
@@ -2089,6 +2220,7 @@ mod tests {
             (0, 14, 1),
             Some(doc2),
             &[],
+            None,
             None,
         );
         assert!(

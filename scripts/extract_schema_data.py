@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 SCHEMA_DIR = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "schema"
 CATALOG_KT = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend" / "schema" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "catalogs" / "catalog.kt"
 CATALOG_KT_REV = "7b88bba"
+PRODUCT_TYPE_KT = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "schema" / "productType.kt"
 OUT_FILE = REPO / "src" / "schema_data.rs"
 CATALOG_OUT_FILE = REPO / "src" / "catalog_data.rs"
 
@@ -285,6 +286,37 @@ def annotation_arg_text(ann_text: str, name: str) -> str:
     return rest[1:]
 
 
+def parse_product_types() -> dict:
+    """解析 productType.kt 的 ProductType 枚举：枚举名 → product.type 字符串。
+
+    官方事实源：`enum class ProductType(val value: String, ...)`，每个常量的
+    第一个字符串实参即 module.yaml `product.type` 的合法值（toString()=value）。
+    `@ProductTypeSpecific(...)` 注解参数是枚举名，需经本映射转成 value 字符串
+    才能与 YAML 中的 type 值比对。解析结果 < 13 项即报错退出（枚举集漂移不静默）。
+    """
+    if not PRODUCT_TYPE_KT.exists():
+        raise SystemExit(f"FATAL: productType.kt not found: {PRODUCT_TYPE_KT}")
+    text = PRODUCT_TYPE_KT.read_text(encoding="utf-8")
+    open_m = re.search(r"enum class ProductType\(", text)
+    if not open_m:
+        raise SystemExit("FATAL: ProductType enum not found in productType.kt")
+    close_idx = find_matching_brace(text, text.find("{", open_m.end() - 1))
+    body = text[open_m.end():close_idx]
+    # 常量形如 `NAME(\n        "value",`（构造参数首串 = value）
+    out = {}
+    for m in re.finditer(r"^    ([A-Z][A-Z0-9_]+)\(\s*\n?\s*\"([^\"]+)\"", body, re.M):
+        out[m.group(1)] = m.group(2)
+    if len(out) < 13:
+        raise SystemExit(
+            f"FATAL: parsed only {len(out)} ProductType constants (expected >= 13); "
+            f"productType.kt layout drifted — {sorted(out)}"
+        )
+    return out
+
+
+PRODUCT_TYPES_MAP: dict = {}  # main() 阶段填充；parse_props 消费
+
+
 GATE_BY_VAR = {
     "dataframeVersion": "kotlin.dataframe",
     "serializationVersion": "kotlin.serialization",
@@ -486,6 +518,7 @@ def parse_props(cd: ClassDef, enums):
         doc = ""
         known = []
         hidden = False
+        ptypes = []
         for am in ANNOT_RE.finditer(ann_text):
             aname = am.group(0)
             base = aname.split("(")[0].lstrip("@")
@@ -497,8 +530,20 @@ def parse_props(cd: ClassDef, enums):
                 hidden = True
             elif base == "KnownStringValues":
                 known = extract_strings(aname)
+        # @ProductTypeSpecific：官方语义（annotations.kt）为 vararg OR 列表；
+        # 官方生成器转 specificToProducts 集合。此处经 ProductType 枚举映射
+        # 转成 module.yaml `product.type` 的字符串值。未知名显式报错退出。
+        pt_arg = annotation_arg_text(ann_text, "ProductTypeSpecific")
+        if pt_arg:
+            for ename in re.findall(r"ProductType\.(\w+)", pt_arg):
+                if ename not in PRODUCT_TYPES_MAP:
+                    raise SystemExit(
+                        f"FATAL: unknown ProductType.{ename} in @ProductTypeSpecific "
+                        f"(prop {name}) — update mapping from productType.kt"
+                    )
+                ptypes.append(PRODUCT_TYPES_MAP[ename])
         cd.props.append(dict(name=name, decltype=decltype, delegate=delegate, doc=doc, known=known,
-                             hidden=hidden))
+                             hidden=hidden, ptypes=ptypes))
         i += 1
     # 合并父类属性（父在前）
     merged = []
@@ -661,7 +706,8 @@ def build_model():
                 child = node_for_class(bt) if bt in CLASSES else None
                 dep_entries.append(dict(name=pr["name"], kind=kind_for(pr, enums),
                                         doc=pr["doc"], child=child, new=False,
-                                        hidden=pr.get("hidden", False)))
+                                        hidden=pr.get("hidden", False),
+                                        ptypes=pr.get("ptypes", [])))
         for fname, ftype in DEP_UNION_SYNTHETIC:
             if fname not in seen:
                 dep_entries.append(dict(name=fname,
@@ -697,7 +743,8 @@ def build_model():
                 if not doc and child and bt in CLASSES and CLASSES[bt].class_doc:
                     doc = CLASSES[bt].class_doc
                 ents.append(dict(name=pr["name"], kind=kind, doc=doc,
-                                 child=child, new=False, hidden=pr.get("hidden", False)))
+                                 child=child, new=False, hidden=pr.get("hidden", False),
+                                 ptypes=pr.get("ptypes", [])))
         nodes[cls_name] = ents
         order.append(cls_name)
         return "N_" + cls_name
@@ -747,6 +794,7 @@ def dump_paths() -> str:
                     "new": bool(ent["new"]),
                     "kind": ent["kind"],
                     "doc_empty": ent["doc"] == "",
+                    "product_types": list(ent.get("ptypes", [])),
                 })
                 if ent["child"]:
                     walk(ent["child"][2:], path)
@@ -768,9 +816,10 @@ def emit():
         child = "Some(&%s)" % ent["child"] if ent["child"] else "None"
         since = "Since::New" if ent["new"] else "Since::Stable"
         hidden = "true" if ent["hidden"] else "false"
+        ptypes = "&[" + ", ".join(rust_str(p) for p in ent.get("ptypes", [])) + "]"
         return (f'{pad}Def {{ name: {rust_str(ent["name"])}, kind: {ent["kind"]}, '
                 f'doc: {rust_str(ent["doc"])}, since: {since}, hidden: {hidden}, '
-                f'child: {child} }},\n')
+                f'ptypes: {ptypes}, child: {child} }},\n')
 
     out = []
     out.append("//! GENERATED FILE — do not edit by hand.\n")
@@ -780,9 +829,9 @@ def emit():
     out.append("#![allow(non_upper_case_globals)] // 静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
-    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n}\n\n")
+    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub ptypes: &'static [&'static str],\n}\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum SchemaFile {\n    Module,\n    Project,\n}\n\n")
-    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub child: Option<&'static Node>,\n}\n\n")
+    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub ptypes: &'static [&'static str],\n    pub child: Option<&'static Node>,\n}\n\n")
     out.append("pub(crate) struct Node {\n    pub entries: &'static [Def],\n}\n\n")
     for cls in order:
         ent_txt = "".join(emit_entry(e, 4) for e in nodes[cls])
@@ -809,7 +858,7 @@ pub fn top_keys(file: SchemaFile) -> Vec<Entry> {
     };
     node.entries
         .iter()
-        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden })
+        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, ptypes: d.ptypes })
         .collect()
 }
 
@@ -826,7 +875,7 @@ pub fn entries_at(path: &[&str]) -> Vec<Entry> {
         Some(node) => node
             .entries
             .iter()
-            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden })
+            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, ptypes: d.ptypes })
             .collect(),
         None => Vec::new(),
     }
@@ -971,6 +1020,8 @@ TESTS_SRC = r'''
         let top = top_keys(SchemaFile::Module);
         let pi = top.iter().find(|e| e.name == PLUGININFO_KEY).expect("pluginInfo top key");
         assert!(!pi.doc.is_empty(), "pluginInfo must carry the class-level SchemaDoc");
+        // @ProductTypeSpecific(JVM_AMPER_PLUGIN) → 仅 jvm/amper-plugin 模块建议（2026-12-17 门控）。
+        assert_eq!(pi.ptypes, ["jvm/amper-plugin"], "pluginInfo must carry its product-type gate");
         let id = find(&[PLUGININFO_KEY], "id").expect("pluginInfo.id");
         assert!(matches!(id.kind, Kind::Str) && matches!(id.since, Since::New));
         assert!(!id.doc.is_empty(), "pluginInfo.id must carry its prop SchemaDoc");
@@ -979,6 +1030,28 @@ TESTS_SRC = r'''
         assert!(matches!(desc.since, Since::New));
         let sc = find(&[PLUGININFO_KEY], SETTINGS_CLASS_KEY).expect("pluginInfo.settingsClass");
         assert!(matches!(sc.kind, Kind::Str) && !sc.hidden);
+    }
+
+    #[test]
+    fn product_type_specific_contract() {
+        // @ProductTypeSpecific 建模契约（productType.kt 枚举映射，2026-12-17）：
+        // vararg OR 列表 → ptypes 字符串值；无注解键 ptypes 为空。
+        let main_class = find(&[SETTINGS_KEY, "jvm"], "mainClass").expect("settings.jvm.mainClass");
+        assert_eq!(main_class.ptypes, ["jvm/app"], "mainClass must be gated to jvm/app");
+        let native = find(&[SETTINGS_KEY], "native").expect("settings.native");
+        assert_eq!(
+            native.ptypes,
+            ["macos/app", "linux/app", "windows/app"],
+            "native must be gated to the three desktop app types (OR list)"
+        );
+        let app_id = find(&[SETTINGS_KEY, "android"], "applicationId").expect("settings.android.applicationId");
+        assert_eq!(app_id.ptypes, ["android/app"], "applicationId must be gated to android/app");
+        let version_code = find(&[SETTINGS_KEY, "android"], "versionCode").expect("settings.android.versionCode");
+        assert_eq!(version_code.ptypes, ["android/app"]);
+        let product_type = find(&["product"], "type").expect("product.type");
+        assert!(product_type.ptypes.is_empty(), "product.type itself is not gated");
+        let deps_key = find(&[DEPS_KEY], "exported").expect("dependencies.exported");
+        assert!(deps_key.ptypes.is_empty(), "unannotated keys carry no gate");
     }
 '''
 
@@ -993,6 +1066,7 @@ def byte_validate(content: str):
 
 def main():
     global CLASSES, enums
+    PRODUCT_TYPES_MAP.update(parse_product_types())
     classes, enums = parse_files()
     CLASSES = classes
     for cd in classes.values():
