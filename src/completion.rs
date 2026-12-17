@@ -153,7 +153,21 @@ fn subkey_allowed_by_platform(path: &[String], name: &str, platforms: &[String])
 /// The chain of ancestor mapping keys above `up_to_line` (0-based, exclusive):
 /// lines `key:` with the smallest unclaimed indentation stack as parents.
 /// List items, comments and lines at or after `up_to_line` are ignored.
+///
+/// Historical deepest-path variant: the cursor line's own indentation is not
+/// consulted (equivalent to [`key_path_at_indent`] with `usize::MAX`). Hover
+/// and the existing tests keep this shape.
 pub fn key_path_at(text: &str, up_to_line: usize) -> Vec<String> {
+    key_path_at_indent(text, up_to_line, usize::MAX)
+}
+
+/// Same as [`key_path_at`] but aware of the cursor line's own indentation:
+/// a key being typed at indent `N` nests under strictly shallower ancestors,
+/// so stack entries with `indent >= N` are siblings or deeper, not parents.
+/// Without this, a top-level key typed at a file end that sits under a deep
+/// block (or a shallow line after a deeper sibling) resolved to the deepest
+/// chain above and the completion fell through to the wrong level.
+pub fn key_path_at_indent(text: &str, up_to_line: usize, cursor_indent: usize) -> Vec<String> {
     let mut stack: Vec<(usize, &str)> = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if i >= up_to_line {
@@ -180,6 +194,7 @@ pub fn key_path_at(text: &str, up_to_line: usize) -> Vec<String> {
         }
         stack.push((indent, key));
     }
+    stack.retain(|(ind, _)| *ind < cursor_indent);
     stack.into_iter().map(|(_, k)| k.to_string()).collect()
 }
 
@@ -1182,6 +1197,114 @@ mod tests {
 
     fn labels(items: &[CompletionItem]) -> Vec<String> {
         items.iter().map(|i| i.label.clone()).collect()
+    }
+
+    #[test]
+    fn key_path_truncates_by_cursor_indent() {
+        // 真实文件形态（dsm_mobile/shared/module.yaml 尾部）：光标行自身缩进
+        // 约束祖先栈——indent N 只保留缩进 < N 的祖先（同缩进=兄弟）。
+        // 文件尾缩进 0 处输入顶层键时，旧实现把上方最深块链当上下文，顶层
+        // 前缀/行首空补全落空（2026-12-17 dogfood 实测缺陷）。
+        let text = "product:\n  type: kmp/lib\napply:\n  - //t.yaml\ndependencies:\n  - $libs.a\ntest-dependencies:\n  - $libs.b\nsettings:\n  kotlin:\n    version: 1.9\n  compose:\n    enabled: true\n";
+        let end = text.lines().count();
+        // 文件尾缩进 0：顶层键位 → 无祖先。
+        assert!(key_path_at_indent(text, end, 0).is_empty());
+        // 文件尾缩进 2：settings 子键层。
+        assert_eq!(key_path_at_indent(text, end, 2), vec!["settings"]);
+        // `kotlin:` 块内缩进 4（compose 行之前，line 11）：kotlin 子键层。
+        assert_eq!(
+            key_path_at_indent(text, 11, 4),
+            vec!["settings", "kotlin"]
+        );
+        // 缩进 6（compilerPlugins 列表项）：完整链保留。
+        assert_eq!(
+            key_path_at_indent(text, end, 6),
+            vec!["settings", "compose", "enabled"]
+        );
+        // 旧签名（无截断）保持最深链：hover 等既有调用不变。
+        assert_eq!(
+            key_path_at(text, end),
+            vec!["settings", "compose", "enabled"]
+        );
+    }
+
+    #[test]
+    fn typed_prefix_at_file_end_indent_zero_gives_top_keys() {
+        // 缺陷 ②③：文件尾缩进 0 输入 `de` / `prod` → 旧实现上下文解析成
+        // 最深链而落空；截断后顶层键位给全量键表（前端按词过滤）。
+        let doc = "product:\n  type: kmp/lib\napply:\n  - //t.yaml\ndependencies:\n  - $libs.a\ntest-dependencies:\n  - $libs.b\nsettings:\n  kotlin:\n    version: 1.9\n  compose:\n    enabled: true\n";
+        let parent = key_path_at_indent(doc, doc.lines().count(), 0);
+        assert!(parent.is_empty(), "{parent:?}");
+        let de = labels(&module_yaml_completions_with_context(
+            "de", false, &parent, (0, 14, 1), Some(doc), &[], None,
+        ));
+        assert!(de.contains(&"dependencies".to_string()), "de → dependencies: {de:?}");
+        let prod = labels(&module_yaml_completions_with_context(
+            "prod", false, &parent, (0, 14, 1), Some(doc), &[], None,
+        ));
+        assert!(prod.contains(&"product".to_string()), "prod → product: {prod:?}");
+        let set = labels(&module_yaml_completions_with_context(
+            "set", false, &parent, (0, 14, 1), Some(doc), &[], None,
+        ));
+        assert!(set.contains(&"settings".to_string()), "set → settings: {set:?}");
+    }
+
+    #[test]
+    fn dot_qualified_prefix_at_indent_zero_drills_down() {
+        // 缺陷 ③：root 点号限定输入（`settings.ko`，'.' 断词后前端词为 ko）
+        // → 截断后上下文为顶层，通用分支逐段下钻到 settings 子键全量。
+        let doc = "product: kmp/lib\nsettings:\n  kotlin:\n    version: 1.9\n";
+        let parent = key_path_at_indent(doc, doc.lines().count(), 0);
+        assert!(parent.is_empty(), "{parent:?}");
+        for prefix in ["settings.ko", "settings."] {
+            let ls = labels(&module_yaml_completions_with_context(
+                prefix, false, &parent, (0, 14, 1), Some(doc), &[], None,
+            ));
+            assert!(
+                ls.contains(&"kotlin".to_string()),
+                "{prefix} 下钻到 settings 子键: {ls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_start_indent_zero_at_file_end_gives_unwritten_top_keys() {
+        // 缺陷 ④（文件尾）：行首空 Ctrl+Space 缩进 0 → 顶层键表，且 D3-1
+        // 已写键排除保持原行为（行首空场景传真实 written）。
+        let doc = "product:\n  type: kmp/lib\napply:\n  - //t.yaml\ndependencies:\n  - $libs.a\ntest-dependencies:\n  - $libs.b\nsettings:\n  kotlin:\n    version: 1.9\n";
+        let parent = key_path_at_indent(doc, doc.lines().count(), 0);
+        assert!(parent.is_empty(), "{parent:?}");
+        let ls = labels(&module_yaml_completions_with_context(
+            "", true, &parent, (0, 14, 1), Some(doc), &[], None,
+        ));
+        assert!(
+            ls.contains(&"repositories".to_string()),
+            "未写顶层键在列: {ls:?}"
+        );
+        for written in ["product", "apply", "dependencies", "test-dependencies", "settings"] {
+            assert!(
+                !ls.contains(&written.to_string()),
+                "已写键 {written} 排除 (D3-1): {ls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_line_indent_two_inside_block_gives_parent_subkeys() {
+        // 缺陷 ④（块中部空行）：空行处缩进 2（用户键入两个空格）→ 上下文
+        // 截断为 [settings]，行首空触发给 settings 子键（已写键排除保持）。
+        let doc = "settings:\n  compose:\n    enabled: true\n\n  kotlin:\n    version: 1.9\n";
+        // line 3 为空行；光标缩进 2。
+        let parent = key_path_at_indent(doc, 3, 2);
+        assert_eq!(parent, vec!["settings"]);
+        let ls = labels(&module_yaml_completions_with_context(
+            "  ", true, &parent, (0, 14, 1), Some(doc), &[], None,
+        ));
+        assert!(ls.contains(&"jvm".to_string()), "settings 子键在列: {ls:?}");
+        assert!(
+            !ls.contains(&"compose".to_string()) && !ls.contains(&"kotlin".to_string()),
+            "已写键排除 (D3-1): {ls:?}"
+        );
     }
 
     #[test]

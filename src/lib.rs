@@ -298,7 +298,13 @@ impl Providers for Main {
         // catalog.yaml / libs.versions.toml 声明键；配置文件变化时 handle_events 调
         // cache::invalidate 清缓存，下次取数直读刷新。
         let keys = cache::catalog_keys(&root, &read);
-        let parent_path = completion::key_path_at(&doc.text, at.line as usize);
+        // 光标行自身缩进约束祖先栈：indent N 处输入的键只嵌套于严格更浅的
+        // 祖先（同缩进=兄弟）。文件尾缩进 0 输入顶层键时，旧实现把上方最深
+        // 块链当上下文，顶层前缀补全落空（2026-12-17 dogfood 实测）。
+        // `- ` 列表行按 `-` 前的空白计；空行（无缩进信息）按 0 = 顶层。
+        let cursor_indent = prefix.len() - prefix.trim_start().len();
+        let parent_path =
+            completion::key_path_at_indent(&doc.text, at.line as usize, cursor_indent);
         // CLI 版本（探测结果缓存）注入补全：0.14.1 只给 Stable 键，0.15+ 追加
         // Since::New 键（Task 5 深度下钻 + Review Focus 3）。P10-B/D3-1 补全
         // 上下文接线：doc_text 驱动「排除已写键」，product.platforms 驱动
