@@ -11,3 +11,5 @@
 /messages/
 /templates/
 __pycache__/
+*.oiplugin
+*.key
