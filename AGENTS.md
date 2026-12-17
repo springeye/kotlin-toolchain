@@ -22,7 +22,15 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 
 ## 构建与验证
 
-- `cargo test`（当前 119 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+- `cargo test`（当前 364 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+
+## 发布流程（2026-12-17 首次收录闭环后确立）
+
+- 官方注册表 = github.com/l0ng-ai/openidea-plugins：`publishers/<publisher>.toml`（name/owners/keys=Ed25519 公钥）+ `plugins/<id>.toml`（repository + `[[versions]]` version/package URL/sha256）。包形态 `<id>-<ver>.oiplugin` = 签名 zip，挂本仓 GitHub release 资产。
+- **发版**：改 plugin.toml version → push tag `v*` → `.github/workflows/publish.yml` 全自动（构建/签名 pack/check/上传 release/注册表追加 [[versions]]/自动 PR；CI 在工作区改 version，main 无噪音提交）。0.1.1 首次收录已手动完成（PR l0ng-ai/openidea-plugins#845）。
+- 密钥：Actions secret `SPRINGEYE_SIGNING_KEY`（签名私钥，edgeever「工作」notebook 有备份 memo）+ `SPRINGEYE_GH_TOKEN`（跨仓 PR PAT）。
+- 关键命令：`openidea-plugin keygen` / `pack`（对仓库根直接 pack，读 plugin.toml 的 wasm/icons/web/icon 声明，无需先装配目录）/ `check`。
+- plugin.toml 无 `net:` capability（下载由宿主 PowerShell 代执行），README 已按实际声明写说明段——勿照抄 directive 里想当然的能力清单。
 
 ## 提交规范（2026-12-17 用户裁定）
 
