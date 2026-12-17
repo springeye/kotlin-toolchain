@@ -274,8 +274,9 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
             continue;
         }
         let is_item = trimmed.starts_with('-');
+        // `-` 或单字节列表行硬切 [2..] 会越界 panic（真机实证 2026-12-17）。
         let content = if is_item {
-            let rest = trimmed[2..].trim_start();
+            let rest = trimmed.strip_prefix('-').unwrap_or("").trim_start();
             if rest.is_empty() {
                 continue;
             }
@@ -685,6 +686,13 @@ mod tests {
         // Official Toolchain accepts `$libs.<key>` catalog references
         // (dsm_mobile's real module.yaml uses `$libs.androidx.activity.compose`).
         let text = "product: jvm/app\ndependencies:\n  - $libs.androidx.activity.compose\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn bare_dash_line_does_not_panic() {
+        // 裸 `-` 行（长度 1）曾使 `trimmed[2..]` 越界 panic（真机实证 2026-12-17）。
+        let text = "product: jvm/app\ndependencies:\n  -\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
