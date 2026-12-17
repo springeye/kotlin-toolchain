@@ -212,6 +212,28 @@ fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Str
         .unwrap_or_default()
 }
 
+/// 项目根：从文档目录向上找最近的 `project.yaml`。模块目录自带
+/// module.yaml 时不能停（2026-12-17 真机实证：root 停在 androidApp/
+/// 导致 `//templates/...` 解析到模块目录下、apply 链全灭）——
+/// `//path` 相对引用与目录聚合键都以项目根为准。
+fn project_yaml_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    while !dir.as_os_str().is_empty() {
+        let d = dir.to_string_lossy().replace('\\', "/");
+        if read(&format!("{d}/project.yaml")).is_some() {
+            return d;
+        }
+        match dir.parent() {
+            Some(p) => dir = p.to_path_buf(),
+            None => break,
+        }
+    }
+    project_root_of(doc_path, read)
+}
+
 /// The text of the cursor line from its start up to the UTF-16 column.
 fn line_prefix_u16(line: &str, character: u32) -> String {
     let mut u16_off = 0u32;
@@ -267,7 +289,7 @@ impl Providers for Main {
         // serves files outside the open projects (fs.read:<path> grants).
         let handle = host::project_of(&doc.path);
         let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        let root = project_root_of(&doc.path, &read);
+        let root = project_yaml_root_of(&doc.path, &read);
         let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
         let prefix = line_prefix_u16(line, at.character);
         let at_line_start = prefix.trim().is_empty();
@@ -557,7 +579,7 @@ impl DiagnosticsProvider for Main {
                 .unwrap_or_default();
             let handle = host::project_of(&doc.path);
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-            let root = project_root_of(&doc.path, &read);
+            let root = project_yaml_root_of(&doc.path, &read);
             let mut visited = std::collections::HashSet::new();
             let compose_enabled = matches!(
                 runconfigs::feature_state_via_chain(
@@ -2126,6 +2148,28 @@ mod tests {
         let keys = completion::declared_toml_library_keys(&text);
         assert_eq!(keys, vec!["ktor".to_string()]);
         assert!(find_upward("/proj/app", "catalog.yaml", &read).is_none());
+    }
+
+    #[test]
+    fn project_yaml_root_of_skips_module_dir() {
+        // dsm_mobile 实测形态：模块目录自带 module.yaml，project.yaml 在上级。
+        // root 必须落在项目根，`//templates/...` 才能解析到根下模板。
+        let read = |p: &str| -> Option<String> {
+            match p.replace('\\', "/").as_str() {
+                "/proj/project.yaml" => Some("modules:\n  - //app\n".into()),
+                "/proj/app/module.yaml" => Some("product: jvm/app\n".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            project_yaml_root_of("/proj/app/module.yaml", &read),
+            "/proj".to_string()
+        );
+        // 单模块项目：module.yaml 直接在根（无 project.yaml）→ 回落旧语义。
+        assert_eq!(
+            project_yaml_root_of("/solo/module.yaml", &read),
+            "/solo".to_string()
+        );
     }
 
     fn mock_toolchain_project() -> openidea_plugin::mock::MockHost {

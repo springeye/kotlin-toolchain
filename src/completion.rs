@@ -1100,12 +1100,33 @@ pub fn builtin_alias_items_chain(
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
+    // 单次求值内缓存：impl 对每个别名都重复调 gate/compose_version（258
+    // 别名 × 每次全链 IPC 读 ≈ 上千次宿主读 → 500ms 超时被杀，2026-12-17
+    // 真机实证）。链上文件在本次求值中不变，结果可安全记忆。
+    let gate_cache: std::cell::RefCell<
+        std::collections::HashMap<String, Option<bool>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    let version_cache: std::cell::RefCell<Option<Option<String>>> =
+        std::cell::RefCell::new(None);
     builtin_alias_items_impl(
         &|f| {
+            if let Some(v) = gate_cache.borrow().get(f) {
+                return *v;
+            }
             let mut visited = std::collections::HashSet::new();
-            crate::runconfigs::feature_state_via_chain(root, &dir, doc_text, f, read, &mut visited)
+            let v = crate::runconfigs::feature_state_via_chain(
+                root, &dir, doc_text, f, read, &mut visited,
+            );
+            gate_cache.borrow_mut().insert(f.to_string(), v);
+            v
         },
-        &|| feature_version_via_chain(doc_text, root, &dir, read),
+        &|| {
+            let mut cached = version_cache.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(feature_version_via_chain(doc_text, root, &dir, read));
+            }
+            cached.as_ref().and_then(|v| v.clone())
+        },
     )
 }
 
@@ -1293,6 +1314,21 @@ mod tests {
         // 块式缺省（无 enabled 行）→ 未启用。
         let default_off = alias_labels("settings:\n  compose:\n    experimental: true\n");
         assert!(!default_off.iter().any(|l| l.starts_with("$compose.")));
+    }
+
+    #[test]
+    fn diag_real_dsm_mobile() {
+        let root = "C:/Users/chenjin/Desktop/workspaces/dsm_mobile";
+        let doc = format!("{root}/shared/module.yaml");
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let text = read(&doc).unwrap();
+        let items = builtin_alias_items_chain(&text, root, &doc, &read);
+        let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        assert!(!ls.is_empty(), "EMPTY alias list");
+        assert!(
+            ls.iter().any(|l| l.starts_with("$compose.")),
+            "no compose aliases: {ls:?}"
+        );
     }
 
     #[test]
