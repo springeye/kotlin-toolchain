@@ -304,3 +304,13 @@ command = "run-kotlin"
 [[contributes.menus]]
 menu = "projectView.context"
 command = "test-kotlin"
+
+# Kotlin Modules 工具窗（P1，阶段一只读树）：项目 → 模块（product 标注），
+# 库模块独立 Libraries 分组。原生树渲染（无 web），双击节点打开对应
+# module.yaml（src/moduletree.rs::module_yaml_of）。location=right 与竞品
+# （jackhb1999/amper 的 [[contributes.views]] 实证形态）一致。
+[[contributes.views]]
+id = "kotlin-modules"
+title = "Kotlin Modules"
+icon = "icons/run-config/kotlin.svg"
+location = "right"

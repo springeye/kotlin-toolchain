@@ -65,6 +65,9 @@ mod inlays;
 mod rename;
 mod lsinstall;
 
+// P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
+mod moduletree;
+
 use openidea_plugin::{
     Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
     Plugin, PluginExecutionConfiguration, Position, Range, TextEdit,
@@ -72,6 +75,7 @@ use openidea_plugin::{
     host,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
+    views::{self, Body, View, ViewEvent, Viewport},
 };
 
 /// One instance lives as long as the plugin's Wasm instance.
@@ -831,6 +835,42 @@ impl ExecutionConfigurations for Main {
     }
 }
 
+impl views::Views for Main {
+    /// 宿主拉取式渲染：打开/刷新视图时才执行（无后台轮询，单次 ≈ 一次
+    /// read_project 的 IPC 读，守 500ms 预算）。
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view != moduletree::VIEW_ID {
+            return Ok(View::message(&format!("unknown view: {view}")));
+        }
+        let Some(project) = ctx.project() else {
+            return Ok(View::message("打开一个 Kotlin Toolchain 工程以查看模块树"));
+        };
+        let root = project.root().ok().unwrap_or_default();
+        let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
+        let model = model::read_project(&root, &read);
+        Ok(View::new(Body::Tree(moduletree::tree_items(&model))))
+    }
+
+    /// 双击节点 → 打开对应 module.yaml（Activate）；其余事件阶段一不处理。
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != moduletree::VIEW_ID {
+            return Ok(());
+        }
+        if let (ViewEvent::Activate(key), Some(project)) = (event, ctx.project()) {
+            let root = project.root().ok().unwrap_or_default();
+            if let Some(yaml) = moduletree::module_yaml_of(&key, &root) {
+                let _ = host::open_location(&yaml, 0, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
 register_plugin!(
     // code_actions 随 providers arm 导出（__providers_exports 内含 code_actions fn），
     // 宏无独立 code_actions 分支（Task 7 trait 签名核实结论）。
@@ -840,7 +880,8 @@ register_plugin!(
     execution_configurations,
     hover,
     inlay_hints,
-    rename
+    rename,
+    views
 );
 
 // ---- Task 14: Run/Test Kotlin (current module) ----
@@ -927,6 +968,9 @@ impl Plugin for Main {
                         // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
                         // 下次补全直读新内容。
                         cache::invalidate(&root);
+                        // Kotlin Modules 工具窗：树数据随配置文件变化刷新
+                        // （best-effort，视图未打开时宿主忽略）。
+                        let _ = host::refresh_view(moduletree::VIEW_ID);
                     }
                 }
             }
