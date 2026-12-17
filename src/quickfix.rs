@@ -340,10 +340,7 @@ fn is_bad_dependency_item(item: &str) -> bool {
     if item.is_empty() || item.starts_with('#') {
         return false;
     }
-    if item.starts_with("$catalog.")
-        || item.starts_with("$libs.")
-        || item.starts_with("module:")
-    {
+    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return false;
     }
     !is_maven_coordinate(item)
@@ -372,9 +369,12 @@ fn invalid_product_type_values(text: &str, selection: Range) -> Vec<(u32, u32, u
         // 形态二：product 块内的 `type: <v>`。
         let is_target = match top_key(line) {
             Some(k) => k == "product",
-            None => current_top == Some("product")
-                && trimmed.split_once(':')
-                    .is_some_and(|(k, _)| k.trim() == "type"),
+            None => {
+                current_top == Some("product")
+                    && trimmed
+                        .split_once(':')
+                        .is_some_and(|(k, _)| k.trim() == "type")
+            }
         };
         if !is_target {
             continue;

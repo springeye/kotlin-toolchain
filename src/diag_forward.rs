@@ -109,9 +109,7 @@ pub fn forward_diagnostics_with_skipped(cli_output: &str) -> (Vec<ForwardedDiagn
                             line_no = l;
                             column = c;
                             located = true;
-                        } else if !located
-                            && let Some(text) = cont.strip_prefix("│ ")
-                        {
+                        } else if !located && let Some(text) = cont.strip_prefix("│ ") {
                             // Only lines before the location extend the
                             // message; the carets/pointers after it are
                             // snippet decoration.
@@ -187,7 +185,7 @@ fn parse_location(loc: &str) -> (Option<String>, Option<u32>, Option<u32>) {
         // trailing numbers, otherwise treat the whole body as a bare path.
         Some((head, tail))
             if let Some((mid, line_str)) = head.rsplit_once(':')
-            && let (Ok(line_no), Ok(col)) = (line_str.parse::<u32>(), tail.parse::<u32>()) =>
+                && let (Ok(line_no), Ok(col)) = (line_str.parse::<u32>(), tail.parse::<u32>()) =>
         {
             return (
                 Some(mid.replace('\\', "/")),
@@ -313,7 +311,10 @@ mod tests {
     #[test]
     fn forward_for_command_matches_command_independent_parse() {
         let f = fixture_global_error();
-        assert_eq!(forward_for_command("show checks", &f), forward_diagnostics(&f));
+        assert_eq!(
+            forward_for_command("show checks", &f),
+            forward_diagnostics(&f)
+        );
         assert_eq!(forward_for_command("build", &f).len(), 1);
     }
 }

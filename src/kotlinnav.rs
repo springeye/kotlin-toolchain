@@ -293,7 +293,10 @@ pub fn enum_member_usages(text: &str, enum_key: &str, member: &str) -> Vec<Range
             .map(|c| c.len_utf16() as u32)
             .sum();
         let end = start + value.encode_utf16().count() as u32;
-        out.push(Range::new(Position::new(idx, start), Position::new(idx, end)));
+        out.push(Range::new(
+            Position::new(idx, start),
+            Position::new(idx, end),
+        ));
     }
     out
 }
@@ -359,7 +362,10 @@ pub fn references_at(
         })
         .collect();
     for loc in cross_file {
-        if !out.iter().any(|l| l.path == loc.path && l.range == loc.range) {
+        if !out
+            .iter()
+            .any(|l| l.path == loc.path && l.range == loc.range)
+        {
             out.push(loc.clone());
         }
     }
@@ -579,7 +585,13 @@ mod tests {
             path: "/proj/lib/module.yaml".into(),
             range: Range::new(Position::new(5, 4), Position::new(5, 17)),
         }];
-        let got = references_at("/proj/app/module.yaml", REF_DOC, Position::new(2, 15), "type", &cross);
+        let got = references_at(
+            "/proj/app/module.yaml",
+            REF_DOC,
+            Position::new(2, 15),
+            "type",
+            &cross,
+        );
         // 文内 1 处 + 跨文件 1 处（同位置去重后仍 2）。
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.iter().any(|l| l.path == "/proj/app/module.yaml"));

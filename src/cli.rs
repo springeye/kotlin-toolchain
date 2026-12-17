@@ -56,7 +56,13 @@ pub struct OptionSpec {
 /// `--shared`/`--all`（互斥，由 CLI 自身裁决）、`--old` + `--older-than-days`
 /// + `--dry-run`。
 pub const CLEAN_OPTIONS: OptionSpec = OptionSpec {
-    flags: &["--shared", "--all", "--old", "--older-than-days", "--dry-run"],
+    flags: &[
+        "--shared",
+        "--all",
+        "--old",
+        "--older-than-days",
+        "--dry-run",
+    ],
     value_flags: &["--older-than-days"],
 };
 
@@ -107,7 +113,13 @@ pub const SCAFFOLD_OPTIONS: OptionSpec = OptionSpec {
         "--no-git",
         "--no-ai",
     ],
-    value_flags: &["--project-id", "--target-platform", "--from-template", "--target-dir", "--agent"],
+    value_flags: &[
+        "--project-id",
+        "--target-platform",
+        "--from-template",
+        "--target-dir",
+        "--agent",
+    ],
 };
 
 /// Parses a user-supplied option string against an official [`OptionSpec`].
@@ -121,9 +133,7 @@ pub fn parse_options(arg: &str, spec: &OptionSpec) -> Result<Vec<String>, String
     while let Some(tok) = toks.next() {
         let base = tok.split('=').next().unwrap_or(tok);
         if !spec.flags.contains(&base) {
-            return Err(format!(
-                "unsupported option {tok:?}（不在官方选项表内）"
-            ));
+            return Err(format!("unsupported option {tok:?}（不在官方选项表内）"));
         }
         out.push(tok.to_string());
         if tok.contains('=') {
