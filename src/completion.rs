@@ -36,6 +36,42 @@ fn item(label: &str, kind: CompletionKind, detail: Option<&str>) -> CompletionIt
     it
 }
 
+/// Insert text for a schema-key completion, mirroring the official
+/// `AmperPropertyInsertHandler` family (bytecode evidence, 2026-12-17):
+/// every key insertion ends with `:`; Map/List/Object (without shorthand
+/// properties) move to the next line (`shouldMoveToNextLine`) and the List
+/// handler additionally inserts `-`; Scalar leaves the caret after the
+/// colon. The official handlers build those forms stepwise through the IDE
+/// (an Enter handler provides the child indent, and the `hasColonInserted`
+/// skip of `": "` shows the final line forms carry a space after the
+/// colon / after the `-`). A plugin can only emit static text, so this
+/// helper emits the *final line form* as a snippet: scalar → `key: `,
+/// object → `key:` + newline + child indent, list → the same with `- `
+/// prepended. The child indent is the current line's indent + 2 (the
+/// indent unit the official Enter handler produces for YAML).
+///
+/// `cursor_indent` is the leading-whitespace width of the line the caret
+/// sits on (passed down from the dispatch in
+/// `module_yaml_completions_with_context`).
+fn key_item(
+    label: &str,
+    schema_kind: &Kind,
+    cm_kind: CompletionKind,
+    detail: Option<&str>,
+    cursor_indent: usize,
+) -> CompletionItem {
+    let mut it = CompletionItem::new(label, cm_kind);
+    it.detail = detail.map(str::to_string);
+    let pad = " ".repeat(cursor_indent + 2);
+    it.insert_text = match schema_kind {
+        Kind::Object => format!("{label}:\n{pad}$0"),
+        Kind::List(_) => format!("{label}:\n{pad}- $0"),
+        _ => format!("{label}: $0"),
+    };
+    it.snippet = true;
+    it
+}
+
 /// Officially deprecated enum values, keyed by (schema key, value) with the
 /// official replacement hint. The values stay legal (diagnostics must not
 /// flag them — P10-B red line); completion degrades them to a hint + last
@@ -231,6 +267,7 @@ fn top_key_items(
     cli: (u32, u32, u32),
     written: &[String],
     product_type: Option<&str>,
+    cursor_indent: usize,
 ) -> Vec<CompletionItem> {
     let module_top = schema_data::top_keys(SchemaFile::Module);
     let project_top = schema_data::top_keys(SchemaFile::Project);
@@ -243,6 +280,16 @@ fn top_key_items(
             .filter(|e| e.name == name)
             .all(|e| !entry_allowed_by_product_type(e.ptypes, product_type))
     };
+    // Schema kind for the insert skeleton: the first same-named entry across
+    // both trees (the trees never disagree on a shared key's kind).
+    let kind_of = |name: &str| -> &Kind {
+        module_top
+            .iter()
+            .chain(project_top.iter())
+            .find(|e| e.name == name)
+            .map(|e| &e.kind)
+            .unwrap_or(&Kind::Str)
+    };
     let mut items: Vec<CompletionItem> = all_top_keys()
         .iter()
         .filter(|k| {
@@ -253,7 +300,7 @@ fn top_key_items(
                 && !written.iter().any(|w| w == **k)
                 && !gated_out(k)
         })
-        .map(|k| item(k, CompletionKind::Property, None))
+        .map(|k| key_item(k, kind_of(k), CompletionKind::Property, None, cursor_indent))
         .collect();
     if new_keys_allowed(cli) {
         for entry in &module_top {
@@ -262,7 +309,13 @@ fn top_key_items(
                 && entry_allowed_by_product_type(entry.ptypes, product_type)
                 && !items.iter().any(|i| i.label == entry.name)
             {
-                items.push(item(entry.name, CompletionKind::Property, Some("0.15+")));
+                items.push(key_item(
+                    entry.name,
+                    &entry.kind,
+                    CompletionKind::Property,
+                    Some("0.15+"),
+                    cursor_indent,
+                ));
             }
         }
     }
@@ -292,6 +345,7 @@ fn schema_subkeys(
     module_platforms: &[String],
     written: &[String],
     product_type: Option<&str>,
+    cursor_indent: usize,
 ) -> Vec<CompletionItem> {
     let normalized = normalize_schema_path(path);
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
@@ -319,10 +373,20 @@ fn schema_subkeys(
             Some(entry.doc)
         };
         match entry.since {
-            Since::Stable => stable.push(item(entry.name, CompletionKind::Field, detail)),
-            Since::New if new_keys_allowed(cli) => {
-                fresh.push(item(entry.name, CompletionKind::Field, Some("0.15+")))
-            }
+            Since::Stable => stable.push(key_item(
+                entry.name,
+                &entry.kind,
+                CompletionKind::Field,
+                detail,
+                cursor_indent,
+            )),
+            Since::New if new_keys_allowed(cli) => fresh.push(key_item(
+                entry.name,
+                &entry.kind,
+                CompletionKind::Field,
+                Some("0.15+"),
+                cursor_indent,
+            )),
             Since::New => {}
         }
     }
@@ -521,14 +585,24 @@ pub fn module_yaml_completions_with_context(
     chain: Option<(&str, &str, &dyn Fn(&str) -> Option<String>)>,
 ) -> Vec<CompletionItem> {
     let t = line_prefix.trim_start();
+    // Leading whitespace of the caret line: the insert skeletons indent the
+    // child structure relative to it (official Enter-handler indent = +2).
+    let cursor_indent = line_prefix.len() - line_prefix.trim_start().len();
     let written: Vec<String> = doc_text
         .map(|doc| written_keys_under(doc, parent_path))
         .unwrap_or_default();
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            top_key_items(cli, &written, product_type)
+            top_key_items(cli, &written, product_type, cursor_indent)
         } else {
-            schema_subkeys(parent_path, cli, module_platforms, &written, product_type)
+            schema_subkeys(
+                parent_path,
+                cli,
+                module_platforms,
+                &written,
+                product_type,
+                cursor_indent,
+            )
         };
     }
     if t.starts_with('-') {
@@ -590,7 +664,14 @@ pub fn module_yaml_completions_with_context(
             if !rest.is_empty() {
                 path.push(rest.to_string());
             }
-            return schema_subkeys(&path, cli, module_platforms, &written, product_type);
+            return schema_subkeys(
+                &path,
+                cli,
+                module_platforms,
+                &written,
+                product_type,
+                cursor_indent,
+            );
         }
     }
     if let Some(rest) = t.strip_prefix("product") {
@@ -599,7 +680,14 @@ pub fn module_yaml_completions_with_context(
             .trim_start_matches('{')
             .trim_start();
         if rest.is_empty() {
-            return schema_subkeys(&["product".to_string()], cli, module_platforms, &written, product_type);
+            return schema_subkeys(
+                &["product".to_string()],
+                cli,
+                module_platforms,
+                &written,
+                product_type,
+                cursor_indent,
+            );
         }
         if rest.starts_with("type") {
             return product_type_values();
@@ -647,9 +735,9 @@ pub fn module_yaml_completions_with_context(
         }
     }
     if path.is_empty() {
-        top_key_items(cli, &[], product_type)
+        top_key_items(cli, &[], product_type, cursor_indent)
     } else {
-        schema_subkeys(&path, cli, &[], &[], product_type)
+        schema_subkeys(&path, cli, &[], &[], product_type, cursor_indent)
     }
 }
 
@@ -1566,6 +1654,58 @@ mod tests {
         assert!(ls.contains(&"product".to_string()), "{ls:?}");
         let ls = labels(&module_yaml_completions("ue", false, &[]));
         assert!(ls.contains(&"settings".to_string()), "{ls:?}");
+    }
+
+    /// Insert skeletons mirror the official AmperPropertyInsertHandler family
+    /// (bytecode evidence): object keys expand the child block (next line,
+    /// indent + 2), list keys expand `key:` + `- ` list item, scalar keys
+    /// stop after `key: ` (the official final line forms carry the trailing
+    /// space — the handler skips `": "` when a colon is already present).
+    #[test]
+    fn insert_skeleton_top_keys_by_kind() {
+        let find = |ls: &[CompletionItem], name: &str| {
+            ls.iter()
+                .find(|i| i.label == name)
+                .unwrap_or_else(|| panic!("{name} missing"))
+                .clone()
+        };
+        let items = module_yaml_completions("de", false, &[]);
+        let deps = find(&items, "dependencies");
+        assert!(deps.snippet, "key suggestions are snippets");
+        assert_eq!(deps.insert_text, "dependencies:\n  - $0", "List key expands a list item");
+        let items = module_yaml_completions("prod", false, &[]);
+        let product = find(&items, "product");
+        assert_eq!(product.insert_text, "product:\n  $0", "Object key expands the child block");
+        // Scalar top-level key (Project tree `name` is hidden; `apply` is a
+        // list too — use the typed-branch path for a scalar sample below).
+    }
+
+    #[test]
+    fn insert_skeleton_scalar_and_indent() {
+        // 嵌套上下文：`settings` 下 `kotlin` 是 Object（缩进 2 → 子骨架
+        // 缩进 4）；scalar 子键带 `: ` 收尾。
+        let items = module_yaml_completions_with_context(
+            "  kot",
+            false,
+            &["settings".to_string()],
+            (0, 14, 1),
+            None,
+            &[],
+            None,
+            None,
+        );
+        let kotlin = items
+            .iter()
+            .find(|i| i.label == "kotlin")
+            .unwrap_or_else(|| panic!("kotlin missing: {:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>()));
+        assert_eq!(kotlin.insert_text, "kotlin:\n    $0", "indent-2 caret line → child indent 4");
+        // scalar 子键：settings 下 `jvm`（Object → 骨架）之外找一个 Str 键。
+        let scalar = items.iter().find(|i| i.insert_text.ends_with(": $0"));
+        assert!(
+            scalar.is_some(),
+            "a scalar subkey keeps the `key: ` form: {:?}",
+            items.iter().map(|i| (&i.label, &i.insert_text)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
