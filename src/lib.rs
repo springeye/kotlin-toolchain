@@ -183,13 +183,18 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     Ok(Some(format!("published {count} diagnostics")))
 }
 
-/// True for the Toolchain YAML files this plugin serves completion/definition on.
+/// True for the Toolchain YAML files this plugin serves completion/definition on:
+/// `module.yaml`, `project.yaml`, and `*.module-template.yaml` (official
+/// `AmperTemplateCompletionProvider` serves templates with the same schema —
+/// docs/src/user-guide/templates.md:13 "same structure as module.yaml").
 fn is_toolchain_yaml(doc: &Document) -> bool {
     if doc.language != "yaml" {
         return false;
     }
     let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-    file == "module.yaml" || file == "project.yaml"
+    file == "module.yaml"
+        || file == "project.yaml"
+        || file.ends_with(".module-template.yaml")
 }
 
 /// Walks up from the document's directory to the nearest directory that
@@ -311,6 +316,26 @@ impl Providers for Main {
         let cursor_indent = prefix.len() - prefix.trim_start().len();
         let parent_path =
             completion::key_path_at_indent(&doc.text, at.line as usize, cursor_indent);
+        // `//path` 值位补全（官方 Template/ModuleDirectory Completion）：
+        // apply 段列模板文件、依赖段列模块目录。`Project::find_files` 是
+        // project.read 授权内的项目文件 glob（`host::fs::read_dir` 需
+        // `fs.read` 授权，项目内不可用）。命中即返回——与键补全/catalog
+        // 引用互斥（值位输入态的 `//` token 与键名/`$` 引用不重叠）。
+        if let Some(draft) = completion::path_value_draft(&prefix) {
+            let find = |glob: &str, limit: u32| {
+                handle
+                    .as_ref()
+                    .and_then(|pj| pj.find_files(glob, limit).ok())
+                    .unwrap_or_default()
+            };
+            return completion::path_value_completions(
+                &parent_path,
+                &draft,
+                &root,
+                doc.path.as_str(),
+                &find,
+            );
+        }
         // CLI 版本（探测结果缓存）注入补全：0.14.1 只给 Stable 键，0.15+ 追加
         // Since::New 键（Task 5 深度下钻 + Review Focus 3）。P10-B/D3-1 补全
         // 上下文接线：doc_text 驱动「排除已写键」，product.platforms 驱动
@@ -1673,6 +1698,66 @@ mod tests {
         // Top-level indent still gives the key table.
         let top = m.completion(&doc, Position::new(0, 0), None);
         assert!(top.iter().any(|i| i.label == "product"));
+    }
+
+    /// 模板文件得到补全服务（is_toolchain_yaml 放行）+ `//path` 值位补全：
+    /// apply 行列模板文件、依赖行列模块目录（find_files 走 mock 的
+    /// project_find，project.read 授权内）。
+    #[test]
+    fn completion_serves_template_files_and_path_values() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let root_path = "/ktc-tpl-proj";
+        host.set_project_root(Some(root_path));
+        host.add_file(&format!("{root_path}/project.yaml"), "language: kotlin\n");
+        let dep_key = completion::DEP_LIST_KEYS[0];
+        let module_text = format!(
+            "apply:\n  - //templates/common.module-template.yaml\n\n{}:\n  - //shared\n",
+            dep_key
+        );
+        host.add_file(&format!("{root_path}/module.yaml"), &module_text);
+        host.add_file(
+            &format!("{root_path}/templates/common.module-template.yaml"),
+            "settings:\n  kotlin:\n    version: 2.4.10\n",
+        );
+        host.add_file(&format!("{root_path}/shared/module.yaml"), "product: kmp/lib\n");
+        let mut m = Main;
+
+        // 1. 模板文件本身得到补全服务（顶层键表）。
+        let tpl_text = "settings:\n  kotlin:\n    version: 2.4.10\n";
+        let tpl_doc = Document {
+            path: format!("{root_path}/templates/common.module-template.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: tpl_text.to_string(),
+        };
+        let items = m.completion(&tpl_doc, Position::new(0, 0), None);
+        let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        // 顶层键表照常服务（模板自身已写入的键按设计排除，不重复建议）。
+        assert!(ls.iter().any(|l| l == "product"), "template must be served: {ls:?}");
+
+        // 2. apply 行 `- //` → 模板文件候选（完整表：排除被编辑文档——
+        // 此处编辑 module.yaml，无排除；// 前缀起算）。
+        let doc = Document {
+            path: format!("{root_path}/module.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: module_text.clone(),
+        };
+        let items2 = m.completion(&doc, Position::new(1, 6), None);
+        let ls2: Vec<String> = items2.iter().map(|i| i.label.clone()).collect();
+        assert!(
+            ls2.iter().any(|l| l == "//templates/common.module-template.yaml"),
+            "apply // candidates: {ls2:?}"
+        );
+
+        // 3. 依赖行 `- //` → 模块目录候选。
+        let dep_line = module_text
+            .lines()
+            .position(|l| l.starts_with(&format!("{dep_key}:")))
+            .unwrap();
+        let items3 = m.completion(&doc, Position::new(dep_line as u32 + 1, 6), None);
+        let ls3: Vec<String> = items3.iter().map(|i| i.label.clone()).collect();
+        assert!(ls3.iter().any(|l| l == "//shared"), "module dirs: {ls3:?}");
     }
 
     #[test]

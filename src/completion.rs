@@ -1067,6 +1067,96 @@ pub fn path_reference_definition(
     None
 }
 
+/// The in-progress `//project-root-relative` value the caret is typing
+/// (`- //te` in `apply`, `- //sh` in a dependency list): the trailing
+/// `//`-token of the line prefix when it contains no whitespace and is not
+/// part of a URL scheme. `None` elsewhere — `/` is not a key-name character,
+/// so a bare `//` token always sits in a value position.
+pub fn path_value_draft(prefix: &str) -> Option<String> {
+    let r = prefix.rfind("//")?;
+    let token = &prefix[r..];
+    if token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    // URL guard: the `//` of `https://…` follows the scheme colon directly.
+    if r > 0 && prefix[..r].ends_with(':') {
+        return None;
+    }
+    // Value-position context: the token must start the position — preceded by
+    // whitespace (`- //`, `key: //`) or the line start.
+    if r > 0 && !prefix[..r].ends_with(char::is_whitespace) {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// Completions for a `//…` value being typed (official
+/// `AmperTemplateCompletionProvider` / `AmperModuleDirectoryCompletionProvider`):
+/// in an `apply` section the project's `*.module-template.yaml` files, in a
+/// dependency section the directories holding a `module.yaml` — both as
+/// `//<root-relative>` full candidates (front-end contract: full candidate
+/// table, prefix filtering left to the front end; the typed section here only
+/// narrows the leading `//` prefix, mirroring `catalog_completions`).
+/// `find` wraps `Project::find_files` (the project.read-granted file glob —
+/// `host::fs::read_dir` needs `fs.read` grants and is unavailable inside the
+/// project).
+pub fn path_value_completions(
+    parent_path: &[String],
+    draft: &str,
+    root: &str,
+    doc_path: &str,
+    find: &dyn Fn(&str, u32) -> Vec<String>,
+) -> Vec<CompletionItem> {
+    let last = parent_path.last().map(String::as_str).unwrap_or("");
+    // `@platform` variants (`dependencies@android`) share the section semantics.
+    let base = last.split('@').next().unwrap_or(last);
+    enum Mode {
+        Template,
+        Module,
+    }
+    let mode = if base == "apply" {
+        Some((Mode::Template, "**/*.module-template.yaml", "module template"))
+    } else if DEP_LIST_KEYS.contains(&base) {
+        Some((Mode::Module, "**/module.yaml", "module directory"))
+    } else {
+        None
+    };
+    let Some((mode, glob, detail)) = mode else {
+        return Vec::new();
+    };
+    let root = root.trim_end_matches('/');
+    let typed = draft.trim_start_matches('/');
+    find(glob, 500)
+        .into_iter()
+        .filter(|p| p != doc_path)
+        .filter_map(|p| {
+            let rel = p.strip_prefix(root)?.trim_start_matches('/');
+            let rel = match mode {
+                // The directory holding the module.yaml, not the file itself;
+                // a module.yaml at the project root has no `//` reference.
+                Mode::Module => rel.strip_suffix("/module.yaml")?.to_string(),
+                Mode::Template => {
+                    // Defensive: the glob backend must have honored the
+                    // pattern — skip anything that is not a template file
+                    // regardless.
+                    let file = rel.rsplit('/').next().unwrap_or(rel);
+                    if file.ends_with(".module-template.yaml") {
+                        rel.to_string()
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            if rel.is_empty() {
+                return None;
+            }
+            Some(rel)
+        })
+        .filter(|rel| rel.starts_with(typed))
+        .map(|rel| item(&format!("//{rel}"), CompletionKind::Constant, Some(detail)))
+        .collect()
+}
+
 /// Keys *declared* in a catalog file (`catalog.yaml`): any `key:` line with
 /// indentation, excluding the top-level section names themselves. These are
 /// merged with the referenced keys for completion.
@@ -2356,6 +2446,78 @@ mod tests {
         assert!(
             path_reference_definition("/proj", text, Position::new(2, 15), &read).is_none()
         );
+    }
+
+    #[test]
+    fn path_value_draft_matches_value_positions() {
+        // 值位输入态：trailing `//` token。
+        assert_eq!(path_value_draft("- //te").as_deref(), Some("//te"));
+        assert_eq!(path_value_draft("apply: //").as_deref(), Some("//"));
+        assert_eq!(path_value_draft("//").as_deref(), Some("//"));
+        // URL guard：`https://` 的 // 不触发。
+        assert_eq!(path_value_draft("url: https://"), None);
+        // 键位中间（非空白前置）：不触发。
+        assert_eq!(path_value_draft("a//b"), None);
+        // token 内含空白（非进行中输入）：不触发。
+        assert_eq!(path_value_draft("- //te st"), None);
+    }
+
+    #[test]
+    fn path_value_completions_by_section() {
+        // The stub honors the glob like the real `Project::find_files` would.
+        let find = |glob: &str, _limit: u32| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for p in [
+                "/proj/common.module-template.yaml",
+                "/proj/templates/shared.module-template.yaml",
+                "/proj/androidApp/module.yaml",
+                "/proj/shared/module.yaml",
+                "/proj/module.yaml",
+            ] {
+                let hit: bool = if glob.ends_with(".module-template.yaml") {
+                    p.ends_with(".module-template.yaml")
+                } else if glob.ends_with("module.yaml") {
+                    p.ends_with("/module.yaml")
+                } else {
+                    true
+                };
+                if hit {
+                    out.push(p.to_string());
+                }
+            }
+            out
+        };
+        // apply 站点：只列模板文件，被编辑文档自身排除。
+        let items = path_value_completions(
+            &["apply".to_string()],
+            "//",
+            "/proj",
+            "/proj/templates/shared.module-template.yaml",
+            &find,
+        );
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["//common.module-template.yaml"]);
+        // 依赖站点：只列模块目录（module.yaml 所在目录），项目根本身无 `//` 引用。
+        let dep = DEP_LIST_KEYS[0].to_string();
+        let items2 =
+            path_value_completions(&[dep], "//", "/proj", "/proj/app/module.yaml", &find);
+        let labels2: Vec<&str> = items2.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels2, ["//androidApp", "//shared"]);
+        // 其他站点：不触发。
+        assert!(
+            path_value_completions(&["product".to_string()], "//", "/proj", "/proj/x", &find)
+                .is_empty()
+        );
+        // typed 前缀（`//templates`）收窄到对应候选。
+        let items3 = path_value_completions(
+            &["apply".to_string()],
+            "//templates",
+            "/proj",
+            "/proj/x",
+            &find,
+        );
+        assert_eq!(items3.len(), 1);
+        assert_eq!(items3[0].label, "//templates/shared.module-template.yaml");
     }
 
     #[test]
