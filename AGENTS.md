@@ -17,11 +17,18 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 设计红线（2026-12-17 用户裁定）
 
 - 所有需求与功能的设计必须严格以 Kotlin Toolchain 官方真实行为为准：CLI 实测（`kotlin <cmd> --help` / 实跑输出）、官方文档、官方 JetBrains 插件行为。早期手动近似设计与暂时搁置的方案一律可放弃重做。
-- 判定权属于 CLI 本身，插件不得自创过滤/推断规则（案例：run 配置曾按 product 类型门控过滤"可运行模块"，偏离 CLI 真实行为——CLI 接受全部 show modules 模块）。插件侧拿不准的功能语义，先用本地 CLI 实测裁决，不靠记忆或猜测。
+- 判定权属于 CLI 本身，插件不得自创过滤/推断规则。插件侧拿不准的功能语义，先用本地 CLI 实测裁决，不靠记忆或猜测。
+- **裁定演变（2026-12-17，晚于上一条案例）**：run 配置的门控语义已反转——CLI 接受 ≠ IDE 提供入口。库模块（`kmp/lib`、`jvm/lib`、任意 `<x>/lib`）不能运行，不得出现在 run 配置中（test 配置保留，库可测试），对齐官方 JetBrains 插件 producer 的库模块排除 Run 行为；UI 行为以官方插件为准，不再以「CLI 接受全部模块」为由提供库模块 run 入口。
 
 ## 构建与验证
 
 - `cargo test`（当前 119 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+
+## 提交规范（2026-12-17 用户裁定）
+
+- git 提交说明一律使用**英文**，并加 Conventional Commits 合理前缀：`feat:` / `fix:` / `docs:` / `ci:` / `chore:` / `refactor:` / `test:` / `perf:`。
+- 中文提交说明经控制台显示乱码的规避手段保留：多行说明用 UTF-8 文件 `git commit -F <file>`（文件内容英文），不用 `-m` 内联长文本。
+- 提交后立即 `git status` 复查（防工作区回写事故，纪律不变）。
 
 ## 文档双语规则（2026-12-17 用户裁定）
 
