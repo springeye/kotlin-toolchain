@@ -55,6 +55,10 @@
 //! 路径语义）、新建模板/目录文件（SDK 07f28f1 CodeAction 无文件创建
 //! 通道，edits 只能指向已存在文件）。
 
+/// Catalog file names (real bytes, single source of truth; keep literals here only).
+pub(crate) const CATALOG_TOML_NAME: &str = "libs.versions.toml";
+pub(crate) const CATALOG_YAML_NAME: &str = "catalog.yaml";
+
 use crate::completion::{DEP_LIST_KEYS, declared_catalog_keys, declared_toml_library_keys};
 use crate::model;
 use crate::schema_data::{self, SchemaFile};
@@ -871,7 +875,7 @@ fn catalog_gav_entries(doc_path: &str) -> Vec<(String, String)> {
 }
 
 /// catalog.yaml 形态：缩进的 `key: <gav>` 行。
-fn catalog_gav_yaml(text: &str) -> Vec<(String, String)> {
+pub(crate) fn catalog_gav_yaml(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         if !line.starts_with(char::is_whitespace) {
@@ -915,7 +919,7 @@ fn toml_quoted_value(section: &str, key: &str) -> Option<String> {
 
 /// libs.versions.toml 形态：内联 `name = { module = …, version = … }` 与
 /// `[libraries.name]` 节的 `module`/`version` 键。两者都齐才产 GAV。
-fn catalog_gav_toml(text: &str) -> Vec<(String, String)> {
+pub(crate) fn catalog_gav_toml(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut in_libraries = false;
     let mut section: Option<String> = None;
@@ -1191,13 +1195,16 @@ fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> V
             preferred: false,
             edits: vec![
                 (catalog_path.clone(), vec![catalog_addition]),
-                (doc_path.to_string(), vec![TextEdit {
-                    range: Range {
-                        start: Position::new(idx, start_col),
-                        end: Position::new(idx, end_col),
-                    },
-                    text: reference,
-                }]),
+                (
+                    doc_path.to_string(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(idx, start_col),
+                            end: Position::new(idx, end_col),
+                        },
+                        text: reference,
+                    }],
+                ),
             ],
             data: None,
         });
@@ -1397,7 +1404,9 @@ fn move_to_template_actions(doc_path: &str, doc_text: &str, selection: Range) ->
         let Some((start, end)) = section_containing(&lines, idx_us) else {
             continue;
         };
-        let Some(key) = top_key(lines[start]) else { continue };
+        let Some(key) = top_key(lines[start]) else {
+            continue;
+        };
         if key == "product" || key == "apply" {
             continue;
         }
@@ -1417,10 +1426,7 @@ fn move_to_template_actions(doc_path: &str, doc_text: &str, selection: Range) ->
                 kind: Some("quickfix".into()),
                 preferred: false,
                 edits: vec![
-                    (
-                        tpath.clone(),
-                        vec![eof_append_edit(template, &section)],
-                    ),
+                    (tpath.clone(), vec![eof_append_edit(template, &section)]),
                     (
                         doc_path.to_string(),
                         vec![TextEdit {
@@ -1526,7 +1532,11 @@ fn list_item_span(lines: &[&str], idx: usize) -> Option<(usize, usize, Vec<Strin
         }
         end += 1;
     }
-    Some((idx, end, lines[idx..end].iter().map(|s| s.to_string()).collect()))
+    Some((
+        idx,
+        end,
+        lines[idx..end].iter().map(|s| s.to_string()).collect(),
+    ))
 }
 
 /// 把元素行重缩进：按首个元素行原缩进 `from` 到目标缩进 `to` 的差值平移
@@ -1551,11 +1561,7 @@ fn reindent(items: &[String], from: usize, to: usize) -> String {
 
 /// 目标模块 text 的 `key` 段追加元素块：无段 → 文件尾追加 `key:` + 原样
 /// 元素；同键列表段 → 段尾按首项缩进追加；同键非列表 → None（不猜）。
-fn append_items_to_section(
-    doc_text: &str,
-    key: &str,
-    items: &[String],
-) -> Option<TextEdit> {
+fn append_items_to_section(doc_text: &str, key: &str, items: &[String]) -> Option<TextEdit> {
     let lines: Vec<&str> = doc_text.lines().collect();
     let ki = lines.iter().position(|l| top_key(l) == Some(key))?;
     let Some((_, seg_end)) = top_section_span(&lines, ki) else {
@@ -1588,7 +1594,11 @@ fn append_section_to_eof(doc_text: &str, key: &str, items: &[String]) -> TextEdi
 /// ⑬ 统一入口：光标在模板文件段头（段级）或 `- ` 元素行（元素级）。
 /// 删除侧：段级删 `[start, end)`；元素级删元素块，段内再无内容时连段头
 /// 一起删（官方 after 元素版模板整段消失）。
-fn inline_from_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
+fn inline_from_template_actions(
+    doc_path: &str,
+    doc_text: &str,
+    selection: Range,
+) -> Vec<CodeAction> {
     if !is_template_path(doc_path) {
         return Vec::new();
     }
@@ -1601,11 +1611,15 @@ fn inline_from_template_actions(doc_path: &str, doc_text: &str, selection: Range
     let mut out = Vec::new();
     for i in selection.start.line..=selection.end.line.min(last_line) {
         let idx_us = i as usize;
-        let Some(line) = lines.get(idx_us) else { continue };
+        let Some(line) = lines.get(idx_us) else {
+            continue;
+        };
         let Some((si, ei)) = section_containing(&lines, idx_us) else {
             continue;
         };
-        let Some(key) = top_key(lines[si]) else { continue };
+        let Some(key) = top_key(lines[si]) else {
+            continue;
+        };
         let is_element = line.trim_start().starts_with("- ") && idx_us > si;
         let (del_start, del_end, payload): (usize, usize, Vec<String>) = if is_element {
             let Some((istart, iend, items)) = list_item_span(&lines, idx_us) else {
@@ -1625,7 +1639,10 @@ fn inline_from_template_actions(doc_path: &str, doc_text: &str, selection: Range
         let merge_items: Vec<String> = if is_element {
             payload
         } else {
-            lines[si + 1..ei].iter().map(|s| s.to_string()).collect::<Vec<String>>()
+            lines[si + 1..ei]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<String>>()
         };
         if merge_items.iter().all(|l| l.trim().is_empty()) {
             continue; // 空段无内容可内联
@@ -1947,11 +1964,9 @@ mod tests {
         for line in 2..5u32 {
             let actions = code_actions_for(PATH, text, sel(line));
             assert!(
-                !actions
-                    .iter()
-                    .any(|a| a.title.starts_with("Remove spaces")
-                        || a.title.starts_with("Remove slashes")
-                        || a.title.starts_with("Remove trailing dots")),
+                !actions.iter().any(|a| a.title.starts_with("Remove spaces")
+                    || a.title.starts_with("Remove slashes")
+                    || a.title.starts_with("Remove trailing dots")),
                 "line {line}: {:?}",
                 actions.iter().map(|a| &a.title).collect::<Vec<_>>()
             );
@@ -2134,7 +2149,9 @@ mod tests {
         // InlineTemplate 仍不给（模板不可读），但 dangling 引用触发官方
         // Fix/RemoveTemplateReferenceFix 的 intention 形态（批次2 ⑭）。
         assert!(
-            !actions.iter().any(|a| a.title.starts_with("Inline template")),
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Inline template")),
             "unreadable template must not offer inline: {:?}",
             actions.iter().map(|a| &a.title).collect::<Vec<_>>()
         );
@@ -2234,8 +2251,7 @@ mod tests {
     #[test]
     fn move_to_template_offered_and_edits_both_files() {
         let (_mock, path) = template_project("settings:\n  - x:y:1\n");
-        let text =
-            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
         let actions = code_actions_for(&path, text, sel(3));
         let fix = actions
             .iter()
@@ -2252,8 +2268,7 @@ mod tests {
     #[test]
     fn move_to_template_skipped_when_template_has_key() {
         let (_mock, path) = template_project("dependencies:\n  - c:d:2\n");
-        let text =
-            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
         assert!(
             !code_actions_for(&path, text, sel(3))
                 .iter()
@@ -2265,8 +2280,7 @@ mod tests {
     #[test]
     fn move_to_template_skipped_on_product_and_apply_lines() {
         let (_mock, path) = template_project("settings:\n  - x:y:1\n");
-        let text =
-            "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
+        let text = "product: jvm/app\napply:\n  - //templates/t.module-template.yaml\ndependencies:\n  - a:b:1\n";
         for line in 0..2u32 {
             assert!(
                 !code_actions_for(&path, text, sel(line))
@@ -2280,8 +2294,11 @@ mod tests {
     // ---- 批次2 ⑬：模板段/元素内联到引用模块 ----
 
     /// 两模块工程，两个模块都 apply 同一模板。
-    fn two_module_template_project(template: &str, app_yaml: &str, web_yaml: &str)
-    -> openidea_plugin::mock::MockHost {
+    fn two_module_template_project(
+        template: &str,
+        app_yaml: &str,
+        web_yaml: &str,
+    ) -> openidea_plugin::mock::MockHost {
         let mock = mock_host("/proj");
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n  - //web\n");
         mock.add_file("/proj/app/module.yaml", app_yaml);
@@ -2361,7 +2378,10 @@ mod tests {
             .iter()
             .find(|e| e.0 == "/proj/web/module.yaml")
             .expect("web edit");
-        assert_eq!(web_edit.1[0].text, "dependencies:\n  - io.ktor:ktor-core:1.0\n");
+        assert_eq!(
+            web_edit.1[0].text,
+            "dependencies:\n  - io.ktor:ktor-core:1.0\n"
+        );
     }
 
     #[test]
@@ -2388,20 +2408,28 @@ mod tests {
             "/proj/app/module.yaml",
             "product: jvm/app\napply:\n  - //templates/t.module-template.yam\n",
         );
-        mock.add_file("/proj/templates/t.module-template.yaml", "settings:\n  - x:y:1\n");
+        mock.add_file(
+            "/proj/templates/t.module-template.yaml",
+            "settings:\n  - x:y:1\n",
+        );
         let path = "/proj/app/module.yaml".to_string();
-        let actions = code_actions_for(&path, "product: jvm/app\napply:\n  - //templates/t.module-template.yam\n", sel(2));
+        let actions = code_actions_for(
+            &path,
+            "product: jvm/app\napply:\n  - //templates/t.module-template.yam\n",
+            sel(2),
+        );
         let fix = actions
             .iter()
-            .find(|a| {
-                a.title
-                    == "Fix template reference to '//templates/t.module-template.yaml'"
-            })
+            .find(|a| a.title == "Fix template reference to '//templates/t.module-template.yaml'")
             .expect("nearest sibling within edit distance 2 must be offered");
         let edit = &fix.edits[0].1[0];
         assert_eq!(edit.range.start, Position::new(2, 4));
         assert_eq!(edit.text, "//templates/t.module-template.yaml");
-        assert!(actions.iter().any(|a| a.title.starts_with("Remove template reference")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title.starts_with("Remove template reference"))
+        );
         let _ = mock;
     }
 
@@ -2413,16 +2441,27 @@ mod tests {
             "/proj/app/module.yaml",
             "product: jvm/app\napply:\n  - //templates/zzzzzz.module-template.yaml\n",
         );
-        mock.add_file("/proj/templates/t.module-template.yaml", "settings:\n  - x:y:1\n");
+        mock.add_file(
+            "/proj/templates/t.module-template.yaml",
+            "settings:\n  - x:y:1\n",
+        );
         let path = "/proj/app/module.yaml".to_string();
-        let actions = code_actions_for(&path, "product: jvm/app\napply:\n  - //templates/zzzzzz.module-template.yaml\n", sel(2));
+        let actions = code_actions_for(
+            &path,
+            "product: jvm/app\napply:\n  - //templates/zzzzzz.module-template.yaml\n",
+            sel(2),
+        );
         assert!(
-            !actions.iter().any(|a| a.title.starts_with("Fix template reference")),
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Fix template reference")),
             "edit distance > 2 must not guess: {:?}",
             actions.iter().map(|a| &a.title).collect::<Vec<_>>()
         );
         assert!(
-            actions.iter().any(|a| a.title.starts_with("Remove template reference")),
+            actions
+                .iter()
+                .any(|a| a.title.starts_with("Remove template reference")),
             "Remove is always offered for a dangling reference"
         );
         let _ = mock;
@@ -2433,9 +2472,15 @@ mod tests {
     #[test]
     fn missing_product_not_offered_in_template_file() {
         let _mock = mock_host("/p");
-        let actions = code_actions_for("/p/t.module-template.yaml", "dependencies:\n  - a:b:1\n", sel(0));
+        let actions = code_actions_for(
+            "/p/t.module-template.yaml",
+            "dependencies:\n  - a:b:1\n",
+            sel(0),
+        );
         assert!(
-            !actions.iter().any(|a| a.title.starts_with("Insert 'product")),
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Insert 'product")),
             "templates are partial files: no missing-product fix"
         );
     }
@@ -2443,9 +2488,15 @@ mod tests {
     #[test]
     fn template_file_gets_unknown_key_rename() {
         let _mock = mock_host("/p");
-        let actions = code_actions_for("/p/t.module-template.yaml", "dependenciesa:\n  - a:b:1\n", sel(0));
+        let actions = code_actions_for(
+            "/p/t.module-template.yaml",
+            "dependenciesa:\n  - a:b:1\n",
+            sel(0),
+        );
         assert!(
-            actions.iter().any(|a| a.title == "Rename to 'dependencies'"),
+            actions
+                .iter()
+                .any(|a| a.title == "Rename to 'dependencies'"),
             "template files share the module.yaml schema: {:?}",
             actions.iter().map(|a| &a.title).collect::<Vec<_>>()
         );
@@ -2457,7 +2508,10 @@ mod tests {
     fn create_catalog_uses_gradle_versions_catalog_when_present() {
         let mock = mock_host("/proj");
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        mock.add_file("/proj/libs.versions.toml", "[libraries]\nother = \"y:y:1\"\n");
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[libraries]\nother = \"y:y:1\"\n",
+        );
         let path = "/proj/app/module.yaml".to_string();
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         let actions = code_actions_for(&path, text, sel(2));
@@ -2486,7 +2540,9 @@ mod tests {
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         let actions = code_actions_for(&path, text, sel(2));
         assert!(
-            !actions.iter().any(|a| a.title.starts_with("Create catalog entry")),
+            !actions
+                .iter()
+                .any(|a| a.title.starts_with("Create catalog entry")),
             "SDK 07f28f1 has no file-creation channel: no catalog file, no action"
         );
         let _ = mock;

@@ -51,6 +51,11 @@ plugin itself does no compiler integration (see
   mirroring the run configuration type mapping, and library/unknown-product
   directories (e.g. KMP `shared`) carry the official brand triangle logo, as
   does the Kotlin Modules tool window.
+- **Kotlin Modules tool window** — a read-only tree of the project's modules
+  (app modules under the root, libraries grouped separately) with IDE module
+  icons, a refresh button, double-click to open the module's `module.yaml`
+  at its `product` line, and lazily expanded dependency references
+  (`$libs.*` / `$catalog.*`) resolved to their catalog coordinates.
 - **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
   `Init From Template`, `New Project`, `New Module From Template` (a
   `module.yaml` skeleton from one of the seven official template shapes),

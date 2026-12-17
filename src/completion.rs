@@ -912,7 +912,7 @@ fn is_catalog_name(name: &str) -> bool {
 /// simple-gradle-version-catalog{.toml,.yaml,.result.txt} in the reference
 /// sources resolve `my-lib` and `my_lib_with_underscores` from
 /// `$libs.my.lib` / `$libs.my.lib.with.underscores`.
-fn catalog_segments(name: &str) -> Vec<&str> {
+pub(crate) fn catalog_segments(name: &str) -> Vec<&str> {
     name.split(|c| c == '-' || c == '_' || c == '.')
         .filter(|s| !s.is_empty())
         .collect()
@@ -920,7 +920,7 @@ fn catalog_segments(name: &str) -> Vec<&str> {
 
 /// Exact alias match first, then Gradle-style segment folding
 /// (`my-lib` matches the `$libs.my.lib` reference).
-fn catalog_name_matches(name: &str, key: &str) -> bool {
+pub(crate) fn catalog_name_matches(name: &str, key: &str) -> bool {
     name == key || catalog_segments(name) == catalog_segments(key)
 }
 
@@ -1015,7 +1015,8 @@ fn path_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
         u16_off += ch.len_utf16() as u32;
         byte_off += ch.len_utf8();
     }
-    let is_path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@');
+    let is_path_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '@');
     let mut from = 0;
     while let Some(rel) = line[from..].find("//") {
         let start = from + rel;
@@ -1115,7 +1116,11 @@ pub fn path_value_completions(
         Module,
     }
     let mode = if base == "apply" {
-        Some((Mode::Template, "**/*.module-template.yaml", "module template"))
+        Some((
+            Mode::Template,
+            "**/*.module-template.yaml",
+            "module template",
+        ))
     } else if DEP_LIST_KEYS.contains(&base) {
         Some((Mode::Module, "**/module.yaml", "module directory"))
     } else {
@@ -1493,11 +1498,9 @@ pub fn builtin_alias_items_chain(
     // 单次求值内缓存：impl 对每个别名都重复调 gate/compose_version（258
     // 别名 × 每次全链 IPC 读 ≈ 上千次宿主读 → 500ms 超时被杀，2026-12-17
     // 真机实证）。链上文件在本次求值中不变，结果可安全记忆。
-    let gate_cache: std::cell::RefCell<
-        std::collections::HashMap<String, Option<bool>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
-    let version_cache: std::cell::RefCell<Option<Option<String>>> =
-        std::cell::RefCell::new(None);
+    let gate_cache: std::cell::RefCell<std::collections::HashMap<String, Option<bool>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let version_cache: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
     builtin_alias_items_impl(
         &|f| {
             if let Some(v) = gate_cache.borrow().get(f) {
@@ -1505,7 +1508,12 @@ pub fn builtin_alias_items_chain(
             }
             let mut visited = std::collections::HashSet::new();
             let v = crate::runconfigs::feature_state_via_chain(
-                root, &dir, doc_text, f, read, &mut visited,
+                root,
+                &dir,
+                doc_text,
+                f,
+                read,
+                &mut visited,
             );
             gate_cache.borrow_mut().insert(f.to_string(), v);
             v
@@ -1513,7 +1521,9 @@ pub fn builtin_alias_items_chain(
         &|| {
             let mut cached = version_cache.borrow_mut();
             if cached.is_none() {
-                *cached = Some(feature_version_via_chain(doc_text, "compose", root, &dir, read));
+                *cached = Some(feature_version_via_chain(
+                    doc_text, "compose", root, &dir, read,
+                ));
             }
             cached.as_ref().and_then(|v| v.clone())
         },
@@ -1541,10 +1551,7 @@ mod tests {
         // 文件尾缩进 2：settings 子键层。
         assert_eq!(key_path_at_indent(text, end, 2), vec!["settings"]);
         // `kotlin:` 块内缩进 4（compose 行之前，line 11）：kotlin 子键层。
-        assert_eq!(
-            key_path_at_indent(text, 11, 4),
-            vec!["settings", "kotlin"]
-        );
+        assert_eq!(key_path_at_indent(text, 11, 4), vec!["settings", "kotlin"]);
         // 缩进 6（compilerPlugins 列表项）：完整链保留。
         assert_eq!(
             key_path_at_indent(text, end, 6),
@@ -1565,17 +1572,47 @@ mod tests {
         let parent = key_path_at_indent(doc, doc.lines().count(), 0);
         assert!(parent.is_empty(), "{parent:?}");
         let de = labels(&module_yaml_completions_with_context(
-            "de", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
+            "de",
+            false,
+            &parent,
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
         ));
-        assert!(de.contains(&"dependencies".to_string()), "de → dependencies: {de:?}");
+        assert!(
+            de.contains(&"dependencies".to_string()),
+            "de → dependencies: {de:?}"
+        );
         let prod = labels(&module_yaml_completions_with_context(
-            "prod", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
+            "prod",
+            false,
+            &parent,
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
         ));
-        assert!(prod.contains(&"product".to_string()), "prod → product: {prod:?}");
+        assert!(
+            prod.contains(&"product".to_string()),
+            "prod → product: {prod:?}"
+        );
         let set = labels(&module_yaml_completions_with_context(
-            "set", false, &parent, (0, 14, 1), Some(doc), &[], None, None,
+            "set",
+            false,
+            &parent,
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
         ));
-        assert!(set.contains(&"settings".to_string()), "set → settings: {set:?}");
+        assert!(
+            set.contains(&"settings".to_string()),
+            "set → settings: {set:?}"
+        );
     }
 
     #[test]
@@ -1587,7 +1624,14 @@ mod tests {
         assert!(parent.is_empty(), "{parent:?}");
         for prefix in ["settings.ko", "settings."] {
             let ls = labels(&module_yaml_completions_with_context(
-                prefix, false, &parent, (0, 14, 1), Some(doc), &[], None, None,
+                prefix,
+                false,
+                &parent,
+                (0, 14, 1),
+                Some(doc),
+                &[],
+                None,
+                None,
             ));
             assert!(
                 ls.contains(&"kotlin".to_string()),
@@ -1604,13 +1648,26 @@ mod tests {
         let parent = key_path_at_indent(doc, doc.lines().count(), 0);
         assert!(parent.is_empty(), "{parent:?}");
         let ls = labels(&module_yaml_completions_with_context(
-            "", true, &parent, (0, 14, 1), Some(doc), &[], None, None,
+            "",
+            true,
+            &parent,
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
         ));
         assert!(
             ls.contains(&"repositories".to_string()),
             "未写顶层键在列: {ls:?}"
         );
-        for written in ["product", "apply", "dependencies", "test-dependencies", "settings"] {
+        for written in [
+            "product",
+            "apply",
+            "dependencies",
+            "test-dependencies",
+            "settings",
+        ] {
             assert!(
                 !ls.contains(&written.to_string()),
                 "已写键 {written} 排除 (D3-1): {ls:?}"
@@ -1627,7 +1684,14 @@ mod tests {
         let parent = key_path_at_indent(doc, 3, 2);
         assert_eq!(parent, vec!["settings"]);
         let ls = labels(&module_yaml_completions_with_context(
-            "  ", true, &parent, (0, 14, 1), Some(doc), &[], None, None,
+            "  ",
+            true,
+            &parent,
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
         ));
         assert!(ls.contains(&"jvm".to_string()), "settings 子键在列: {ls:?}");
         assert!(
@@ -1764,10 +1828,16 @@ mod tests {
         let items = module_yaml_completions("de", false, &[]);
         let deps = find(&items, "dependencies");
         assert!(deps.snippet, "key suggestions are snippets");
-        assert_eq!(deps.insert_text, "dependencies:\n  - $0", "List key expands a list item");
+        assert_eq!(
+            deps.insert_text, "dependencies:\n  - $0",
+            "List key expands a list item"
+        );
         let items = module_yaml_completions("prod", false, &[]);
         let product = find(&items, "product");
-        assert_eq!(product.insert_text, "product:\n  $0", "Object key expands the child block");
+        assert_eq!(
+            product.insert_text, "product:\n  $0",
+            "Object key expands the child block"
+        );
         // Scalar top-level key (Project tree `name` is hidden; `apply` is a
         // list too — use the typed-branch path for a scalar sample below).
     }
@@ -1789,14 +1859,25 @@ mod tests {
         let kotlin = items
             .iter()
             .find(|i| i.label == "kotlin")
-            .unwrap_or_else(|| panic!("kotlin missing: {:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>()));
-        assert_eq!(kotlin.insert_text, "kotlin:\n    $0", "indent-2 caret line → child indent 4");
+            .unwrap_or_else(|| {
+                panic!(
+                    "kotlin missing: {:?}",
+                    items.iter().map(|i| &i.label).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            kotlin.insert_text, "kotlin:\n    $0",
+            "indent-2 caret line → child indent 4"
+        );
         // scalar 子键：settings 下 `jvm`（Object → 骨架）之外找一个 Str 键。
         let scalar = items.iter().find(|i| i.insert_text.ends_with(": $0"));
         assert!(
             scalar.is_some(),
             "a scalar subkey keeps the `key: ` form: {:?}",
-            items.iter().map(|i| (&i.label, &i.insert_text)).collect::<Vec<_>>()
+            items
+                .iter()
+                .map(|i| (&i.label, &i.insert_text))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -2364,7 +2445,9 @@ mod tests {
         // Underscore alias folds to the dotted reference.
         let read3 = |p: &str| -> Option<String> {
             match p.replace('\\', "/").as_str() {
-                "/proj/libs.versions.toml" => Some("[libraries]\nmy_lib_with_underscores = \"g:a:1\"\n".to_string()),
+                "/proj/libs.versions.toml" => {
+                    Some("[libraries]\nmy_lib_with_underscores = \"g:a:1\"\n".to_string())
+                }
                 _ => None,
             }
         };
@@ -2385,9 +2468,7 @@ mod tests {
         };
         let doc_path = "/proj/app/module.yaml";
         let text = "dependencies:\n  - $libs.my.lib\n";
-        assert!(
-            catalog_definition(doc_path, text, Position::new(1, 8), &read).is_none()
-        );
+        assert!(catalog_definition(doc_path, text, Position::new(1, 8), &read).is_none());
     }
 
     #[test]
@@ -2443,9 +2524,7 @@ mod tests {
         // repositories 的 URL 行（https://…）不是路径引用。
         let read = |_p: &str| -> Option<String> { None };
         let text = "repositories:\n  - id: mavenCentral\n    url: https://maven.aliyun.com/repository/public\n";
-        assert!(
-            path_reference_definition("/proj", text, Position::new(2, 15), &read).is_none()
-        );
+        assert!(path_reference_definition("/proj", text, Position::new(2, 15), &read).is_none());
     }
 
     #[test]
@@ -2499,8 +2578,7 @@ mod tests {
         assert_eq!(labels, ["//common.module-template.yaml"]);
         // 依赖站点：只列模块目录（module.yaml 所在目录），项目根本身无 `//` 引用。
         let dep = DEP_LIST_KEYS[0].to_string();
-        let items2 =
-            path_value_completions(&[dep], "//", "/proj", "/proj/app/module.yaml", &find);
+        let items2 = path_value_completions(&[dep], "//", "/proj", "/proj/app/module.yaml", &find);
         let labels2: Vec<&str> = items2.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels2, ["//androidApp", "//shared"]);
         // 其他站点：不触发。
@@ -2607,8 +2685,16 @@ mod tests {
         // D3-1：settings 二级键按模块 platforms 过滤——android 键需 android
         // 平台、native 需 ios；platforms 未知（空）不过滤。
         let path = ["settings".to_string()];
-        let all =
-            module_yaml_completions_with_context("    ", true, &path, (0, 14, 1), None, &[], None, None);
+        let all = module_yaml_completions_with_context(
+            "    ",
+            true,
+            &path,
+            (0, 14, 1),
+            None,
+            &[],
+            None,
+            None,
+        );
         let jvm_only = module_yaml_completions_with_context(
             "    ",
             true,
@@ -2656,7 +2742,14 @@ mod tests {
         const NEW_CLI: (u32, u32, u32) = (0, 16, 0);
         // 顶层（at_line_start，CLI 0.16）：kmp/lib 不含 pluginInfo。
         let kmp = labels(&module_yaml_completions_with_context(
-            "", true, &[], NEW_CLI, None, &[], Some("kmp/lib"), None,
+            "",
+            true,
+            &[],
+            NEW_CLI,
+            None,
+            &[],
+            Some("kmp/lib"),
+            None,
         ));
         assert!(
             !kmp.contains(&PLUGININFO_KEY.to_string()),
@@ -2664,7 +2757,14 @@ mod tests {
         );
         // jvm/amper-plugin 模块建议 pluginInfo。
         let plugin = labels(&module_yaml_completions_with_context(
-            "", true, &[], NEW_CLI, None, &[], Some("jvm/amper-plugin"), None,
+            "",
+            true,
+            &[],
+            NEW_CLI,
+            None,
+            &[],
+            Some("jvm/amper-plugin"),
+            None,
         ));
         assert!(
             plugin.contains(&PLUGININFO_KEY.to_string()),
@@ -2672,7 +2772,14 @@ mod tests {
         );
         // 未知类型（None）不过滤：pluginInfo 仍在列。
         let unknown = labels(&module_yaml_completions_with_context(
-            "", true, &[], NEW_CLI, None, &[], None, None,
+            "",
+            true,
+            &[],
+            NEW_CLI,
+            None,
+            &[],
+            None,
+            None,
         ));
         assert!(
             unknown.contains(&PLUGININFO_KEY.to_string()),
@@ -2681,14 +2788,28 @@ mod tests {
         // settings.jvm 子键：jvm/app 出 mainClass，kmp/lib 不出。
         let jvm_path = ["settings".to_string(), "jvm".to_string()];
         let app = labels(&module_yaml_completions_with_context(
-            "  ", true, &jvm_path, NEW_CLI, None, &[], Some("jvm/app"), None,
+            "  ",
+            true,
+            &jvm_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("jvm/app"),
+            None,
         ));
         assert!(
             app.contains(&MAIN_CLASS_KEY.to_string()),
             "jvm/app must suggest mainClass: {app:?}"
         );
         let kmp_jvm = labels(&module_yaml_completions_with_context(
-            "  ", true, &jvm_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+            "  ",
+            true,
+            &jvm_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("kmp/lib"),
+            None,
         ));
         assert!(
             !kmp_jvm.contains(&MAIN_CLASS_KEY.to_string()),
@@ -2698,14 +2819,28 @@ mod tests {
         // 隔离 ptypes 语义；与 D3-1 平台过滤的并存由既有测试覆盖）。
         let settings_path = ["settings".to_string()];
         let macos = labels(&module_yaml_completions_with_context(
-            "  ", true, &settings_path, NEW_CLI, None, &[], Some("macos/app"), None,
+            "  ",
+            true,
+            &settings_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("macos/app"),
+            None,
         ));
         assert!(
             macos.contains(&NATIVE_KEY.to_string()),
             "macos/app must suggest native: {macos:?}"
         );
         let kmp_settings = labels(&module_yaml_completions_with_context(
-            "  ", true, &settings_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+            "  ",
+            true,
+            &settings_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("kmp/lib"),
+            None,
         ));
         assert!(
             !kmp_settings.contains(&NATIVE_KEY.to_string()),
@@ -2713,14 +2848,28 @@ mod tests {
         );
         // typed 通用分支同样被门控（键集语义，官方模型层剪枝）。
         let typed_kmp = labels(&module_yaml_completions_with_context(
-            "  nat", false, &settings_path, NEW_CLI, None, &[], Some("kmp/lib"), None,
+            "  nat",
+            false,
+            &settings_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("kmp/lib"),
+            None,
         ));
         assert!(
             !typed_kmp.contains(&NATIVE_KEY.to_string()),
             "typed branch is gated too: {typed_kmp:?}"
         );
         let typed_macos = labels(&module_yaml_completions_with_context(
-            "  nat", false, &settings_path, NEW_CLI, None, &[], Some("macos/app"), None,
+            "  nat",
+            false,
+            &settings_path,
+            NEW_CLI,
+            None,
+            &[],
+            Some("macos/app"),
+            None,
         ));
         assert!(
             typed_macos.contains(&NATIVE_KEY.to_string()),
@@ -2732,8 +2881,16 @@ mod tests {
     fn written_keys_excluded_from_suggestions() {
         // D3-1：排除已写键（doc_text 取光标之前的行）。
         let doc = "product:\n  type: jvm/app\ndependencies:\n  - $libs.ktor\n";
-        let items =
-            module_yaml_completions_with_context("  ", true, &[], (0, 14, 1), Some(doc), &[], None, None);
+        let items = module_yaml_completions_with_context(
+            "  ",
+            true,
+            &[],
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
+        );
         let ls = labels(&items);
         assert!(
             !ls.contains(&"product".to_string()),

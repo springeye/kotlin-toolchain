@@ -9,6 +9,27 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Kotlin Modules tool window, phase two** — the tree now carries IDE node
+  icons (`module` / `library`), a toolbar refresh button, double-click opens
+  the module's `module.yaml` docked at its `product` line, and app/library
+  modules expand lazily to list their `$libs.*` / `$catalog.*` references
+  with the catalog-resolved Maven coordinate as the row detail. Expansion
+  state persists across renders via host storage; catalog lookups use the
+  official Gradle alias folding (`ktor-server-core` matches
+  `$libs.ktor.server.core`). Node-level run entries and "select in project
+  view" are not provided: the SDK has no per-node action/menu channel, and
+  `select_in_project_view` requires a native project view pane the plugin
+  does not declare.
+
+> 中文对照：**Kotlin Modules 工具窗阶段二**——树节点带 IDE 图标
+> （`module`/`library`），工具栏 refresh 按钮，双击打开模块 `module.yaml`
+> 并停靠 `product` 行，应用/库模块可懒加载展开列出 `$libs.*`/`$catalog.*`
+> 引用（行尾 detail 为 catalog 解析出的 Maven 坐标）。展开状态经宿主
+> storage 跨渲染持久；catalog 查找用官方 Gradle 别名段折叠
+> （`ktor-server-core` 匹配 `$libs.ktor.server.core`）。不提供节点级 run
+> 入口与「在项目树中定位」：SDK 无节点级 action/菜单通道，
+> `select_in_project_view` 需要插件未声明的原生 project view pane。
+
 - **New module from template** — the new `Kotlin Toolchain: New Module From
   Template` command creates a `module.yaml` skeleton from one of the seven
   official template shapes (compose-android, compose-desktop, jvm-cli,

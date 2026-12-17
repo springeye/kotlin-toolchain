@@ -62,8 +62,8 @@ mod console_view;
 // rename provider / search provider 及编辑器 inlay hints（计划二 Task 7 接线）。
 mod catalogrefs;
 mod inlays;
-mod rename;
 mod lsinstall;
+mod rename;
 
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
@@ -204,9 +204,7 @@ fn is_toolchain_yaml(doc: &Document) -> bool {
         return false;
     }
     let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-    file == "module.yaml"
-        || file == "project.yaml"
-        || file.ends_with(".module-template.yaml")
+    file == "module.yaml" || file == "project.yaml" || file.ends_with(".module-template.yaml")
 }
 
 /// Walks up from the document's directory to the nearest directory that
@@ -613,15 +611,21 @@ impl openidea_plugin::hover::HoverProvider for Main {
                 Some(i) => doc.path[..i].to_string(),
                 None => String::new(),
             };
-            let alias_entry =
-                crate::catalog_data::BUILTIN_ALIASES.iter().find(|a| a.name == alias);
+            let alias_entry = crate::catalog_data::BUILTIN_ALIASES
+                .iter()
+                .find(|a| a.name == alias);
             let gate_ok = match alias_entry.and_then(|a| a.gate) {
                 None => true,
                 Some(g) => {
                     let mut visited = std::collections::HashSet::new();
                     matches!(
                         runconfigs::feature_state_via_chain(
-                            &root, &dir, &doc.text, g, &read, &mut visited,
+                            &root,
+                            &dir,
+                            &doc.text,
+                            g,
+                            &read,
+                            &mut visited,
                         ),
                         Some(true)
                     )
@@ -844,8 +848,9 @@ impl ExecutionConfigurations for Main {
 }
 
 impl views::Views for Main {
-    /// 宿主拉取式渲染：打开/刷新视图时才执行（无后台轮询，单次 ≈ 一次
-    /// read_project 的 IPC 读，守 500ms 预算）。
+    /// 宿主拉取式渲染：打开/刷新视图时才执行（无后台轮询）。单次 ≈ 一次
+    /// read_project 的 IPC 读；有展开的模块节点时附加：catalog 两文件各
+    /// 一次读 + 每展开模块一次 module.yaml 读（单趟，毫秒级，守 500ms 预算）。
     fn render(
         &mut self,
         view: &str,
@@ -861,19 +866,87 @@ impl views::Views for Main {
         let root = project.root().ok().unwrap_or_default();
         let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
         let model = model::read_project(&root, &read);
-        Ok(View::new(Body::Tree(moduletree::tree_items(&model))))
+        let expanded = moduletree::expanded_keys();
+        let mut deps: std::collections::HashMap<String, Vec<moduletree::DepRef>> =
+            std::collections::HashMap::new();
+        if expanded.iter().any(|k| moduletree::is_module_key(k)) {
+            // catalog GAV 表：libs.versions.toml（Gradle 形态）与 catalog.yaml（Amper 形态）
+            // 各一次读，首键去重。
+            let mut gav: Vec<(String, String)> = Vec::new();
+            for (name, is_toml) in [
+                (quickfix::CATALOG_TOML_NAME, true),
+                (quickfix::CATALOG_YAML_NAME, false),
+            ] {
+                let Some(text) = read(&format!("{root}/{name}")) else {
+                    continue;
+                };
+                let extract = if is_toml {
+                    quickfix::catalog_gav_toml(&text)
+                } else {
+                    quickfix::catalog_gav_yaml(&text)
+                };
+                for (k, g) in extract {
+                    if !gav.iter().any(|(ek, _)| ek == &k) {
+                        gav.push((k, g));
+                    }
+                }
+            }
+            for key in expanded.iter().filter(|k| moduletree::is_module_key(k)) {
+                let rel = key.strip_prefix("module:").unwrap_or(".");
+                let (deps_rel, dir) = if rel == "." { (".", "") } else { (rel, rel) };
+                let path = if dir.is_empty() {
+                    format!("{root}/module.yaml")
+                } else {
+                    format!("{root}/{dir}/module.yaml")
+                };
+                if let Some(text) = read(&path) {
+                    deps.insert(
+                        deps_rel.to_string(),
+                        moduletree::dep_refs(&text, deps_rel, &gav),
+                    );
+                }
+            }
+        }
+        Ok(View::new(Body::Tree(moduletree::tree_items_expanded(
+            &model, &expanded, &deps,
+        )))
+        .button(views::Button::new("refresh", "Refresh").icon("refresh")))
     }
 
-    /// 双击节点 → 打开对应 module.yaml（Activate）；其余事件阶段一不处理。
+    /// 树事件：双击模块节点 → 打开 module.yaml 并停靠 product 行（0-based
+    /// 行号，宿主实测生效）；展开/收起 → storage 更新 + refresh 重拉（展开
+    /// 的模块重 render 时输出依赖引用子节点）；refresh 按钮 → 重拉。
+    /// Select 联动与节点级 run 经核实 SDK 无通道（moduletree.rs 头注释），
+    /// 不做。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if view != moduletree::VIEW_ID {
             return Ok(());
         }
-        if let (ViewEvent::Activate(key), Some(project)) = (event, ctx.project()) {
-            let root = project.root().ok().unwrap_or_default();
-            if let Some(yaml) = moduletree::module_yaml_of(&key, &root) {
-                let _ = host::open_location(&yaml, 0, 0);
+        match event {
+            ViewEvent::Activate(key) => {
+                let Some(project) = ctx.project() else {
+                    return Ok(());
+                };
+                let root = project.root().ok().unwrap_or_default();
+                if let Some(yaml) = moduletree::module_yaml_of(&key, &root) {
+                    let line = project
+                        .read_file(&yaml.replace('\\', "/"))
+                        .ok()
+                        .and_then(|text| model::parse_module_yaml(&text, "module.yaml").ok())
+                        .and_then(|m| m.product_span.map(|s| s.line));
+                    let _ = host::open_location(&yaml, line.unwrap_or(0), 0);
+                }
             }
+            ViewEvent::Expand(key) => {
+                moduletree::set_expanded(&key, true);
+                host::refresh_view(view);
+            }
+            ViewEvent::Collapse(key) => {
+                moduletree::set_expanded(&key, false);
+                host::refresh_view(view);
+            }
+            ViewEvent::Button(id) if id == "refresh" => host::refresh_view(view),
+            _ => {}
         }
         Ok(())
     }
@@ -1544,10 +1617,12 @@ mod tests {
     /// kt-install-lsp：未装 + 授权齐 → 写脚本并 open_log_tab 委托宿主执行。
     #[test]
     fn lsp_installer_opens_log_tab() {
-        let mock = openidea_plugin::mock::MockHost::install()
-            .with_capabilities(&["process:powershell"]);
+        let mock =
+            openidea_plugin::mock::MockHost::install().with_capabilities(&["process:powershell"]);
         let mut m = Main;
-        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let result = m
+            .run_command("kt-install-lsp", &mock.invocation(), None)
+            .unwrap();
         let text = result.expect("hint text");
         assert!(text.contains("369 MB archive"), "start hint: {text}");
         let tabs = mock.log_tabs();
@@ -1566,13 +1641,16 @@ mod tests {
     /// kt-install-lsp：已有当前版本标记 → 回显已装路径与注册配置，不重复下载。
     #[test]
     fn lsp_installer_is_idempotent() {
-        let mock = openidea_plugin::mock::MockHost::install()
-            .with_capabilities(&["process:powershell"]);
+        let mock =
+            openidea_plugin::mock::MockHost::install().with_capabilities(&["process:powershell"]);
         let dir = openidea_plugin::host::fs::plugin_dir().unwrap();
         let marker = format!("{dir}/.installed-kotlin-lsp-{}", lsinstall::LSP_VERSION);
-        openidea_plugin::host::fs::write_file(&marker, "C:\\lsp\\bin\\intellij-server.exe").unwrap();
+        openidea_plugin::host::fs::write_file(&marker, "C:\\lsp\\bin\\intellij-server.exe")
+            .unwrap();
         let mut m = Main;
-        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let result = m
+            .run_command("kt-install-lsp", &mock.invocation(), None)
+            .unwrap();
         let text = result.expect("echo text");
         assert!(text.contains("already installed"), "{text}");
         assert!(text.contains("C:\\lsp\\bin\\intellij-server.exe"));
@@ -1585,7 +1663,9 @@ mod tests {
     fn lsp_installer_falls_back_to_manual_hint() {
         let mock = openidea_plugin::mock::MockHost::install();
         let mut m = Main;
-        let result = m.run_command("kt-install-lsp", &mock.invocation(), None).unwrap();
+        let result = m
+            .run_command("kt-install-lsp", &mock.invocation(), None)
+            .unwrap();
         let text = result.expect("manual hint");
         assert!(text.contains("Manual install"), "{text}");
         assert!(text.contains(lsinstall::ZIP_URL));
@@ -1778,7 +1858,10 @@ mod tests {
             &format!("{root_path}/templates/common.module-template.yaml"),
             "settings:\n  kotlin:\n    version: 2.4.10\n",
         );
-        host.add_file(&format!("{root_path}/shared/module.yaml"), "product: kmp/lib\n");
+        host.add_file(
+            &format!("{root_path}/shared/module.yaml"),
+            "product: kmp/lib\n",
+        );
         let mut m = Main;
 
         // 1. 模板文件本身得到补全服务（顶层键表）。
@@ -1792,7 +1875,10 @@ mod tests {
         let items = m.completion(&tpl_doc, Position::new(0, 0), None);
         let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
         // 顶层键表照常服务（模板自身已写入的键按设计排除，不重复建议）。
-        assert!(ls.iter().any(|l| l == "product"), "template must be served: {ls:?}");
+        assert!(
+            ls.iter().any(|l| l == "product"),
+            "template must be served: {ls:?}"
+        );
 
         // 2. apply 行 `- //` → 模板文件候选（完整表：排除被编辑文档——
         // 此处编辑 module.yaml，无排除；// 前缀起算）。
@@ -1805,7 +1891,8 @@ mod tests {
         let items2 = m.completion(&doc, Position::new(1, 6), None);
         let ls2: Vec<String> = items2.iter().map(|i| i.label.clone()).collect();
         assert!(
-            ls2.iter().any(|l| l == "//templates/common.module-template.yaml"),
+            ls2.iter()
+                .any(|l| l == "//templates/common.module-template.yaml"),
             "apply // candidates: {ls2:?}"
         );
 
@@ -2345,8 +2432,7 @@ mod tests {
         const JVM_PLUGIN: &str = "jvm/amper-plugin";
         // inline 映射形态。
         assert_eq!(
-            product_type_of("product: {type: kmp/lib, platforms: [android, jvm]}\n")
-                .as_deref(),
+            product_type_of("product: {type: kmp/lib, platforms: [android, jvm]}\n").as_deref(),
             Some(KMP_LIB)
         );
         // 块式形态（type 在 platforms 之前/之后都要能取到）。
@@ -2359,8 +2445,14 @@ mod tests {
             Some(JVM_PLUGIN)
         );
         // 标量 shorthand：整体即 type。
-        assert_eq!(product_type_of("product: jvm/amper-plugin\n").as_deref(), Some(JVM_PLUGIN));
-        assert_eq!(product_type_of("product: kmp/lib\n").as_deref(), Some(KMP_LIB));
+        assert_eq!(
+            product_type_of("product: jvm/amper-plugin\n").as_deref(),
+            Some(JVM_PLUGIN)
+        );
+        assert_eq!(
+            product_type_of("product: kmp/lib\n").as_deref(),
+            Some(KMP_LIB)
+        );
         // 带引号的值同样去引号。
         assert_eq!(
             product_type_of("product:\n  type: \"kmp/lib\"\n").as_deref(),
@@ -2502,9 +2594,14 @@ mod tests {
         let h = m
             .hover(&doc, Position::new(6, 15))
             .expect("builtin ref hover");
-        assert!(h.markdown.contains("### `$compose.uiTooling`"), "{}", h.markdown);
         assert!(
-            h.markdown.contains("org.jetbrains.compose.ui:ui-tooling:1.7.0"),
+            h.markdown.contains("### `$compose.uiTooling`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown
+                .contains("org.jetbrains.compose.ui:ui-tooling:1.7.0"),
             "{}",
             h.markdown
         );
@@ -2512,9 +2609,15 @@ mod tests {
         assert_eq!(range.start, Position::new(6, 4));
         assert_eq!(range.end, Position::new(6, 22));
         // 注释行：不弹卡片。
-        assert!(m.hover(&doc, Position::new(7, 15)).is_none(), "comment builtin ref");
+        assert!(
+            m.hover(&doc, Position::new(7, 15)).is_none(),
+            "comment builtin ref"
+        );
         // 未知内置别名（表无坐标）→ 无内置 hover。
-        assert!(m.hover(&doc, Position::new(8, 15)).is_none(), "unknown alias");
+        assert!(
+            m.hover(&doc, Position::new(8, 15)).is_none(),
+            "unknown alias"
+        );
         // compose 未启用：门控不显示。
         let off_text = "product: jvm/app\nsettings:\n  compose:\n    enabled: false\ndependencies:\n  - $compose.uiTooling\n";
         let off_doc = Document {
