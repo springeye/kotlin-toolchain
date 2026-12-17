@@ -387,7 +387,15 @@ fn module_platforms_of(doc_text: &str) -> Vec<String> {
                 in_block = true;
                 continue;
             }
-            // Scalar product (`product: jvm/app`): no platforms key.
+            // Shorthand scalar (`product: jvm/app` / `android/library`): the
+            // platform is the segment before `/`; `kmp` has no single
+            // platform and stays ungated.
+            if let Some((pfx, _)) = rest.split_once('/')
+                && pfx != "kmp"
+                && !pfx.is_empty()
+            {
+                out.push(pfx.to_string());
+            }
             break;
         }
     }
@@ -1940,7 +1948,7 @@ mod tests {
             vec!["jvm".to_string()]
         );
         // 标量 product / 无 product / 解析不出 → 空不过滤。
-        assert!(module_platforms_of("product: jvm/app\n").is_empty());
+        assert_eq!(module_platforms_of("product: jvm/app\n"), vec!["jvm"]);
         assert!(module_platforms_of("description: x\n").is_empty());
     }
 
@@ -2414,6 +2422,41 @@ mod tests {
         assert!(
             m.inlay_hints(&other, Range::new(Position::new(0, 0), Position::new(1, 0)))
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod shorthand_product_platform_tests {
+    use super::*;
+
+    #[test]
+    fn shorthand_android_app_gives_android_platform() {
+        assert_eq!(
+            module_platforms_of("product: android/app\nsettings:\n  android:\n"),
+            vec!["android"]
+        );
+    }
+
+    #[test]
+    fn shorthand_jvm_lib_gives_jvm() {
+        assert_eq!(module_platforms_of("product: jvm/lib\n"), vec!["jvm"]);
+    }
+
+    #[test]
+    fn shorthand_kmp_stays_ungated() {
+        assert!(module_platforms_of("product: kmp/lib\n").is_empty());
+    }
+
+    #[test]
+    fn inline_and_block_forms_still_parse() {
+        assert_eq!(
+            module_platforms_of("product: { platforms: [android, ios] }\n"),
+            vec!["android", "ios"]
+        );
+        assert_eq!(
+            module_platforms_of("product:\n  type: lib\n  platforms:\n    - android\n"),
+            vec!["android"]
         );
     }
 }
