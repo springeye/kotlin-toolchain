@@ -1,0 +1,36 @@
+name: Feature request / 功能建议
+description: Suggest an improvement / 建议改进
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest an idea for this plugin. Please check the official JetBrains
+        Kotlin Toolchain plugin behavior first — this project mirrors it 1:1,
+        so a link to the official behavior (docs, CLI output, or the IDEA
+        plugin) greatly speeds things up.
+        欢迎提出建议。本项目以 1:1 复刻官方 JetBrains Kotlin Toolchain 插件行为为准，若能附上官方行为依据（文档 / CLI 输出 / 官方插件表现），处理会快很多。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / 想解决的问题
+      description: What workflow is hard or missing today? / 现在哪个工作流缺失或困难？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案
+      description: What you want to happen. / 期望发生什么。
+    validations:
+      required: true
+  - type: textarea
+    id: official-behavior
+    attributes:
+      label: Official behavior reference / 官方行为依据
+      description: |
+        Optional but recommended: what the official JetBrains plugin or the
+        `kotlin` CLI does here.
+        可选但强烈建议：官方 JetBrains 插件或 `kotlin` CLI 在此场景的行为。
+    validations:
+      required: false

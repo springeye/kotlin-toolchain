@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+> 中文对照段落在每个小节末尾（Chinese summaries follow each section）。
+
+## [0.1.0] - 2026-12-17
+
+First complete release of the plugin (version `0.1.0`, plugin id
+`springeye.kotlin-toolchain`).
+
+### Added
+
+- **Config intelligence for Toolchain YAML** — schema-driven completion,
+  structural diagnostics (unknown-key, missing-product, invalid-product-type,
+  bad-dependency), hover documentation, go-to-definition for catalog
+  (`$libs.*` / `$catalog.*`) and `//path` references, inlay hints (resolved
+  GAV, product platforms), and cross-file catalog key rename.
+- **Schema data pipeline** — `scripts/extract_schema_data.py` generates
+  `src/schema_data.rs` / `src/catalog_data.rs` from the upstream
+  JetBrains/kotlin-toolchain schema sources (hidden keys, deprecated enums,
+  `Since` gating, `@ProductTypeSpecific` product-type gating, built-in
+  catalog aliases), with an idempotent `--check` and a documentation
+  cross-check tool (`scripts/check_docs_coverage.py`).
+- **Run/test configurations** — per-module `kotlin run` / `kotlin test`
+  configurations exported from `project.yaml` / `module.yaml`, platform run
+  targets for app products, Compose Hot-Reload entries, and quick
+  run/test commands from editor and project-view menus.
+- **Kotlin Toolchain CLI integration** — `Build` / `Check` / `Clean` /
+  `Package` / `Publish` / `Convert Project` / `Jaeger` / `Init From
+  Template` / `New Project` / custom `kotlin do` commands, streamed into the
+  IDE output; `kotlin build` output parsed into per-file editor diagnostics
+  (Show Problems); `file:line:col` console links open the location.
+- **Test tree** — `kotlin test --format=teamcity` output parsed into a test
+  tree (pretty-text fallback), with selected-test filtering via
+  `--include-classes`.
+- **Kotlin source support** — `.kt` definition/hover via the host language
+  server when available (optional `code.semantics` grant), with a built-in
+  single-file fallback; document indexer contributing navigation edges.
+- **Open-source foundation** — Apache-2.0 license with JetBrains schema-data
+  attribution (NOTICE), bilingual documentation (English primary +
+  `.zh-CN.md`), community files (contributing, security, code of conduct,
+  templates), and GitHub Actions CI.
+
+### Fixed
+
+- Completion context resolution is cursor-indent aware (a new key at
+  indentation N belongs to the nearest ancestor shallower than N).
+- Empty/prefix completion requests return the full candidate list per the
+  frontend filtering contract.
+- Catalog alias matching follows Gradle normalization semantics
+  (`-`/`_`/`.` fold into segment separators), fixing `$libs` navigation
+  against real-world catalogs.
+- The schema generator: annotation collection (stacked annotations),
+  `@SchemaDoc` extraction with string-aware parenthesis balancing,
+  pluginInfo subtree from its actual source file.
+
+---
+
+## [0.1.0] - 2026-12-17（中文对照）
+
+插件首个完整版本（版本 `0.1.0`，插件 id `springeye.kotlin-toolchain`）。
+
+### 新增
+
+- **Toolchain YAML 配置智能**——schema 驱动的补全、结构诊断（unknown-key、missing-product、invalid-product-type、bad-dependency）、hover 文档、catalog（`$libs.*` / `$catalog.*`）与 `//path` 引用跳转、inlay 提示（解析 GAV、product 平台）、catalog 键跨文件重命名。
+- **Schema 数据管线**——`scripts/extract_schema_data.py` 从上游 JetBrains/kotlin-toolchain schema 源生成 `src/schema_data.rs` / `src/catalog_data.rs`（hidden 键、废弃枚举、`Since` 门控、`@ProductTypeSpecific` 产品类型门控、内建 catalog 别名），幂等 `--check` 与文档交叉校验工具（`scripts/check_docs_coverage.py`）。
+- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块 `kotlin run` / `kotlin test` 配置，app 产品平台运行目标、Compose Hot-Reload 配置，编辑器与项目视图菜单的快速运行/测试命令。
+- **Kotlin Toolchain CLI 集成**——`Build` / `Check` / `Clean` / `Package` / `Publish` / `Convert Project` / `Jaeger` / `Init From Template` / `New Project` / 自定义 `kotlin do` 命令，输出流式写入 IDE；`kotlin build` 输出解析为逐文件编辑器诊断（Show Problems）；控制台 `file:line:col` 链接点击跳转。
+- **测试树**——`kotlin test --format=teamcity` 输出解析为测试树（pretty 文本回退），`--include-classes` 选中测试过滤。
+- **Kotlin 源码支持**——`.kt` definition/hover 优先走宿主 language server（可选 `code.semantics` 授权），缺失时内置单文件降级；documentIndexer 提供导航边。
+- **开源基础**——Apache-2.0 授权与 JetBrains schema 数据披露（NOTICE）、双语文档（英文主版 + `.zh-CN.md`）、社区文件（贡献指南、安全策略、行为准则、模板）与 GitHub Actions CI。
+
+### 修复
+
+- 补全上下文解析感知光标行缩进（缩进 N 处的新键属于比 N 浅的最近祖先）。
+- 空/前缀补全请求按前端过滤契约返回完整候选表。
+- catalog 别名匹配遵循 Gradle 归一语义（`-`/`_`/`.` 折叠为段分隔符），修复真实工程下 `$libs` 跳转全灭。
+- schema 生成器：注解收集（堆叠注解）、`@SchemaDoc` 提取字符串感知括号平衡、pluginInfo 子树按其实际源文件补齐。

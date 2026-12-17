@@ -1,0 +1,17 @@
+Kotlin Toolchain plugin for OpenIDEA
+Copyright 2026 springeye
+
+This product includes schema data derived from JetBrains/kotlin-toolchain
+(the schema definition sources and reference documentation of the Kotlin
+Toolchain CLI), licensed under the Apache License, Version 2.0.
+Copyright JetBrains s.r.o.
+
+  https://github.com/JetBrains/kotlin-toolchain
+
+The schema data is extracted from the upstream Apache-2.0 licensed sources
+by scripts/extract_schema_data.py at build time and compiled into
+src/schema_data.rs.
+
+This plugin targets the OpenIDEA IDE (https://github.com/l0ng-ai/openidea)
+and shells out to the Kotlin Toolchain CLI (`kotlin`), a product of
+JetBrains.
