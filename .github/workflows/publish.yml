@@ -131,6 +131,30 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: openidea-plugin check "springeye.kotlin-toolchain-${VERSION}.oiplugin"
 
+      - name: Extract release notes from CHANGELOG
+        # Release notes come from the CHANGELOG section matching the tag
+        # version (English section with a Chinese summary quote at the end).
+        # No auto-generated "Full Changelog: vA...vB" footer.
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$VERSION" <<'EOF'
+          import re, sys
+          version = sys.argv[1]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(
+              r"(?ms)^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+          )
+          if m and m.group(1).strip():
+              body = m.group(1).strip() + "\n"
+          else:
+              print(f"::warning::no CHANGELOG section for {version}, using a placeholder")
+              body = f"Kotlin Toolchain {version}\n\nSee [CHANGELOG.md](https://github.com/springeye/kotlin-toolchain/blob/main/CHANGELOG.md) for details.\n"
+          open("release-notes.md", "w", encoding="utf-8").write(body)
+          EOF
+
       - name: Create release and upload asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -142,7 +166,8 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            gh release create "$TAG" "$pkg" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Kotlin Toolchain $VERSION" --notes-file release-notes.md
           fi
 
   registry-pr:
