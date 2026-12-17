@@ -13,9 +13,9 @@ mod model;
 mod completion;
 
 // module.yaml / project.yaml structural diagnostics (Task 4).
+mod diag_forward;
 #[allow(dead_code)]
 mod diagnostics_check;
-mod diag_forward;
 
 // Per-module run/test execution configurations (Task 5).
 #[allow(dead_code)]
@@ -93,31 +93,60 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     let root = project.root().ok().unwrap_or_default();
     let out = host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None)?;
     let text = format!("{}{}", out.stdout, out.stderr);
-    if !problems::output_recognized(&text) {
+    // D4-1 CLI 转发：0.15.0 盒式诊断（diag_forward，含 WEAK_WARNING 档与
+    // 行列定位）优先；解析为空时回退 0.14.1 旧解析（problems.rs），仍不认识
+    // 则通知不发布。
+    let forwarded = diag_forward::forward_diagnostics(&text);
+    let per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = if !forwarded.is_empty() {
+        let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
+        for d in forwarded {
+            let path = match d.file {
+                Some(p) => p,
+                // 无文件的全局行（"ERROR: Task ... failed" 汇总行等）不发布：
+                // 内容与逐文件问题重复，挂到 project.yaml 反而制造噪声。
+                None => continue,
+            };
+            let absolute = if path.starts_with('/')
+                || path.as_bytes().get(1) == Some(&b':')
+                || root.is_empty()
+            {
+                path
+            } else {
+                format!("{root}/{path}")
+            };
+            let range = match (d.line, d.column) {
+                (Some(l), Some(c)) => {
+                    let start = Position::new(l, c);
+                    let end = Position::new(l, c + 1);
+                    Range { start, end }
+                }
+                (Some(l), None) => Range {
+                    start: Position::new(l, 0),
+                    end: Position::new(l + 1, 0),
+                },
+                _ => Default::default(),
+            };
+            let item = openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message)
+                .code("cli-forward");
+            match per_file.iter_mut().find(|(p, _)| *p == absolute) {
+                Some((_, items)) => items.push(item),
+                None => per_file.push((absolute, vec![item])),
+            }
+        }
+        per_file
+    } else if problems::output_recognized(&text) {
+        problems::parse_problems_output(&text)
+            .into_iter()
+            .map(|(path, diagnostic)| (path, vec![diagnostic]))
+            .collect()
+    } else {
         host::notify(
             NotificationLevel::Warning,
             "Kotlin Toolchain",
             "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
         );
         return Ok(None);
-    }
-    // Group by file first: publish replaces a path's whole set, so a
-    // per-diagnostic loop would keep only the last one per file.
-    let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
-    for (path, diagnostic) in problems::parse_problems_output(&text) {
-        // The CLI prints paths relative to the project root (with `\` on
-        // Windows, already normalized by the parser); make them absolute.
-        let absolute =
-            if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') || root.is_empty() {
-                path
-            } else {
-                format!("{root}/{path}")
-            };
-        match per_file.iter_mut().find(|(p, _)| *p == absolute) {
-            Some((_, items)) => items.push(diagnostic),
-            None => per_file.push((absolute, vec![diagnostic])),
-        }
-    }
+    };
     // 上一轮发布过的路径（storage 未声明或读失败时按空表处理，功能静默降级）。
     let prev: Vec<String> = host::storage::get(published_paths_key())
         .ok()
@@ -704,7 +733,9 @@ fn clean_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, 
     match arg.map(str::trim).filter(|s| !s.is_empty()) {
         None => batch_command(ctx, "kt-clean", &["clean"]),
         Some("old") => batch_command(ctx, "kt-clean", &["clean", "--old", "--dry-run"]),
-        Some(opts) => passthrough_batch(ctx, "kt-clean", &["clean"], Some(opts), &cli::CLEAN_OPTIONS),
+        Some(opts) => {
+            passthrough_batch(ctx, "kt-clean", &["clean"], Some(opts), &cli::CLEAN_OPTIONS)
+        }
     }
 }
 
@@ -764,14 +795,17 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
         "ktor-server",
         "spring-boot-kotlin",
     ];
-    let arg = arg.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-        Error::Invalid(
-            "kt-init needs an argument: a template id (jvm-cli | kotlin-multiplatform-library \
+    let arg = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid(
+                "kt-init needs an argument: a template id (jvm-cli | kotlin-multiplatform-library \
              | ktor-server | spring-boot-kotlin) or official scaffold options \
              (--target-platform android --project-id org.example.x --agent claude)"
-                .into(),
-        )
-    })?;
+                    .into(),
+            )
+        })?;
     let project = ctx
         .project()
         .ok_or("kt-init needs an open project window")?;
@@ -799,13 +833,16 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
 /// project-path，其余按 [`cli::SCAFFOLD_OPTIONS`] 校验透传。与 kt-init 共用
 /// 非交互合规与结果语义。
 fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let arg = arg.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-        Error::Invalid(
-            "kt-new needs an argument: <project-path> [official scaffold options, e.g. \
+    let arg = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid(
+                "kt-new needs an argument: <project-path> [official scaffold options, e.g. \
              --target-platform android --agent claude]"
-                .into(),
-        )
-    })?;
+                    .into(),
+            )
+        })?;
     let project = ctx.project().ok_or("kt-new needs an open project window")?;
     let (path, opts) = match arg.split_once(char::is_whitespace) {
         Some((p, rest)) => (p, Some(rest.trim())),
@@ -1754,7 +1791,9 @@ mod tests {
         let tabs = mock.log_tabs();
         assert_eq!(tabs.len(), 1);
         // 空 arg 拒绝。
-        let err = m.run_command("kt-publish", &mock.invocation(), None).unwrap_err();
+        let err = m
+            .run_command("kt-publish", &mock.invocation(), None)
+            .unwrap_err();
         assert!(err.to_string().contains("repository-id"), "{err}");
         // 多 token 拒绝。
         let err = m
@@ -1783,10 +1822,7 @@ mod tests {
         .unwrap();
         let tabs = mock.log_tabs();
         assert_eq!(tabs.len(), 3);
-        assert_eq!(
-            tabs[0].log.args,
-            vec!["clean", "--old", "--dry-run"]
-        );
+        assert_eq!(tabs[0].log.args, vec!["clean", "--old", "--dry-run"]);
         assert_eq!(
             tabs[1].log.args,
             vec!["check", "-m", "app", "--skip", "lint"]
@@ -1812,7 +1848,9 @@ mod tests {
             vec!["android".to_string(), "jvm".to_string()]
         );
         assert_eq!(
-            module_platforms_of("product:\n  type: kmp/lib\n  platforms:\n    - android\n    - jvm\n"),
+            module_platforms_of(
+                "product:\n  type: kmp/lib\n  platforms:\n    - android\n    - jvm\n"
+            ),
             vec!["android".to_string(), "jvm".to_string()]
         );
         assert_eq!(
@@ -1828,8 +1866,7 @@ mod tests {
     /// （`dependencies` 块内 version 已写，子级补全不再给 version，仍给其余子键）。
     #[test]
     fn completion_wiring_excludes_already_written_keys() {
-        let mock = openidea_plugin::mock::MockHost::install()
-            .with_capabilities(&["project.read"]);
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
         let mut m = Main;
         let doc = Document {
