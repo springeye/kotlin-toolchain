@@ -2,11 +2,15 @@
 //!
 //! Two layers, both backed by `[[contributes.fileIcons]]` in plugin.toml:
 //!
-//! 1. Static (filename patterns): every `module.yaml` and
-//!    `*.module-template.yaml` file carries the upstream Kotlin Toolchain
-//!    logo (`icons/module-yaml.svg`, taken verbatim from JetBrains/
-//!    kotlin-toolchain `.dokka/logo-icon.svg`, Apache-2.0 — see NOTICE).
-//!    The host matches file names itself; no plugin code runs.
+//! 1. Static (filename patterns): every Amper config file carries the
+//!    upstream Kotlin Toolchain logo (`icons/module-yaml.svg`, taken verbatim
+//!    from JetBrains/kotlin-toolchain `.dokka/logo-icon.svg`, Apache-2.0 —
+//!    see NOTICE). The pattern set mirrors the upstream
+//!    `FileUtilsKt.isAmperFile` / `AmperIconProvider` exactly: `module.yaml`,
+//!    `project.yaml`, `plugin.yaml` and `*.module-template.yaml` (upstream
+//!    matches case-insensitively; the host's pattern matcher is
+//!    case-insensitive too). The host matches file names itself; no plugin
+//!    code runs.
 //!
 //! 2. Dynamic (module directories): each directory holding a recognized
 //!    `module.yaml` shows the icon of the module's platform — the very same
@@ -42,7 +46,9 @@ pub const FILE_ICON_IDS: [&str; 10] = [
 ];
 
 /// 静态文件名模式（plugin.toml `kt-module-yaml` 的 patterns）。
-pub const STATIC_PATTERNS: [&str; 2] = ["module.yaml", "*.module-template.yaml"];
+/// 与官方 `FileUtilsKt.isAmperFile` 四类文件名一一对应（大小写不敏感匹配）。
+pub const STATIC_PATTERNS: [&str; 4] =
+    ["module.yaml", "project.yaml", "plugin.yaml", "*.module-template.yaml"];
 
 /// 模块目录的图标 id：与 run 配置类型同源（`runconfigs::config_type`）。
 /// kmp/lib、jvm/lib、未知 product → 通用 `kt-kotlin`，不为库模块猜测平台。

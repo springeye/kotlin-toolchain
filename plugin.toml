@@ -329,7 +329,7 @@ location = "right"
 #    is used in both themes.
 [[contributes.fileIcons]]
 id = "kt-module-yaml"
-patterns = ["module.yaml", "*.module-template.yaml"]
+patterns = ["module.yaml", "project.yaml", "plugin.yaml", "*.module-template.yaml"]
 icon = "icons/module-yaml.svg"
 
 [[contributes.fileIcons]]

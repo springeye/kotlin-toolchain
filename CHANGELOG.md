@@ -61,6 +61,19 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > 拒绝该形态（CLI v0.14.1 终裁），而此前诊断把 1..=5 段一律当作官方
 > shorthand 放行。`group:artifact` 两段简写与完整 GAV 仍然放行。
 
+- The brand file icon now also covers `project.yaml` and `plugin.yaml`:
+  the upstream `AmperIconProvider` marks exactly four file-name shapes
+  with the Kotlin Toolchain logo (`module.yaml`, `project.yaml`,
+  `plugin.yaml`, `*.module-template.yaml` — `FileUtilsKt.isAmperFile`),
+  but the static declaration listed only two of them, so `project.yaml`
+  opened with the generic YAML icon.
+
+> 中文对照：品牌文件图标现在同样覆盖 `project.yaml` 与 `plugin.yaml`：
+> 上游 `AmperIconProvider` 恰好给四类文件名挂 Kotlin Toolchain logo
+> （`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`
+> ——见 `FileUtilsKt.isAmperFile`），而此前静态声明只列了其中两类，
+> 打开 `project.yaml` 时显示的是通用 YAML 图标。
+
 ## [0.1.0] - 2026-12-17
 
 First complete release of the plugin (version `0.1.0`, plugin id
