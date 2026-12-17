@@ -193,6 +193,14 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
 /// the base schema path (D3-3), platform-bound keys are filtered by the
 /// module platforms (D3-1), already-written keys are dropped (D3-1), and
 /// non-empty schema docs fill the item detail (D3-4).
+///
+/// TODO(D3-1 residual): the official chain's remaining `isUserSettable` and
+/// `getContextModifiers` steps are NOT implementable on the current table —
+/// plugins/mavenPlugins have no `{id: {enabled}}` mapping-form children in
+/// schema_data (modeled as Kind::Str, child: None) and there is no
+/// user-settable / context-modifier metadata exported by the generator.
+/// Revisit when `scripts/extract_schema_data.py` exports those flags; do not
+/// guess the semantics (P10 red line).
 fn schema_subkeys(
     path: &[String],
     cli: (u32, u32, u32),

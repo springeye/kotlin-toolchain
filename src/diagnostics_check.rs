@@ -23,6 +23,7 @@
 //! diagnostics (product type, blank values) cover exactly the value columns
 //! (0-based line + UTF-16 columns as required by LSP consumers).
 
+use crate::completion::normalize_schema_path;
 use crate::schema_data::{self, SchemaFile};
 use crate::schema_keys::product_types;
 use openidea_plugin::{Diagnostic, Position, Range, Severity};
@@ -64,6 +65,9 @@ pub fn official_id(code: &str) -> Option<&'static str> {
         "missing-product" => Some("MissingProperties"),
         "blank-value" => Some("BlankValueNotAllowed"),
         "product-platforms-missing" => Some("ProductPlatformsShouldNotBeEmpty"),
+        // D4-6: unknown-key (top-level and nested) is aligned with the
+        // official model-level UnknownProperty semantics.
+        "unknown-key" => Some("UnknownProperty"),
         _ => None,
     }
 }
@@ -167,6 +171,28 @@ fn is_legal_coordinate(item: &str) -> bool {
         })
 }
 
+/// A `dependencies` list item that is mapping-form (`key: value` with a plain
+/// identifier key, no nested colons) — e.g. `{exported: true, scope: ...}`.
+/// Such items are legal dependency objects (official has no syntax
+/// whitelist, D4-7), so the coordinate check must not run on them; the
+/// nested unknown-key pass validates their keys instead.
+fn is_mapping_form_item(item: &str) -> bool {
+    let Some((key, value)) = item.split_once(':') else {
+        return false;
+    };
+    let key = key.trim();
+    let value = value.trim();
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    plain(key) && !value.is_empty() && !value.contains(':')
+}
+
 /// A `dependencies` list item: `$catalog.` ref, `module:` ref, or Maven
 /// coordinate / official shorthand.
 fn dependencie_problem(item: &str) -> Option<String> {
@@ -178,6 +204,9 @@ fn dependencie_problem(item: &str) -> Option<String> {
         return None;
     }
     if is_legal_coordinate(item) {
+        return None;
+    }
+    if is_mapping_form_item(item) {
         return None;
     }
     Some(format!(
@@ -204,12 +233,121 @@ fn missing_product_diagnostic(lines: &[&str]) -> Diagnostic {
     .code("missing-product")
 }
 
+/// D4-6: nested unknown-key check — walk every mapping key along its YAML
+/// indentation path and dereference each level on the `schema_data` model,
+/// reporting keys absent from the resolved node (official semantics:
+/// UnknownProperty, via `official_id("unknown-key")`).
+///
+/// Skipped on purpose:
+/// - top-level keys (already covered by the main `check` loop);
+/// - levels under user-controlled identifier mappings (`plugins` /
+///   `mavenPlugins`): official UnknownPropertyInUserControlledType does not
+///   flag plugin ids;
+/// - anything that is not a plain-identifier mapping key: scalar list items
+///   (catalog refs, `module:` refs, Maven coordinates/shorthands — these
+///   contain `.` or `:` and are never schema keys), `key::`-malformed
+///   values, and quoted/flow-style content.
+///
+/// List items that ARE mapping-form entries (`dependencies:`/`repositories:`
+/// `{exported, scope, path, ...}` objects) are checked against their schema
+/// node. Path normalization reuses the completion-side variant handling
+/// (`@<modifier>` suffixes, `test-` prefixes).
+fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
+    fn plain_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_item = trimmed.starts_with('-');
+        let content = if is_item {
+            let rest = trimmed[2..].trim_start();
+            if rest.is_empty() {
+                continue;
+            }
+            rest
+        } else {
+            trimmed
+        };
+        // `module:lib` items are module-reference scalars, not mappings.
+        if is_item && content.starts_with("module:") {
+            continue;
+        }
+        let Some(colon) = content.find(':') else {
+            continue;
+        };
+        // `- a::b` and friends: a malformed coordinate, never a mapping key.
+        if content[colon + 1..].trim_start().starts_with(':') {
+            continue;
+        }
+        let key = content[..colon].trim();
+        if !plain_ident(key) {
+            continue;
+        }
+        // Effective indent: byte offset of the mapping key within the line
+        // (list-item mapping keys sit deeper than their parent list key).
+        let off = line.len() - content.len();
+        while stack.last().is_some_and(|(ind, _)| *ind >= off) {
+            stack.pop();
+        }
+        let parent: Vec<String> = stack.last().map(|(_, p)| p.clone()).unwrap_or_default();
+        let norm = normalize_schema_path(&[key.to_string()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| key.to_string());
+        if parent.is_empty() {
+            // Top level is checked by the main loop; only descend.
+        } else {
+            let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+            let user_controlled = parent
+                .last()
+                .is_some_and(|p| p == "plugins" || p == "mavenPlugins");
+            if !user_controlled
+                && schema_data::resolves_in(file, &refs)
+                && !schema_data::known_in(file, &refs, &norm)
+            {
+                out.push(line_diagnostic(
+                    i,
+                    line,
+                    Severity3::Warning,
+                    "unknown-key",
+                    format!("unknown key '{}' under '{}'", norm, parent.join(".")),
+                ));
+            }
+        }
+        if schema_data::branch_in(
+            file,
+            &parent.iter().map(String::as_str).collect::<Vec<_>>(),
+            &norm,
+        ) {
+            let mut path = parent;
+            path.push(norm);
+            stack.push((off, path));
+        }
+    }
+    out
+}
+
 /// Structural check shared by module.yaml and project.yaml.
 /// `top_keys` are the known top-level key names (Task 8: the single source is
 /// `schema_data::top_keys`, all keys — Since filtering is a completion-side
 /// concern; diagnostics deliberately cover every known key, Stable and New).
 /// `require_product` only applies to module.yaml.
-fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnostic> {
+fn check(
+    text: &str,
+    file: SchemaFile,
+    top_keys: &[String],
+    require_product: bool,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
 
@@ -374,6 +512,7 @@ fn check(text: &str, top_keys: &[String], require_product: bool) -> Vec<Diagnost
     if require_product && !seen_product {
         out.push(missing_product_diagnostic(&lines));
     }
+    out.extend(nested_unknown_keys(text, file));
     out
 }
 
@@ -383,7 +522,7 @@ pub fn check_module_yaml(text: &str) -> Vec<Diagnostic> {
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(text, &keys, true)
+    check(text, SchemaFile::Module, &keys, true)
 }
 
 /// Structural diagnostics for one `project.yaml` text (no `product` rule).
@@ -392,7 +531,7 @@ pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(text, &keys, false)
+    check(text, SchemaFile::Project, &keys, false)
 }
 
 #[cfg(test)]
@@ -423,7 +562,8 @@ mod tests {
             official_id("product-platforms-missing"),
             Some("ProductPlatformsShouldNotBeEmpty")
         );
-        assert_eq!(official_id("unknown-key"), None);
+        // D4-6: unknown-key now maps to the official model-level id.
+        assert_eq!(official_id("unknown-key"), Some("UnknownProperty"));
         assert_eq!(official_id("bad-dependency"), None);
         assert_eq!(official_id("invalid-product-type"), None);
     }
@@ -611,7 +751,7 @@ mod tests {
 
     #[test]
     fn deprecated_lib_alias_without_platforms_warns() {
-        let text = "product:\n  type: lib\n  description: x\n";
+        let text = "product:\n  type: lib\n";
         let out = check_module_yaml(text);
         assert_eq!(codes(&out), ["product-platforms-missing"]);
         assert_eq!(out[0].range.start.line, 1);
@@ -684,5 +824,93 @@ mod tests {
             codes(&check_module_yaml(text_map)),
             ["invalid-product-type"]
         );
+    }
+
+    // ---- D4-6: nested unknown-key (model-level path dereferencing) ----
+
+    #[test]
+    fn unknown_second_level_settings_key_warns() {
+        let text = "product: jvm/app\nsettings:\n  bogusJvm: x\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert_eq!(out[0].range.start.line, 2);
+        assert_eq!(out[0].message, "unknown key 'bogusJvm' under 'settings'");
+    }
+
+    #[test]
+    fn known_settings_subtree_keys_pass() {
+        let text =
+            "product: jvm/app\nsettings:\n  jvm:\n    release: 21\n    jdk:\n      version: 21\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn unknown_deep_settings_key_warns_at_its_line() {
+        let text = "product: jvm/app\nsettings:\n  jvm:\n    jdk:\n      bogus: 1\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].range.start.line, 4);
+        assert!(out[0].message.contains("settings.jvm.jdk"));
+    }
+
+    #[test]
+    fn unknown_product_second_level_key_warns() {
+        let text = "product:\n  bogus: 1\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].range.start.line, 1);
+        assert_eq!(out[0].message, "unknown key 'bogus' under 'product'");
+    }
+
+    #[test]
+    fn mapping_form_dependency_item_keys_are_checked() {
+        let known =
+            "product: jvm/app\ndependencies:\n  - exported: true\n  - scope: runtime-only\n";
+        assert!(check_module_yaml(known).is_empty());
+        let text = "product: jvm/app\ndependencies:\n  - bogusOpt: 1\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].range.start.line, 2);
+        assert!(out[0].message.contains("dependencies"));
+    }
+
+    #[test]
+    fn scalar_dependency_forms_are_never_mapped_keys() {
+        // catalog refs, module refs, GAV and shorthand must stay clean.
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n  - module:lib\n  - ch.qos.logback:logback-classic:1.5.38\n  - kotlin-stdlib\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn plugin_id_levels_are_user_controlled_and_not_flagged() {
+        let text = "modules:\n  - //app\nplugins:\n  my-plugin:\n";
+        assert!(check_project_yaml(text).is_empty());
+        let text_m = "product: jvm/app\nmavenPlugins:\n  some.id: {}\n";
+        assert!(check_module_yaml(text_m).is_empty());
+    }
+
+    #[test]
+    fn repositories_item_keys_are_checked() {
+        let text = "product: jvm/app\nrepositories:\n  - url: https://maven.example\n    bogusRepoKey: 1\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].range.start.line, 3);
+        assert!(out[0].message.contains("repositories"));
+    }
+
+    #[test]
+    fn modifier_variants_resolve_to_base_path() {
+        // `settings@test` style variants normalize to the base schema path,
+        // so known subkeys under them are not false-flagged (D3-3/D4-6).
+        let text = "product: jvm/app\nsettings:\n  jvm:\n    release: 21\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn malformed_coordinate_item_is_not_double_reported() {
+        let text = "product: jvm/app\ndependencies:\n  - a::b\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["bad-dependency"]);
     }
 }

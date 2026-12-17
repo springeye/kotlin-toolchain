@@ -1798,6 +1798,41 @@ pub fn find(path: &[&str], name: &str) -> Option<Entry> {
     entries_at(path).into_iter().find(|e| e.name == name)
 }
 
+// ---- Root-parameterized lookups (D4-6 nested unknown-key diagnostics) ----
+//
+// `entries_at`/`find` always resolve under the module root; project.yaml
+// nests under a different root (project.plugins carries
+// N_UnscopedModuleDependency children), so the diagnostics side needs the
+// same dereferencing against the file's own root.
+
+fn root_of(file: SchemaFile) -> &'static Node {
+    match file {
+        SchemaFile::Module => &MODULE_ROOT,
+        SchemaFile::Project => &PROJECT_ROOT,
+    }
+}
+
+/// Whether `path` dereferences to a schema node under `file`'s root.
+pub fn resolves_in(file: SchemaFile, path: &[&str]) -> bool {
+    resolve(root_of(file), path).is_some()
+}
+
+/// Whether `name` is a known key of the node at `path` under `file`'s root.
+/// Unknown when the path itself fails to resolve.
+pub fn known_in(file: SchemaFile, path: &[&str], name: &str) -> bool {
+    resolve(root_of(file), path).is_some_and(|node| node.entries.iter().any(|d| d.name == name))
+}
+
+/// Whether the entry `name` at `path` has a child node (a branch worth
+/// descending into while walking nested YAML mappings).
+pub fn branch_in(file: SchemaFile, path: &[&str], name: &str) -> bool {
+    resolve(root_of(file), path).is_some_and(|node| {
+        node.entries
+            .iter()
+            .any(|d| d.name == name && d.child.is_some())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
