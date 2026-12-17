@@ -22,25 +22,22 @@ use openidea_plugin::host;
 pub const LSP_VERSION: &str = "271.3588.0";
 
 /// Windows-x64 standalone zip 官方直链（download.jetbrains.com，release 页实测 302→CDN）。
-pub const ZIP_URL: &str =
-    "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.win.zip";
+pub const ZIP_URL: &str = "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.win.zip";
 
 /// Linux-x64 standalone（手动安装指引用）。
-pub const TAR_GZ_URL: &str =
-    "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.tar.gz";
+pub const TAR_GZ_URL: &str = "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.tar.gz";
 
 /// macOS-x64 standalone（手动安装指引用；.sit 为 JetBrains 自有格式）。
-pub const SIT_URL: &str =
-    "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.sit";
+pub const SIT_URL: &str = "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.sit";
 
 /// 当前 ZIP_URL 的官方 SHA-256（下载直链后实测取得；升级版本时同步更新）。
-pub const EXPECTED_SHA256: &str = "ef08ed2c0453e34a99214e6f1185de300c83a11971ad232762cad745f37f46ec";
+pub const EXPECTED_SHA256: &str =
+    "ef08ed2c0453e34a99214e6f1185de300c83a11971ad232762cad745f37f46ec";
 
 /// 注册到宿主 Settings › Language Servers 的推荐配置（rootMarkers 首两项为
 /// Toolchain 工程标记——官方 kotlin.toml 只认 Gradle/Maven 文件，Toolchain
 /// YAML 工程需要这两项才能激活 server）。
-pub const RECOMMENDED_ROOT_MARKERS: &str =
-    "project.yaml, module.yaml, settings.gradle.kts, settings.gradle, build.gradle.kts, build.gradle, pom.xml";
+pub const RECOMMENDED_ROOT_MARKERS: &str = "project.yaml, module.yaml, settings.gradle.kts, settings.gradle, build.gradle.kts, build.gradle, pom.xml";
 
 /// 标记文件名（内容 = intellij-server 绝对路径）。直接放 plugin_dir 根——
 /// SDK fs 无 mkdir，子目录由宿主 PowerShell 进程创建，而插件侧 stat/read
@@ -67,7 +64,9 @@ fn install_script(plugin_dir: &str) -> String {
     s.push_str("$ErrorActionPreference = 'Stop'\n");
     s.push_str("$ProgressPreference = 'SilentlyContinue'\n");
     s.push_str(&format!("$root = {}\n", ps_quote(&root)));
-    s.push_str(&format!("$zip  = Join-Path $root ('kotlin-server-' + '{LSP_VERSION}' + '.win.zip')\n"));
+    s.push_str(&format!(
+        "$zip  = Join-Path $root ('kotlin-server-' + '{LSP_VERSION}' + '.win.zip')\n"
+    ));
     s.push_str(&format!("$dest = Join-Path $root '{LSP_VERSION}'\n"));
     s.push_str("New-Item -ItemType Directory -Force -Path $root | Out-Null\n");
     // 下载：curl.exe（Windows 10+ 系统自带）优先，缺失回落 Invoke-WebRequest。
@@ -153,7 +152,10 @@ pub fn install_command() -> Result<Option<String>, Error> {
             registration_text(if path.is_empty() { "<path>" } else { path })
         )));
     }
-    let script_path = format!("{}/install-kotlin-lsp.ps1", dir.trim_end_matches(['/', '\\']));
+    let script_path = format!(
+        "{}/install-kotlin-lsp.ps1",
+        dir.trim_end_matches(['/', '\\'])
+    );
     host::fs::write_file(&script_path, &install_script(&dir))?;
     let log = openidea_plugin::details::ProcessLog::new(
         "powershell",
@@ -188,7 +190,10 @@ mod tests {
     /// 常量一致性：URL 含版本号、SHA 为 64 位 hex。
     #[test]
     fn constants_are_consistent() {
-        assert!(ZIP_URL.contains(LSP_VERSION), "zip url must embed the version");
+        assert!(
+            ZIP_URL.contains(LSP_VERSION),
+            "zip url must embed the version"
+        );
         assert!(ZIP_URL.ends_with(".win.zip"));
         assert!(TAR_GZ_URL.contains(LSP_VERSION));
         assert!(SIT_URL.contains(LSP_VERSION));
@@ -217,7 +222,10 @@ mod tests {
         // 单引号字面量包裹的根路径（PS 转义形态；正斜杠与宿主路径形态一致）。
         assert!(script.contains("$root = 'C:/Users/x/AppData/plugin-data/files/kotlin-lsp'"));
         // 全 ASCII（PS5.1 无 BOM ANSI 误读红线）。
-        assert!(script.chars().all(|c| (c as u32) < 128), "script must stay ASCII");
+        assert!(
+            script.chars().all(|c| (c as u32) < 128),
+            "script must stay ASCII"
+        );
     }
 
     /// ps_quote 的 PS 单引号转义。

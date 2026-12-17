@@ -47,8 +47,12 @@ pub const FILE_ICON_IDS: [&str; 10] = [
 
 /// 静态文件名模式（plugin.toml `kt-module-yaml` 的 patterns）。
 /// 与官方 `FileUtilsKt.isAmperFile` 四类文件名一一对应（大小写不敏感匹配）。
-pub const STATIC_PATTERNS: [&str; 4] =
-    ["module.yaml", "project.yaml", "plugin.yaml", "*.module-template.yaml"];
+pub const STATIC_PATTERNS: [&str; 4] = [
+    "module.yaml",
+    "project.yaml",
+    "plugin.yaml",
+    "*.module-template.yaml",
+];
 
 /// 模块目录的图标 id：与 run 配置类型同源（`runconfigs::config_type`）。
 /// kmp/lib、jvm/lib、未知 product → 通用 `kt-kotlin`，不为库模块猜测平台。
@@ -67,7 +71,10 @@ pub fn dir_of(root: &str, m: &ToolchainModule) -> String {
 }
 
 /// 一个项目的 (目录, 图标) 清单：纯函数，read 注入供测试。
-pub fn items_for_project(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+pub fn items_for_project(
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
     let project = read_project(root, read);
     icon_items(root, &project)
 }
@@ -116,7 +123,10 @@ pub fn refresh_all() {
     }
     let unchanged = {
         let guard = LAST.lock().expect("fileicons memo poisoned");
-        guard.as_ref().map(|prev| !differs(prev, &items)).unwrap_or(false)
+        guard
+            .as_ref()
+            .map(|prev| !differs(prev, &items))
+            .unwrap_or(false)
     };
     if unchanged {
         return;
@@ -155,7 +165,11 @@ mod tests {
         let jvm_app = module("app", Some(ProductKind::JvmApp));
         let unknown = module("weird", Some(ProductKind::Other("wasm/lib".into())));
         assert_eq!(icon_id_for(&android), "kt-android");
-        assert_eq!(icon_id_for(&kmp), "kt-kotlin", "library products keep the generic icon");
+        assert_eq!(
+            icon_id_for(&kmp),
+            "kt-kotlin",
+            "library products keep the generic icon"
+        );
         assert_eq!(icon_id_for(&jvm_app), "kt-jvm");
         assert_eq!(icon_id_for(&unknown), "kt-kotlin");
     }
@@ -276,13 +290,15 @@ mod tests {
             }
         }
         assert_eq!(
-            declared,
-            FILE_ICON_IDS,
+            declared, FILE_ICON_IDS,
             "plugin.toml fileIcons must match FILE_ICON_IDS"
         );
         // 静态声明恰为 kt-module-yaml 且 patterns 与 STATIC_PATTERNS 一致；
         // 其余九个必须无 patterns 行（动态指派，patterns_by_id 只会有静态项）。
-        let patterns_for: Vec<_> = patterns_by_id.iter().filter(|(id, _)| id == "kt-module-yaml").collect();
+        let patterns_for: Vec<_> = patterns_by_id
+            .iter()
+            .filter(|(id, _)| id == "kt-module-yaml")
+            .collect();
         assert_eq!(patterns_for.len(), 1);
         assert_eq!(
             patterns_for[0].1,
@@ -335,7 +351,10 @@ mod tests {
         // 守护——这里统一钉住「被声明引用 + 磁盘存在」两件事。
         let toml = include_str!("../plugin.toml");
         for path in ["icons/brand-file.svg", "icons/brand-cutout.svg"] {
-            assert!(toml.contains(path), "brand SVG not referenced in plugin.toml: {path}");
+            assert!(
+                toml.contains(path),
+                "brand SVG not referenced in plugin.toml: {path}"
+            );
             assert!(
                 std::path::Path::new(path).exists(),
                 "brand SVG missing on disk: {path}"

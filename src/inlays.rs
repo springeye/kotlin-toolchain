@@ -84,9 +84,7 @@ fn in_comment(line: &str, col_u16: u32) -> bool {
 fn ref_end_col(line: &str, prefix_start_u16: u32, prefix: &str) -> Option<u32> {
     let key = ref_key_at_prefix(line, prefix_start_u16, prefix)?;
     Some(
-        prefix_start_u16
-            + prefix.encode_utf16().count() as u32
-            + key.encode_utf16().count() as u32,
+        prefix_start_u16 + prefix.encode_utf16().count() as u32 + key.encode_utf16().count() as u32,
     )
 }
 
@@ -277,7 +275,13 @@ fn catalog_entries(catalog_text: &str, catalog_path: &str) -> Vec<(CatalogEntry,
         // TOML 顶层条目即正式声明；YAML 以 `catalog:` 节为正式声明，节外
         // 条目仅作 fallback（与 gav_from_yaml 的优先级语义一致）。
         let in_section = catalog_section_at.map(|s| i > s).unwrap_or(true);
-        out.push((CatalogEntry { key: name.to_string(), gav: value }, in_section));
+        out.push((
+            CatalogEntry {
+                key: name.to_string(),
+                gav: value,
+            },
+            in_section,
+        ));
     }
     out
 }
@@ -443,16 +447,15 @@ pub fn catalog_ref_hints(
                 let referenced = !in_comment(line, col);
                 let gav = if referenced { gav_of(&key) } else { None };
                 if let Some(gav) = gav {
-                    let (label, tooltip) = if referenced
-                        && let Some((cur, higher, other_key)) = upgrade_of(&key)
-                    {
-                        (
-                            format!("/* {cur} → {higher} */"),
-                            format!("{prefix}{key} — {gav} · {other_key} has {higher}"),
-                        )
-                    } else {
-                        (gav.clone(), format!("{prefix}{key}"))
-                    };
+                    let (label, tooltip) =
+                        if referenced && let Some((cur, higher, other_key)) = upgrade_of(&key) {
+                            (
+                                format!("/* {cur} → {higher} */"),
+                                format!("{prefix}{key} — {gav} · {other_key} has {higher}"),
+                            )
+                        } else {
+                            (gav.clone(), format!("{prefix}{key}"))
+                        };
                     hints.push(
                         InlayHint::new(Position::new(i as u32, end), label)
                             .kind(InlayKind::Other)
@@ -815,7 +818,10 @@ mod tests {
         assert_eq!(version_key("1.2.3-beta01"), Some((1, 2, 3)));
         assert_eq!(version_key("RELEASE"), None);
         assert_eq!(version_key("1.x"), None);
-        assert_eq!(norm_key("androidx-activity-compose"), "androidx.activity.compose");
+        assert_eq!(
+            norm_key("androidx-activity-compose"),
+            "androidx.activity.compose"
+        );
         assert_eq!(norm_key("my_lib"), "my.lib");
     }
 }

@@ -35,7 +35,15 @@ pub const MAX_CONFIGS: usize = 900;
 ///   走此前缀（库模块现只产 test 不产 run——2026-12-17 裁定）；未知
 ///   app 型 product 的可运行平台由 CLI 判定，插件不臆断。
 pub const RUN_CONFIG_TYPES: &[&str] = &[
-    "kt-android", "kt-ios", "kt-jvm", "kt-macos", "kt-linux", "kt-windows", "kt-wasm-js", "kt-js", "kt-kotlin",
+    "kt-android",
+    "kt-ios",
+    "kt-jvm",
+    "kt-macos",
+    "kt-linux",
+    "kt-windows",
+    "kt-wasm-js",
+    "kt-js",
+    "kt-kotlin",
 ];
 
 /// 模块的配置类型前缀：按 product 映射平台；映射面以 CLI `kotlin init`
@@ -559,7 +567,10 @@ mod tests {
 
     #[test]
     fn illegal_module_names_are_slugified() {
-        assert_eq!(config_id_typed("kt-jvm", "My Module:1", "test"), "kt-jvm.my-module-1.test");
+        assert_eq!(
+            config_id_typed("kt-jvm", "My Module:1", "test"),
+            "kt-jvm.my-module-1.test"
+        );
         assert_eq!(config_id_typed("kt-jvm", "APP", "run"), "kt-jvm.app.run");
         assert_eq!(config_id_typed("kt-jvm", "app", "test"), "kt-jvm.app.test");
         // 首字符非 [a-z0-9] 时补前缀保证合规。
@@ -735,7 +746,11 @@ mod tests {
             let read = mem_one_module("mob", &text);
             let runs = run_specs("proj", &read);
             assert_eq!(runs.len(), 1, "{ty} must emit exactly one run config");
-            assert_eq!(runs[0].0, format!("{prefix}.mob.run"), "{ty} id must carry its platform type");
+            assert_eq!(
+                runs[0].0,
+                format!("{prefix}.mob.run"),
+                "{ty} id must carry its platform type"
+            );
             assert_eq!(
                 runs[0].1,
                 vec!["run", "-m", "mob"],
@@ -1025,7 +1040,8 @@ mod tests {
             ("product: web/app\n", "kt-kotlin"),
         ];
         for (text, ty) in cases {
-            let m = crate::model::parse_module_yaml(text, "m/module.yaml").expect("module.yaml must parse");
+            let m = crate::model::parse_module_yaml(text, "m/module.yaml")
+                .expect("module.yaml must parse");
             assert_eq!(config_type(&m), ty, "{text:?}");
         }
         // 无 product 的模块：通用类型（可运行平台交由 CLI 判定）。
@@ -1081,9 +1097,16 @@ mod tests {
         ids.sort_unstable();
         let mut expected: Vec<&str> = RUN_CONFIG_TYPES.to_vec();
         expected.sort_unstable();
-        assert_eq!(ids, expected, "plugin.toml runConfigTypes must mirror RUN_CONFIG_TYPES");
+        assert_eq!(
+            ids, expected,
+            "plugin.toml runConfigTypes must mirror RUN_CONFIG_TYPES"
+        );
         for (id, prefix) in &decls {
-            assert_eq!(Some(id.as_str()), prefix.as_deref(), "decl {id}: matchConfigPrefix must equal id");
+            assert_eq!(
+                Some(id.as_str()),
+                prefix.as_deref(),
+                "decl {id}: matchConfigPrefix must equal id"
+            );
         }
         for a in RUN_CONFIG_TYPES {
             for b in RUN_CONFIG_TYPES {
@@ -1095,8 +1118,11 @@ mod tests {
         for id in RUN_CONFIG_TYPES {
             let mut cs = id.chars();
             assert!(
-                cs.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                    && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+                cs.next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && cs.all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '-' | '_' | '.'))
                     && id.len() <= 64,
                 "decl id {id} violates validate_item_id"
             );

@@ -231,7 +231,11 @@ pub fn catalog_prefix_at(line: &str, start_col: u32) -> &'static str {
     for (byte_idx, ch) in line.char_indices() {
         if u16_off == start_col {
             let rest = &line[byte_idx..];
-            return if rest.starts_with(LIBS_PREFIX) { LIBS_PREFIX } else { CAT_PREFIX };
+            return if rest.starts_with(LIBS_PREFIX) {
+                LIBS_PREFIX
+            } else {
+                CAT_PREFIX
+            };
         }
         if u16_off > start_col {
             break;
@@ -251,10 +255,7 @@ const BUILTIN_REF_PREFIXES: [&str; 4] = ["$compose.", "$kotlin.", "$ktor.", "$sp
 /// （hover 标题按引用原文回显）。光标落前缀内也算命中。仅识别
 /// BUILTIN_REF_PREFIXES——文件型引用走 [`catalog_key_at`]。key 提取取
 /// 前缀后的完整点分别名，与 [`catalog_key_occurrences`] 同口径。
-pub fn builtin_ref_at(
-    text: &str,
-    at: Position,
-) -> Option<(String, &'static str, String, Range)> {
+pub fn builtin_ref_at(text: &str, at: Position) -> Option<(String, &'static str, String, Range)> {
     let line = text.lines().nth(at.line as usize)?;
     let line_s = line.to_string();
     for prefix in BUILTIN_REF_PREFIXES {
@@ -275,7 +276,8 @@ pub fn builtin_ref_at(
                 from = start_byte + 1;
                 continue;
             }
-            let end_col = start_col + prefix.chars().count() as u32 + key_s.encode_utf16().count() as u32;
+            let end_col =
+                start_col + prefix.chars().count() as u32 + key_s.encode_utf16().count() as u32;
             if at.character >= start_col && at.character <= end_col {
                 // 引用文本的前缀不含组名（"$compose.uiTooling" 的别名是
                 // "compose.uiTooling"）——前缀剥 `$`/`.` 与 key 段拼回全名。
@@ -689,7 +691,8 @@ mod tests {
 
     #[test]
     fn builtin_ref_at_hits_compose_alias_and_prefix() {
-        let text = "settings:\n  compose:\n    enabled: true\ndependencies:\n  - $compose.uiTooling\n";
+        let text =
+            "settings:\n  compose:\n    enabled: true\ndependencies:\n  - $compose.uiTooling\n";
         let (alias, prefix, raw_key, span) =
             builtin_ref_at(text, Position::new(4, 15)).expect("key 段内命中");
         assert_eq!(alias, "compose.uiTooling");
