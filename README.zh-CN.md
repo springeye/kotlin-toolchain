@@ -21,7 +21,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **运行/测试配置**——按模块生成，源自你的 YAML。
 - **构建诊断**——`kotlin build` 的错误按文件落进编辑器。
-- **wrapper 支持**——运行与测试走工程自带的 `kotlin` wrapper；wrapper 缺失或版本过旧会报诊断并给出快速修复。
+- **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
 
 ### 管理工程
 
@@ -100,6 +100,8 @@ openidea-plugin build .                   # -> dist/plugin.wasm
 openidea-plugin check .                   # 清单与贡献校验
 pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 ```
+
+完整环境搭建指引（CLI 安装、代理、本地调试、release 打包）见 [docs/dev-environment.zh-CN.md](docs/dev-environment.zh-CN.md)。
 
 ## 权限
 

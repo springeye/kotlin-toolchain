@@ -30,7 +30,7 @@ plugin itself does no compiler integration (see
 
 - **Run / test configurations** — one per module, generated from your YAML.
 - **Build diagnostics** — `kotlin build` errors land in the editor, per file.
-- **Wrapper support** — runs and tests go through the project's pinned `kotlin` wrapper; a missing or outdated wrapper is reported with a quick fix.
+- **Wrapper support** — wrapper scripts (`kotlin` / `kotlin.bat`) are recognized for pinned-CLI version hints, missing/outdated wrapper diagnostics, and a quick fix. Run/test configurations execute the approved `kotlin` program (you can optionally override `process:kotlin` to the project wrapper in Settings → Plugins).
 
 ### Managing the project
 
@@ -120,6 +120,10 @@ openidea-plugin build .                   # -> dist/plugin.wasm
 openidea-plugin check .                   # validate manifest & contributions
 pwsh -File scripts/sync-install.ps1 -Install    # sync to the IDE plugin dir
 ```
+
+For a full environment setup walkthrough (CLI install, proxy, local
+debugging, release packaging), see
+[docs/dev-environment.md](docs/dev-environment.md).
 
 ## Permissions
 
