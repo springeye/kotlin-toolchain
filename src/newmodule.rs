@@ -208,12 +208,11 @@ mod tests {
     /// compose 别名在 Desktop/iOS/Android 三份里逐字节在场。
     #[test]
     fn skeletons_carry_the_official_dependency_key() {
-        let deps: &[u8] = &[
-            100, 101, 112, 101, 110, 100, 101, 110, 99, 105, 101, 115,
+        let deps: &[u8] = &[100, 101, 112, 101, 110, 100, 101, 110, 99, 105, 101, 115];
+        let compose_foundation: &[u8] = &[
+            36, 99, 111, 109, 112, 111, 115, 101, 46, 102, 111, 117, 110, 100, 97, 116, 105, 111,
+            110,
         ];
-        let compose_foundation: &[u8] =
-            &[36, 99, 111, 109, 112, 111, 115, 101, 46, 102, 111, 117, 110, 100, 97, 116, 105,
-              111, 110];
         for key in ["kotlin-desktop", "kotlin-android", "kotlin-ios"] {
             let skeleton = template_for(key).unwrap().as_bytes();
             assert!(
@@ -221,7 +220,9 @@ mod tests {
                 "skeleton {key} must carry the official dependency key"
             );
             assert!(
-                skeleton.windows(compose_foundation.len()).any(|w| w == compose_foundation),
+                skeleton
+                    .windows(compose_foundation.len())
+                    .any(|w| w == compose_foundation),
                 "skeleton {key} must carry $compose.foundation"
             );
         }

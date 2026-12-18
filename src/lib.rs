@@ -867,9 +867,7 @@ fn wrapper_diagnostics(
             ),
         ),
     };
-    out.push(
-        openidea_plugin::Diagnostic::new(Default::default(), sev, message).code(code),
-    );
+    out.push(openidea_plugin::Diagnostic::new(Default::default(), sev, message).code(code));
     out
 }
 
@@ -1538,9 +1536,7 @@ mod tests {
     const NEW_WRAPPER_SH: &str = "#!/bin/sh\nkotlin_cli_version=0.16.0\n";
 
     fn diag_codes(ds: &[openidea_plugin::Diagnostic]) -> Vec<&str> {
-        ds.iter()
-            .map(|d| d.code.as_deref().unwrap_or(""))
-            .collect()
+        ds.iter().map(|d| d.code.as_deref().unwrap_or("")).collect()
     }
 
     #[test]
@@ -2136,10 +2132,7 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(
-            clean
-                .iter()
-                .map(|d| d.code.as_deref())
-                .collect::<Vec<_>>(),
+            clean.iter().map(|d| d.code.as_deref()).collect::<Vec<_>>(),
             vec![Some("missing-wrapper")]
         );
 

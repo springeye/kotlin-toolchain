@@ -1428,8 +1428,14 @@ fn cmp_maven_ge(value: &str, bound: &str) -> bool {
             if seg.is_empty() {
                 continue;
             }
-            let letters: String = seg.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-            let digits: String = seg.chars().skip_while(|c| c.is_ascii_alphabetic()).collect();
+            let letters: String = seg
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            let digits: String = seg
+                .chars()
+                .skip_while(|c| c.is_ascii_alphabetic())
+                .collect();
             if letters.is_empty() {
                 nums.push(digits.parse::<u32>().ok()?);
             } else if digits.is_empty() {
@@ -1547,8 +1553,14 @@ mod tests {
     #[test]
     fn material3_aligned_when_ge_1_13_0_beta01() {
         // release > beta01，以及边界相等。
-        assert_eq!(m3("1.15.0"), "org.jetbrains.compose.material:material3:1.15.0");
-        assert_eq!(m3("1.13.0"), "org.jetbrains.compose.material:material3:1.13.0");
+        assert_eq!(
+            m3("1.15.0"),
+            "org.jetbrains.compose.material:material3:1.15.0"
+        );
+        assert_eq!(
+            m3("1.13.0"),
+            "org.jetbrains.compose.material:material3:1.13.0"
+        );
         assert_eq!(
             m3("1.13.0-beta01"),
             "org.jetbrains.compose.material:material3:1.13.0-beta01"
@@ -1618,15 +1630,30 @@ mod tests {
 
     #[test]
     fn material3_1_9_x_table() {
-        assert_eq!(m3("1.9.3"), "org.jetbrains.compose.material:material3:1.9.0");
-        assert_eq!(m3("1.9.2"), "org.jetbrains.compose.material:material3:1.9.0");
-        assert_eq!(m3("1.9.1"), "org.jetbrains.compose.material:material3:1.9.0");
-        assert_eq!(m3("1.9.0"), "org.jetbrains.compose.material:material3:1.8.2");
+        assert_eq!(
+            m3("1.9.3"),
+            "org.jetbrains.compose.material:material3:1.9.0"
+        );
+        assert_eq!(
+            m3("1.9.2"),
+            "org.jetbrains.compose.material:material3:1.9.0"
+        );
+        assert_eq!(
+            m3("1.9.1"),
+            "org.jetbrains.compose.material:material3:1.9.0"
+        );
+        assert_eq!(
+            m3("1.9.0"),
+            "org.jetbrains.compose.material:material3:1.8.2"
+        );
     }
 
     #[test]
     fn material3_below_1_9_non_alpha_aligned() {
-        assert_eq!(m3("1.8.2"), "org.jetbrains.compose.material:material3:1.8.2");
+        assert_eq!(
+            m3("1.8.2"),
+            "org.jetbrains.compose.material:material3:1.8.2"
+        );
     }
 
     #[test]

@@ -1514,8 +1514,7 @@ pub(crate) fn chain_alias_gates<'a>(
 ) {
     let gate_cache: std::cell::RefCell<std::collections::HashMap<String, Option<bool>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    let version_cache: std::cell::RefCell<Option<Option<String>>> =
-        std::cell::RefCell::new(None);
+    let version_cache: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
     let (root_v, dir_v) = (root.clone(), dir.clone());
     (
         move |f: &str| {

@@ -347,9 +347,8 @@ pub(crate) fn built_in_alias_problem(
         }
     }
     if let Some((_, _, bound)) = entry.version_rule {
-        let allowed = compose_version()
-            .and_then(|v| crate::completion::version_lt(&v, bound))
-            == Some(true);
+        let allowed =
+            compose_version().and_then(|v| crate::completion::version_lt(&v, bound)) == Some(true);
         if !allowed {
             return Some(format!(
                 "built-in alias '${alias}' requires compose version < {bound} (official: materialIcons removed in compose 1.8.0)"
@@ -1420,7 +1419,8 @@ mod tests {
     #[test]
     fn quoted_legal_top_key_is_accepted() {
         // p04: `"dependencies":` parses as the deps key.
-        let text = "product: jvm/app\n\"dependencies\":\n  - ch.qos.logback:logback-classic:1.5.38\n";
+        let text =
+            "product: jvm/app\n\"dependencies\":\n  - ch.qos.logback:logback-classic:1.5.38\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
@@ -1443,8 +1443,7 @@ mod tests {
     fn mapping_form_gav_item_is_accepted() {
         // p07: `- GAV:1.0:` + nested options is accepted at model level
         // (nested keys stay schema-checked by the nested pass).
-        let text =
-            "product: jvm/app\ndependencies:\n  - com.example:fake-lib:1.0:\n      exported: true\n";
+        let text = "product: jvm/app\ndependencies:\n  - com.example:fake-lib:1.0:\n      exported: true\n";
         assert!(check_module_yaml(text).is_empty());
     }
 
@@ -1502,12 +1501,16 @@ mod tests {
     #[test]
     fn flow_dependency_list_items_are_checked() {
         // p27 legal flow list builds; p38 a bad flow item is rejected.
-        assert!(check_module_yaml(
-            "product: jvm/app\ndependencies: [ch.qos.logback:logback-classic:1.5.38]\n"
-        )
-        .is_empty());
+        assert!(
+            check_module_yaml(
+                "product: jvm/app\ndependencies: [ch.qos.logback:logback-classic:1.5.38]\n"
+            )
+            .is_empty()
+        );
         assert_eq!(
-            codes(&check_module_yaml("product: jvm/app\ndependencies: [kotlin-stdlib]\n")),
+            codes(&check_module_yaml(
+                "product: jvm/app\ndependencies: [kotlin-stdlib]\n"
+            )),
             ["bad-dependency"]
         );
     }

@@ -209,7 +209,8 @@ mod tests {
 
     // Stable-line pin (CLI stable 0.15.0, Maven dist SHA) and dev-line pin
     // (0.15.0-dev-4679): both shapes must parse to the same triple.
-    const BAT: &str = "@echo off\r\nset kotlin_cli_version=0.15.0-dev-4679\r\nset kotlin_cli_sha256=abc\r\n";
+    const BAT: &str =
+        "@echo off\r\nset kotlin_cli_version=0.15.0-dev-4679\r\nset kotlin_cli_sha256=abc\r\n";
     const SH: &str = "#!/bin/bash\nkotlin_cli_version=0.15.0-dev-4679\nkotlin_cli_sha256=abc\n";
     const STABLE_BAT: &str =
         "@echo off\r\nset kotlin_cli_version=0.15.0\r\nset kotlin_cli_sha256=b1bbd3fa\r\n";
@@ -254,8 +255,14 @@ mod tests {
 
     #[test]
     fn bat_template_keeps_crlf_and_sh_stays_lf() {
-        assert!(WRAPPER_BAT_TEXT.contains("\r\n"), ".bat must be CRLF for cmd");
-        assert!(!WRAPPER_SH_TEXT.contains('\r'), "the sh script must stay LF");
+        assert!(
+            WRAPPER_BAT_TEXT.contains("\r\n"),
+            ".bat must be CRLF for cmd"
+        );
+        assert!(
+            !WRAPPER_SH_TEXT.contains('\r'),
+            "the sh script must stay LF"
+        );
     }
 
     #[test]
@@ -311,7 +318,10 @@ mod tests {
         let none = |_: &str| -> Option<String> { None };
         // No wrapper → global fallback (PATH).
         assert_eq!(detect("C:/proj", &none).command("C:/proj"), "kotlin");
-        assert_eq!(detect("/home/me/proj", &none).command("/home/me/proj"), "kotlin");
+        assert_eq!(
+            detect("/home/me/proj", &none).command("/home/me/proj"),
+            "kotlin"
+        );
         // Wrapper present → absolute path into the project root (the host
         // joins multi-component relative programs against the config cwd,
         // the module directory, which would miss a root-level wrapper).
@@ -375,9 +385,7 @@ mod tests {
         for (op, path) in ops.iter().zip([WRAPPER_BAT_PATH, WRAPPER_SH_PATH]) {
             match op {
                 FileOperation::Create {
-                    path: p,
-                    overwrite,
-                    ..
+                    path: p, overwrite, ..
                 } => {
                     assert_eq!(p, path);
                     assert!(!overwrite, "never clobber an existing file");

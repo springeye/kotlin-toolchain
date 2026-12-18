@@ -564,9 +564,7 @@ fn is_bad_dependency_item(
     {
         return false;
     }
-    if let Some((head, _)) = item
-        .strip_suffix('}')
-        .and_then(|b| b.split_once(": {"))
+    if let Some((head, _)) = item.strip_suffix('}').and_then(|b| b.split_once(": {"))
         && crate::diagnostics_check::is_legal_coordinate(head.trim())
     {
         return false;
@@ -1889,21 +1887,33 @@ mod tests {
         let all_off = |_: &str| Some(false);
         let ver = || Some("2.0.0".to_string());
         // 门控启用 → 合法；未启用/未知名 → bad。
-        assert!(!is_bad_dependency_item("$ktor.server.netty", &ktor_on, &ver));
+        assert!(!is_bad_dependency_item(
+            "$ktor.server.netty",
+            &ktor_on,
+            &ver
+        ));
         assert!(is_bad_dependency_item("$ktor.server.netty", &all_off, &ver));
         assert!(is_bad_dependency_item("$notabuiltin", &ktor_on, &ver));
         // 形态引用始终合法；坐标判定与诊断侧同一判定源
         // （is_legal_coordinate 2..=4 段，CLI-verified 2026-12-18 probe
         // matrix p18/p20/p28/p29；注释剥离 p08）。
         assert!(!is_bad_dependency_item("$libs.x.y", &all_off, &ver));
-        assert!(!is_bad_dependency_item("ch.qos.logback:logback-classic:1.5.38", &all_off, &ver));
+        assert!(!is_bad_dependency_item(
+            "ch.qos.logback:logback-classic:1.5.38",
+            &all_off,
+            &ver
+        ));
         assert!(!is_bad_dependency_item(
             "ch.qos.logback:logback-classic:1.5.38 # core",
             &all_off,
             &ver
         ));
         assert!(!is_bad_dependency_item("org.example:lib", &all_off, &ver));
-        assert!(!is_bad_dependency_item("com.example:fake-lib:1.0:", &all_off, &ver));
+        assert!(!is_bad_dependency_item(
+            "com.example:fake-lib:1.0:",
+            &all_off,
+            &ver
+        ));
         assert!(is_bad_dependency_item("kotlin-stdlib", &all_off, &ver));
         assert!(is_bad_dependency_item("a:b:c:d:e", &all_off, &ver));
     }

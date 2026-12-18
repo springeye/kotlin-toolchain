@@ -369,7 +369,15 @@ pub fn configurations_for(
             .map(|yaml| module_compose_enabled(root, &dir, &yaml, read))
             .unwrap_or(false);
         for spec in run_specs_for(m, compose) {
-            configs.push(config_with(root, m, "run", false, &spec.kind, &spec.extra, &program));
+            configs.push(config_with(
+                root,
+                m,
+                "run",
+                false,
+                &spec.kind,
+                &spec.extra,
+                &program,
+            ));
         }
     }
     if configs.len() > MAX_CONFIGS {
