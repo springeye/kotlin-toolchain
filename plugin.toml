@@ -1,11 +1,27 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.2"
+version = "0.1.3"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
 authors = ["springeye"]
 change-notes = """
+## 0.1.3
+
+### English
+New Project wizard generator (API 1.24): creates a Kotlin Toolchain project
+from any of the seven official template forms (JVM CLI, Compose Desktop,
+Compose Android, Ktor Server, Spring Boot, KMP App with desktopApp/shared/core
+modules, KMP Library), with the official template contents and a JDK field.
+SDK updated to the v0.1.61-era API 1.24; engines raised to ^1.24.
+
+### 中文
+新建项目向导生成器（API 1.24）：按七种官方模板形态（JVM CLI、Compose
+Desktop、Compose Android、Ktor Server、Spring Boot、KMP App 含
+desktopApp/shared/core 多模块、KMP Library）创建 Kotlin Toolchain 工程，
+内容取官方模板原文，附 JDK 选择字段。SDK 升级到 v0.1.61 时代的 API 1.24；
+engines 提升到 ^1.24。
+
 ## 0.1.1
 
 ### English
@@ -34,11 +50,12 @@ inlay 提示与重命名，每模块运行/测试配置，以及 Kotlin Toolchai
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
 categories = ["languages", "tools"]
-# 2026-12-17 用户裁定：放宽到 ^1.23 以兼容 scoop 稳定版宿主（0.1.60，
-# plugin API 1.23.0）。SDK 0.1.60 目标 API 1.24.0；若 wasm 对 1.24-only
-# 宿主函数有无条件 import 导致实例化失败，则本放宽无效，需回退 nightly
-# 宿主方案（见当日 dogfood 验证记录）。
-engines.openidea = "^1.23"
+# 2026-12-18: the stable host release moved to 1.24 (OpenIDEA v0.1.61), so the
+# SDK pin and engines follow (SDK rev = the v0.1.61 tag; see Cargo.toml).
+# Note the plugin itself only calls 1.23-era SDK APIs; the ^1.24 floor is
+# required by the projectGenerators contribution below (a 1.24-only host
+# feature), not by the wasm component.
+engines.openidea = "^1.24"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
 wasm = "dist/plugin.wasm"
@@ -55,6 +72,13 @@ required = ["project.read", "project.write", "process:kotlin", "events", "storag
 # （368MB 级 zip 超 wasm fs 16MiB 写上限，必须宿主进程代执行；插件不内嵌
 # 二进制，NOTICE 已披露）。未授权时命令输出手动安装指引，不影响其他功能。
 optional = ["code.semantics", "process:powershell"]
+
+# New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
+# the host's built-in generators/*.toml schema and mirrors the seven official
+# kotlin-toolchain CLI template forms; it runs no program, so it derives no
+# capabilities. See generators/kotlin-toolchain.toml for the v1 scope notes.
+[[contributes.projectGenerators]]
+path = "generators/kotlin-toolchain.toml"
 
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]

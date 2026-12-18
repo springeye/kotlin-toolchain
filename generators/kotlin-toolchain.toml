@@ -1,0 +1,957 @@
+# Kotlin Toolchain project generator (Welcome / File › New Project, API 1.24).
+#
+# Declared through [[contributes.projectGenerators]] in plugin.toml; the TOML
+# schema is the host's built-in generators/*.toml format (ide-scaffold
+# GeneratorDef). All 7 template forms mirror the official JetBrains
+# kotlin-toolchain CLI templates verbatim (see templates.json resource lists in
+# the decompiled plugin reference) — the CLI is the only judge of what a valid
+# skeleton is.
+#
+# v1 simplifications vs. the official scaffolds (declared in README):
+#  - kmp-app generates the desktopApp + shared + core trio only; the official
+#    androidApp/iosApp/webApp/server modules (binary launcher PNGs, the iOS
+#    Xcode project, web assets) are out of scope for a text-file generator.
+#  - compose-android ships the text res/ XMLs (adaptive icons, vectors,
+#    manifest) but not the binary density PNG/WebP launchers.
+#  - IDEA-wizard placeholders are translated to OpenIDEA variables:
+#    {{PROJECT_ID}} -> {{package}}, {{PROJECT_NAME}} -> {{name}},
+#    //{{APP_MODULE_DIR}}{{SHARED_MODULE_NAME}} -> //app/shared,
+#    //{{CORE_MODULE_NAME}} -> //core.
+# No [[requires]]/[[steps]]/[[after]]/[[remote-fields]]: creating the skeleton
+# runs no program, so the generator adds zero capabilities.
+
+id = "kotlin-toolchain"
+name = "Kotlin (Toolchain)"
+group = "Kotlin"
+icon = "icons/brand-cutout.svg"
+order = 1
+description = "A Kotlin project using the Kotlin Toolchain layout (project.yaml / module.yaml / version catalog)."
+
+[[fields]]
+id = "template"
+label = "Template:"
+type = "choice"
+segmented = true
+options = [
+  { value = "jvm-cli", label = "JVM CLI" },
+  { value = "compose-desktop", label = "Compose Desktop" },
+  { value = "compose-android", label = "Compose Android" },
+  { value = "ktor-server", label = "Ktor Server" },
+  { value = "spring-boot", label = "Spring Boot" },
+  { value = "kmp-app", label = "KMP App" },
+  { value = "kmp-library", label = "KMP Library" },
+]
+default = "jvm-cli"
+
+[[fields]]
+id = "jdk"
+label = "JDK:"
+type = "sdk"
+sdk = "jdk"
+
+[[fields]]
+id = "package"
+label = "Package:"
+type = "text"
+pattern = '^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$'
+default = "com.example"
+visible = { template = "kmp-app" }
+hint = "Package id for the KMP app modules."
+
+# ── .gitignore: every form ──
+# The CLI writes build output to out/ (and target/ for some products); this
+# follows the host's built-in kotlin.toml convention plus out/.
+
+[[files]]
+path = ".gitignore"
+content = '''
+target/
+build/
+out/
+.gradle/
+.kotlin/
+.idea/
+'''
+
+# ════════════════════════════ jvm-cli ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "jvm-cli" }
+content = '''
+product: jvm/app
+'''
+
+[[files]]
+path = "src/main.kt"
+when = { template = "jvm-cli" }
+content = '''
+fun main() {
+    println("Hello, ${World.get()}!")
+}
+'''
+
+[[files]]
+path = "src/World.kt"
+when = { template = "jvm-cli" }
+content = '''
+object World {
+    fun get(): String {
+        return "World";
+    }
+}
+'''
+
+[[files]]
+path = "test/WorldTest.kt"
+when = { template = "jvm-cli" }
+content = '''
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class WorldTest {
+    @Test
+    fun doTest() {
+        assertEquals("World", World.get())
+    }
+
+    @Test
+    fun shouldFail() {
+        assertTrue(false)
+    }
+}
+'''
+
+# ════════════════════════════ compose-desktop ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "compose-desktop" }
+content = '''
+product: jvm/app
+
+dependencies:
+  - $compose.desktop.currentOs
+
+settings:
+  compose: enabled
+'''
+
+[[files]]
+path = "src/main.kt"
+when = { template = "compose-desktop" }
+content = '''
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.material.MaterialTheme
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+
+@Composable
+@Preview
+fun App() {
+    MaterialTheme {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            BasicText("Hello, World!")
+        }
+    }
+}
+
+fun main() = application {
+    Window(onCloseRequest = ::exitApplication) {
+        App()
+    }
+}
+'''
+
+# ════════════════════════════ compose-android ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "compose-android" }
+content = '''
+product: android/app
+
+dependencies:
+  - $compose.foundation
+  - $compose.material3
+  # Compose integration with Android activities
+  - androidx.activity:activity-compose:1.13.0
+  - androidx.appcompat:appcompat:1.7.1
+
+settings:
+  android:
+    applicationId: "com.jetbrains.sample.app"
+    namespace: "com.jetbrains.sample.app"
+  compose: enabled
+  junit: junit-4
+'''
+
+[[files]]
+path = "src/AndroidManifest.xml"
+when = { template = "compose-android" }
+content = '''
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:icon="@mipmap/ic_launcher"
+                 android:roundIcon="@mipmap/ic_launcher_round">
+        <activity android:name="com.jetbrains.sample.app.MainActivity"
+                  android:theme="@style/Theme.AppCompat.Light"
+                  android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+'''
+
+[[files]]
+path = "src/MainActivity.kt"
+when = { template = "compose-android" }
+content = '''
+package com.jetbrains.sample.app
+
+import android.os.Bundle
+import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+
+
+@Composable
+fun Screen() {
+    MaterialTheme() {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            BasicText("Hello, World!")
+        }
+    }
+}
+
+class MainActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            Screen()
+        }
+    }
+}
+'''
+
+[[files]]
+path = "res/drawable/ic_launcher_background.xml"
+when = { template = "compose-android" }
+content = '''
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:width="108dp"
+        android:height="108dp"
+        android:viewportWidth="108"
+        android:viewportHeight="108">
+    <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M0,0h108v108h-108z"/>
+</vector>
+'''
+
+[[files]]
+path = "res/drawable-v24/ic_launcher_foreground.xml"
+when = { template = "compose-android" }
+content = '''
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:aapt="http://schemas.android.com/aapt"
+        android:width="108dp"
+        android:height="108dp"
+        android:viewportWidth="108"
+        android:viewportHeight="108">
+    <group
+            android:scaleX="0.95"
+            android:scaleY="0.95"
+            android:translateX="31.2"
+            android:translateY="31.2">
+        <path android:pathData="M0,22.5629V0.0835311L22.4794,22.5629H0ZM0,25.4372V48H0.0572568L22.6201,25.4372H0ZM25.9906,22.0094L48,0H3.98128L25.9906,22.0094ZM26.0193,26.1028L4.1221,48H47.9164L26.0193,26.1028Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                        android:type="radial"
+                        android:centerX="43.5"
+                        android:centerY="4.5"
+                        android:gradientRadius="61.5183">
+                    <item android:color="#37BCFD" android:offset="0"/>
+                    <item android:color="#7F52FF" android:offset="0.580197"/>
+                    <item android:color="#C711E1" android:offset="1"/>
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>
+'''
+
+[[files]]
+path = "res/mipmap-anydpi-v26/ic_launcher.xml"
+when = { template = "compose-android" }
+content = '''
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+</adaptive-icon>
+'''
+
+[[files]]
+path = "res/mipmap-anydpi-v26/ic_launcher_round.xml"
+when = { template = "compose-android" }
+content = '''
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+</adaptive-icon>
+'''
+
+# ════════════════════════════ ktor-server ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "ktor-server" }
+content = '''
+product: jvm/app
+
+settings:
+  ktor: enabled
+  jvm:
+    mainClass: org.jetbrains.amper.ktor.ApplicationKt
+
+dependencies:
+  - $ktor.server.core
+  - $ktor.server.netty
+  - $ktor.server.config.yaml
+  - ch.qos.logback:logback-classic:1.5.38
+
+test-dependencies:
+  - $ktor.server.testHost
+'''
+
+[[files]]
+path = "src/Application.kt"
+when = { template = "ktor-server" }
+content = '''
+package org.jetbrains.amper.ktor
+
+import io.ktor.server.application.*
+
+fun main(args: Array<String>) {
+    io.ktor.server.netty.EngineMain.main(args)
+}
+
+fun Application.module() {
+    configureRouting()
+}
+'''
+
+[[files]]
+path = "src/Routing.kt"
+when = { template = "ktor-server" }
+content = '''
+package org.jetbrains.amper.ktor
+
+import io.ktor.server.application.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+
+fun Application.configureRouting() {
+    routing {
+        get("/") {
+            call.respondText("Hello World!")
+        }
+    }
+}
+'''
+
+[[files]]
+path = "resources/application.yaml"
+when = { template = "ktor-server" }
+content = '''
+ktor:
+    application:
+        modules:
+            - org.jetbrains.amper.ktor.ApplicationKt.module
+    deployment:
+        port: 8080
+'''
+
+[[files]]
+path = "resources/logback.xml"
+when = { template = "ktor-server" }
+content = '''
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{YYYY-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="STDOUT"/>
+    </root>
+    <logger name="org.eclipse.jetty" level="INFO"/>
+    <logger name="io.netty" level="INFO"/>
+</configuration>
+'''
+
+# ════════════════════════════ spring-boot ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "spring-boot" }
+content = '''
+product: jvm/app
+
+settings:
+  springBoot: enabled
+  jvm:
+    mainClass: org.jetbrains.amper.spring.MainKt
+
+dependencies:
+  - $kotlin.reflect
+  - $spring.boot.starter
+
+test-dependencies:
+  - $spring.boot.starter.test
+'''
+
+[[files]]
+path = "src/org/jetbrains/amper/spring/Main.kt"
+when = { template = "spring-boot" }
+content = '''
+package org.jetbrains.amper.spring
+
+import org.springframework.boot.autoconfigure.SpringBootApplication
+import org.springframework.boot.runApplication
+
+
+@SpringBootApplication
+class Application
+
+fun main(args: Array<String>) {
+    runApplication<Application>(*args)
+}
+'''
+
+[[files]]
+path = "test/org/jetbrains/amper/spring/ExampleTest.kt"
+when = { template = "spring-boot" }
+content = '''
+package org.jetbrains.amper.spring
+
+import org.springframework.boot.test.context.SpringBootTest
+import kotlin.test.Test
+
+@SpringBootTest
+class ExampleTest {
+
+    @Test
+    fun contextLoads() {
+
+    }
+}
+'''
+
+# ════════════════════════════ kmp-library ════════════════════════════
+
+[[files]]
+path = "module.yaml"
+when = { template = "kmp-library" }
+content = '''
+product:
+  type: kmp/lib
+  platforms: [jvm, android, iosArm64, iosSimulatorArm64]
+'''
+
+[[files]]
+path = "src/World.kt"
+when = { template = "kmp-library" }
+content = '''
+expect fun getWorld(): String
+'''
+
+[[files]]
+path = "src@jvm/World.kt"
+when = { template = "kmp-library" }
+content = '''
+actual fun getWorld() = "JVM World"
+'''
+
+[[files]]
+path = "src@android/World.kt"
+when = { template = "kmp-library" }
+content = '''
+actual fun getWorld() = "Android World"
+'''
+
+[[files]]
+path = "src@ios/World.kt"
+when = { template = "kmp-library" }
+content = '''
+actual fun getWorld() = "iOS World"
+'''
+
+[[files]]
+path = "test/LibWorldTest.kt"
+when = { template = "kmp-library" }
+content = '''
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class LibWorldTest {
+    @Test
+    fun doTest() {
+        assertTrue(getWorld().contains("World"))
+    }
+}
+'''
+
+# ════════════════════════════ kmp-app ════════════════════════════
+# Official kotlin-multiplatform-app scaffold, reduced to desktopApp + shared +
+# core (see the header comment). All module files are the official originals
+# with IDEA-wizard placeholders translated to OpenIDEA variables.
+
+[[files]]
+path = "project.yaml"
+when = { template = "kmp-app" }
+content = '''
+modules:
+  - app/desktopApp
+  - app/shared
+  - core
+'''
+
+[[files]]
+path = "libs.versions.toml"
+when = { template = "kmp-app" }
+content = '''
+[versions]
+logback = "1.6.2"
+androidx-activity-compose = "1.13.0"
+androidx-lifecycle = "2.11.0"
+kotlinx-coroutines = "1.11.0"
+
+[libraries]
+logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity-compose" }
+androidx-lifecycle-viewmodel-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "androidx-lifecycle" }
+androidx-lifecycle-runtime-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose", version.ref = "androidx-lifecycle" }
+kotlinx-coroutines-swing = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-swing", version.ref = "kotlinx-coroutines" }
+'''
+
+[[files]]
+path = "core/module.yaml"
+when = { template = "kmp-app" }
+content = '''
+product:
+  type: kmp/lib
+  platforms: [ jvm, android, iosArm64, iosSimulatorArm64, wasmJs ]
+'''
+
+[[files]]
+path = "core/src/GreetingUtil.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+fun sayHello(to: String): String =
+    "Hello, $to!"
+'''
+
+[[files]]
+path = "app/shared/module.yaml"
+when = { template = "kmp-app" }
+content = '''
+product:
+  type: kmp/lib
+  platforms: [ jvm, android, iosArm64, iosSimulatorArm64, wasmJs ]
+
+dependencies:
+  - //core
+  - $compose.runtime
+  - $compose.foundation
+  - $compose.material3
+  - $compose.ui
+  - $compose.components.resources
+  - $compose.preview
+  - $compose.hotReload.runtimeApi
+  - $libs.androidx.lifecycle.viewmodel.compose
+  - $libs.androidx.lifecycle.runtime.compose
+
+dependencies@android:
+  - $compose.uiTooling
+
+settings:
+  compose:
+    enabled: true
+    resources:
+      packageName: {{package}}.resources
+      # Generate public accessors so other modules (and previews) can use Res.*
+      exposedAccessors: true
+'''
+
+[[files]]
+path = "app/shared/src/App.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.safeContentPadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.tooling.preview.Preview
+import org.jetbrains.compose.reload.DevelopmentEntryPoint
+import org.jetbrains.compose.resources.painterResource
+
+import {{package}}.resources.Res
+import {{package}}.resources.compose_multiplatform
+
+@Composable
+@Preview
+@DevelopmentEntryPoint
+fun App() {
+    MaterialTheme {
+        var showContent by remember { mutableStateOf(false) }
+        Column(
+            modifier = Modifier
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .safeContentPadding()
+                .fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Button(onClick = { showContent = !showContent }) {
+                Text("Click me!")
+            }
+            AnimatedVisibility(showContent) {
+                val greeting = remember { Greeting().greet() }
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Image(painterResource(Res.drawable.compose_multiplatform), null)
+                    Text("Compose: $greeting")
+                }
+            }
+        }
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/src/Greeting.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+class Greeting {
+    private val platform = getPlatform()
+
+    fun greet(): String {
+        return sayHello(platform.name)
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/src/Platform.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+interface Platform {
+    val name: String
+}
+
+expect fun getPlatform(): Platform
+'''
+
+[[files]]
+path = "app/shared/src@jvm/Platform.jvm.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+class JVMPlatform : Platform {
+    override val name: String = "Java ${System.getProperty("java.version")}"
+}
+
+actual fun getPlatform(): Platform = JVMPlatform()
+'''
+
+[[files]]
+path = "app/shared/src@android/Platform.android.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import android.os.Build
+
+class AndroidPlatform : Platform {
+    override val name: String = "Android ${Build.VERSION.SDK_INT}"
+}
+
+actual fun getPlatform(): Platform = AndroidPlatform()
+'''
+
+[[files]]
+path = "app/shared/src@ios/Platform.ios.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import platform.UIKit.UIDevice
+
+class IOSPlatform : Platform {
+    override val name: String =
+        UIDevice.currentDevice.systemName() + " " + UIDevice.currentDevice.systemVersion
+}
+
+actual fun getPlatform(): Platform = IOSPlatform()
+'''
+
+[[files]]
+path = "app/shared/src@wasmJs/Platform.wasmJs.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+// Upstream template note: the official Platform.wasmJs.kt declares
+// `class WasmPlatform` without implementing Platform, which fails
+// `kotlin build` with "return type mismatch" (CLI 0.14.1); the interface
+// implementation below is the minimal fix verified by the CLI.
+class WasmPlatform : Platform {
+    override val name: String = "Web with Kotlin/Wasm"
+}
+
+actual fun getPlatform(): Platform = WasmPlatform()
+'''
+
+[[files]]
+path = "app/shared/composeResources/drawable/compose-multiplatform.xml"
+when = { template = "kmp-app" }
+content = '''
+<vector
+        xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:aapt="http://schemas.android.com/aapt"
+        android:width="450dp"
+        android:height="450dp"
+        android:viewportWidth="64"
+        android:viewportHeight="64">
+    <path
+            android:pathData="M56.25,18V46L32,60 7.75,46V18L32,4Z"
+            android:fillColor="#6075f2"/>
+    <path
+            android:pathData="m41.5,26.5v11L32,43V60L56.25,46V18Z"
+            android:fillColor="#6b57ff"/>
+    <path
+            android:pathData="m32,43 l-9.5,-5.5v-11L7.75,18V46L32,60Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                    android:centerX="23.131"
+                    android:centerY="18.441"
+                    android:gradientRadius="42.132"
+                    android:type="radial">
+                <item android:offset="0" android:color="#FF5383EC"/>
+                <item android:offset="0.867" android:color="#FF7F52FF"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+            android:pathData="M22.5,26.5 L32,21 41.5,26.5 56.25,18 32,4 7.75,18Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                    android:startX="44.172"
+                    android:startY="4.377"
+                    android:endX="17.973"
+                    android:endY="34.035"
+                    android:type="linear">
+                <item android:offset="0" android:color="#FF33C3FF"/>
+                <item android:offset="0.878" android:color="#FF5383EC"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+            android:pathData="m32,21 l9.526,5.5v11L32,43 22.474,37.5v-11z"
+            android:fillColor="#000000"/>
+</vector>
+'''
+
+[[files]]
+path = "app/shared/test/PlatformTest.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class PlatformTest {
+    @Test
+    fun `platform name is reported`() {
+        assertTrue(getPlatform().name.isNotBlank())
+    }
+
+    @Test
+    fun `greeting is built from the platform name`() {
+        assertEquals("Hello, ${getPlatform().name}!", Greeting().greet())
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/test@jvm/PlatformJvmTest.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class PlatformJvmTest {
+    @Test
+    fun `platform name is reported`() {
+        assertTrue(getPlatform().name.isNotBlank())
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/test@android/PlatformAndroidTest.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class PlatformAndroidTest {
+    @Test
+    fun `platform name is reported`() {
+        assertTrue(getPlatform().name.isNotBlank())
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/test@ios/PlatformIosTest.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class PlatformIosTest {
+    @Test
+    fun `platform name is reported`() {
+        assertTrue(getPlatform().name.isNotBlank())
+    }
+}
+'''
+
+[[files]]
+path = "app/shared/test@wasmJs/PlatformWasmJsTest.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import kotlin.test.Test
+import kotlin.test.assertTrue
+
+class PlatformWasmJsTest {
+    @Test
+    fun `platform name is reported`() {
+        assertTrue(getPlatform().name.isNotBlank())
+    }
+}
+'''
+
+[[files]]
+path = "app/desktopApp/module.yaml"
+when = { template = "kmp-app" }
+content = '''
+product: jvm/app
+
+dependencies:
+  - //app/shared
+  - $compose.desktop.currentOs
+  - $compose.preview
+  - $libs.kotlinx.coroutines.swing
+  - $libs.logback.classic
+
+settings:
+  compose: enabled
+  jvm:
+    mainClass: {{package}}.MainKt
+'''
+
+[[files]]
+path = "app/desktopApp/src/main.kt"
+when = { template = "kmp-app" }
+content = '''
+package {{package}}
+
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+
+fun main() = application {
+    Window(onCloseRequest = ::exitApplication, title = "{{name}}") {
+        App()
+    }
+}
+'''
+
+[[files]]
+path = "app/desktopApp/resources/logback.xml"
+when = { template = "kmp-app" }
+content = '''
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>
+'''
+
+[settings.java]
+jdk = "{{jdk}}"

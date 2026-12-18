@@ -5,6 +5,56 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > 中文对照段落在每个小节末尾（Chinese summaries follow each section）.
 
+## [0.1.3] - 2026-12-18
+
+### Added
+
+- **New Project wizard generator (API 1.24)** — a "Kotlin (Toolchain)" entry
+  in Welcome / File › New Project › Kotlin that scaffolds a project from any
+  of the seven official kotlin-toolchain CLI template forms (JVM CLI, Compose
+  Desktop, Compose Android, Ktor Server, Spring Boot, KMP App, KMP Library),
+  with the official template contents (verified against the CLI's own
+  templates.json resource lists), a JDK picker, and a package field for the
+  KMP forms. Declared via the new host `[[contributes.projectGenerators]`
+  extension point (OpenIDEA 0.1.61); the generator runs no program and
+  derives no capabilities. v1 scope: the KMP App form generates the
+  desktopApp + shared + core trio (the official androidApp/iosApp/webApp/
+  server modules carry binary launchers, an Xcode project and web assets
+  that a text-file generator cannot emit), and the Android forms ship the
+  text res/ XMLs without the binary density PNG/WebP launchers.
+  Every generated skeleton was verified with `kotlin build` (CLI 0.14.1);
+  the official `Platform.wasmJs.kt` needed a one-line interface
+  implementation fix that the CLI itself flagged.
+
+### Changed
+
+- **SDK updated to the v0.1.61 stable tag (API 1.24)** — rev
+  `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e`, `engines.openidea = "^1.24"`
+  (the 0.1.60 host is no longer supported). No 1.24-only wasm API is used;
+  the floor is required by the projectGenerators host feature.
+  `cargo test` 364 green on the new SDK; the package verifies with the
+  v0.1.61 CLI (`pack` includes `generators/kotlin-toolchain.toml`, `check`
+  passes without warnings — the Windows cargo-installed CLI 0.1.60 silently
+  drops the contribution, use the release CLI or WSL for local packing).
+
+> 中文对照：新增「新建项目向导生成器」（API 1.24）：Welcome / File › New
+> Project › Kotlin 下的「Kotlin (Toolchain)」入口，按七种官方模板形态
+> 创建工程骨架（内容对照官方 templates.json 资源清单逐字核验），附 JDK
+> 选择与 KMP 包名字段；经宿主 0.1.61 新扩展点
+> `[[contributes.projectGenerators]]` 声明，不运行程序、零能力授权。v1
+> 范围：KMP App 形态生成 desktopApp + shared + core 三模块（官方完整
+> 脚手架的 androidApp/iosApp/webApp/server 含二进制图标、Xcode 工程与
+> web 资源，超出文本生成器能力）；Android 形态带文本 res XML、不带
+> 二进制密度图标。全部骨架经 `kotlin build`（CLI 0.14.1）实测验证；
+> 官方 `Platform.wasmJs.kt` 缺一行接口实现，由 CLI 实测抓出并按最小
+> 修正修复。SDK 升级到 v0.1.61 stable tag（API 1.24）rev
+> `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e`，`engines.openidea = "^1.24"`
+> （不再支持 0.1.60 宿主）；wasm 未用任何 1.24-only API，下限由
+> projectGenerators 宿主功能决定。新 SDK 上 `cargo test` 364 全绿；
+> v0.1.61 CLI 打包核验 `generators/kotlin-toolchain.toml` 在包内且
+> `check` 无警告（Windows 侧 cargo 安装的 0.1.60 CLI 会静默丢弃该
+> 贡献段——本地打包请用 release CLI 或 WSL）。
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed
