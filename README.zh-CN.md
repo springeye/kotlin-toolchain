@@ -17,6 +17,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **Inlay 提示**——catalog 引用解析的 `group:artifact:version`、product 平台展开，以及 catalog 内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
 - **重命名**——`libs.versions.toml` catalog 键的跨文件重命名。
 - **Quick fix 与 intention**——最近键 rename、product 修复，以及官方重构面：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入模板、模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复，对齐官方 Amper intentions。
+- **新建项目向导生成器**（API 1.24，OpenIDEA 0.1.61+）——Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口：按七种官方模板形态（JVM CLI、Compose Desktop、Compose Android、Ktor Server、Spring Boot、KMP App 含 desktopApp/shared/core 多模块、KMP Library）创建工程骨架，内容取官方模板原文，附 JDK 选择字段，KMP 形态另有包名字段。以 `[[contributes.projectGenerators]]` 声明（见 `generators/kotlin-toolchain.toml` 的 v1 范围注释）；不运行任何程序、不需要任何能力授权。
 - **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。
 - **项目树图标**——Amper 配置文件（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；每个模块目录显示其平台图标（Android、iOS、JVM 等），与运行配置类型映射一致；库模块/未知产品目录（如 KMP `shared`）与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
 - **Kotlin Modules 工具窗**——项目模块只读树（应用模块挂根、库模块独立分组），IDE 模块图标、工具栏 refresh 按钮、双击打开模块 `module.yaml` 并停靠 `product` 行、依赖引用（`$libs.*`/`$catalog.*`）懒加载展开并解析为 catalog 坐标。
@@ -30,7 +31,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 openidea-plugin link .
 ```
 
-需要插件 API `^1.23` 的 OpenIDEA 宿主。
+需要插件 API `^1.24` 的 OpenIDEA 宿主（0.1.61+）；新建项目向导生成器需要 1.24 宿主运行时。
 
 ## 从源码构建
 
@@ -57,6 +58,8 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 
 插件自身无网络访问（上述可选下载由宿主 PowerShell 代用户执行），无遥测。
+
+新建项目向导生成器不派生任何能力：创建骨架只在 IDE 自身的 New Project 流程内写工程文件，不运行程序、不声明远程字段、无 `after` 步骤。
 
 ## Schema 数据来源
 

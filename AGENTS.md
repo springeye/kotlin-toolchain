@@ -23,12 +23,14 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 ## 构建与验证
 
 - `cargo test`（当前 364 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+- **kotlin CLI 依赖下载代理坑（2026-12-18 实证）**：`kotlin build` 首次拉依赖时设置 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量**无效**（下载器 JVM 不读取），会静默挂死（16 分钟零输出、CPU 近零）。必须注入 JVM 参数：`$env:JAVA_TOOL_OPTIONS = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`。依赖入 shared cache（`%LOCALAPPDATA%\JetBrains\Kotlin`）后不再走网络。
 
 ## 发布流程（2026-12-17 首次收录闭环后确立）
 
 - 官方注册表 = github.com/l0ng-ai/openidea-plugins：`publishers/<publisher>.toml`（name/owners/keys=Ed25519 公钥）+ `plugins/<id>.toml`（repository + `[[versions]]` version/package URL/sha256）。包形态 `<id>-<ver>.oiplugin` = 签名 zip，挂本仓 GitHub release 资产。
 - **发版**：改 plugin.toml version → push tag `v*` → `.github/workflows/publish.yml` 全自动（构建/签名 pack/check/上传 release/注册表追加 [[versions]]/自动 PR；CI 在工作区改 version，main 无噪音提交）。0.1.2 首次收录已完成（PR l0ng-ai/openidea-plugins#845，l0ng-ai 已 APPROVED 合并，提交 8119ad9）；fork main 已同步上游，后续 tag 的 registry-pr job 自动生效。宿主每小时拉取注册表 index.json，合并后 1 小时内 Marketplace 可搜到。
-- **SDK pin 策略（2026-12-18 裁定）**：Cargo.toml 固定 1.23 时代 SDK rev `fe8cad305`（wit `package openidea:plugin@1.23.0`）。Latest stable 宿主（v0.1.60）与其 CLI 只讲 API 1.23，1.24 组件会被 `check` 与注册表 CI 拒收（"built for plugin API 1.24, newer than this IDE's 1.23"）。仅当 stable 宿主 release 升到 1.24 后才允许升 rev。
+- **SDK pin 策略（2026-12-18 更新）**：Cargo.toml 固定 1.24 时代 SDK rev `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e`（v0.1.61 stable tag，wit `package openidea:plugin@1.24.0`），engines ^1.24。0.1.2 曾 pin fe8cad305（1.23 末 rev）以兼容 0.1.60 宿主；stable 宿主 v0.1.61（2026-12-17 发布）升到 API 1.24 后按既定政策升 rev，旧宿主 0.1.60 不再兼容。新建项目向导集成走 1.24 新扩展点 `[[contributes.projectGenerators]]`（generators/kotlin-toolchain.toml，随插件包分发，官方 CLI 模板形态逐字保真），零新增 capability。
+- **本地 pack/check 的 CLI 版本坑**：Windows 侧 cargo 安装的 openidea-plugin 是 0.1.60 号版本（自报 API 1.24.0 但 manifest 校验按宿主 0.1.60 能力集），pack 时对 `contributes.projectGenerators` 报 "not supported by this version of the IDE; skipped" 并把 generators/ 文件排除在包外。验证打包必须用 WSL + v0.1.61 Linux CLI（release 资产 `openidea-plugin-linux-x86_64.gz`，GitHub Releases v0.1.61）：`pack` 产物解包核 generators/ 条目存在 + `check` 无 warning。CI 的 publish.yml 下载 latest CLI（现自动 = 1.24 感知），无需 pin。
 - 密钥：Actions secret `SPRINGEYE_SIGNING_KEY`（签名私钥，edgeever「工作」notebook 有备份 memo）+ `SPRINGEYE_GH_TOKEN`（跨仓 PR PAT）。
 - 关键命令：`openidea-plugin keygen` / `pack`（对仓库根直接 pack，读 plugin.toml 的 wasm/icons/web/icon 声明，无需先装配目录）/ `check`。
 - plugin.toml 无 `net:` capability（下载由宿主 PowerShell 代执行），README 已按实际声明写说明段——勿照抄 directive 里想当然的能力清单。

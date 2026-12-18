@@ -41,6 +41,14 @@ plugin itself does no compiler integration (see
   (extract / inline), template refactoring (move a section to a template,
   inline a template section or element into all referencing modules), and
   dangling `apply` reference fixes, mirroring the official Amper intentions.
+- **New Project wizard generator** (API 1.24, OpenIDEA 0.1.61+) — a
+  "Kotlin (Toolchain)" entry in Welcome / File › New Project › Kotlin that
+  scaffolds a project from any of the seven official template forms (JVM CLI,
+  Compose Desktop, Compose Android, Ktor Server, Spring Boot, KMP App with
+  desktopApp/shared/core modules, KMP Library), with the official template
+  contents, a JDK picker, and a package field for the KMP forms. Declared as
+  `[[contributes.projectGenerators]]` (see `generators/kotlin-toolchain.toml`
+  for the v1 scope notes); it runs no program and needs no capabilities.
 - **Run/test configurations** — per-module `kotlin run` / `kotlin test`
   configurations exported from `project.yaml` / `module.yaml`, with
   platform-specific run targets for app products and Compose Hot-Reload
@@ -71,7 +79,8 @@ Build or download the plugin package and load it in OpenIDEA
 openidea-plugin link .
 ```
 
-The plugin requires an OpenIDEA host with plugin API `^1.23`.
+The plugin requires an OpenIDEA host with plugin API `^1.24` (0.1.61+); the
+New Project wizard generator additionally needs the 1.24 host runtime.
 
 ## Building from source
 
@@ -99,6 +108,10 @@ Declared in `plugin.toml`, requested at install time:
 
 No network access from the plugin itself (the optional download above is
 performed by the host's PowerShell on the user's behalf). No telemetry.
+
+The New Project wizard generator derives no capabilities: creating the
+skeleton only writes project files (under the IDE's own New Project flow) and
+runs no program, declares no remote fields, and needs no `after` steps.
 
 ## Schema data provenance
 
