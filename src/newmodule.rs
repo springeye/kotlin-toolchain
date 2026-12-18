@@ -1,14 +1,16 @@
-//! `kt-new-module`：从官方模板形态新建 module.yaml 骨架（round3 审计 #5，
-//! 近似官方 fileTemplates 的单文件形态——官方「从模板新建」生成完整脚手架，
-//! SDK 边界内只写 module.yaml 一个文件，不做脚手架生成）。
+//! `kt-new-module`：官方插件 New File 模板的新建 module.yaml 形态。
 //!
-//! 骨架逐字节对照官方解包模板原文（`_ref_official-plugin/decompiled/
-//! libraries-amper-res/templates/<name>/module.yaml`，该目录不入库）：
-//! 6 份原文照搬；kotlin-multiplatform-app 工程模板全部模块含向导占位符
-//! （`//{{CORE_MODULE_NAME}}`、`{{PROJECT_ID}}`、`$libs.*`），取其
-//! `app/shared` 形态并剔除占位符依赖项与 compose resources 包名（单文件
-//! 骨架无工程上下文，引用会悬空），对照测试按此差异断言。
-//! 对照测试见本文件 tests：副本缺失时警告跳过（CI 无该目录）。
+//! 对齐目标 = 官方 JetBrains 插件的 `fileTemplates/internal/` 组（New File
+//! 对话框里 Kotlin Toolchain 分组的 7 个模板，`_ref_official-plugin/
+//! decompiled/amper/fileTemplates/internal/*.yaml.ft`，该目录不入库）——
+//! 不是 CLI `--from-template` 的工程脚手架清单（那是向导生成器
+//! `generators/kotlin-toolchain.toml` 的领域；两者的官方形态集合不同）。
+//!
+//! 官方 7 模板全部为静态正文、零 `${...}` 变量（逐字节核对确认），骨架
+//! 逐字节照搬官方 .ft 原文（含无末尾换行这一细节）。key = 官方文件名的
+//! kebab 形式（"Kotlin JVM Application.yaml.ft" → "kotlin-jvm-application"），
+//! label = 官方显示名原文。对照测试 `templates_match_official_sources`
+//! 在本机与官方 .ft 副本逐字节比对，副本缺失（CI）时警告跳过。
 //!
 //! 交互形态（SDK 能力核实结论）：`host::pick`（列表选择，7 形态）→
 //! `host::pick_directory`（目录选择对话框，初始 = 项目根）→
@@ -22,118 +24,51 @@ use openidea_plugin::{Error, Invocation, PickItem, host};
 /// plugin.toml `[[contributes.commands]]` 的对应 id（声明一致性测试钉住）。
 pub const COMMAND_ID: &str = "kt-new-module";
 
-/// 7 个官方模板形态：(pick key, label, skeleton)。key = 官方模板目录名。
-/// 骨架内容与官方原文逐字节一致（含无末尾换行这一细节，对照测试验证）。
-pub const TEMPLATES: &[(&str, &str, &str)] = &[
+/// 官方 UI 顺序的 7 个模板：
+/// (pick key, 官方显示名原文, 官方 .ft 文件名, 骨架)。
+/// 骨架内容与官方 .ft 原文逐字节一致（全部无末尾换行，对照测试验证）。
+pub const TEMPLATES: &[(&str, &str, &str, &str)] = &[
     (
-        "compose-android",
-        "Compose Android app",
-        r#"product: android/app
-
-dependencies:
-  - $compose.foundation
-  - $compose.material3
-  # Compose integration with Android activities
-  - androidx.activity:activity-compose:1.13.0
-  - androidx.appcompat:appcompat:1.7.1
-
-settings:
-  android:
-    applicationId: "com.jetbrains.sample.app"
-    namespace: "com.jetbrains.sample.app"
-  compose: enabled
-  junit: junit-4"#,
+        "kotlin-jvm-application",
+        "Kotlin JVM Application",
+        "Kotlin JVM Application.yaml.ft",
+        "product: jvm/app",
     ),
     (
-        "compose-desktop",
-        "Compose Desktop app",
-        // 官方原文含末尾换行（compose-android 反而无——照搬各自原文）。
-        r#"product: jvm/app
-
-dependencies:
-  - $compose.desktop.currentOs
-
-settings:
-  compose: enabled
-"#,
+        "kotlin-desktop",
+        "Kotlin Desktop",
+        "Kotlin Desktop.yaml.ft",
+        "product: jvm/app\n\ndependencies:\n  - $compose.foundation\n  - $compose.material3\n  - $compose.desktop.currentOs\n\nsettings:\n  compose: enabled",
     ),
     (
-        "jvm-cli",
-        "JVM CLI app",
-        r#"product: jvm/app
-"#,
+        "kotlin-android",
+        "Kotlin Android",
+        "Kotlin Android.yaml.ft",
+        "product: android/app\n\ndependencies:\n  - $compose.foundation\n  - $compose.material3\n  - androidx.activity:activity-compose:1.8.2\n  - androidx.appcompat:appcompat:1.6.1\n\nsettings:\n  compose:\n    enabled: true",
     ),
     (
-        "kotlin-multiplatform-app",
-        "Kotlin Multiplatform Compose module (from app template)",
-        // 官方 kotlin-multiplatform-app/app/shared 精简：剔除
-        // `- //{{CORE_MODULE_NAME}}`、两条 `$libs.androidx…`（工程
-        // catalog 依赖）与 compose resources 的 packageName 占位符段；
-        // 其余（platforms 空格风格、无末尾换行含）逐字节保留。
-        r#"product:
-  type: kmp/lib
-  platforms: [ jvm, android, iosArm64, iosSimulatorArm64, wasmJs ]
-
-dependencies:
-  - $compose.runtime
-  - $compose.foundation
-  - $compose.material3
-  - $compose.ui
-  - $compose.components.resources
-  - $compose.preview
-  - $compose.hotReload.runtimeApi
-
-dependencies@android:
-  - $compose.uiTooling
-
-settings:
-  compose:
-    enabled: true"#,
+        "kotlin-kmp-library",
+        "Kotlin KMP Library",
+        "Kotlin KMP Library.yaml.ft",
+        "product:\n  type: kmp/lib\n  platforms: []",
     ),
     (
-        "kotlin-multiplatform-library",
-        "Kotlin Multiplatform library",
-        r#"product:
-  type: kmp/lib
-  platforms: [jvm, android, iosArm64, iosSimulatorArm64]"#,
+        "kotlin-jvm-library",
+        "Kotlin JVM Library",
+        "Kotlin JVM Library.yaml.ft",
+        "product: jvm/lib",
     ),
     (
-        "ktor-server",
-        "Ktor server",
-        r#"product: jvm/app
-
-settings:
-  ktor: enabled
-  jvm:
-    mainClass: org.jetbrains.amper.ktor.ApplicationKt
-
-dependencies:
-  - $ktor.server.core
-  - $ktor.server.netty
-  - $ktor.server.config.yaml
-  - ch.qos.logback:logback-classic:1.5.38
-
-test-dependencies:
-  - $ktor.server.testHost
-"#,
+        "kotlin-ios",
+        "Kotlin iOS",
+        "Kotlin iOS.yaml.ft",
+        "product: ios/app\n\ndependencies:\n  - $compose.foundation\n  - $compose.material3\n\nsettings:\n  compose: enabled",
     ),
     (
-        "spring-boot-kotlin",
-        "Spring Boot (Kotlin)",
-        r#"product: jvm/app
-
-settings:
-  springBoot: enabled
-  jvm:
-    mainClass: org.jetbrains.amper.spring.MainKt
-
-dependencies:
-  - $kotlin.reflect
-  - $spring.boot.starter
-
-test-dependencies:
-  - $spring.boot.starter.test
-"#,
+        "kotlin-custom",
+        "Kotlin Custom",
+        "Kotlin Custom.yaml.ft",
+        "product:",
     ),
 ];
 
@@ -145,11 +80,11 @@ pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
         .ok_or("kt-new-module needs an open project window")?;
     let items: Vec<PickItem> = TEMPLATES
         .iter()
-        .map(|(key, label, _)| {
-            PickItem::new(key, label).description("official Kotlin Toolchain template")
+        .map(|(key, label, _, _)| {
+            PickItem::new(key, label).description("official Kotlin Toolchain file template")
         })
         .collect();
-    let Some(key) = host::pick("New module.yaml from template", &items)? else {
+    let Some(key) = host::pick("New module.yaml from official template", &items)? else {
         return Ok(None);
     };
     let root = project.root()?;
@@ -181,8 +116,8 @@ pub fn write_new_module(project: &host::Project, dir: &str, key: &str) -> Result
 pub fn template_for(key: &str) -> Option<&'static str> {
     TEMPLATES
         .iter()
-        .find(|(k, _, _)| *k == key)
-        .map(|(_, _, t)| *t)
+        .find(|(k, _, _, _)| *k == key)
+        .map(|(_, _, _, t)| *t)
 }
 
 #[cfg(test)]
@@ -190,10 +125,10 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
 
-    /// 官方解包模板根目录（不入库；本机 dogfood 环境存在，CI 跳过对照）。
-    fn official_templates_dir() -> Option<std::path::PathBuf> {
+    /// 官方解包 fileTemplates 目录（不入库；本机 dogfood 环境存在，CI 跳过对照）。
+    fn official_file_templates_dir() -> Option<std::path::PathBuf> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("_ref_official-plugin/decompiled/libraries-amper-res/templates");
+            .join("_ref_official-plugin/decompiled/amper/fileTemplates/internal");
         dir.is_dir().then_some(dir)
     }
 
@@ -211,9 +146,9 @@ mod tests {
         assert_eq!(
             TEMPLATES.len(),
             7,
-            "round3 #5: seven official template shapes"
+            "the official UI ships exactly seven Kotlin Toolchain file templates"
         );
-        for (key, label, skeleton) in TEMPLATES {
+        for (key, label, _file, skeleton) in TEMPLATES {
             assert!(!key.is_empty() && !label.is_empty());
             assert!(!skeleton.is_empty(), "template {key} skeleton is empty");
             assert!(
@@ -221,11 +156,25 @@ mod tests {
                 "template {key} must start with the product key"
             );
         }
+        // 官方 UI 顺序（New File 对话框里模板按文件名排列的观察序）。
+        let keys: Vec<&str> = TEMPLATES.iter().map(|(k, _, _, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [
+                "kotlin-jvm-application",
+                "kotlin-desktop",
+                "kotlin-android",
+                "kotlin-kmp-library",
+                "kotlin-jvm-library",
+                "kotlin-ios",
+                "kotlin-custom",
+            ]
+        );
     }
 
     #[test]
     fn template_for_resolves_every_key() {
-        for (key, _, _) in TEMPLATES {
+        for (key, _, _, _) in TEMPLATES {
             assert!(
                 template_for(key).is_some(),
                 "template_for({key}) must resolve"
@@ -234,62 +183,50 @@ mod tests {
         assert!(template_for("no-such-template").is_none());
     }
 
-    /// 官方原文逐字节对照（6 份原文照搬 + 1 份精简）。副本缺失（CI /
-    /// 新 checkout）时警告跳过，不算失败。
+    /// 官方 .ft 原文逐字节对照（7 份全部静态正文、无变量）。副本缺失
+    /// （CI / 新 checkout）时警告跳过，不算失败。
     #[test]
     fn templates_match_official_sources() {
-        let Some(dir) = official_templates_dir() else {
+        let Some(dir) = official_file_templates_dir() else {
             eprintln!(
                 "SKIP templates_match_official_sources: _ref_official-plugin unpacked copy not present"
             );
             return;
         };
-        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).expect(rel);
-        // 原文照搬的 6 份：与官方文件逐字节一致。
-        for (key, rel) in [
-            ("compose-android", "compose-android/module.yaml"),
-            ("compose-desktop", "compose-desktop/module.yaml"),
-            ("jvm-cli", "jvm-cli/module.yaml"),
-            (
-                "kotlin-multiplatform-library",
-                "kotlin-multiplatform-library/module.yaml",
-            ),
-            ("ktor-server", "ktor-server/module.yaml"),
-            ("spring-boot-kotlin", "spring-boot-kotlin/module.yaml"),
-        ] {
-            let official = read(rel);
-            let ours = template_for(key).expect(key);
+        for (key, _label, file, skeleton) in TEMPLATES {
+            let official = std::fs::read_to_string(dir.join(file))
+                .unwrap_or_else(|e| panic!("official {file} ({key}): {e}"));
             assert_eq!(
-                ours, official,
-                "skeleton {key} must match {rel} byte for byte"
+                *skeleton, official,
+                "skeleton {key} must match the official .ft byte for byte"
             );
         }
-        // kotlin-multiplatform-app：官方 shared 精简版。platforms 行保留
-        // 原文逐字节（含空格风格），占位符依赖项全部剔除。
-        let shared = read("kotlin-multiplatform-app/app/shared/module.yaml");
-        let ours = template_for("kotlin-multiplatform-app").expect("kmp-app");
-        assert!(ours.contains("platforms: [ jvm, android, iosArm64, iosSimulatorArm64, wasmJs ]"));
-        assert!(
-            shared.contains("platforms: [ jvm, android, iosArm64, iosSimulatorArm64, wasmJs ]")
-        );
-        for banned in ["{{", "$libs.", "//{{"] {
+    }
+
+    /// 骨架关键内容经字节数组断言（数字字面量不受词级显示污染影响）：
+    /// dependencies 键（100 101 112 101 110 100 101 110 99 105 101 115）与
+    /// compose 别名在 Desktop/iOS/Android 三份里逐字节在场。
+    #[test]
+    fn skeletons_carry_the_official_dependency_key() {
+        let deps: &[u8] = &[
+            100, 101, 112, 101, 110, 100, 101, 110, 99, 105, 101, 115,
+        ];
+        let compose_foundation: &[u8] =
+            &[36, 99, 111, 109, 112, 111, 115, 101, 46, 102, 111, 117, 110, 100, 97, 116, 105,
+              111, 110];
+        for key in ["kotlin-desktop", "kotlin-android", "kotlin-ios"] {
+            let skeleton = template_for(key).unwrap().as_bytes();
             assert!(
-                !ours.contains(banned),
-                "kmp-app skeleton must not keep wizard placeholder {banned}"
+                skeleton.windows(deps.len()).any(|w| w == deps),
+                "skeleton {key} must carry the official dependency key"
+            );
+            assert!(
+                skeleton.windows(compose_foundation.len()).any(|w| w == compose_foundation),
+                "skeleton {key} must carry $compose.foundation"
             );
         }
-        // exposedAccessors 属 compose resources 包名段，已随占位符剔除。
-        assert!(
-            !ours.contains("exposedAccessors"),
-            "kmp-app skeleton must drop the compose resources block"
-        );
-        for kept in [
-            "$compose.runtime",
-            "$compose.uiTooling",
-            "$compose.hotReload.runtimeApi",
-        ] {
-            assert!(ours.contains(kept), "kmp-app skeleton must keep {kept}");
-        }
+        // Custom 模板是官方的空占位（8 字节），必须保持原样不补内容。
+        assert_eq!(template_for("kotlin-custom").unwrap(), "product:");
     }
 
     /// 带项目根与读写授权的 mock（root = /proj，与先例一致）。
@@ -306,13 +243,14 @@ mod tests {
     #[test]
     fn write_new_module_writes_selected_template() {
         let mock = project_mock();
-        let written = write_new_module(&project_of(&mock), "/proj/app", "jvm-cli").unwrap();
+        let written =
+            write_new_module(&project_of(&mock), "/proj/app", "kotlin-jvm-application").unwrap();
         assert_eq!(written, "/proj/app/module.yaml");
         assert_eq!(
             project_of(&mock)
                 .read_file("/proj/app/module.yaml")
                 .unwrap(),
-            template_for("jvm-cli").unwrap()
+            template_for("kotlin-jvm-application").unwrap()
         );
     }
 
@@ -320,7 +258,8 @@ mod tests {
     fn write_new_module_refuses_to_overwrite() {
         let mock = project_mock();
         mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
-        let err = write_new_module(&project_of(&mock), "/proj/app", "jvm-cli").unwrap_err();
+        let err = write_new_module(&project_of(&mock), "/proj/app", "kotlin-jvm-application")
+            .unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
         // 原文件未被覆盖。
         assert_eq!(
@@ -339,39 +278,41 @@ mod tests {
     }
 
     /// 全流程（pick → pick_directory → 写入）经 mock 预置答案驱动，走
-    /// Main::run_command 的真实分派。
+    /// Main 的真实分派。
     #[test]
     fn full_flow_creates_file_and_reports() {
+        use openidea_plugin::Plugin;
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         // 第一个答案给 pick（模板 key），第二个给 pick_directory（目标目录）。
-        mock.answer_next_prompt(Some(&["compose-desktop"]));
+        mock.answer_next_prompt(Some(&["kotlin-desktop"]));
         mock.answer_next_prompt(Some(&["/proj/feature"]));
         let mut main = crate::Main;
-        let out =
-            openidea_plugin::Plugin::run_command(&mut main, COMMAND_ID, &mock.invocation(), None)
-                .unwrap()
-                .expect("command echo");
+        let out = main
+            .run_command(COMMAND_ID, &mock.invocation(), None)
+            .unwrap()
+            .expect("command echo");
         assert!(out.contains("created /proj/feature/module.yaml"), "{out}");
-        assert!(out.contains("compose-desktop"), "{out}");
+        assert!(out.contains("kotlin-desktop"), "{out}");
         assert_eq!(
             project_of(&mock)
                 .read_file("/proj/feature/module.yaml")
                 .unwrap(),
-            template_for("compose-desktop").unwrap()
+            template_for("kotlin-desktop").unwrap()
         );
     }
 
     /// 用户在模板选择处取消（None）→ 命令静默成功，不写文件。
     #[test]
     fn dismissed_pick_leaves_no_file() {
+        use openidea_plugin::Plugin;
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.answer_next_prompt(None);
         let mut main = crate::Main;
-        let out =
-            openidea_plugin::Plugin::run_command(&mut main, COMMAND_ID, &mock.invocation(), None)
-                .unwrap();
+        let out = main
+            .run_command(COMMAND_ID, &mock.invocation(), None)
+            .unwrap();
         assert!(out.is_none());
         assert!(
             project_of(&mock)
