@@ -10,19 +10,30 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ## 功能
 
-- **Schema 补全**——`module.yaml` / `project.yaml` 的键补全，schema 数据从上游 JetBrains schema 源生成（hidden 键、平台与产品类型门控、`Since` 版本门控、已写键排除），另有 `$libs.*` / `$catalog.*` 引用补全（含 Gradle 别名归一）。
-- **导航**——catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件的跳转定义；`.kt` 源码经宿主 LSP 跳转。
-- **诊断**——YAML 结构校验（unknown-key、missing-product、invalid-product-type、bad-dependency 等），另有 `kotlin build` 输出解析为逐文件编辑器诊断。
-- **Hover 文档**——键的 schema KDoc、catalog 引用解析出的 GAV。
-- **Inlay 提示**——catalog 引用解析的 `group:artifact:version`、product 平台展开，以及 catalog 内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
-- **重命名**——`libs.versions.toml` catalog 键的跨文件重命名。
-- **Quick fix 与 intention**——最近键 rename、product 修复，以及官方重构面：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入模板、模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复，对齐官方 Amper intentions。
-- **新建项目向导生成器**（API 1.24，OpenIDEA 0.1.61+）——Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口，复刻官方 `kotlin` CLI 0.15.0 交互流：参数化 Kotlin Multiplatform application（按目标平台逐项勾选——Android、iOS、Desktop、Web、Server，与 CLI `--target-platform` 的五个平台一致），加四个 CLI 模板（JVM console application、Kotlin Multiplatform library、Ktor server application、Spring Boot application）。生成骨架与 CLI 产物逐文件一致，向导用语复用 CLI 原文。以 `[[contributes.projectGenerators]]` 声明（见 `generators/kotlin-toolchain.toml` 的 v1 范围注释）；不运行任何程序、不需要任何能力授权。
-- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。存在工程 wrapper 脚本时优先经其运行（见下），缺失时回退全局 PATH 上的 `kotlin`。
-- **wrapper 支持**——CLI 会在每个工程根写出自举脚本 `kotlin.bat` / `kotlin`（内嵌精确的 CLI 版本 pin）；插件在运行/测试时驱动它们，补全门控优先读 pin 值（零进程派生），wrapper 缺失（官方 inspection 原文「Kotlin Toolchain is not configured」）与超出插件建模 0.15 schema 的 CLI 版本以诊断提示，并提供一键补齐缺失脚本的 quick fix。（quick fix 在 Unix 上补建的 sh 脚本仍需 `chmod +x`——CLI 创建的脚本对不受影响。）
-- **项目树图标**——Amper 配置文件（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；每个模块目录显示其平台图标（Android、iOS、JVM 等），与运行配置类型映射一致；库模块/未知产品目录（如 KMP `shared`）与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
-- **Kotlin Modules 工具窗**——项目模块只读树（应用模块挂根、库模块独立分组），IDE 模块图标、工具栏 refresh 按钮、双击打开模块 `module.yaml` 并停靠 `product` 行、依赖引用（`$libs.*`/`$catalog.*`）懒加载展开并解析为 catalog 坐标。
-- **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。
+### 编写 YAML
+
+- **补全**——`module.yaml` / `project.yaml` 的 schema 键补全，以及 `$libs.*` / `$catalog.*` 引用补全。
+- **诊断与快速修复**——YAML 错误边写边报，一键修复。
+- **Hover 文档与 Inlay 提示**——悬停显示键文档；行内解析出 `group:artifact:version` 与版本升级提示。
+- **导航与重命名**——从引用跳转到 catalog / 模板定义；跨文件重命名 catalog 键。
+
+### 运行与构建
+
+- **运行/测试配置**——按模块生成，源自你的 YAML。
+- **构建诊断**——`kotlin build` 的错误按文件落进编辑器。
+- **wrapper 支持**——运行与测试走工程自带的 `kotlin` wrapper；wrapper 缺失或版本过旧会报诊断并给出快速修复。
+
+### 管理工程
+
+- **Kotlin Modules 工具窗**——一览工程的模块树。
+- **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
+- **CLI 命令**——Build、Check、Clean、Package 等整套 `kotlin` CLI 命令都能从 IDE 里调。
+
+### 新建工程
+
+- **新建项目向导**——官方 CLI 的 5 个模板（Kotlin Multiplatform application、JVM console application、KMP library、Ktor server application、Spring Boot application），生成产物与 CLI 逐文件一致。
+
+每项功能的细节见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)（[英文版](docs/overview.md)）。
 
 ## 截图
 

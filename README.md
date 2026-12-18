@@ -19,71 +19,30 @@ plugin itself does no compiler integration (see
 
 ## Features
 
-- **Schema completion** — key completion for `module.yaml` / `project.yaml`
-  driven by schema data generated from the upstream JetBrains schema sources
-  (hidden keys, platform and product-type gating, `Since` version gating,
-  already-written-key exclusion), plus `$libs.*` / `$catalog.*` reference
-  completion with Gradle alias normalization.
-- **Navigation** — go-to-definition for catalog references (`$libs.*`,
-  `$catalog.*`), `//path` module references, and `apply` template files, both
-  from YAML and (with host LSP) Kotlin sources.
-- **Diagnostics** — structural YAML validation (unknown-key,
-  missing-product, invalid-product-type, bad-dependency, …) plus
-  `kotlin build` output parsed into per-file editor diagnostics.
-- **Hover documentation** — schema KDoc for keys, parsed GAV for catalog
-  references.
-- **Inlay hints** — resolved `group:artifact:version` for catalog references
-  and product platform expansion, plus `/* 1.0 → 1.1 */` version-upgrade
-  arrows when the catalog declares a newer version of the same artifact.
-- **Rename** — cross-file rename of `libs.versions.toml` catalog keys.
-- **Quick fixes & intentions** — nearest-key rename, product fixes, and the
-  official refactoring surface: catalog ↔ Maven coordinate conversion
-  (extract / inline), template refactoring (move a section to a template,
-  inline a template section or element into all referencing modules), and
-  dangling `apply` reference fixes, mirroring the official Amper intentions.
-- **New Project wizard generator** (API 1.24, OpenIDEA 0.1.61+) — a
-  "Kotlin (Toolchain)" entry in Welcome / File › New Project › Kotlin that
-  mirrors the official `kotlin` CLI 0.15.0 flow: the parameterized Kotlin
-  Multiplatform application (with a checkbox per target platform — Android,
-  iOS, Desktop, Web, Server — the same five `--target-platform` accepts)
-  plus the four CLI templates (JVM console application, Kotlin Multiplatform
-  library, Ktor server application, Spring Boot application). Generated
-  skeletons match the CLI output file-for-file, and the wizard reuses the
-  CLI's exact wording. Declared as `[[contributes.projectGenerators]]` (see
-  `generators/kotlin-toolchain.toml` for the v1 scope notes); it runs no
-  program and needs no capabilities.
-- **Run/test configurations** — per-module `kotlin run` / `kotlin test`
-  configurations exported from `project.yaml` / `module.yaml`, with
-  platform-specific run targets for app products and Compose Hot-Reload
-  entries. They drive the project's own pinned wrapper scripts when present
-  (see below), falling back to a global `kotlin` on PATH otherwise.
-- **Wrapper support** — the CLI writes self-bootstrapping `kotlin.bat` /
-  `kotlin` scripts pinning the exact CLI version to every project root;
-  the plugin drives them for runs/tests, reads the pinned version for the
-  completion gates (zero process spawns), reports a missing wrapper
-  ("Kotlin Toolchain is not configured", the official inspection wording)
-  and CLI versions outside the modeled 0.15 schema as diagnostics, and
-  offers a quick fix that adds the missing scripts. (A quick-fix-created
-  sh script still needs `chmod +x` on Unix — the CLI-created pair is
-  unaffected.)
-- **Project tree icons** — Amper config files (`module.yaml`, `project.yaml`,
-  `plugin.yaml`, `*.module-template.yaml`) carry the Kotlin Toolchain logo;
-  each module directory shows its platform icon (Android, iOS, JVM, …),
-  mirroring the run configuration type mapping, and library/unknown-product
-  directories (e.g. KMP `shared`) carry the official brand triangle logo, as
-  does the Kotlin Modules tool window.
-- **Kotlin Modules tool window** — a read-only tree of the project's modules
-  (app modules under the root, libraries grouped separately) with IDE module
-  icons, a refresh button, double-click to open the module's `module.yaml`
-  at its `product` line, and lazily expanded dependency references
-  (`$libs.*` / `$catalog.*`) resolved to their catalog coordinates.
-- **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
-  `Init From Template`, `New Project`, `New Module From Template` (a
-  `module.yaml` skeleton copied byte-for-byte from one of the seven official
-  New File templates: JVM Application, Desktop, Android, KMP Library,
-  JVM Library, iOS, Custom),
-  `Convert Project`, `Jaeger`, custom `kotlin do` commands, and a
-  `Show Problems` diagnostic entry point.
+### Writing YAML
+
+- **Completion** — schema-aware key completion for `module.yaml` / `project.yaml`, plus `$libs.*` / `$catalog.*` reference completion.
+- **Diagnostics & quick fixes** — YAML mistakes are caught as you type, with one-click fixes.
+- **Hover & inlay hints** — key documentation on hover; resolved `group:artifact:version` and version-upgrade hints inline.
+- **Navigation & rename** — jump from a reference to its catalog or template definition; rename a catalog key across files.
+
+### Running & building
+
+- **Run / test configurations** — one per module, generated from your YAML.
+- **Build diagnostics** — `kotlin build` errors land in the editor, per file.
+- **Wrapper support** — runs and tests go through the project's pinned `kotlin` wrapper; a missing or outdated wrapper is reported with a quick fix.
+
+### Managing the project
+
+- **Kotlin Modules tool window** — the project's module tree at a glance.
+- **Project icons** — platform icons per module directory, toolchain logos on config files.
+- **CLI commands** — Build, Check, Clean, Package, and the rest of the `kotlin` CLI, callable from the IDE.
+
+### Creating a project
+
+- **New Project wizard** — the official CLI's five templates (Kotlin Multiplatform application, JVM console application, KMP library, Ktor server application, Spring Boot application), generated file-for-file identically.
+
+Every feature is covered in detail in [docs/overview.md](docs/overview.md).
 
 ## Screenshots
 
