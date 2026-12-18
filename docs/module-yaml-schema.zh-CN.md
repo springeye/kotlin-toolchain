@@ -1,6 +1,6 @@
 # module.yaml Schema（维护手册）
 
-本文件是插件补全/跳转用键表的单一事实来源。数据依据：CLI 0.14.1 发行版 schema-jvm.jar 内 DeclarationOfModule 声明模型（属性含 documentation/default/deprecated 元数据），并与 dsm_mobile 实际工程（字节级核对过键名）交叉验证。CLI 升级时按文末"更新流程"更新本文，再同步 src/completion.rs 的硬编码表。
+本文件是插件补全/跳转用键表的单一事实来源。数据依据：CLI 发行版 schema-jvm.jar 内 DeclarationOfModule 声明模型（属性含 documentation/default/deprecated 元数据），从上游 frontend-api 源码提取；参考仓库当前锚定 **v0.15.0** tag（此前基线为 0.14.1，2026-12-18 重提取跟随上游移除 `settings.ktor.openApi.*`、新增 hidden 键 `module.tasks`）。并与 dsm_mobile 实际工程（字节级核对过键名）交叉验证。CLI 升级时按文末"更新流程"更新本文，再同步 src/completion.rs 的硬编码表。
 
 注意：本仓库会话中曾出现显示层词污染（dependencies/test-dependencies/settings 等假词），本文与代码中的键名一律以字节级核对结果为准。
 
@@ -48,7 +48,7 @@
 
 ## 更新流程（CLI 新版本发布时）
 
-1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。
+1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。Windows 上先设 `core.longpaths true`：上游 `sources/test-integration/` 存在超出 MAX_PATH 限制的深路径，直接 checkout 会报 "Filename too long" 并留下大量 staged deletions 假状态（本仓 checkout 曾因此累积 5295 个）。
 2. 运行 `python scripts/extract_schema_data.py` 重新生成 `src/schema_data.rs`（幂等；`--check` 只校验不写盘）。
 3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。生成器管线内嵌 rustfmt 归一（`rustfmt_normalize`）：写盘的 `schema_data.rs`/`catalog_data.rs` 即为 rustfmt 干净形态，`--check` 同时守护 fmt 一致性（CI 对两个生成文件强制 `rustfmt --check`）。
 4. Since（Stable/New）与 hidden 判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记；官方 `@HiddenFromCompletion` 注解自动产 hidden 标记，注解之外的补全隐藏判定（module 层 mavenPlugins，D3-2）登记在 `HIDDEN_OVERRIDES`。

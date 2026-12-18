@@ -5,11 +5,14 @@
 
 This document is the single source of truth for the key tables used by the
 plugin's completion/navigation. Data basis: the `DeclarationOfModule`
-declaration model inside the `schema-jvm.jar` of the CLI 0.14.1 release
-(properties carry documentation/default/deprecated metadata), cross-verified
-against a real-world project (key names byte-verified). On CLI upgrades,
-follow the "update procedure" at the end of this document, then sync the
-tables in `src/completion.rs`.
+declaration model inside the CLI's `schema-jvm.jar` (properties carry
+documentation/default/deprecated metadata), extracted from the upstream
+frontend-api sources; the reference checkout currently sits at the
+**v0.15.0** tag (baseline was 0.14.1; the 2026-12-18 regeneration follows
+the upstream removal of `settings.ktor.openApi.*` and the addition of the
+hidden `module.tasks` key). Cross-verified against a real-world project
+(key names byte-verified). On CLI upgrades, follow the "update procedure"
+at the end of this document, then sync the tables in `src/completion.rs`.
 
 Note: display-layer word pollution (fake tokens such as
 `dependencies`/`test-dependencies`/`settings`) has occurred in sessions working on this
@@ -112,7 +115,11 @@ byte-level verification results.
 ## Update procedure (when a new CLI version ships)
 
 1. Update the reference checkout `_ref_kotlin-toolchain/` (shallow clone is
-   fine) to the target version.
+   fine) to the target version. On Windows set `core.longpaths true` first:
+   the upstream tree contains `sources/test-integration/` paths beyond the
+   MAX_PATH limit, and a plain checkout leaves hundreds of staged deletions
+   behind ("Filename too long") while the working tree silently misses files
+   (this repo's checkout had accumulated 5295 of them before the fix).
 2. Run `python scripts/extract_schema_data.py` to regenerate
    `src/schema_data.rs` (idempotent; `--check` validates without writing).
 3. Independently verify the generated file:
