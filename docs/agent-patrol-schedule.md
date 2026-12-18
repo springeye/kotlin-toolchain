@@ -51,6 +51,15 @@ and hand off seamlessly.
    time; the exact time and tool are configured by the maintainer). The same
    thin prompts apply, and shared state/watermarks prevent duplicate writes.
 
+The event detector script is `scripts/agent-patrol-watch.py` (state file at
+`<git-common-dir>/agent-patrol/watch-state.json`). One-shot check and
+background watch usage:
+
+```bash
+python scripts/agent-patrol-watch.py --once
+python scripts/agent-patrol-watch.py --watch --interval 300
+```
+
 ## Standard entry prompts
 
 ### Issue patrol and fix

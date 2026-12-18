@@ -11,6 +11,13 @@
 1. **会话存活期间的会话内事件侦测**：后台轻量进程监控本仓库 Issue、PR 以及范围内注册表 PR 的 GitHub 状态；只在真实事件发生时唤醒对应巡检：新 Issue、新评论、PR 状态变化（打开、关闭、重开、head 或 base 更新、提交评审、转 Draft）或 CI 失败。无变化时常规轮询不得唤醒整个会话，也不得以固定间隔全量巡检替代事件侦测。事件发生后由主会话按上述规则派发对应巡检子代理；利用巡检状态与上次已见基线避免重复唤醒。
 2. **每日兜底全量扫描**：由 automation（或等价调度器）每天为两类巡检各触发一次全量扫描，覆盖会话离线期间遗漏的事件。建议放在低峰时段（例如北京时间夜间，具体时刻与承载工具由维护者配置）。同样使用下方薄入口提示词，并依靠共享状态与水位避免重复写入。
 
+事件侦测脚本为 `scripts/agent-patrol-watch.py`（状态文件 `<git-common-dir>/agent-patrol/watch-state.json`），单次检查与后台轮询用法：
+
+```bash
+python scripts/agent-patrol-watch.py --once
+python scripts/agent-patrol-watch.py --watch --interval 300
+```
+
 ## 标准入口提示词
 
 ### Issue 巡检与修复
