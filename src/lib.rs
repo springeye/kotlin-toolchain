@@ -757,7 +757,8 @@ impl DiagnosticsProvider for Main {
         // `my-module.yaml` must not be treated as `module.yaml`.
         let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
         if file == "module.yaml" {
-            // compose 门控沿 apply 链求值（与 CLI 判定权一致）。
+            // 内建别名门控沿 apply 链求值（与 CLI 判定权一致）；求值器内聚
+            // memoize——逐别名重复 IPC 读会撞宿主 500ms 硬超时（8fdcfc8 教训）。
             let dir = std::path::Path::new(&doc.path)
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -765,20 +766,13 @@ impl DiagnosticsProvider for Main {
             let handle = host::project_of(&doc.path);
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
-            let mut visited = std::collections::HashSet::new();
-            let compose_enabled = matches!(
-                runconfigs::feature_state_via_chain(
-                    &root,
-                    &dir,
-                    &doc.text,
-                    "compose",
-                    &read,
-                    &mut visited,
-                ),
-                Some(true)
+            let (feature_state, compose_version) =
+                completion::chain_alias_gates(&doc.text, root.clone(), dir, &read);
+            let mut out = diagnostics_check::check_module_yaml_with_gates(
+                &doc.text,
+                &feature_state,
+                &compose_version,
             );
-            let mut out =
-                diagnostics_check::check_module_yaml_with_compose(&doc.text, compose_enabled);
             // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
             // whole-document error instead of dropping them silently.
             if model::parse_module_yaml(&doc.text, &doc.path).is_err() {

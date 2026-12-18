@@ -27,7 +27,9 @@ version hints follow the official Compose-version derivation.
 `New Module From Template` now copies the official New File skeletons
 byte-for-byte — the seven `fileTemplates` entries (JVM Application, Desktop,
 Android, KMP Library, JVM Library, iOS, Custom) — replacing the earlier
-CLI-shaped drafts.
+CLI-shaped drafts. Built-in catalogue aliases like `$ktor.server.netty` are
+no longer falsely flagged: dependency diagnostics resolve them exactly the
+way the CLI does (the alias must exist and its feature gate be enabled).
 Requires OpenIDEA 0.1.61 or newer.
 
 ### 中文
@@ -43,7 +45,9 @@ wrapper 缺失与相对插件建模 0.15 schema 偏老/偏新的 CLI 版本，�
 版本提示按官方 Compose 版本派生规则。`New Module From Template` 命令改为
 逐字节复制官方 New File 模板骨架——七个 `fileTemplates` 条目（JVM
 Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）——
-替换原先的 CLI 近似骨架。需要 OpenIDEA 0.1.61 或更高。
+替换原先的 CLI 近似骨架。`$ktor.server.netty` 等内建目录别名不再误报：
+依赖诊断按 CLI 的真实语义解析（别名需存在且其功能门控已启用）。
+需要 OpenIDEA 0.1.61 或更高。
 
 ## 0.1.2
 

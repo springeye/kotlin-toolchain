@@ -218,20 +218,32 @@ fn is_mapping_form_item(item: &str) -> bool {
     plain(key) && !value.is_empty() && !value.contains(':')
 }
 
-/// A `dependencies` list item: `$catalog.` ref, `module:` ref, or Maven
-/// coordinate / official shorthand.
-fn dependencie_problem(item: &str, compose_enabled: bool) -> Option<String> {
+/// A `dependencies` list item: `$catalog.` ref, `module:` ref, built-in
+/// catalogue alias, or Maven coordinate / official shorthand.
+fn dependencie_problem(
+    item: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Option<String> {
     let item = item.trim();
     if item.is_empty() || item.starts_with('#') {
         return None;
     }
-    // $compose.* 仅在 compose 启用时放行（与 CLI 门控一致）；
-    // 未启用时落 bad-dependency 警告。
-    if item.starts_with("$compose.") && compose_enabled {
-        return None;
-    }
+    // `$libs.` / `$catalog.` form refs stay legal at the shape level: the CLI
+    // resolves them against the version catalog and only reports missing keys
+    // at that stage (2026-12-18 probe: `$libs.nonexistent.key` fails with "No
+    // catalog value for the key" — a catalog-content error this plugin does
+    // not model). Same for `module:` refs.
     if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return None;
+    }
+    // Built-in catalogue aliases (`$kotlin.test`, `$ktor.server.netty`,
+    // `$compose.preview`, …): legal only when the alias exists and its
+    // feature gate is enabled — CLI-verified 2026-12-18 (v0.15.0 probe
+    // matrix). Supersedes the former `$compose.`-prefix special case: that
+    // prefix rule also accepted unknown `$compose.…` names the CLI rejects.
+    if let Some(alias) = item.strip_prefix('$') {
+        return built_in_alias_problem(alias, feature_state, compose_version);
     }
     // `//<module>: <scope>` module references — a `//`-prefixed mapping key.
     // Official parseObject accepts the form; a self-dependency is a separate
@@ -248,6 +260,52 @@ fn dependencie_problem(item: &str, compose_enabled: bool) -> Option<String> {
     Some(format!(
         "dependencies item '{item}' is not a $catalog. reference, a module: reference or a Maven coordinate/shorthand"
     ))
+}
+
+/// Built-in catalogue alias legality, shared with the quick-fix mirror
+/// (`quickfix::is_bad_dependency_item`). CLI-verified 2026-12-18 (v0.15.0
+/// probe matrix): an alias resolves only when it exists in the built-in
+/// catalog AND its feature gate is enabled — `$ktor.server.netty` without
+/// `settings.ktor` fails with "No catalog value for the key", with
+/// `ktor.enabled: true` it builds. An unknown `$name` fails the same way;
+/// a `@platform` suffix is not folded (`$ktor.server.netty@android` fails
+/// verbatim), so the whole suffix-bearing name is looked up. The compose
+/// version rule (materialIcons < 1.8.0) mirrors the completion-side gate.
+/// `feature_state` returns Some(true)=enabled / Some(false)=off-or-absent /
+/// None=unknown; anything but enabled keeps the item flagged, symmetric
+/// with the completion side's conservative degradation and the former
+/// compose gating precedent.
+pub(crate) fn built_in_alias_problem(
+    alias: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Option<String> {
+    let Some(entry) = crate::catalog_data::BUILTIN_ALIASES
+        .iter()
+        .find(|a| a.name == alias)
+    else {
+        return Some(format!(
+            "unknown built-in catalogue alias '${alias}' (official: No catalog value for the key)"
+        ));
+    };
+    if let Some(gate) = entry.gate {
+        if feature_state(gate) != Some(true) {
+            return Some(format!(
+                "built-in alias '${alias}' requires settings.{gate}.enabled = true (official: catalogue gated by {gate})"
+            ));
+        }
+    }
+    if let Some((_, _, bound)) = entry.version_rule {
+        let allowed = compose_version()
+            .and_then(|v| crate::completion::version_lt(&v, bound))
+            == Some(true);
+        if !allowed {
+            return Some(format!(
+                "built-in alias '${alias}' requires compose version < {bound} (official: materialIcons removed in compose 1.8.0)"
+            ));
+        }
+    }
+    None
 }
 
 /// `product` missing (D4-3): point at the last line of the document instead
@@ -384,7 +442,8 @@ fn check(
     file: SchemaFile,
     top_keys: &[String],
     require_product: bool,
-    compose_enabled: bool,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -504,7 +563,7 @@ fn check(
 
         if in_dependencies
             && let Some(item) = trimmed.strip_prefix("- ")
-            && let Some(problem) = dependencie_problem(item, compose_enabled)
+            && let Some(problem) = dependencie_problem(item, feature_state, compose_version)
         {
             out.push(line_diagnostic(
                 i,
@@ -559,26 +618,40 @@ fn check(
 
 /// Structural diagnostics for one `module.yaml` text.
 pub fn check_module_yaml(text: &str) -> Vec<Diagnostic> {
-    compose_gated_check_module_yaml(
+    module_yaml_diagnostics(
         text,
-        matches!(
-            crate::completion::text_feature_state(text, "compose"),
-            crate::completion::FeatureState::Enabled
-        ),
+        &|f| crate::completion::text_gate_bool(text, f),
+        &|| crate::completion::text_feature_version(text, "compose"),
     )
 }
 
-/// apply 链感知入口（lib.rs 接线）：`compose_enabled` 由调用方沿 apply 链求值。
-pub fn check_module_yaml_with_compose(text: &str, compose_enabled: bool) -> Vec<Diagnostic> {
-    compose_gated_check_module_yaml(text, compose_enabled)
+/// apply 链感知入口（lib.rs 接线）：门控求值器由调用方沿 apply 链构造
+/// （`completion::chain_alias_gates`，memoize 缓存内聚于求值器）。
+pub fn check_module_yaml_with_gates(
+    text: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Vec<Diagnostic> {
+    module_yaml_diagnostics(text, feature_state, compose_version)
 }
 
-fn compose_gated_check_module_yaml(text: &str, compose_enabled: bool) -> Vec<Diagnostic> {
+fn module_yaml_diagnostics(
+    text: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Vec<Diagnostic> {
     let keys: Vec<String> = schema_data::top_keys(SchemaFile::Module)
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(text, SchemaFile::Module, &keys, true, compose_enabled)
+    check(
+        text,
+        SchemaFile::Module,
+        &keys,
+        true,
+        feature_state,
+        compose_version,
+    )
 }
 
 /// Structural diagnostics for one `project.yaml` text (no `product` rule).
@@ -587,9 +660,16 @@ pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    // project.yaml 无 settings，compose 门控不适用：$compose.* 保守放行，
-    // 不在 project 层引入新警告。
-    check(text, SchemaFile::Project, &keys, false, true)
+    // project.yaml 无 settings，feature 门控不适用：别名保守放行（gate 恒
+    // 启用、version 取 0.0.0 使版本规则恒满足），不在 project 层引入新警告。
+    check(
+        text,
+        SchemaFile::Project,
+        &keys,
+        false,
+        &|_| Some(true),
+        &|| Some("0.0.0".to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -758,6 +838,63 @@ mod tests {
         // 显式关闭同样警告。
         let off = "settings:\n  compose:\n    enabled: false\nproduct: jvm/app\ndependencies:\n  - $compose.ui\n";
         assert_eq!(codes(&check_module_yaml(off)), ["bad-dependency"]);
+    }
+
+    // ---- 内建目录别名门控（CLI-verified 2026-12-18, v0.15.0 probe matrix：
+    //      alias 存在 + gate 启用才接受；A=正值/门控负值，C=未知名，D=@平台后缀）----
+
+    #[test]
+    fn unconditional_builtin_aliases_accepted_without_settings() {
+        // A1: `$kotlin.test` 族无门控——无 settings 直接接受。
+        let text = "product: jvm/app\ndependencies:\n  - $kotlin.test\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn ktor_builtin_alias_requires_gate() {
+        // A2/B1: `$ktor.server.netty` 无 settings.ktor → CLI "No catalog value
+        // for the key"；启用后接受。dogfood 误报即此组（2026-12-18）。
+        let off = "product: jvm/app\ndependencies:\n  - $ktor.server.netty\n";
+        let out = check_module_yaml(off);
+        assert_eq!(codes(&out), ["bad-dependency"]);
+        assert!(out[0].message.contains("settings.ktor.enabled"));
+        let on = "settings:\n  ktor:\n    enabled: true\nproduct: jvm/app\ndependencies:\n  - $ktor.server.netty\n  - $ktor.server.core\n";
+        assert!(check_module_yaml(on).is_empty());
+    }
+
+    #[test]
+    fn dataframe_builtin_alias_requires_gate() {
+        // A3: `$kotlin.dataframe.json` 同门控（嵌套 settings.kotlin.dataframe）。
+        let off = "product: jvm/app\ndependencies:\n  - $kotlin.dataframe.json\n";
+        assert_eq!(codes(&check_module_yaml(off)), ["bad-dependency"]);
+        let on = "settings:\n  kotlin:\n    dataframe:\n      enabled: true\nproduct: jvm/app\ndependencies:\n  - $kotlin.dataframe.json\n";
+        assert!(check_module_yaml(on).is_empty());
+    }
+
+    #[test]
+    fn unknown_builtin_alias_flagged() {
+        // C2: 不在清单的 `$name` → CLI "No catalog value for the key"。
+        let text = "product: jvm/app\ndependencies:\n  - $notabuiltin\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["bad-dependency"]);
+        assert!(out[0].message.contains("notabuiltin"));
+    }
+
+    #[test]
+    fn builtin_alias_platform_suffix_flagged() {
+        // D1: `@<platform>` 后缀在内建别名上不合法——CLI 把整体当 key 查失败。
+        let text = "settings:\n  ktor:\n    enabled: true\nproduct: jvm/app\ndependencies:\n  - $ktor.server.netty@android\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+    }
+
+    #[test]
+    fn materialicons_alias_version_gated() {
+        // version_rule：materialIcons 仅 compose < 1.8.0；版本可判 ≥ 边界 →
+        // 警告；边界内放行。
+        let old = "settings:\n  compose:\n    enabled: true\n    version: 1.7.5\nproduct: jvm/app\ndependencies:\n  - $compose.materialIconsCore\n";
+        assert!(check_module_yaml(old).is_empty());
+        let new_ = "settings:\n  compose:\n    enabled: true\n    version: 1.8.0\nproduct: jvm/app\ndependencies:\n  - $compose.materialIconsCore\n";
+        assert_eq!(codes(&check_module_yaml(new_)), ["bad-dependency"]);
     }
 
     #[test]

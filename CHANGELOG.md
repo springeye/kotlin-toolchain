@@ -63,6 +63,19 @@ The Chinese version of this file lives in
 - This release requires OpenIDEA 0.1.61 or newer; the 0.1.60 host is no
   longer supported.
 
+### Fixed
+
+- **Built-in catalogue aliases are no longer falsely flagged** — depending
+  on an official alias such as `$ktor.server.netty` reported a wrong
+  "not a $catalog. reference…" warning. Diagnostics (and their quick fixes)
+  now resolve every built-in catalogue alias the way CLI 0.15.0 does,
+  verified with a real CLI build matrix: an alias is legal exactly when it
+  exists in the CLI's built-in catalog and its feature gate is enabled
+  (`settings.ktor`, `settings.compose`, the nested
+  `settings.kotlin.dataframe`/`kotlin.serialization`/`kotlin.rpc`,
+  `settings.springBoot`). Unknown `$names` and `@<platform>`-suffixed
+  aliases keep the warning, matching the CLI's rejection.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed

@@ -21,7 +21,7 @@
 - group:artifact:version — Maven 坐标
 - //other-module — 工程内模块依赖（相对工程根）
 - \.<alias> — 版本 catalog 别名（工程根或 gradle/ 下的 libs.versions.toml，标准 Gradle 格式）
-- \.* / \.* — 内置 catalog（版本由 settings 推导）
+- `$compose.*` / `$kotlin.*` / `$ktor.*` / `$springBoot.*` — 内置目录别名（版本由 settings 推导）。诊断按 CLI 方式解析（2026-12-18 对 0.15.0 CLI 实测验证）：别名须存在于 CLI 内建 catalog 且其功能门控已启用（`settings.compose`、`settings.ktor`、嵌套 `settings.kotlin.dataframe`/`kotlin.serialization`/`kotlin.rpc`、`settings.springBoot`）；未知 `$名字` 与别名上的 `@<平台>` 后缀 CLI 会拒绝，诊断同样警告。别名清单事实源见 `src/catalog_data.rs`（更新流程见下）。
 - bom: group:artifact:version — BOM 导入
 - 后缀修饰：: exported（透传给依赖方）、: compile-only、: runtime-only
 - 平台变体：键名带 @<platform>（如 dependencies@android）

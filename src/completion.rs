@@ -1453,7 +1453,7 @@ fn builtin_alias_items_impl(
         .collect()
 }
 
-fn text_gate_bool(text: &str, feature: &str) -> Option<bool> {
+pub(crate) fn text_gate_bool(text: &str, feature: &str) -> Option<bool> {
     match text_feature_state(text, feature) {
         FeatureState::Enabled => Some(true),
         FeatureState::Disabled | FeatureState::Absent => Some(false),
@@ -1499,6 +1499,53 @@ pub(crate) fn feature_version_via_chain(
     None
 }
 
+/// apply 链感知、memoize 的门控求值器对（补全与诊断共用）：feature 判定
+/// 先看本体再沿 `apply:` 模板递归；链上文件在求值器生命周期内不变，结果
+/// 按 feature 名缓存——258 别名逐条重复全链 IPC 读会撞宿主 500ms 硬超时
+/// （8fdcfc8 教训）。compose 版本求值同链、单值缓存。
+pub(crate) fn chain_alias_gates<'a>(
+    doc_text: &'a str,
+    root: String,
+    dir: String,
+    read: &'a dyn Fn(&str) -> Option<String>,
+) -> (
+    impl Fn(&str) -> Option<bool> + 'a,
+    impl Fn() -> Option<String> + 'a,
+) {
+    let gate_cache: std::cell::RefCell<std::collections::HashMap<String, Option<bool>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let version_cache: std::cell::RefCell<Option<Option<String>>> =
+        std::cell::RefCell::new(None);
+    let (root_v, dir_v) = (root.clone(), dir.clone());
+    (
+        move |f: &str| {
+            if let Some(v) = gate_cache.borrow().get(f) {
+                return *v;
+            }
+            let mut visited = std::collections::HashSet::new();
+            let v = crate::runconfigs::feature_state_via_chain(
+                &root,
+                &dir,
+                doc_text,
+                f,
+                read,
+                &mut visited,
+            );
+            gate_cache.borrow_mut().insert(f.to_string(), v);
+            v
+        },
+        move || {
+            let mut cached = version_cache.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(feature_version_via_chain(
+                    doc_text, "compose", &root_v, &dir_v, read,
+                ));
+            }
+            cached.as_ref().and_then(|v| v.clone())
+        },
+    )
+}
+
 /// apply 链感知入口（lib.rs 接线）：`root` 项目根、`doc_path` 文档路径、
 /// `read` 宿主读文件。feature 判定先看本体，再沿 apply 链；链上任一文件
 /// 出现 Unknown → 保守降级。
@@ -1512,39 +1559,8 @@ pub fn builtin_alias_items_chain(
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    // 单次求值内缓存：impl 对每个别名都重复调 gate/compose_version（258
-    // 别名 × 每次全链 IPC 读 ≈ 上千次宿主读 → 500ms 超时被杀，2026-12-17
-    // 真机实证）。链上文件在本次求值中不变，结果可安全记忆。
-    let gate_cache: std::cell::RefCell<std::collections::HashMap<String, Option<bool>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    let version_cache: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
-    builtin_alias_items_impl(
-        &|f| {
-            if let Some(v) = gate_cache.borrow().get(f) {
-                return *v;
-            }
-            let mut visited = std::collections::HashSet::new();
-            let v = crate::runconfigs::feature_state_via_chain(
-                root,
-                &dir,
-                doc_text,
-                f,
-                read,
-                &mut visited,
-            );
-            gate_cache.borrow_mut().insert(f.to_string(), v);
-            v
-        },
-        &|| {
-            let mut cached = version_cache.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(feature_version_via_chain(
-                    doc_text, "compose", root, &dir, read,
-                ));
-            }
-            cached.as_ref().and_then(|v| v.clone())
-        },
-    )
+    let (gate, compose_version) = chain_alias_gates(doc_text, root.to_string(), dir, read);
+    builtin_alias_items_impl(&gate, &compose_version)
 }
 
 #[cfg(test)]

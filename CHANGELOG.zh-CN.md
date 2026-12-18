@@ -50,6 +50,17 @@
 
 - 本版本需要 OpenIDEA 0.1.61 或更高；不再支持 0.1.60 宿主。
 
+### 修复
+
+- **内建目录别名不再误报**——在 `module.yaml` 中引用官方内建别名
+  （如 `$ktor.server.netty`）会被错误地警告「not a $catalog. reference…」。
+  诊断（及其 quick fix）现按 CLI 0.15.0 的真实语义解析每一条内建别名，
+  并经真实 CLI 构建矩阵验证：别名恰好在「存在于 CLI 内建 catalog 且其
+  功能门控已启用」（`settings.ktor`、`settings.compose`、嵌套的
+  `settings.kotlin.dataframe`/`kotlin.serialization`/`kotlin.rpc`、
+  `settings.springBoot`）时合法；未知的 `$名字` 与带 `@<平台>` 后缀的
+  别名仍保持警告，与 CLI 的拒绝行为一致。
+
 ## [0.1.2] - 2026-12-18
 
 ### 修复

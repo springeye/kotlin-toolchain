@@ -525,16 +525,29 @@ fn maven_coordinate_cleanup_actions(path: &str, text: &str, selection: Range) ->
 
 /// 依赖项是否为 bad-dependency 形态（与 `diagnostics_check::
 /// dependencie_problem` 同语义）：非引用、非合法坐标/官方简写。
-fn is_bad_dependency_item(item: &str, compose_enabled: bool) -> bool {
+fn is_bad_dependency_item(
+    item: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> bool {
+    let item = item.trim();
     if item.is_empty() || item.starts_with('#') {
         return false;
     }
-    // $compose.* 仅在 compose 启用时放行（与诊断门控一致）。
-    if item.starts_with("$compose.") && compose_enabled {
-        return false;
-    }
+    // $catalog./$libs./module: 形态引用在形状层面合法（存在性由 CLI 在
+    // catalog 解析阶段另行报错，本插件不建模）。
     if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
         return false;
+    }
+    // 内建目录别名：存在 + 门控启用才合法（CLI-verified 2026-12-18，
+    // 与 diagnostics_check::built_in_alias_problem 同一判定源）。
+    if let Some(alias) = item.strip_prefix('$') {
+        return crate::diagnostics_check::built_in_alias_problem(
+            alias,
+            feature_state,
+            compose_version,
+        )
+        .is_some();
     }
     !is_maven_coordinate(item)
 }
@@ -630,7 +643,7 @@ fn bad_dependency_catalog_actions(
     doc_text: &str,
     selection: Range,
 ) -> Vec<CodeAction> {
-    let compose_enabled = doc_compose_enabled(doc_path, doc_text);
+    let (feature_state, compose_version) = doc_alias_gates(doc_path, doc_text);
     let vocabulary = catalog_vocabulary(doc_path, doc_text);
     if vocabulary.is_empty() {
         return Vec::new();
@@ -660,7 +673,7 @@ fn bad_dependency_catalog_actions(
         let item = item.trim();
         // `@` 后缀（非法版本标注之类）不参与键匹配。
         let candidate = item.split('@').next().unwrap_or(item).trim();
-        if !is_bad_dependency_item(item, compose_enabled) {
+        if !is_bad_dependency_item(item, &feature_state, &compose_version) {
             continue;
         }
         let Some(hit) = vocabulary
@@ -691,25 +704,20 @@ fn bad_dependency_catalog_actions(
     out
 }
 
-/// 文档的 compose 启用状态（apply 链感知，快照判定——code actions 稀少）。
-fn doc_compose_enabled(doc_path: &str, doc_text: &str) -> bool {
+/// 文档的内建别名门控求值器（apply 链感知，快照判定——code actions 稀少）。
+fn doc_alias_gates<'a>(
+    doc_path: &str,
+    doc_text: &'a str,
+) -> (
+    impl Fn(&str) -> Option<bool> + 'a,
+    impl Fn() -> Option<String> + 'a,
+) {
     let dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
     let root = find_project_root(doc_path);
-    let mut visited = std::collections::HashSet::new();
-    matches!(
-        crate::runconfigs::feature_state_via_chain(
-            &root,
-            &dir,
-            doc_text,
-            "compose",
-            &read_doc_text,
-            &mut visited,
-        ),
-        Some(true)
-    )
+    crate::completion::chain_alias_gates(doc_text, root, dir, &read_doc_text)
 }
 
 /// 向上查找项目根（project.yaml / libs.versions.toml 所在目录）；找不到 → 文档目录。
@@ -1841,6 +1849,24 @@ mod tests {
         // mock 不命中即 None，不再有 std::fs 兜底读真实磁盘。
         let _mock = mock_host("/none");
         assert_eq!(read_doc_text("/none/app/module.yaml"), None);
+    }
+
+    #[test]
+    fn bad_dependency_item_mirrors_builtin_alias_gate() {
+        // 与 diagnostics_check::built_in_alias_problem 同源判定
+        // （CLI-verified 2026-12-18 probe matrix）。
+        let ktor_on = |f: &str| if f == "ktor" { Some(true) } else { Some(false) };
+        let all_off = |_: &str| Some(false);
+        let ver = || Some("2.0.0".to_string());
+        // 门控启用 → 合法；未启用/未知名 → bad。
+        assert!(!is_bad_dependency_item("$ktor.server.netty", &ktor_on, &ver));
+        assert!(is_bad_dependency_item("$ktor.server.netty", &all_off, &ver));
+        assert!(is_bad_dependency_item("$notabuiltin", &ktor_on, &ver));
+        // 形态引用始终合法；非法坐标仍 bad（quickfix 的坐标判定沿用既有
+        // is_maven_coordinate ≥3 段口径，与诊断侧 2..=5 段的差异为历史现状）。
+        assert!(!is_bad_dependency_item("$libs.x.y", &all_off, &ver));
+        assert!(!is_bad_dependency_item("ch.qos.logback:logback-classic:1.5.38", &all_off, &ver));
+        assert!(is_bad_dependency_item("kotlin-stdlib", &all_off, &ver));
     }
 
     #[test]

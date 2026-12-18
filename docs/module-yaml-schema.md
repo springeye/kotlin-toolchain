@@ -37,8 +37,15 @@ byte-level verification results.
 - `//other-module` — in-project module dependency (relative to project root)
 - `.<alias>` — version catalog alias (the `libs.versions.toml` at project root or under
   `gradle/`, standard Gradle format)
-- `$compose.*` / `$kotlin.*` — built-in catalogs (versions derived from
-  settings)
+- `$compose.*` / `$kotlin.*` / `$ktor.*` / `$springBoot.*` — built-in
+  catalogue aliases (versions derived from settings). Diagnostics resolve
+  them the CLI way (CLI-verified 2026-12-18 against 0.15.0): the alias must
+  exist in the CLI's built-in catalog and its feature gate be enabled
+  (`settings.compose`, `settings.ktor`, nested
+  `settings.kotlin.dataframe`/`kotlin.serialization`/`kotlin.rpc`,
+  `settings.springBoot`); unknown `$names` and a `@<platform>` suffix on an
+  alias are rejected by the CLI and warned here. The factual source of the
+  alias list is `src/catalog_data.rs` (see the update flow below).
 - `bom: group:artifact:version` — BOM import
 - Suffix modifiers: `: exported` (passed through to consumers), `:
   compile-only`, `: runtime-only`
