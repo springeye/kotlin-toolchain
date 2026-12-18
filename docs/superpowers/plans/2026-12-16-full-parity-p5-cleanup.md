@@ -15,7 +15,7 @@
 - 生产代码读写项目内文件一律走 `host::project_of(&path)` + `Project::read_file`；`std::fs` 只允许出现在 `#[cfg(test)]`（AGENTS.md 红线：mock 外 fs 授权静默失败/不可用）。
 - 子代理只做指派任务；每任务 TDD（RED→GREEN）+ 独立审查 + 必要修复轮。
 - **Brief 门禁（本计划新增流程规则）**：派发每个任务前必须先写 `task-N-brief.md`（授权文件清单 + 验收口径），无 brief 不派发——修复计划二 task-3/4/7 brief 缺失的系统性漏洞。
-- 每任务独立提交：逐文件 add，中文提交说明用 UTF-8 文件 + `git commit -F`（不用 -m）。
+- 每任务独立提交：逐文件 add，提交说明（英文）用 UTF-8 文件 + `git commit -F`（不用 -m）。
 - commit 前全量 `cargo test` 绿；涉及 wasm 产物的任务构建 `cargo build --target wasm32-wasip2 --release`。
 - 逐文件 add；不改既有公共行为（只增不减），completion.rs 的 Since 语义不动。
 

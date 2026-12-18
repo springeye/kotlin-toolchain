@@ -7,7 +7,7 @@
 
 - 参考目录（_ref_*）只读；官方反编译产物不复制进仓库。
 - cargo test 147 基线只增不减；wasm32-wasip2 构建通过；长命令后台跑。
-- 逐文件 git add（绝不 git add -A）；中文提交 `git commit -F <utf8文件>`。
+- 逐文件 git add（绝不 git add -A）；提交说明（英文）`git commit -F <utf8文件>`。
 - 显示层词污染：键名/授权名核对用字节级比对。读项目文件用 `Project::read_file`。
 - 新增能力必须在 plugin.toml 声明并在 README 说明。
 - 子代理只做指派任务；每任务 TDD（RED→GREEN）+ 独立审查 + 必要修复轮。

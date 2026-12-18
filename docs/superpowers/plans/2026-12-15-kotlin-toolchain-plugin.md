@@ -18,7 +18,7 @@
 - 运行配置 `program` 必须是已声明且已授权的 `process:` 名。本机 CLI 是 `~/.local/bin/kotlin.bat` wrapper——授权名按 `openidea-plugin check`/IDE 实测裁定（Task 1 先验证 `kotlin` 能否被接受，不能就改用 wrapper 绝对路径或换名）。
 - CLI 输出/schema 锚定 **0.14.1**（本机实测 `kotlin --version`）；解析函数全部是纯函数 + fixture 测试，fixture 头部注明来源版本。
 - 布局：插件源码在仓库根（`plugin.toml`/`Cargo.toml`/`src/`/`schema/`/`tests/`）；`_ref_openidea*/`、`target/`、`dist/` 进 .gitignore。
-- 中文提交说明一律写成 UTF-8 文件后 `git commit -F <file>`（控制台中文必乱码的既有纪律）。
+- 提交说明（英文）一律写成 UTF-8 文件后 `git commit -F <file>`（控制台提交说明必乱码的既有纪律）。
 - 每个任务结束跑 `cargo test --manifest-path Cargo.toml`（全绿才 commit）；任务内新测试先写先失败。
 
 ## Review Focus

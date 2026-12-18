@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 生产代码读写项目内文件一律走 host::project_of + Project::read_file；std::fs 只允许 #[cfg(test)]。
-- 每任务 TDD（RED→GREEN）；逐文件 add；中文提交说明 UTF-8 文件 + git commit -F。
+- 每任务 TDD（RED→GREEN）；逐文件 add；提交说明（英文）UTF-8 文件 + git commit -F。
 - commit 前全量 cargo test 绿；只增不减。
 - Brief 门禁：先写 task-N-brief.md 再派发。
 - 基线：master 34e2299（230 测全绿）。

@@ -17,7 +17,7 @@
 - OpenIDEA 0.1.60 / API 1.24.0；新用宿主能力须在 `plugin.toml` 的 capabilities 声明（本计划新增：`storage`）。
 - providers 目标 ~50ms：schema_data 静态数据（预计 <1MB），查询为纯内存遍历。
 - 验证命令：`cargo test`（当前 119 测全绿，只增不减）；改动 wasm 后经 `scripts/sync-install.ps1` 同步安装做 dogfood。
-- 中文提交说明用 `git commit -F <utf8文件>`（本机控制台中文提交说明不可靠）。
+- 提交说明（英文）用 `git commit -F <utf8文件>`（本机控制台提交说明不可靠）。
 
 ## Review Focus
 
