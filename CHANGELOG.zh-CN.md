@@ -1,0 +1,118 @@
+# 更新日志
+
+本文件是 [CHANGELOG.md](CHANGELOG.md) 的中文主版。格式沿用
+[Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [0.1.3] - 2026-12-18
+
+### 新增
+
+- **新建项目向导**——Welcome / File › New Project › Kotlin 下新增
+  「Kotlin (Toolchain)」入口，按七种官方 Kotlin Toolchain 模板创建可立即
+  打开的工程：JVM CLI、Compose Desktop、Compose Android、Ktor Server、
+  Spring Boot、Kotlin Multiplatform App（desktop app + shared + core
+  多模块）与 Kotlin Multiplatform Library，附 JDK 选择器，KMP 形态带包名
+  字段。生成器产出纯文本工程骨架；官方完整脚手架中的二进制产物
+  （iOS Xcode 工程、启动图标）不在生成范围内。
+
+### 变更
+
+- 本版本需要 OpenIDEA 0.1.61 或更高；不再支持 0.1.60 宿主。
+
+## [0.1.2] - 2026-12-18
+
+### 修复
+
+- **市场兼容性：SDK 固定到 1.23 时代 rev**——0.1.1 包基于的 SDK rev
+  `07f28f1` 的 wit 已声明 `package openidea:plugin@1.24.0`，构建出的组件
+  被稳定版 IDE/CLI（v0.1.60，API 1.23）在注册表校验中拒绝。现固定 SDK 到
+  `fe8cad305`（最后一个 1.23 wit 提交，2026-12-14）——未使用任何
+  1.24-only API，属零行为变化；`cargo test` 364 全绿，重建组件通过
+  CLI 0.1.60 的 `openidea-plugin check`。
+
+## [0.1.1] - 2026-12-17
+
+### 新增
+
+- **Kotlin Modules 工具窗阶段二**——树节点带 IDE 图标
+  （`module`/`library`），工具栏 refresh 按钮，双击打开模块 `module.yaml`
+  并停靠 `product` 行，应用/库模块可懒加载展开列出 `$libs.*`/`$catalog.*`
+  引用（行尾 detail 为 catalog 解析出的 Maven 坐标）。展开状态经宿主
+  storage 跨渲染持久；catalog 查找用官方 Gradle 别名段折叠
+  （`ktor-server-core` 匹配 `$libs.ktor.server.core`）。不提供节点级 run
+  入口与「在项目树中定位」：SDK 无节点级 action/菜单通道，
+  `select_in_project_view` 需要插件未声明的原生 project view pane。
+
+- **从模板新建模块**——新增命令 `Kotlin Toolchain: New Module From
+  Template`：从七个官方模板形态（compose-android、compose-desktop、
+  jvm-cli、KMP Compose 模块、KMP library、ktor-server、
+  spring-boot-kotlin）之一生成 `module.yaml` 骨架。选形态、选目标目录
+  （起始为项目根），文件经 project API 写入并在编辑器中打开。目标已有
+  `module.yaml` 时拒绝覆盖。骨架与上游模板文件逐字节一致（app 模板形态
+  剔除向导占位符与单文件无法依赖的工程 catalog 引用）。
+
+- **模板重构 quick-fix**——光标动作集补齐官方 Amper 模板重构面：段移入
+  已 apply 的模板（`Move to template`）、模板段/单元素内联到全部引用
+  模块（`Inline template section/element`）、悬空 `apply` 引用修复
+  （`Remove template reference`，以及文件名编辑距离 ≤2 的最近似存在模板
+  的 `Fix template reference to …`）。`*.module-template.yaml` 现共享
+  `module.yaml` 的修复面（键 rename 等）。catalog 提取优先写 Gradle 版本
+  目录（官方 artifact 别名形态 + `$libs.*` 引用），yaml catalog 保留为
+  回退形态。
+
+- **版本升级 inlay 箭头**——版本目录内同一 Maven 构件被多个 key 以不同
+  版本声明时，旧版本 key 的引用改显官方形态的 `/* 1.0 → 1.1 */` 箭头
+  （tooltip 携带完整坐标与持有新版本的 key 名）。catalog 提示改为每次
+  调用单趟构建索引，不再逐引用重读 catalog 文件。`plugins` 块内引用的
+  GAV 提示由专门测试钉住。
+
+- **项目树图标**——`module.yaml` 与 `*.module-template.yaml` 文件显示
+  上游 Kotlin Toolchain logo（JetBrains，Apache-2.0）；每个模块目录显示
+  其运行配置类型对应的平台图标（Android / iOS / JVM / …，库模块与未知
+  product 保持通用 Kotlin 图标）。激活与配置文件变化时经宿主 API 1.8
+  file-icon decorations 整集推送。
+
+### 修复
+
+- 库模块（`kmp/lib`、`jvm/lib`、任意 `<x>/lib` product）不再生成 run
+  配置——库模块不能运行，不得出现在运行配置列表中；test 配置保留（库
+  可测试）。UI 入口对齐官方 JetBrains 插件 producer 行为，不再以
+  「CLI 接受」为由提供库模块 run 入口。
+
+- `dependencies` 内的裸单段 artifact（如 `kotlin-stdlib`）现在按
+  `bad-dependency` 报警——CLI 实测以 "should contain at least two parts"
+  拒绝该形态（CLI v0.14.1 终裁），而此前诊断把 1..=5 段一律当作官方
+  shorthand 放行。`group:artifact` 两段简写与完整 GAV 仍然放行。
+
+- 品牌文件图标现在同样覆盖 `project.yaml` 与 `plugin.yaml`：上游
+  `AmperIconProvider` 恰好给四类文件名挂 Kotlin Toolchain logo
+  （`module.yaml`、`project.yaml`、`plugin.yaml`、
+  `*.module-template.yaml`——见 `FileUtilsKt.isAmperFile`），而此前静态
+  声明只列了其中两类，打开 `project.yaml` 时显示的是通用 YAML 图标。
+
+- 库模块/未知产品目录与 Kotlin Modules 工具窗现在使用官方 Kotlin
+  Toolchain 品牌三角渐变 logo（`icons/brand-file.svg` /
+  `icons/brand-cutout.svg`，原样取自上游 `icons/fileType.svg` /
+  `icons/cutoutLogo.svg`，Apache-2.0），替换此前复用 run-config
+  `kotlin.svg` 资产的自绘紫方块。运行配置类型图标不变。
+
+## [0.1.0] - 2026-12-17
+
+插件首个完整版本（版本 `0.1.0`，插件 id `springeye.kotlin-toolchain`）。
+
+### 新增
+
+- **Toolchain YAML 配置智能**——schema 驱动的补全、结构诊断（unknown-key、missing-product、invalid-product-type、bad-dependency）、hover 文档、catalog（`$libs.*` / `$catalog.*`）与 `//path` 引用跳转、inlay 提示（解析 GAV、product 平台）、catalog 键跨文件重命名。
+- **Schema 数据管线**——`scripts/extract_schema_data.py` 从上游 JetBrains/kotlin-toolchain schema 源生成 `src/schema_data.rs` / `src/catalog_data.rs`（hidden 键、废弃枚举、`Since` 门控、`@ProductTypeSpecific` 产品类型门控、内建 catalog 别名），幂等 `--check` 与文档交叉校验工具（`scripts/check_docs_coverage.py`）。
+- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块 `kotlin run` / `kotlin test` 配置，app 产品平台运行目标、Compose Hot-Reload 配置，编辑器与项目视图菜单的快速运行/测试命令。
+- **Kotlin Toolchain CLI 集成**——`Build` / `Check` / `Clean` / `Package` / `Publish` / `Convert Project` / `Jaeger` / `Init From Template` / `New Project` / 自定义 `kotlin do` 命令，输出流式写入 IDE；`kotlin build` 输出解析为逐文件编辑器诊断（Show Problems）；控制台 `file:line:col` 链接点击跳转。
+- **测试树**——`kotlin test --format=teamcity` 输出解析为测试树（pretty 文本回退），`--include-classes` 选中测试过滤。
+- **Kotlin 源码支持**——`.kt` definition/hover 优先走宿主 language server（可选 `code.semantics` 授权），缺失时内置单文件降级；documentIndexer 提供导航边。
+- **开源基础**——Apache-2.0 授权与 JetBrains schema 数据披露（NOTICE）、双语文档（英文主版 + `.zh-CN.md`）、社区文件（贡献指南、安全策略、行为准则、模板）与 GitHub Actions CI。
+
+### 修复
+
+- 补全上下文解析感知光标行缩进（缩进 N 处的新键属于比 N 浅的最近祖先）。
+- 空/前缀补全请求按前端过滤契约返回完整候选表。
+- catalog 别名匹配遵循 Gradle 归一语义（`-`/`_`/`.` 折叠为段分隔符），修复真实工程下 `$libs` 跳转全灭。
+- schema 生成器：注解收集（堆叠注解）、`@SchemaDoc` 提取字符串感知括号平衡、pluginInfo 子树按其实际源文件补齐。

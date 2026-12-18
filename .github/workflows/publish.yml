@@ -132,8 +132,8 @@ jobs:
         run: openidea-plugin check "springeye.kotlin-toolchain-${VERSION}.oiplugin"
 
       - name: Extract release notes from CHANGELOG
-        # Release notes come from the CHANGELOG section matching the tag
-        # version (English section with a Chinese summary quote at the end).
+        # Release notes come from the English CHANGELOG.md section matching
+        # the tag version (the Chinese version lives in CHANGELOG.zh-CN.md).
         # No auto-generated "Full Changelog: vA...vB" footer.
         env:
           VERSION: ${{ steps.tag.outputs.version }}
