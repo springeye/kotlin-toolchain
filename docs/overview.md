@@ -99,8 +99,10 @@ is `springeye.kotlin-toolchain`.
 ## CLI commands
 
 `Build`, `Check`, `Clean`, `Package`, `Publish`, `Init From Template`,
-`New Project`, `New Module From Template` (a `module.yaml` skeleton from one
-of the seven official template shapes), `Convert Project`, `Jaeger`, custom
+`New Project`, `New Module From Template` (a `module.yaml` skeleton copied
+byte-for-byte from one of the seven official New File templates: JVM
+Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom),
+`Convert Project`, `Jaeger`, custom
 `kotlin do` commands, semi-automatic JetBrains Kotlin LSP installation
 (`Install Kotlin LSP`), quick run/test from editor and project-view menus,
 and a `Show Problems` diagnostic entry point.

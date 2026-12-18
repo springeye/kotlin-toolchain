@@ -24,6 +24,10 @@ outside the modeled 0.15 schema, with a quick fix to add the scripts.
 The schema surface follows the official 0.15.0 sources (the
 `settings.ktor.openApi` section is no longer accepted) and `$compose.material3`
 version hints follow the official Compose-version derivation.
+`New Module From Template` now copies the official New File skeletons
+byte-for-byte — the seven `fileTemplates` entries (JVM Application, Desktop,
+Android, KMP Library, JVM Library, iOS, Custom) — replacing the earlier
+CLI-shaped drafts.
 Requires OpenIDEA 0.1.61 or newer.
 
 ### 中文
@@ -36,7 +40,10 @@ Multiplatform library、Ktor server application、Spring Boot application）。
 wrapper 缺失与相对插件建模 0.15 schema 偏老/偏新的 CLI 版本，并提供一键
 补齐脚本。schema 面跟随官方
 0.15.0 源码（不再接受 `settings.ktor.openApi` 段），`$compose.material3`
-版本提示按官方 Compose 版本派生规则。需要 OpenIDEA 0.1.61 或更高。
+版本提示按官方 Compose 版本派生规则。`New Module From Template` 命令改为
+逐字节复制官方 New File 模板骨架——七个 `fileTemplates` 条目（JVM
+Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）——
+替换原先的 CLI 近似骨架。需要 OpenIDEA 0.1.61 或更高。
 
 ## 0.1.2
 

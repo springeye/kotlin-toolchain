@@ -22,7 +22,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **wrapper 支持**——CLI 会在每个工程根写出自举脚本 `kotlin.bat` / `kotlin`（内嵌精确的 CLI 版本 pin）；插件在运行/测试时驱动它们，补全门控优先读 pin 值（零进程派生），wrapper 缺失（官方 inspection 原文「Kotlin Toolchain is not configured」）与超出插件建模 0.15 schema 的 CLI 版本以诊断提示，并提供一键补齐缺失脚本的 quick fix。（quick fix 在 Unix 上补建的 sh 脚本仍需 `chmod +x`——CLI 创建的脚本对不受影响。）
 - **项目树图标**——Amper 配置文件（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；每个模块目录显示其平台图标（Android、iOS、JVM 等），与运行配置类型映射一致；库模块/未知产品目录（如 KMP `shared`）与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
 - **Kotlin Modules 工具窗**——项目模块只读树（应用模块挂根、库模块独立分组），IDE 模块图标、工具栏 refresh 按钮、双击打开模块 `module.yaml` 并停靠 `product` 行、依赖引用（`$libs.*`/`$catalog.*`）懒加载展开并解析为 catalog 坐标。
-- **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（从七个官方模板形态之一生成 `module.yaml` 骨架）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。
+- **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。
 
 ## 安装
 

@@ -79,7 +79,9 @@ plugin itself does no compiler integration (see
   (`$libs.*` / `$catalog.*`) resolved to their catalog coordinates.
 - **CLI commands** — `Build`, `Check`, `Clean`, `Package`, `Publish`,
   `Init From Template`, `New Project`, `New Module From Template` (a
-  `module.yaml` skeleton from one of the seven official template shapes),
+  `module.yaml` skeleton copied byte-for-byte from one of the seven official
+  New File templates: JVM Application, Desktop, Android, KMP Library,
+  JVM Library, iOS, Custom),
   `Convert Project`, `Jaeger`, custom `kotlin do` commands, and a
   `Show Problems` diagnostic entry point.
 

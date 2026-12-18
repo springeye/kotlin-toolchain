@@ -56,7 +56,7 @@
 
 ## CLI 命令
 
-`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（从七个官方模板形态之一生成 `module.yaml` 骨架）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
+`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
 
 ## 权限
 

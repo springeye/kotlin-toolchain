@@ -12,6 +12,7 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 - `libs.versions.toml` 词表来源：completion::declared_toml_library_keys（支持 inline 与 `[libraries.name]` 节两种形式）。
 - 显示层词污染（会话已多次出现）：module.yaml 的真实键名是 dependencies（显示为 dependencies）、test-dependencies、settings、product（可为映射 {type, platforms}，dsm_mobile 实测 type: kmp/lib）。终裁一律用字节级核对（char 码拼装比对），不采信任何单次文本显示。
 - 官方 JetBrains 插件（marketplace 263.9005.22）实现方式：无预生成 JSON Schema、不接 yaml-language-server；自带 19.6MB frontend 模型 jar，`AmperSchemaCompletionProvider` 沿光标路径在类型声明模型上逐级解引用取补全。`jsonSchemaString` 生成器不开源也不随 CLI 发布。CLI 的 `kotlin run` 只跑工程应用，无独立脚本模式。
+- `kt-new-module` 骨架 = 官方插件 `fileTemplates/internal/` 7 个 `.ft` 的逐字节复制（纯静态零变量、无末尾换行），不是 CLI `--from-template` 模板面（那是向导生成器的领域，两套官方清单不同）。对照测试 `templates_match_official_sources` 读 `_ref_official-plugin/decompiled/amper/fileTemplates/internal/` 解包副本（不入库，CI 缺失时跳过），动骨架前确保副本在场。
 - 决策（2026-12-16 用户裁定）：补全数据维持 src/completion.rs 硬编码键表，键表的事实来源与升级流程见 docs/module-yaml-schema.md；新 CLI 版本按该文档"更新流程"手工同步。
 - **wrapper 自举模型（2026-12-18 wrapper 批落地，src/wrapper.rs）**：CLI 全部产物形态都在工程根写 `kotlin.bat`（CRLF）+ `kotlin`（LF）两个自举脚本，内嵌 pin（`set kotlin_cli_version=…`/`kotlin_cli_version=…` + sha256），首跑下载 dist 到 `%LOCALAPPDATA%\JetBrains\Kotlin\cli`。插件行为：①run/test 配置 program 优先用工程 wrapper **绝对路径**（`{root}/kotlin.bat` / `{root}/kotlin`）——宿主把多组件相对 program join 到 config cwd（模块目录）会错位，绝对路径 as-is（ide-run process.rs:424 resolve_program_in 实证；.bat 由 Rust std 自动经 cmd.exe）；无 wrapper 回退全局 `kotlin`（PATH）。②版本读取 wrapper pin 优先（零 spawn，completion::cli_version_for），无 wrapper 才探测缓存。③诊断对 module.yaml/project.yaml 挂 missing-wrapper Warning（官方文案 "Kotlin Toolchain is not configured"）+ cli-version-older/newer 版本提示（基线 0.15，仅用缓存探测值，诊断内零 spawn）。④「Add Kotlin wrapper scripts」file action（SDK FileActions data 模式，resolve 时按缺失集生成 Create，Create 遇已存在文件整体失败故绝不 overwrite）。
 - **双通道偏差（文档化，非缺陷）**：插件命令通道（host::run_command → build/test/problems）只能解析 bare name 于宿主 PATH，无法跑逐工程 wrapper，保持全局 `kotlin`（全局安装本身也是 wrapper 形态）；run 配置通道（ide-run）才是 wrapper-aware 的。执行位（Unix +x）是 FileOperation::Create 的 SDK 缺口（无 mode 参数）——CLI 模板流创建的工程不受影响（CLI 自己写盘带 +x），仅 quick-fix 补建的 sh 在 Unix 需 chmod（诊断文案/文档已注明）。
@@ -33,7 +34,8 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 
 ## 构建与验证
 
-- `cargo test`（当前 375 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+- `cargo test`（当前 389 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+- CLI 版本升级的对齐核查走 docs/cli-upgrade-runbook.md：对齐原则、官方机制速查、11 域核查清单、8 步升级流程、偏差台账。
 - **kotlin CLI 依赖下载代理坑（2026-12-18 实证）**：`kotlin build` 首次拉依赖时设置 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量**无效**（下载器 JVM 不读取），会静默挂死（16 分钟零输出、CPU 近零）。必须注入 JVM 参数：`$env:JAVA_TOOL_OPTIONS = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`。依赖入 shared cache（`%LOCALAPPDATA%\JetBrains\Kotlin`）后不再走网络。
 
 ## 发布流程（2026-12-17 首次收录闭环后确立）
