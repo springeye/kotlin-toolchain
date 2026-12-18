@@ -62,3 +62,14 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 
 - 每次任务完成时，必须判断本次改动是否使项目实际情况与现有文档产生偏差（README 功能列表、docs/ 技术文档、GLOSSARY、CI 描述、plugin.toml 注释等），有偏差就同步更新对应文档（遵守上方双语规则），保证文档始终反映项目真实现状；无偏差则在完成报告里明确「文档无需更新」。
 
+## AI 巡检（Agent Patrol）
+
+- **范围与文档**：巡检覆盖 Issue 巡检与 PR 跟踪评审；重构巡检暂缓，仅在排程文档预留槽位。细则：[Issue 巡检](docs/agent-issue-patrol.zh-CN.md)、[PR 评审](docs/agent-pr-review.zh-CN.md)、[触发与排程](docs/agent-patrol-schedule.zh-CN.md)（英文主版为同名无后缀文件）。规则文件缺失或不可读时只报告，不凭记忆执行或写入。
+- **授权边界**：可评论、贴标签、诊断、发方案；低风险缺陷与获 `awaiting-implementation` 批准的实现须在写入专用 worktree 改码、推**分支**并发 PR，绝不直推 `main`。合并（含 auto-merge / merge queue）、版本发布、tag 推送、签名相关操作一律须维护者明确授权，发版、tag 与签名由维护者执行；禁止修改主工作区、关闭 Issue/PR、未获授权发布版本、执行部署或操作生产数据。CI 不自动重跑、批准或取消，失败一律报告维护者诊断。
+- **巡检标签**：`awaiting-implementation` = 维护者批准自动实现（Issue）；`awaiting-plan-confirmation` = 高风险缺陷或功能方案阻塞、等维护者确认（Issue）；`awaiting-merge-confirmation` = 评审通过、等维护者确认合并（PR）。普通功能建议只给方案，维护者贴 `awaiting-implementation` 后才自动实现。
+- **状态与隔离**：状态存于 `git rev-parse --git-common-dir` 下的 `agent-patrol/`（`issues.json` / `prs.json`，不入库），锁内原子写入。Issue 与 PR 巡检各用独立锁 `issues.lock` / `prs.lock`；写入 worktree 默认 `<git-common-dir>/agent-patrol/worktree`（`workspace-write.lock` 独占），PR 验证 worktree 默认 `<git-common-dir>/agent-patrol/pr-verify-worktree`（仅随 `prs.lock` 独占）。严禁修改主工作区；写入 worktree 基于 `origin/main` 建分支 PR，PR 验证 worktree 在不改作者代码的前提下检出验证并在前后清理。
+- **扫描与写入校验**：扫描成功才推进水位，失败保留待重试；状态丢失从 GitHub 历史恢复；写入超时先查远端再重试。GitHub 写入后核对远端返回（正文非空且非 `@-` 等字面占位符、标签/PR 实际生效）再记入状态；无实质变化只简报。
+- **仓库与验证事实**：本仓 `origin` 是用户 fork `springeye/kotlin-toolchain`；官方注册表 `l0ng-ai/openidea-plugins` 的自动 PR 由 `.github/workflows/publish.yml` 在 `v*` tag 后创建（secret `SPRINGEYE_GH_TOKEN`）。PR 巡检覆盖本仓全部打开 PR（含 Draft）+ 注册表自动 PR；验证基线 `cargo test`（当前 389 测全绿），`scripts/sync-install.ps1` 同步安装默认不执行。提交用英文 Conventional Commits 前缀与 `Refs #<n>`（避开自动关闭关键词）。
+- **执行主体与语言**：所有巡检动作（含只读扫描/评审/评论/贴标签）一律派发子代理执行，主会话只调度与汇报。子代理遵守分时段模型规则：北京时间工作日 9–12/14–18（不含法定节假日）高峰只用 GLM 系，其余时段可用 DeepSeek；派发时显式指定模型。GitHub 回复遵循对方语言（默认英文），巡检汇报用中文。
+- **触发**：会话存活期间后台事件侦测进程在出现新 Issue/新评论/PR 状态变化/CI 失败时唤醒巡检；automation 每日一次兜底全量扫描。薄入口标准提示词见 [agent-patrol-schedule.zh-CN.md](docs/agent-patrol-schedule.zh-CN.md)，调度器不绑定具体客户端。
+
