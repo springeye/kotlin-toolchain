@@ -127,6 +127,10 @@ byte-level verification results.
    MAX_PATH limit, and a plain checkout leaves hundreds of staged deletions
    behind ("Filename too long") while the working tree silently misses files
    (this repo's checkout had accumulated 5295 of them before the fix).
+   After updating the checkout, also update the `ref:` pin of the
+   "Checkout upstream schema sources" step in `.github/workflows/ci.yml`
+   to the same commit — a stale pin makes the CI idempotency check
+   ("Schema pipeline idempotency") fail with `MISMATCH`.
 2. Run `python scripts/extract_schema_data.py` to regenerate
    `src/schema_data.rs` (idempotent; `--check` validates without writing).
 3. Independently verify the generated file:

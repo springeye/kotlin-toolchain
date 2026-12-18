@@ -30,11 +30,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Must match the reference checkout version recorded in docs/module-yaml-schema.md (v0.15.0); keep in sync on schema upgrades.
       - name: Checkout upstream schema sources
         uses: actions/checkout@v4
         with:
           repository: JetBrains/kotlin-toolchain
-          ref: 7b88bba083f24a747d24c55bf688c3fa924213ac
+          ref: cfb9126615ffd3adedafb203fb58ed9edfd70a6f
           path: _ref_kotlin-toolchain
           sparse-checkout: |
             sources/frontend-api/src/org/jetbrains/amper/frontend/schema
