@@ -20,9 +20,17 @@ OpenIDEA 的 Kotlin Toolchain 插件（Rust→wasm，SDK：openidea-plugin）。
 - 判定权属于 CLI 本身，插件不得自创过滤/推断规则。插件侧拿不准的功能语义，先用本地 CLI 实测裁决，不靠记忆或猜测。
 - **裁定演变（2026-12-17，晚于上一条案例）**：run 配置的门控语义已反转——CLI 接受 ≠ IDE 提供入口。库模块（`kmp/lib`、`jvm/lib`、任意 `<x>/lib`）不能运行，不得出现在 run 配置中（test 配置保留，库可测试），对齐官方 JetBrains 插件 producer 的库模块排除 Run 行为；UI 行为以官方插件为准，不再以「CLI 接受全部模块」为由提供库模块 run 入口。
 
+## 新建项目向导生成器维护事实（2026-12-18 实证）
+
+- 生成器 TOML（`generators/kotlin-toolchain.toml`）由 `scripts/generate_generator_toml.py` 生成：事实源 = JetBrains/kotlin-toolchain release tag 的模板目录 checkout + 本机 CLI 实测矩阵（13 组合：9 KMP 平台组合 + 4 模板，`kotlin new <dir> --project-id org.example.ptx --agent=other …`）。升级 CLI 基线时：重跑实测矩阵 → 更新脚本里的版本注释与 wrapper（ptx 产物的 kotlin/kotlin.bat）→ 重新生成 → 用展开脚本逐文件 diff 实测产物（行归一比对，正文 LF 偏差除外）。0.14.1→0.15.0 升级实证：模板/配置产物零字节变化，唯一 diff = wrapper 两文件的 version/SHA pin。
+- 宿主 ide-scaffold 引擎硬事实（crates/ide-scaffold，l0ng-ai/openidea 源码实证）：`when` 无跨字段 OR（`shared` 恒生成无法消除，纯 server-only 由 hint 引导走 Ktor 模板）；path 渲染为空会被 `is_safe_rel_path` 拒绝导致生成失败（空 path 不能当「条件文件存在」用）；unknown 字段渲染为空（webApp index.html 的 `{{kotlin.scripts}}` 注入锚点无法携带，留空行偏差）；files 条目无 binary/eol 字段，写盘 `fs::write` 原样——TOML multiline 字符串按 spec 剥 `\r`，**kotlin.bat 的 CRLF 必须用 multiline basic string + `\r` 转义携带**（cmd 批处理遇 LF 直接炸）；`executable = true` 使宿主对产物 chmod +x（sh wrapper 需要）。正文文件 LF 行尾（CLI Windows 侧写 CRLF、macOS/Linux 写 LF；宿主引擎无平台行尾逻辑，LF 是可接受偏差）。
+- 模板占位符映射（content_of）：`{{PROJECT_ID}}`→`{{package}}`、`{{PROJECT_NAME}}`→`{{name}}`（name = 向导项目名/目录名）、`{{IOS_APP_MODULE_NAME}}` 等固定名直替、`{{APP_MODULE_DIR}}`→`{{#if p-server}}app/{{/if}}`、`{{PROJECT_ROOT_FROM_APP_MODULE}}`→server 条件的 `../..` / `..`。CLI 产物 app_name/PRODUCT_NAME/index.html title 全部取目录名而非 project id。
+- `kotlin.bat` wrapper 的坑：raw.githubusercontent 的 .bat blob 是 LF（GitHub 仓库 blob 存储），下载后必须转 CRLF 才能执行；CLI 写盘时按平台写 CRLF（对照 0.15.0 实测 282 CRLF）。
+- 用语对齐基准：向导 label/hint 逐字取 CLI 交互流原文（5 模板 label、平台 displayName「Desktop (fast UI development with Compose Hot Reload)」等、Project id 提示全文、project id 校验 pattern `^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$`）。
+
 ## 构建与验证
 
-- `cargo test`（当前 364 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
+- `cargo test`（当前 375 测全绿）；构建后 wasm 产物 dist/plugin.wasm 需经 scripts/sync-install.ps1 同步安装，并在 dogfood 验证前核对进程 StartTime 晚于 wasm 构建时间（共用 identity，旧实例不会自动换新）。
 - **kotlin CLI 依赖下载代理坑（2026-12-18 实证）**：`kotlin build` 首次拉依赖时设置 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量**无效**（下载器 JVM 不读取），会静默挂死（16 分钟零输出、CPU 近零）。必须注入 JVM 参数：`$env:JAVA_TOOL_OPTIONS = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`。依赖入 shared cache（`%LOCALAPPDATA%\JetBrains\Kotlin`）后不再走网络。
 
 ## 发布流程（2026-12-17 首次收录闭环后确立）
