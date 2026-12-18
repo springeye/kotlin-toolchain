@@ -49,7 +49,7 @@
 ## 更新流程（CLI 新版本发布时）
 
 1. 更新参考仓库 `_ref_kotlin-toolchain/`（浅克隆即可）到目标版本。Windows 上先设 `core.longpaths true`：上游 `sources/test-integration/` 存在超出 MAX_PATH 限制的深路径，直接 checkout 会报 "Filename too long" 并留下大量 staged deletions 假状态（本仓 checkout 曾因此累积 5295 个）。
-   更新 checkout 后必须同步把 `.github/workflows/ci.yml` 里 "Checkout upstream schema sources" 步骤的 `ref:` pin 改成同一 commit——pin 过期会让 CI 幂等检查（"Schema pipeline idempotency"）直接 MISMATCH 失败。
+   更新 checkout 后必须同步把 `.github/workflows/ci.yml` 里 "Checkout upstream schema sources" 步骤的 `ref:` pin 改成同一 commit——pin 过期会让 CI 幂等检查（"Schema pipeline idempotency"）直接 MISMATCH 失败；生成器 `--check` 会前置校验 checkout/pin 一致，脱节时本地即报错，不再等 CI。
 2. 运行 `python scripts/extract_schema_data.py` 重新生成 `src/schema_data.rs`（幂等；`--check` 只校验不写盘）。
 3. 独立验证生成文件：`rustc --edition 2021 --test src/schema_data.rs -o schema_data_test.exe && ./schema_data_test.exe`（测试完删除 exe，勿提交）。生成器管线内嵌 rustfmt 归一（`rustfmt_normalize`）：写盘的 `schema_data.rs`/`catalog_data.rs` 即为 rustfmt 干净形态，`--check` 同时守护 fmt 一致性（CI 对两个生成文件强制 `rustfmt --check`）。
 4. Since（Stable/New）与 hidden 判定：参考仓库 git 历史可用时以键/类型首次引入版本为准（0.14.1 及之前 = Stable）；历史不可用（浅克隆）时以 `src/schema_keys.rs`/本文档 0.14.1 锚点交叉比对，新增键在 `scripts/extract_schema_data.py` 的 `NEW_KEYS` 集合中显式登记；官方 `@HiddenFromCompletion` 注解自动产 hidden 标记，注解之外的补全隐藏判定（module 层 mavenPlugins，D3-2）登记在 `HIDDEN_OVERRIDES`。

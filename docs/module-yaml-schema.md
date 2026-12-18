@@ -130,7 +130,9 @@ byte-level verification results.
    After updating the checkout, also update the `ref:` pin of the
    "Checkout upstream schema sources" step in `.github/workflows/ci.yml`
    to the same commit — a stale pin makes the CI idempotency check
-   ("Schema pipeline idempotency") fail with `MISMATCH`.
+   ("Schema pipeline idempotency") fail with `MISMATCH`; the generator's
+   `--check` also verifies checkout/pin consistency up front, so a drift
+   is caught locally before anything is committed.
 2. Run `python scripts/extract_schema_data.py` to regenerate
    `src/schema_data.rs` (idempotent; `--check` validates without writing).
 3. Independently verify the generated file:

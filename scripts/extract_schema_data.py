@@ -10,6 +10,9 @@ extract_schema_data.py — 从开源参考仓库 KDoc（@SchemaDoc）生成 src/
     python scripts/extract_schema_data.py            # 校验 + 生成
     python scripts/extract_schema_data.py --check    # 只校验输出与磁盘一致（幂等检查）
     python scripts/extract_schema_data.py --dump-paths  # 只读：JSON 输出全部可达键路径（供 check_docs_coverage.py）
+
+--check 同时校验 _ref_kotlin-toolchain HEAD 与 ci.yml 上游源 pin 一致，脱节即报错
+（防升级后 CI 幂等检查必红，2026-12-18 根因）；生成模式仅警告不打断。
 """
 import json
 import os
@@ -24,6 +27,7 @@ CATALOG_KT_REV = "7b88bba"
 PRODUCT_TYPE_KT = REPO / "_ref_kotlin-toolchain" / "sources" / "frontend-api" / "src" / "org" / "jetbrains" / "amper" / "frontend" / "schema" / "productType.kt"
 OUT_FILE = REPO / "src" / "schema_data.rs"
 CATALOG_OUT_FILE = REPO / "src" / "catalog_data.rs"
+CI_YML = REPO / ".github" / "workflows" / "ci.yml"
 
 USER_GUIDE_URL = "https://www.jetbrains.com/help/amper"
 
@@ -1098,6 +1102,61 @@ def byte_validate(content: str):
             raise SystemExit(f"FATAL: invalid key name bytes: {n!r}")
 
 
+def check_ref_pin_consistency(warn_only: bool) -> None:
+    """校验本地 reference checkout HEAD 与 ci.yml 上游源 pin 一致。
+
+    两者脱节时本地 --check 仍绿（按 ref 重新生成 == 产物），CI 却按旧 pin
+    的源重新生成 != 产物 → 幂等检查 MISMATCH 全红（2026-12-18 根因）。
+    --check 门禁模式（warn_only=False）不一致即硬失败；生成模式仅警告继续
+    （升级流程中不打断）。
+    """
+    import subprocess
+
+    def hard_fail(msg: str):
+        # 结构性异常（ref 目录缺失 / git 失败 / ci.yml 里找不到 pin）两模式都硬失败。
+        raise SystemExit(f"ref/pin: {msg}")
+
+    ref_dir = REPO / "_ref_kotlin-toolchain"
+    if not ref_dir.is_dir():
+        hard_fail(f"reference checkout missing: {ref_dir}")
+    proc = subprocess.run(
+        ["git", "-C", str(ref_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        hard_fail(f"git rev-parse HEAD failed in {ref_dir.name}: {proc.stderr.strip()}")
+    ref_sha = proc.stdout.strip()
+
+    if not CI_YML.exists():
+        hard_fail(f"ci.yml not found: {CI_YML}")
+    text = CI_YML.read_text(encoding="utf-8")
+    m = re.search(
+        r"repository:\s*JetBrains/kotlin-toolchain\s*\n(?:[^\n]*\n)*?\s*ref:\s*([0-9a-f]{40})",
+        text,
+    )
+    if not m:
+        hard_fail(
+            "no `ref: <40-hex>` pin found under the JetBrains/kotlin-toolchain "
+            "checkout step in .github/workflows/ci.yml — workflow structure changed?"
+        )
+    pin_sha = m.group(1)
+
+    if ref_sha == pin_sha:
+        if not warn_only:
+            print(f"ref/pin: {ref_sha[:8]} OK")
+        return
+    msg = (
+        f"reference checkout {ref_sha[:8]} != ci.yml pin {pin_sha[:8]} — CI would "
+        "regenerate from the pinned (older) sources and MISMATCH; sync them "
+        "(see docs/module-yaml-schema.md 'Update procedure')"
+    )
+    if warn_only:
+        print(f"ref/pin: WARNING: {msg}")
+    else:
+        raise SystemExit(f"ref/pin: {msg}")
+
+
 def main():
     global CLASSES, enums
     PRODUCT_TYPES_MAP.update(parse_product_types())
@@ -1113,6 +1172,7 @@ def main():
         # 只读导出：不需要 catalog.kt，也不触碰任何生成产物。
         print(dump_paths())
         return
+    check_ref_pin_consistency(warn_only="--check" not in sys.argv)
     content = rustfmt_normalize(emit(), "schema_data.rs")
     byte_validate(content)
     aliases = parse_catalog_kt()
