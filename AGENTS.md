@@ -11,7 +11,6 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 - Completion data stays hardcoded in `src/completion.rs` (source of truth + upgrade flow in [docs/module-yaml-schema.md](docs/module-yaml-schema.md)); `libs.versions.toml` word list comes from `completion::declared_toml_library_keys` (inline and `[libraries.name]` sections).
 - Display-level token pollution can corrupt any single text read. Final verdicts always require byte-level comparison (`od -c`/`xxd`), never a single text display.
 - Official JetBrains plugin (marketplace 263.9005.22): no pre-generated JSON Schema, no yaml-language-server; ships a 19.6MB frontend model jar, `AmperSchemaCompletionProvider` dereferences types along the cursor path. The `jsonSchemaString` generator is not open source nor shipped with the CLI; CLI `kotlin run` only runs the project app. `kt-new-module` skeleton = byte-for-byte copy of the official plugin's `fileTemplates/internal/` 7 `.ft` files (static, no trailing newline) — distinct from the CLI `--from-template` surface; comparison test `templates_match_official_sources` reads `_ref_official-plugin/decompiled/amper/fileTemplates/internal/` (not committed; skipped in CI when missing).
-- Completion data stays hardcoded in `src/completion.rs`; its source of truth and upgrade flow live in [docs/module-yaml-schema.md](docs/module-yaml-schema.md).
 
 ## Wrapper Bootstrap Model (`src/wrapper.rs`)
 
@@ -45,7 +44,9 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 - SDK pin: Cargo.toml pins SDK rev `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e` (v0.1.61 stable, wit `openidea:plugin@1.24.0`), engines ^1.24. Wizard integration uses the 1.24 extension point `[[contributes.projectGenerators]]`, zero new capabilities.
 - Local pack/check gotcha: the Windows cargo-installed CLI (0.1.60-era) rejects `contributes.projectGenerators` and drops generators/ from the package. Verify packaging with WSL + v0.1.61 Linux CLI (release asset `openidea-plugin-linux-x86_64.gz`): unpack and confirm generators/ entries + `check` without warnings. CI downloads latest CLI, no pin needed.
 - Secrets: Actions secret `SPRINGEYE_SIGNING_KEY` (signing private key) + `SPRINGEYE_GH_TOKEN` (cross-repo PR PAT). Key commands: `openidea-plugin keygen` / `pack` (packs directly from repo root per plugin.toml) / `check`. plugin.toml has no `net:` capability (downloads run by the host via PowerShell); keep README claims aligned with actual declared capabilities.
+
 ## Commits & Docs
+
 - Commit messages: English with Conventional Commits prefixes (`feat:`/`fix:`/`docs:`/`ci:`/`chore:`/`refactor:`/`test:`/`perf:`). Multi-line messages go in a UTF-8 file with `git commit -F <file>`, never long `-m`. Run `git status` immediately after every commit.
 - Human-facing docs (README, docs/, GLOSSARY) are bilingual: unsuffixed English master + `.zh-CN.md` Chinese twin (AGENTS.md and AI-session-internal files exempt). After every task, check whether the change makes docs diverge from reality; if so, update them (bilingual rule), otherwise state "docs need no update" in the completion report.
 
