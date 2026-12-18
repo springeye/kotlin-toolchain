@@ -73,3 +73,8 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 
 - [JetBrains/kotlin-toolchain](https://github.com/JetBrains/kotlin-toolchain)——官方 Kotlin Toolchain CLI 与 schema，本插件复刻其行为，其 Apache-2.0 源为 schema 数据来源。
 - [OpenIDEA](https://github.com/l0ng-ai/openidea)——宿主 IDE 与插件 SDK。
+
+## 商标声明
+
+本项目是**非官方社区插件**，与 JetBrains s.r.o. 无任何隶属、背书或关联关系。项目名中的「Kotlin Toolchain」是对 Kotlin Toolchain 技术（声明式构建体系及其 CLI，亦以同名 JetBrains 官方插件形式发布于
+[plugins.jetbrains.com/plugin/31850](https://plugins.jetbrains.com/plugin/31850)）的描述性指代，用于说明本插件所支持的对象。JetBrains、IntelliJ IDEA、Kotlin 均为 JetBrains s.r.o. 的商标；Kotlin 商标的使用遵循 Kotlin Foundation 商标指南（[kotlinfoundation.org/guidelines](https://kotlinfoundation.org/guidelines/)）。插件图标与其他品牌图形按上游 Apache-2.0 许可使用并在 [NOTICE](NOTICE) 中归属声明，不构成任何背书。

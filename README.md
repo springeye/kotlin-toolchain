@@ -134,3 +134,19 @@ kotlin-toolchain repository is covered by its upstream Apache-2.0 license.
   mirrors and whose Apache-2.0 sources feed the schema data.
 - [OpenIDEA](https://github.com/l0ng-ai/openidea) — the host IDE and plugin
   SDK.
+
+## Trademarks
+
+This is an **unofficial community plugin**, not affiliated with, endorsed by,
+or connected to JetBrains s.r.o. in any way. "Kotlin Toolchain" in this
+project's name refers to the Kotlin Toolchain technology (the declarative
+build system and its CLI, also shipped as the official JetBrains plugin of
+the same name at
+[plugins.jetbrains.com/plugin/31850](https://plugins.jetbrains.com/plugin/31850)),
+used descriptively to identify what this plugin supports. JetBrains,
+IntelliJ IDEA, and Kotlin are trademarks of JetBrains s.r.o.; the Kotlin
+trademark is used per the Kotlin Foundation trademark guidelines
+([kotlinfoundation.org/guidelines](https://kotlinfoundation.org/guidelines/)).
+The plugin icon and other brand graphics are used under the upstream
+Apache-2.0 license with attribution in [NOTICE](NOTICE); they are not used
+as an endorsement.
