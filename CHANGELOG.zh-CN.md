@@ -61,6 +61,18 @@
   `settings.springBoot`）时合法；未知的 `$名字` 与带 `@<平台>` 后缀的
   别名仍保持警告，与 CLI 的拒绝行为一致。
 
+- **全部 YAML 诊断规则逐条对照 CLI 0.15.0 复验（39 例探测矩阵），清除
+  一批误报并堵住两处漏报。** 不再误报：值、依赖项与顶层键后的行尾
+  `# 注释`；引号键（`"dependencies":` 按真实键识别）；行内 flow 形式
+  （`product: {type: jvm/app}` 与块形式同规则校验，其非法变体现在也能
+  报出）；嵌套选项依赖项（`- group:artifact:1.0:` 与
+  `- GAV:1.0: {exported: true}`）；坐标形列表项不再被额外多报一条
+  unknown-key。按 CLI 新增捕获：超过四段的 Maven 坐标；flow 形式的
+  `product: {}` 与空 `type:`。不再漏放：`test-deps` 现按 unknown
+  property 报出（CLI 拒绝它；只有 `test-settings` 与 `test-dependencies`
+  折叠），`test-dependencies:` 的依赖项按主依赖列表同规则检查。
+  「product 缺失」提示改用官方 CLI 原文。每个探测用例均有单元测试锁定。
+
 ## [0.1.2] - 2026-12-18
 
 ### 修复

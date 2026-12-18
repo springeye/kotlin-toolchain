@@ -110,11 +110,39 @@ fn utf16_col(line: &str, byte_idx: usize) -> u32 {
 }
 
 /// `(byte index of the trimmed value, trimmed value)` after the first `:`.
+/// Trailing YAML comments (` # …`) are stripped: CLI-verified 2026-12-18
+/// (probes p02/p03) the official parser treats them as absent.
 fn value_after_colon(line: &str) -> (usize, &str) {
     let after = line.find(':').map(|p| p + 1).unwrap_or(0);
-    let rest = &line[after..];
+    let rest = strip_comment(&line[after..]);
     let lead = rest.len() - rest.trim_start().len();
     (after + lead, rest.trim())
+}
+
+/// Strip a trailing YAML comment: a `#` starts a comment only at value
+/// start or when preceded by whitespace. CLI-verified 2026-12-18 (probes
+/// p02/p03/p08/p26): comments after scalar values, dependency items and
+/// top-level keys are ignored by the official parser.
+pub(crate) fn strip_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return &value[..i];
+        }
+    }
+    value
+}
+
+/// Strip one matching pair of surrounding quotes (`"` or `'`). CLI-verified
+/// 2026-12-18 (probes p04/p35): quoted keys parse as their bare name, so
+/// `"dependencies":` is the legal key, not an unknown one.
+fn unquote(key: &str) -> &str {
+    for q in ['"', '\''] {
+        if key.starts_with(q) && key.ends_with(q) && key.len() >= 2 {
+            return &key[1..key.len() - 1];
+        }
+    }
+    key
 }
 
 /// One diagnostic covering exactly the value columns on `line` (D4-3).
@@ -158,12 +186,16 @@ fn top_key(line: &str) -> Option<&str> {
 }
 
 /// Official `parsePropertyKeyContexts` semantics (parseObject.kt:300-332,
-/// CLI-verified 2026-12-17): a top-level key may carry a `@<qualifier>`
-/// suffix (platform context); schema lookup uses the bare key. Exactly two
-/// aliases fold before lookup — `test-settings` → `settings` and
-/// `test-deps` → `dependencies`; any other key keeps its name (a `test-bogus-`
-/// prefix stays unknown). Multiple `+` qualifiers are a separate official
-/// error (MultipleQualifiers) and unknown qualifier values another
+/// re-probed against CLI 0.15.0 on 2026-12-18): a top-level key may carry a
+/// `@<qualifier>` suffix (platform context); schema lookup uses the bare
+/// key. Exactly two `test-` fragment forms are legal and fold before
+/// lookup — `test-settings` → `settings` (probe p24: nested unknown inside
+/// is flagged, the key itself is not) and `test-dependencies` → `dependencies`
+/// (probe p32: items are validated as dependencies). NOT legal (probes
+/// p23/p40/p41): `test-deps`, `test-resources`, any other `test-` prefix —
+/// the CLI reports "Unknown property" for them, so no generic test- fold
+/// exists. Multiple `+` qualifiers are a separate official error
+/// (MultipleQualifiers) and unknown qualifier values another
 /// (UnknownQualifier); we don't model those yet, so `+` forms return `None`
 /// to skip the unknown-key check instead of false-flagging.
 fn normalize_top_key(key: &str) -> Option<&str> {
@@ -176,19 +208,20 @@ fn normalize_top_key(key: &str) -> Option<&str> {
     }
     match bare {
         "test-settings" => Some("settings"),
-        "test-deps" => Some("dependencies"),
+        "test-dependencies" => Some("dependencies"),
         _ => Some(bare),
     }
 }
 
-fn is_legal_coordinate(item: &str) -> bool {
+pub(crate) fn is_legal_coordinate(item: &str) -> bool {
     let segments: Vec<&str> = item.split(':').collect();
-    // D4-7: the official model accepts group:artifact (version from
-    // catalog/BOM) alongside the full GAV, but rejects a bare single-segment
-    // artifact — CLI v0.14.1 rejects "kotlin-stdlib" with "should contain at
-    // least two parts" (2026-12-17 verdict). Keep the segment char whitelist
-    // and require 2..=5 non-empty segments.
-    (2..=5).contains(&segments.len())
+    // D4-7 + 0.15.0 re-probe (2026-12-18): the official model accepts
+    // group:artifact (version from catalog/BOM) alongside the full GAV, but
+    // rejects a bare single-segment artifact ("should contain at least two
+    // parts") and anything beyond four parts ("should contain at most four
+    // parts", probes p18/p20/p28/p29). Keep the segment char whitelist
+    // (underscore groups accepted, p30) and require 2..=4 non-empty segments.
+    (2..=4).contains(&segments.len())
         && segments.iter().all(|s| {
             !s.is_empty()
                 && s.chars()
@@ -225,7 +258,9 @@ fn dependencie_problem(
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
 ) -> Option<String> {
-    let item = item.trim();
+    // Trailing comments are stripped by the official parser (CLI-verified
+    // 2026-12-18, probe p08: `- GAV:1.0 # core` builds).
+    let item = strip_comment(item.trim()).trim();
     if item.is_empty() || item.starts_with('#') {
         return None;
     }
@@ -249,6 +284,22 @@ fn dependencie_problem(
     // Official parseObject accepts the form; a self-dependency is a separate
     // semantic check (CLI-verified 2026-12-17), so the form itself is legal.
     if item.starts_with("//") {
+        return None;
+    }
+    // A trailing `:` opens the item's nested-options mapping form
+    // (`- GAV:` + indented keys) — CLI-verified 2026-12-18 (probe p07): the
+    // model accepts the form and validates the nested keys against the
+    // schema (covered here by the nested-unknown-key pass).
+    if let Some(base) = item.strip_suffix(':')
+        && is_legal_coordinate(base.trim_end())
+    {
+        return None;
+    }
+    // Same form written inline (`- GAV: {exported: true}`) — CLI-verified
+    // 2026-12-18 (probe p39).
+    if let Some((head, _)) = item.strip_suffix('}').and_then(|b| b.split_once(": {"))
+        && is_legal_coordinate(head.trim())
+    {
         return None;
     }
     if is_legal_coordinate(item) {
@@ -308,8 +359,89 @@ pub(crate) fn built_in_alias_problem(
     None
 }
 
+/// Inline flow-mapping product (`product: {type: …}`): CLI-verified
+/// 2026-12-18 (p05/p06/p33/p34/p36/p37) the official model desugars it to
+/// the block mapping — the type enum, the kmp/lib platforms rule, a blank
+/// `type` ("Expected a value: ProductType") and an empty mapping ("No value
+/// for required property `type`") all error. The diagnostic covers the
+/// whole flow value.
+fn flow_product_problem(
+    line_idx: usize,
+    line: &str,
+    byte_start: usize,
+    value: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    let inner = &value[1..value.len() - 1];
+    let mut flow_type: Option<&str> = None;
+    let mut saw_type = false;
+    let mut platforms_present = false;
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if let Some((k, v)) = entry.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k == "type" {
+                saw_type = true;
+                if !v.is_empty() {
+                    flow_type = Some(v);
+                }
+            } else if k == "platforms" && !v.is_empty() {
+                platforms_present = true;
+            }
+        }
+    }
+    if !saw_type {
+        // `{}` — official (p36): "No value for required property `type`".
+        out.push(value_diagnostic(
+            line_idx,
+            line,
+            byte_start,
+            value,
+            Severity3::Error,
+            "blank-value",
+            "product must not be blank (official: BlankValueNotAllowed)".to_string(),
+        ));
+        return;
+    }
+    match flow_type {
+        None => out.push(value_diagnostic(
+            line_idx,
+            line,
+            byte_start,
+            value,
+            Severity3::Error,
+            "blank-value",
+            "product.type must not be blank (official: BlankValueNotAllowed)".to_string(),
+        )),
+        Some(t) if is_legal_product_type(t) => {
+            if type_has_no_default_platforms(t) && !platforms_present {
+                out.push(value_diagnostic(
+                    line_idx,
+                    line,
+                    byte_start,
+                    value,
+                    Severity3::Warning,
+                    "product-platforms-missing",
+                    format!("product type '{t}' has no default platforms; declare explicit `platforms` (official: ProductPlatformsShouldNotBeEmpty/ProductTypeHasNoDefaultPlatforms)"),
+                ));
+            }
+        }
+        Some(t) => out.push(value_diagnostic(
+            line_idx,
+            line,
+            byte_start,
+            value,
+            Severity3::Error,
+            "invalid-product-type",
+            format!("invalid product type '{t}'"),
+        )),
+    }
+}
+
 /// `product` missing (D4-3): point at the last line of the document instead
-/// of an empty default range.
+/// of an empty default range. Message text = official CLI render
+/// (CLI-verified 2026-12-18, probe p09).
 fn missing_product_diagnostic(lines: &[&str]) -> Diagnostic {
     let line_idx = lines.len().saturating_sub(1);
     let len = lines
@@ -322,7 +454,7 @@ fn missing_product_diagnostic(lines: &[&str]) -> Diagnostic {
             end: Position::new(line_idx as u32, len),
         },
         Severity3::Error.to_sdk(),
-        "missing product",
+        "Product type definition is missing. Define a product using a `product:` declaration",
     )
     .code("missing-product")
 }
@@ -377,6 +509,12 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
         if is_item && content.starts_with("module:") {
             continue;
         }
+        // Coordinate-like items (`- a:b:c:d:e`) are scalar list entries, not
+        // mapping openers: a plain mapping key cannot contain `:` (CLI probe
+        // p28 reports only the coordinate error, never an unknown property).
+        if is_item && content.matches(':').count() >= 2 {
+            continue;
+        }
         let Some(colon) = content.find(':') else {
             continue;
         };
@@ -385,6 +523,9 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
             continue;
         }
         let key = content[..colon].trim();
+        // Quoted nested keys parse as their bare name (CLI-verified
+        // 2026-12-18, probe p35: `"bogus": 1` under product is flagged).
+        let key = unquote(key);
         if !plain_ident(key) {
             continue;
         }
@@ -460,8 +601,13 @@ fn check(
 
     for (i, line) in lines.iter().copied().enumerate() {
         if let Some(key) = top_key(line) {
-            let norm = normalize_top_key(key);
-            let t = line.trim_end();
+            // Quoted keys parse as their bare name (CLI-verified 2026-12-18,
+            // probes p04/p35).
+            let bare = unquote(key);
+            let norm = normalize_top_key(bare);
+            // `key:  # note` is a blank value too (comment stripped first;
+            // CLI-verified 2026-12-18, probe p26).
+            let t = strip_comment(line.trim_end()).trim_end();
             let blank_value = t.len() == key.len() + 1 && t.starts_with(key) && t.ends_with(':');
             in_product_block = norm == Some("product") && blank_value;
             in_dependencies = norm == Some("dependencies") && blank_value;
@@ -470,7 +616,14 @@ fn check(
                 let (byte_start, value) = value_after_colon(line);
                 if !value.is_empty() {
                     product_block_has_content = true;
-                    if is_legal_product_type(value) {
+                    if value.starts_with('{') && value.ends_with('}') {
+                        // Inline flow-mapping form (`product: {type: …}`) —
+                        // CLI-verified 2026-12-18 (probes p05/p06/p33/p34/
+                        // p36/p37): desugared to the block mapping; the type
+                        // enum and the kmp/lib platforms rules apply
+                        // identically.
+                        flow_product_problem(i, line, byte_start, value, &mut out);
+                    } else if is_legal_product_type(value) {
                         // Scalar shorthand cannot carry `platforms`; kmp/lib
                         // (and deprecated alias `lib`) have no default
                         // platforms (D4-5).
@@ -503,13 +656,35 @@ fn check(
                 }
                 continue;
             }
+            if norm == Some("dependencies") {
+                // Inline flow list (`dependencies: [GAV]`) — CLI-verified
+                // 2026-12-18 (probes p27/p38): entries are the same
+                // dependency model and bad ones are rejected; check each.
+                let value = value_after_colon(line).1.trim();
+                if value.starts_with('[') && value.ends_with(']') {
+                    for item in value[1..value.len() - 1].split(',') {
+                        if let Some(problem) =
+                            dependencie_problem(item.trim(), feature_state, compose_version)
+                        {
+                            out.push(line_diagnostic(
+                                i,
+                                line,
+                                Severity3::Warning,
+                                "bad-dependency",
+                                problem,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
             if norm.is_some_and(|n| !top_keys.iter().any(|k| k == n)) {
                 out.push(line_diagnostic(
                     i,
                     line,
                     Severity3::Warning,
                     "unknown-key",
-                    format!("unknown key '{key}'"),
+                    format!("unknown key '{bare}'"),
                 ));
             }
             continue;
@@ -1166,10 +1341,13 @@ mod tests {
     }
 
     #[test]
-    fn test_deps_alias_is_not_unknown() {
+    fn test_deps_alias_is_rejected_like_cli() {
+        // p23 (0.15.0, 2026-12-18): the CLI reports "Unknown property
+        // `test-deps`" — the former fold was wrong. Only `test-settings`
+        // and `test-dependencies` fold (p24/p32).
         let text = "product: jvm/app\ntest-deps:\n  - kotlin-test:kotlin-test\n";
         let out = check_module_yaml(text);
-        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+        assert_eq!(codes(&out), ["unknown-key"]);
     }
 
     #[test]
@@ -1181,8 +1359,9 @@ mod tests {
 
     #[test]
     fn test_bogus_prefix_is_still_unknown() {
-        // Official folding is an exact two-key mapping; arbitrary test-
-        // prefixes do NOT fold.
+        // Official folding is exact (`test-settings`, `test-dependencies`);
+        // arbitrary test- prefixes do NOT fold (probes p40/p41: even
+        // `test-resources` is an unknown property).
         let text = "product: jvm/app\ntest-bogus-prefix:\n  - x\n";
         let out = check_module_yaml(text);
         assert_eq!(codes(&out), ["unknown-key"]);
@@ -1204,5 +1383,153 @@ mod tests {
         let text = "product: jvm/app\ndependencies:\n  - //dsm-sdk: exported\n";
         let out = check_module_yaml(text);
         assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+    }
+
+    // ---- 2026-12-18 CLI 0.15.0 probe matrix (39 probes) alignment ----
+
+    #[test]
+    fn scalar_product_trailing_comment_is_stripped() {
+        // p02: `product: jvm/app # jvm app` builds.
+        let text = "product: jvm/app # jvm app\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn product_comment_only_value_is_blank() {
+        // p03: `product: # todo` errors ("Expected a value") — the comment
+        // is absent, leaving a blank product.
+        let text = "product: # todo\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["blank-value"]);
+    }
+
+    #[test]
+    fn dependency_item_trailing_comment_is_stripped() {
+        // p08: `- GAV:1.0 # core` builds.
+        let text =
+            "product: jvm/app\ndependencies:\n  - ch.qos.logback:logback-classic:1.5.38 # core\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn comment_after_deps_key_still_checks_items() {
+        // p26: `dependencies: # deps` parses as a deps block — items are checked.
+        let text = "product: jvm/app\ndependencies: # deps\n  - kotlin-stdlib\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+    }
+
+    #[test]
+    fn quoted_legal_top_key_is_accepted() {
+        // p04: `"dependencies":` parses as the deps key.
+        let text = "product: jvm/app\n\"dependencies\":\n  - ch.qos.logback:logback-classic:1.5.38\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn quoted_unknown_key_is_flagged_by_bare_name() {
+        let text = "product: jvm/app\n\"bogus\": 1\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-key"]);
+        assert_eq!(out[0].message, "unknown key 'bogus'");
+    }
+
+    #[test]
+    fn quoted_nested_unknown_key_is_flagged() {
+        // p35: `"bogus": 1` inside product is "Unknown property `bogus`".
+        let text = "product:\n  type: jvm/app\n  \"bogus\": 1\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["unknown-key"]);
+    }
+
+    #[test]
+    fn mapping_form_gav_item_is_accepted() {
+        // p07: `- GAV:1.0:` + nested options is accepted at model level
+        // (nested keys stay schema-checked by the nested pass).
+        let text =
+            "product: jvm/app\ndependencies:\n  - com.example:fake-lib:1.0:\n      exported: true\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn mapping_form_gav_item_nested_unknown_is_flagged() {
+        let text =
+            "product: jvm/app\ndependencies:\n  - com.example:fake-lib:1.0:\n      bogusOpt: 1\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["unknown-key"]);
+    }
+
+    #[test]
+    fn inline_flow_gav_item_is_accepted() {
+        // p39: `- GAV:1.0: {exported: true}` is accepted.
+        let text =
+            "product: jvm/app\ndependencies:\n  - com.example:fake-lib:1.0: {exported: true}\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn coordinate_five_parts_is_flagged() {
+        // p28: "should contain at most four parts …, but got `5`".
+        let text = "product: jvm/app\ndependencies:\n  - a:b:c:d:e\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+    }
+
+    #[test]
+    fn coordinate_four_parts_are_accepted() {
+        // p29: the four-part form builds.
+        let text =
+            "product: jvm/app\ndependencies:\n  - ch.qos.logback:logback-classic:1.5.38:tests\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn flow_product_forms_match_cli() {
+        // p05 clean / p06 bad type / p33 kmp/lib without platforms /
+        // p34 with platforms / p36 empty mapping / p37 blank type.
+        assert!(check_module_yaml("product: {type: jvm/app}\n").is_empty());
+        assert_eq!(
+            codes(&check_module_yaml("product: {type: jvm/appp}\n")),
+            ["invalid-product-type"]
+        );
+        assert_eq!(
+            codes(&check_module_yaml("product: {type: kmp/lib}\n")),
+            ["product-platforms-missing"]
+        );
+        assert!(check_module_yaml("product: {type: kmp/lib, platforms: [jvm]}\n").is_empty());
+        assert_eq!(codes(&check_module_yaml("product: {}\n")), ["blank-value"]);
+        assert_eq!(
+            codes(&check_module_yaml("product: {type: }\n")),
+            ["blank-value"]
+        );
+    }
+
+    #[test]
+    fn flow_dependency_list_items_are_checked() {
+        // p27 legal flow list builds; p38 a bad flow item is rejected.
+        assert!(check_module_yaml(
+            "product: jvm/app\ndependencies: [ch.qos.logback:logback-classic:1.5.38]\n"
+        )
+        .is_empty());
+        assert_eq!(
+            codes(&check_module_yaml("product: jvm/app\ndependencies: [kotlin-stdlib]\n")),
+            ["bad-dependency"]
+        );
+    }
+
+    #[test]
+    fn test_dependencies_fragment_items_are_checked() {
+        // p32: `test-dependencies:` items are validated as dependencies.
+        let text = "product: jvm/app\ntest-dependencies:\n  - kotlin-stdlib\n";
+        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+        let legal =
+            "product: jvm/app\ntest-dependencies:\n  - ch.qos.logback:logback-classic:1.5.38\n";
+        assert!(check_module_yaml(legal).is_empty());
+    }
+
+    #[test]
+    fn missing_product_message_matches_official() {
+        // p09: official CLI text.
+        let out = check_module_yaml("dependencies:\n  - ch.qos.logback:logback-classic:1.5.38\n");
+        assert_eq!(codes(&out), ["missing-product"]);
+        assert_eq!(
+            out[0].message,
+            "Product type definition is missing. Define a product using a `product:` declaration"
+        );
     }
 }

@@ -64,7 +64,7 @@ JetBrains/kotlin-toolchain 发布新版 CLI 时，本插件如何快速适配。
 | material3 派生 | `CatalogKt` 逻辑变化 | 读官方源码，if-else 逐字移植，补边界测试 | `src/builtin_coords.rs` |
 | 模板资源 | `sources/amper-project-templates/resources/templates/` diff；wrapper 模板 blob SHA | GitHub 跨 tag compare | `src/newmodule.rs`（fileTemplates 骨架）、`generators/kotlin-toolchain.toml`（脚手架产物） |
 | 命令选项面 | 全部子命令 `--help` 对照我方选项表 | 新旧 CLI 逐条 `kotlin <cmd> --help` 后 diff | `src/lib.rs` 校验表、`kt-convert`（`tool convert-project`）、`kt-jaeger`（`tool jaeger`）、`kt-do` |
-| 自研诊断 | 代表例行为是否一致 | 用最小工程对新 CLI 实测（退出码 + 文案） | `src/diagnostics*` |
+| 自研诊断 | 代表例行为是否一致 | 跑探测矩阵（`scripts/diagnostics_probe.py --kotlin <cli>`，42 例——2026-12-18 基线）并逐例核对裁决 | `src/diagnostics*` |
 | build 输出 / teamcity 解析 | `✓ Compilation successful …` / `Build successful` / `╭─ ERROR` 卡片；teamcity 消息集 | 构建 + 测试一个探针工程，diff 输出形态 | `src/diag_forward.rs`、测试树解析器 |
 | 版本串与 Since 门控 | `kotlin --version` 格式；新 `Since` 值 | 跑 `--version`；grep schema diff 的 `Since` | `src/completion.rs`（回退基线）、schema 数据 |
 | 生成器默认版本 | `DefaultVersions.kt` 升值（0.15.0：kotlin 2.5.0、compose 1.13.0、ktor 3.6.2、serialization 1.13.0、ksp 2.3.14、dataframe rc02、compose-hot-reload 1.3.0、androidCompileApiLevel 拆 Major+Minor） | 读上游源码；重新生成产物 | `generators/kotlin-toolchain.toml` |
@@ -96,6 +96,7 @@ JetBrains/kotlin-toolchain 发布新版 CLI 时，本插件如何快速适配。
 | 生成器文件正文用 **LF** 行尾（CLI Windows 产物为 CRLF） | 宿主 scaffold 引擎无平台行尾逻辑；`kotlin.bat` 是例外（经 `\r` 转义保留 CRLF） | 引擎增加行尾策略后切换 |
 | 缺失 wrapper 的 quick-fix 用**内嵌模板**（官方运行时从 Maven 拉取） | v1 保持零网络生成；内容与 CLI 产物逐字节一致 | 若改为运行时拉取，需镜像 `fetchLatestVersion` 语义 |
 | **CLI 版本兼容提示**（自有功能；官方没有） | 用户裁定的新增：工程 wrapper pin 早于/晚于插件基线（0.15.0）时提醒 | 每次升级更新基线；保持只提示不阻断 |
+| 离线诊断的**呈现层**（severity 分级与文案）为本插件自有 | severity 沿官方 frontend 检查分层（missing/blank/type = Error；unknown-key/bad-dependency/platforms = Warning），而 CLI 一律以终端 ERROR 渲染；文案除 `missing-product`（官方原文）外为自有精简版。规则集与锚点经 2026-12-18 探测矩阵（39 例，单元测试锁定）验证 | 升级时按规则重跑探测矩阵；仅当 CLI 规则语义（而非 severity）变化时才调整 |
 | 不生成二进制产物：launcher PNG / `Assets.xcassets` / `.mcp.json`；`{{kotlin.scripts}}` 锚点不携带 | 文本生成器能力边界；宿主把 unknown 字段渲染为空 | 宿主引擎支持二进制/资源输出后重审 |
 | iOS targets 未做构建验证 | 开发机仅 Windows | 有 macOS 可用性时补测 |
 | `git init` 留给宿主向导自带 checkbox | 宿主已有该功能 | — |

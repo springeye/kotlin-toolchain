@@ -76,6 +76,23 @@ The Chinese version of this file lives in
   `settings.springBoot`). Unknown `$names` and `@<platform>`-suffixed
   aliases keep the warning, matching the CLI's rejection.
 
+- **Every YAML diagnostic rule was re-verified rule-by-rule against CLI
+  0.15.0 (39-case probe matrix), removing a batch of false positives and
+  closing two false acceptances.** No longer flagged wrongly: trailing
+  `# comments` after values, dependency items, and top-level keys; quoted
+  keys (`"dependencies":` parses as the real key); the inline flow forms
+  (`product: {type: jvm/app}` is now validated exactly like the block
+  form, and its broken variants are now caught too); nested-options
+  dependency items (`- group:artifact:1.0:` and `- GAV:1.0: {exported:
+  true}`); a coordinate-looking item is no longer additionally reported
+  as an unknown key. Newly caught, as the CLI does: a Maven coordinate
+  with more than four parts; `product: {}` and a blank `type:` inside the
+  flow form. No longer accepted wrongly: `test-deps` is reported as an
+  unknown property (the CLI rejects it; only `test-settings` and
+  `test-dependencies` fold), and `test-dependencies:` items are checked like the
+  main dependency list. The "product missing" message now uses the
+  official CLI wording. Every probe case is locked by a unit test.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed

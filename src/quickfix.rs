@@ -530,7 +530,9 @@ fn is_bad_dependency_item(
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
 ) -> bool {
-    let item = item.trim();
+    // Trailing comments are stripped by the official parser (CLI-verified
+    // 2026-12-18, probe p08; mirrors diagnostics_check::dependencie_problem).
+    let item = crate::diagnostics_check::strip_comment(item.trim()).trim();
     if item.is_empty() || item.starts_with('#') {
         return false;
     }
@@ -549,7 +551,29 @@ fn is_bad_dependency_item(
         )
         .is_some();
     }
-    !is_maven_coordinate(item)
+    // `//<module>` 模块引用形态合法（CLI-verified 2026-12-17；与诊断侧
+    // dependencie_problem 的跳过保持同镜像）。
+    if item.starts_with("//") {
+        return false;
+    }
+    // 尾冒号 / 单行 flow 的映射形 opener（`- GAV:` + 嵌套键、
+    // `- GAV: {exported: true}`）是合法形态（CLI-verified 2026-12-18，
+    // 探测 p07/p39，与诊断侧同裁决）。
+    if let Some(base) = item.strip_suffix(':')
+        && crate::diagnostics_check::is_legal_coordinate(base.trim_end())
+    {
+        return false;
+    }
+    if let Some((head, _)) = item
+        .strip_suffix('}')
+        .and_then(|b| b.split_once(": {"))
+        && crate::diagnostics_check::is_legal_coordinate(head.trim())
+    {
+        return false;
+    }
+    // 坐标判定与诊断侧同一判定源（2..=4 段，CLI-verified 2026-12-18
+    // p18/p20/p28/p29）；原先本地的 ≥3 段启发式口径退役。
+    !crate::diagnostics_check::is_legal_coordinate(item)
 }
 
 /// invalid-product-type 的值位置：`(行, 值起列 UTF-16, 值终列, 值)`。
@@ -591,8 +615,14 @@ fn invalid_product_type_values(text: &str, selection: Range) -> Vec<(u32, u32, u
         let after = colon + 1;
         let rest = &trimmed[after..];
         let lead = rest.len() - rest.trim_start().len();
-        let value = rest.trim();
+        let value = crate::diagnostics_check::strip_comment(rest).trim();
         if value.is_empty() || legal.contains(&value) {
+            continue;
+        }
+        // 单行 flow product（`product: {type: …}`，CLI-verified 2026-12-18
+        // p05/p06）：type 在花括号内，整值替换会产生错误编辑，flow 形态
+        // 不提供该 quick-fix（诊断侧仍正常报 invalid-product-type）。
+        if value.starts_with('{') {
             continue;
         }
         let indent = line.len() - trimmed.len();
@@ -1862,11 +1892,20 @@ mod tests {
         assert!(!is_bad_dependency_item("$ktor.server.netty", &ktor_on, &ver));
         assert!(is_bad_dependency_item("$ktor.server.netty", &all_off, &ver));
         assert!(is_bad_dependency_item("$notabuiltin", &ktor_on, &ver));
-        // 形态引用始终合法；非法坐标仍 bad（quickfix 的坐标判定沿用既有
-        // is_maven_coordinate ≥3 段口径，与诊断侧 2..=5 段的差异为历史现状）。
+        // 形态引用始终合法；坐标判定与诊断侧同一判定源
+        // （is_legal_coordinate 2..=4 段，CLI-verified 2026-12-18 probe
+        // matrix p18/p20/p28/p29；注释剥离 p08）。
         assert!(!is_bad_dependency_item("$libs.x.y", &all_off, &ver));
         assert!(!is_bad_dependency_item("ch.qos.logback:logback-classic:1.5.38", &all_off, &ver));
+        assert!(!is_bad_dependency_item(
+            "ch.qos.logback:logback-classic:1.5.38 # core",
+            &all_off,
+            &ver
+        ));
+        assert!(!is_bad_dependency_item("org.example:lib", &all_off, &ver));
+        assert!(!is_bad_dependency_item("com.example:fake-lib:1.0:", &all_off, &ver));
         assert!(is_bad_dependency_item("kotlin-stdlib", &all_off, &ver));
+        assert!(is_bad_dependency_item("a:b:c:d:e", &all_off, &ver));
     }
 
     #[test]
