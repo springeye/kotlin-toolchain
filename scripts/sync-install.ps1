@@ -50,6 +50,23 @@ if ($iconField) {
     $iconSrc = Join-Path $repo $iconField
     if (Test-Path $iconSrc) { Copy-Item $iconSrc (Join-Path $pkg ($iconField.Replace("/", "\"))) -Force }
 }
+# generators/ 目录（contributes.projectGenerators 声明的生成器 TOML）整树进包——
+# manifest 引用了相对路径文件，缺了宿主报 "no such file in the plugin"。
+$generatorsSrc = Join-Path $repo "generators"
+if (Test-Path $generatorsSrc) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $pkg "generators") | Out-Null
+    Copy-Item (Join-Path $generatorsSrc "*") (Join-Path $pkg "generators") -Recurse -Force
+}
+# description-file / change-notes-file 等文档声明文件（相对仓库根的 .md）也进包。
+$descFile = [regex]::Match($manifest, '(?m)^\s*description-file\s*=\s*"([^"]+)"').Groups[1].Value
+if ($descFile) {
+    $descSrc = Join-Path $repo $descFile
+    if (Test-Path $descSrc) {
+        $descDst = Join-Path $pkg $descFile.Replace("/", "\")
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $descDst) | Out-Null
+        Copy-Item $descSrc $descDst -Force
+    }
+}
 
 # --- validate as the IDE would install it ---
 $check = openidea-plugin check $pkg 2>&1
