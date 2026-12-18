@@ -931,7 +931,7 @@ TESTS_SRC = r'''
     }
 
     #[test]
-    fn top_keys_module_covers_0_14_1() {
+    fn top_keys_module_covers_baseline() {
         let keys = ["product", DEPS_KEY, SETTINGS_KEY, "repositories", "aliases", "apply", "layout"];
         let top = top_keys(SchemaFile::Module);
         for k in keys {
@@ -1001,11 +1001,15 @@ TESTS_SRC = r'''
         assert!(mm.hidden, "module mavenPlugins hidden via HIDDEN_OVERRIDES (D3-2)");
         let internal = find(&[SETTINGS_KEY], "internal").expect("settings.internal");
         assert!(internal.hidden, "settings.internal must be hidden");
-        let dbg = find(&[SETTINGS_KEY, "ktor", "openApi"], "debug").expect("settings.ktor.openApi.debug");
-        assert!(dbg.hidden, "ktor openApi debug must be hidden");
-        assert!(!dbg.doc.is_empty(), "hidden keys keep their SchemaDoc");
-        let ld = find(&[SETTINGS_KEY, "ktor", "openApi"], "logDir").expect("settings.ktor.openApi.logDir");
-        assert!(ld.hidden, "ktor openApi logDir must be hidden");
+        // 0.15.0：settings.ktor.openApi.* 整节移除（KTC-6024 起的默认版本
+        // 大版本升级批次），hidden 契约锚点换为新增的 module.tasks（hidden
+        // 注记 "Tasks settings. Experimental and will be replaced"）。
+        let tasks = top_keys(SchemaFile::Module)
+            .into_iter()
+            .find(|e| e.name == "tasks")
+            .expect("module tasks (0.15.0)");
+        assert!(tasks.hidden, "module tasks must be hidden (0.15.0)");
+        assert!(!tasks.doc.is_empty(), "hidden keys keep their SchemaDoc");
         // @DeprecatedSchema（isError=true）prop：键仍合法入表，补全排除
         let lf = find(&[SETTINGS_KEY, "kotlin"], "languageFeatures").expect("settings.kotlin.languageFeatures");
         assert!(lf.hidden, "deprecated languageFeatures must be hidden, not dropped");

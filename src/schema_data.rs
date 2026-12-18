@@ -1720,62 +1720,12 @@ static N_NativeSettings: Node = Node {
     }],
 };
 
-static N_KtorOpenApiSettings: Node = Node {
-    entries: &[
-        Def {
-            name: "enabled",
-            kind: Kind::Bool,
-            doc: "Enables the Ktor compiler plugin for OpenAPI route annotation code generation, and adds the  `io.ktor:ktor-server-routing-openapi` runtime dependency (using the Ktor version from `settings.ktor.version`)",
-            since: Since::Stable,
-            hidden: false,
-            ptypes: &[],
-            child: None,
-        },
-        Def {
-            name: "codeInference",
-            kind: Kind::Bool,
-            doc: "Whether the compiler should try to infer OpenAPI metadata from the routing code.  Disable this if the inference produces incorrect results, or if you prefer to annotate your routes explicitly.",
-            since: Since::Stable,
-            hidden: false,
-            ptypes: &[],
-            child: None,
-        },
-        Def {
-            name: "onlyCommented",
-            kind: Kind::Bool,
-            doc: "Whether only routing calls with a preceding comment (KDoc or line comment) should be processed.  By default, all routing calls are processed except those explicitly marked with `@ignore`.",
-            since: Since::Stable,
-            hidden: false,
-            ptypes: &[],
-            child: None,
-        },
-        Def {
-            name: "debug",
-            kind: Kind::Bool,
-            doc: "Enables debug logging in the Ktor compiler plugin for OpenAPI",
-            since: Since::Stable,
-            hidden: true,
-            ptypes: &[],
-            child: None,
-        },
-        Def {
-            name: "logDir",
-            kind: Kind::Str,
-            doc: "The directory where the Ktor compiler plugin writes its debug log file (`ktor-compiler-debug.log`)  when `debug` is enabled. If not set, no debug log file is written.  At the moment, the directory must already exist.",
-            since: Since::Stable,
-            hidden: true,
-            ptypes: &[],
-            child: None,
-        },
-    ],
-};
-
 static N_KtorSettings: Node = Node {
     entries: &[
         Def {
             name: "enabled",
             kind: Kind::Bool,
-            doc: "Enable the Ktor server framework. This adds a BOM and catalog entries for Ktor libraries, and  optionally enables the Ktor compiler plugin for OpenAPI generation.",
+            doc: "Enable the Ktor server framework. This is just a convenience to generate library catalog entries for Ktor libraries.",
             since: Since::Stable,
             hidden: false,
             ptypes: &[],
@@ -1798,15 +1748,6 @@ static N_KtorSettings: Node = Node {
             hidden: false,
             ptypes: &[],
             child: None,
-        },
-        Def {
-            name: "openApi",
-            kind: Kind::Object,
-            doc: "Configures the generation of [OpenAPI](https://ktor.io/docs/openapi-spec-generation.html)  specifications based on the Ktor routing code, using the Ktor compiler plugin.",
-            since: Since::Stable,
-            hidden: false,
-            ptypes: &[],
-            child: Some(&N_KtorOpenApiSettings),
         },
     ],
 };
@@ -2194,6 +2135,15 @@ static N_Module: Node = Node {
             child: None,
         },
         Def {
+            name: "tasks",
+            kind: Kind::Object,
+            doc: "Tasks settings. Experimental and will be replaced",
+            since: Since::Stable,
+            hidden: true,
+            ptypes: &[],
+            child: None,
+        },
+        Def {
             name: "layout",
             kind: Kind::Enum(&["default", "maven-like", "amper"]),
             doc: "File layout of the module. [Read more](https://www.jetbrains.com/help/amper/advanced/maven-like-layout)",
@@ -2385,7 +2335,7 @@ mod tests {
     }
 
     #[test]
-    fn top_keys_module_covers_0_14_1() {
+    fn top_keys_module_covers_baseline() {
         let keys = [
             "product",
             DEPS_KEY,
@@ -2481,13 +2431,15 @@ mod tests {
         );
         let internal = find(&[SETTINGS_KEY], "internal").expect("settings.internal");
         assert!(internal.hidden, "settings.internal must be hidden");
-        let dbg =
-            find(&[SETTINGS_KEY, "ktor", "openApi"], "debug").expect("settings.ktor.openApi.debug");
-        assert!(dbg.hidden, "ktor openApi debug must be hidden");
-        assert!(!dbg.doc.is_empty(), "hidden keys keep their SchemaDoc");
-        let ld = find(&[SETTINGS_KEY, "ktor", "openApi"], "logDir")
-            .expect("settings.ktor.openApi.logDir");
-        assert!(ld.hidden, "ktor openApi logDir must be hidden");
+        // 0.15.0：settings.ktor.openApi.* 整节移除（KTC-6024 起的默认版本
+        // 大版本升级批次），hidden 契约锚点换为新增的 module.tasks（hidden
+        // 注记 "Tasks settings. Experimental and will be replaced"）。
+        let tasks = top_keys(SchemaFile::Module)
+            .into_iter()
+            .find(|e| e.name == "tasks")
+            .expect("module tasks (0.15.0)");
+        assert!(tasks.hidden, "module tasks must be hidden (0.15.0)");
+        assert!(!tasks.doc.is_empty(), "hidden keys keep their SchemaDoc");
         // @DeprecatedSchema（isError=true）prop：键仍合法入表，补全排除
         let lf = find(&[SETTINGS_KEY, "kotlin"], "languageFeatures")
             .expect("settings.kotlin.languageFeatures");
