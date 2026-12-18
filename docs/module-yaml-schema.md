@@ -64,11 +64,14 @@ byte-level verification results.
   `hidden: true` (new Def/Entry field). They remain legal keys (diagnostics do
   not report unknown-key) but the completion side filters them uniformly:
   `all_top_keys` (schema_keys.rs) and `schema_subkeys` (completion.rs) exclude
-  hidden; retired keys are excluded by name. 9 hidden entries total:
-  module/project-level mavenPlugins (module-level explicitly registered via
-  the generator's `HIDDEN_OVERRIDES` — the schema source annotates the
-  project level only), settings internal, ktor openApi debug/logDir, the
+  hidden; retired keys are excluded by name. 9 hidden entries total
+  (0.15.0 baseline): module/project-level mavenPlugins (module-level
+  explicitly registered via the generator's `HIDDEN_OVERRIDES` — the schema
+  source annotates the project level only), settings internal, module
+  tasks (new in 0.15.0, "Experimental and will be replaced"), the
   deprecated kotlin.languageFeatures / android.maxSdk / publishing.name.
+  The 0.14.1-era `ktor openApi` debug/logDir pair no longer exists — the
+  upstream 0.15.0 removed the whole `settings.ktor.openApi` section.
   Open point: `@DeprecatedSchema(isError=false)` keys (serialization.format,
   publishing.name) are suspected to render as strikethrough-degraded rather
   than excluded in the official plugin; we currently exclude them simply,
@@ -162,12 +165,13 @@ Conclusions (module.md 40 key surfaces vs schema 218 paths; project.md 2 vs 4):
 
 - **① Documented but unreachable in schema: 0 entries** — no extraction gaps
   at heading granularity; schema data needs no change.
-- **② In schema but not covered by documentation headings**: 172 visible
+- **② In schema but not covered by documentation headings**: 171 visible
   entries are expected (leaf keys are documented in tables, not headings);
-  7 hidden entries are expected (hidden keys never appear in the official
-  docs: kotlin.languageFeatures, kotlin.serialization.format, android.maxSdk,
-  publishing.name, ktor.openApi.debug/logDir, settings internal and its
-  subkeys).
+  8 hidden entries are expected after the 0.15.0 re-run (hidden keys never
+  appear in the official docs: kotlin.languageFeatures,
+  kotlin.serialization.format, android.maxSdk, publishing.name,
+  module.tasks, settings internal and its subkeys; the 0.14.1-era
+  ktor.openApi.debug/logDir pair was removed upstream in 0.15.0).
 - **③ Documented but hidden in schema: 1 entry** — module-level mavenPlugins
   (the docs mark it prototype and point to project.yaml only, confirming the
   HIDDEN_OVERRIDES decision).
