@@ -85,6 +85,61 @@ plugin itself does no compiler integration (see
   `Convert Project`, `Jaeger`, custom `kotlin do` commands, and a
   `Show Problems` diagnostic entry point.
 
+## Screenshots
+
+### New Project wizard
+
+![New Project wizard with the Kotlin (Toolchain) generator selected](assets/screenshots/01-wizard-entry.png)
+
+The "Kotlin (Toolchain)" generator with the Kotlin Multiplatform template and
+per-platform checkboxes (Android, iOS, Desktop, Web, Server).
+
+![A generated Kotlin Multiplatform project](assets/screenshots/03-wizard-result.png)
+
+A freshly generated project: platform-specific app modules, `core` library,
+`server`, and the pinned wrapper scripts (`kotlin` / `kotlin.bat`) at the root.
+
+### YAML completion
+
+![Built-in catalogue alias completion](assets/screenshots/05-completion-builtin.png)
+
+Typing `$` in a dependency list offers the built-in catalogue aliases
+(`$ktor.*`, `$compose.*`, …) with their icons and type annotations.
+
+![Catalog reference completion](assets/screenshots/06-completion-catalog.png)
+
+Typing `$libs.` offers the keys declared in `libs.versions.toml` alongside the
+built-in aliases, with Gradle-alias normalization (dots and dashes).
+
+### Kotlin Modules tool window
+
+![Kotlin Modules tool window](assets/screenshots/08-module-tree.png)
+
+A read-only tree of every module with its platform annotation, a Libraries
+group, and lazily resolved catalog references.
+
+### Diagnostics & quick fixes
+
+![A bad-dependency diagnostic](assets/screenshots/10-diagnostic.png)
+
+A bare Maven coordinate in a dependency list is flagged against the CLI's
+rules; resolved catalog references show their GAV inlays.
+
+![The catalog quick fix with a live diff preview](assets/screenshots/11-quickfix.png)
+
+The quick fix converts a bare coordinate into a catalog reference, with a
+before/after preview.
+
+![Missing wrapper diagnostic](assets/screenshots/12-wrapper-missing.png)
+
+Without wrapper scripts at the project root the plugin reports the official
+wording, "Kotlin Toolchain is not configured".
+
+![CLI version compatibility hint](assets/screenshots/13-version-older-full.png)
+
+A wrapper pinned to an older CLI is reported against the modeled 0.15 schema,
+with the fix surfaced via Alt+Enter.
+
 ## Installation
 
 Build or download the plugin package and load it in OpenIDEA

@@ -117,8 +117,9 @@ no telemetry. The New Project generator derives no capabilities.
 
 ## Screenshots & demo
 
-See the repository README for screenshots and demo GIFs:
-<https://github.com/springeye/kotlin-toolchain#screenshots--demo>
+Screenshots (New Project wizard, YAML completion, the Kotlin Modules tool
+window, diagnostics and quick fixes) live in the repository README:
+<https://github.com/springeye/kotlin-toolchain#screenshots>
 
 ## Trademarks
 

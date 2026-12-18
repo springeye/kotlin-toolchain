@@ -64,7 +64,7 @@
 
 ## 截图与演示
 
-截图与演示动图见仓库 README：<https://github.com/springeye/kotlin-toolchain#screenshots--demo>
+截图（新建项目向导、YAML 补全、Kotlin Modules 工具窗、诊断与 quick fix）见仓库 README：<https://github.com/springeye/kotlin-toolchain#screenshots>
 
 ## 商标声明
 

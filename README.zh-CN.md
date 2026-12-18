@@ -24,6 +24,52 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **Kotlin Modules 工具窗**——项目模块只读树（应用模块挂根、库模块独立分组），IDE 模块图标、工具栏 refresh 按钮、双击打开模块 `module.yaml` 并停靠 `product` 行、依赖引用（`$libs.*`/`$catalog.*`）懒加载展开并解析为 catalog 坐标。
 - **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。
 
+## 截图
+
+### 新建项目向导
+
+![New Project 向导中选中 Kotlin (Toolchain) 生成器](assets/screenshots/01-wizard-entry.png)
+
+「Kotlin (Toolchain)」生成器：Kotlin Multiplatform 模板与逐平台勾选（Android、iOS、Desktop、Web、Server）。
+
+![生成的 Kotlin Multiplatform 工程](assets/screenshots/03-wizard-result.png)
+
+刚生成的工程：各平台 app 模块、`core` 库、`server`，以及工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`）。
+
+### YAML 补全
+
+![内建 catalog 别名补全](assets/screenshots/05-completion-builtin.png)
+
+在依赖列表键入 `$` 即得内建 catalog 别名（`$ktor.*`、`$compose.*` 等），带图标与类型标注。
+
+![catalog 引用补全](assets/screenshots/06-completion-catalog.png)
+
+键入 `$libs.` 列出 `libs.versions.toml` 中声明的键（与内建别名并列），含 Gradle 别名归一（点/横线双形态）。
+
+### Kotlin Modules 工具窗
+
+![Kotlin Modules 工具窗](assets/screenshots/08-module-tree.png)
+
+全部模块的只读树：平台标注、Libraries 分组、懒加载解析的 catalog 引用。
+
+### 诊断与 quick fix
+
+![bad-dependency 诊断](assets/screenshots/10-diagnostic.png)
+
+依赖列表中的裸 Maven 坐标按 CLI 规则标红；已解析的 catalog 引用以 inlay 显示 GAV。
+
+![catalog quick fix 与实时 diff 预览](assets/screenshots/11-quickfix.png)
+
+quick fix 将裸坐标转换为 catalog 引用，带修改前后预览。
+
+![wrapper 缺失诊断](assets/screenshots/12-wrapper-missing.png)
+
+工程根缺少 wrapper 脚本时按官方原文提示「Kotlin Toolchain is not configured」。
+
+![CLI 版本兼容提示](assets/screenshots/13-version-older-full.png)
+
+wrapper pin 的 CLI 版本低于建模的 0.15 schema 时给出提示，修复入口在 Alt+Enter。
+
 ## 安装
 
 构建或下载插件包后在 OpenIDEA 中加载（`Settings › Plugins`），开发期可 link 本仓库目录：
