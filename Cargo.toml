@@ -14,12 +14,12 @@ description = "Kotlin Toolchain plugin for OpenIDEA: schema-driven YAML editing,
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Pin the 1.23-era SDK rev (wit `package openidea:plugin@1.23.0`, last commit
-# fe8cad305 2026-12-14): the latest stable IDE release (v0.1.60) and its
-# openidea-plugin CLI still speak API 1.23, and a 1.24-built component is
-# rejected by both (`check` + registry CI). Bump only when the stable host
-# release moves to 1.24.
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "fe8cad305" }
+# Pin the 1.24-era SDK rev (wit `package openidea:plugin@1.24.0`, the v0.1.61
+# stable tag 2ecabf4af72cdefcf5dbc08b31f436fc262ad26e): the latest stable IDE
+# release (v0.1.61) and its openidea-plugin CLI speak API 1.24. Keep the rev
+# pinned to the stable tag; do not follow main (nightlies may already carry a
+# newer wit package).
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "2ecabf4af72cdefcf5dbc08b31f436fc262ad26e" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
