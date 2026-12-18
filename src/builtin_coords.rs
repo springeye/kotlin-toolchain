@@ -12,8 +12,11 @@
 //!   `SystemInfo.familyArch`（如 windows-x64）。wasm 插件无宿主主机信息 API，
 //!   坐标以 `{hostArch}` 占位显示。
 //! - `compose.material3`：官方在 CMP 1.9.0–1.13.0 区间按发布信息派生独立
-//!   material3 版本（composeMaterial3VersionForCMPVersion）。此处直接用
-//!   compose.version（其余区间官方就是对齐语义）。
+//!   material3 版本（`composeMaterial3VersionForCMPVersion`，官方 catalogs/
+//!   CatalogKt.kt:50-114）。已逐字对齐该派生链（见
+//!   `material3_version_for_cmp`），仅版本比较器为 Maven
+//!   `ComparableVersion` 的受限复刻（判定链锚点均为 `1.x.0[-betaNN]`
+//!   形态，受限域内语义等价）。
 
 /// 别名 → (坐标 group:module 静态部分, 版本来源 settings 点路径)。
 pub struct BuiltinCoord {
@@ -1350,10 +1353,110 @@ pub fn builtin_gav(alias: &str, version_of: &dyn Fn(&str) -> Option<String>) -> 
     }
     // 含 `{hostArch}` 占位的坐标（currentOs）原样展示：官方按运行主机拼尾段，
     // wasm 插件无宿主主机信息 API。
+    // material3 特例：官方 `composeMaterial3VersionForCMPVersion`（libraries-
+    // amper org.jetbrains.amper.frontend.catalogs.CatalogKt.kt:50-114，
+    // Apache-2.0）在 CMP 1.9.0–1.13.0 区间按发布信息派生独立 material3 版本；
+    // 判定链逐字对齐，Some(derived) 取派生值，None = 对齐 compose 版本。
     Some(match version_of(c.version_feature) {
-        Some(v) => format!("{}:{v}", c.coords),
+        Some(v) => {
+            let v = if c.alias == "compose.material3" {
+                match material3_version_for_cmp(&v) {
+                    Some(derived) => derived.to_string(),
+                    None => v,
+                }
+            } else {
+                v
+            };
+            format!("{}:{v}", c.coords)
+        }
         None => c.coords.to_string(),
     })
+}
+
+/// CMP → material3 版本派生：官方 `composeMaterial3VersionForCMPVersion`
+/// 逐字对齐（if 链顺序、比较锚点、固定派生值均与官方一致）。返回
+/// `Some(固定值)` = 派生独立版本；`None` = material3 对齐 compose 版本。
+fn material3_version_for_cmp(compose: &str) -> Option<&'static str> {
+    if cmp_maven_ge(compose, "1.13.0-beta01") {
+        None // alignedWithComposeVersion
+    } else if compose.contains("alpha") {
+        None // alignedWithComposeVersion
+    } else if cmp_maven_ge(compose, "1.12.0") {
+        Some("1.12.0-alpha03") // derivedFromComposeVersion
+    } else if cmp_maven_ge(compose, "1.11.0") {
+        Some("1.11.0-alpha07")
+    } else if cmp_maven_ge(compose, "1.10.0-beta02") {
+        Some("1.10.0-alpha05")
+    } else if compose == "1.10.0-beta01" {
+        Some("1.10.0-alpha04")
+    } else if compose == "1.9.3" {
+        Some("1.9.0")
+    } else if compose == "1.9.2" {
+        Some("1.9.0")
+    } else if compose == "1.9.1" {
+        Some("1.9.0")
+    } else if compose == "1.9.0" {
+        Some("1.8.2")
+    } else {
+        None // alignedWithComposeVersion
+    }
+}
+
+/// Maven `ComparableVersion` 的受限复刻：解析 `(数字段, qualifier)` 并给出
+/// `>= bound` 判定。qualifier rank（官方 ComparableVersion 顺序的子集）：
+/// dev < alpha/a < beta/b < milestone/m < rc/cr < snapshot < release(无
+/// qualifier) < sp < 未知。qualifier 尾部数字参与比较（beta01 < beta02）。
+/// 受限域声明：material3 判定链的锚点均为 `1.x.0[-betaNN]` 形态，本实现
+/// 不追求完整 ComparableVersion（hyphen 分段、build号等边缘形态不在域内）。
+fn cmp_maven_ge(value: &str, bound: &str) -> bool {
+    fn parse(s: &str) -> Option<(Vec<u32>, (u8, u32))> {
+        fn rank(q: &str) -> u8 {
+            match q {
+                "dev" => 0,
+                "alpha" | "a" => 1,
+                "beta" | "b" => 2,
+                "milestone" | "m" => 3,
+                "rc" | "cr" => 4,
+                "snapshot" => 5,
+                "sp" => 7,
+                _ => 8, // 未知 qualifier 排 release 之后（Maven 同向）。
+            }
+        }
+        let mut nums = Vec::new();
+        let mut qual: (u8, u32) = (6, 0); // 无 qualifier = release。
+        for seg in s.split(['.', '-']) {
+            if seg.is_empty() {
+                continue;
+            }
+            let letters: String = seg.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            let digits: String = seg.chars().skip_while(|c| c.is_ascii_alphabetic()).collect();
+            if letters.is_empty() {
+                nums.push(digits.parse::<u32>().ok()?);
+            } else if digits.is_empty() {
+                qual = (rank(&letters.to_ascii_lowercase()), 0);
+            } else {
+                qual = (
+                    rank(&letters.to_ascii_lowercase()),
+                    digits.parse::<u32>().unwrap_or(0),
+                );
+            }
+        }
+        if nums.is_empty() {
+            return None;
+        }
+        Some((nums, qual))
+    }
+    let (Some((na, qa)), Some((nb, qb))) = (parse(value), parse(bound)) else {
+        return false;
+    };
+    for i in 0..na.len().max(nb.len()) {
+        let x = na.get(i).copied().unwrap_or(0);
+        let y = nb.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    qa >= qb
 }
 
 #[cfg(test)]
@@ -1429,5 +1532,135 @@ mod tests {
             .map(|a| a.name)
             .collect();
         assert!(missing.is_empty(), "coords 表缺条: {missing:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // material3 派生链（官方 composeMaterial3VersionForCMPVersion 逐字对齐，
+    // 锚点与分支顺序即官方 catalogs/CatalogKt.kt:50-114）。
+    // ------------------------------------------------------------------
+
+    fn m3(compose: &str) -> String {
+        let version_of = |f: &str| (f == "compose").then(|| compose.to_string());
+        builtin_gav("compose.material3", &version_of).expect("material3 gav")
+    }
+
+    #[test]
+    fn material3_aligned_when_ge_1_13_0_beta01() {
+        // release > beta01，以及边界相等。
+        assert_eq!(m3("1.15.0"), "org.jetbrains.compose.material:material3:1.15.0");
+        assert_eq!(m3("1.13.0"), "org.jetbrains.compose.material:material3:1.13.0");
+        assert_eq!(
+            m3("1.13.0-beta01"),
+            "org.jetbrains.compose.material:material3:1.13.0-beta01"
+        );
+    }
+
+    #[test]
+    fn material3_alpha_always_aligned() {
+        assert_eq!(
+            m3("1.12.0-alpha01"),
+            "org.jetbrains.compose.material:material3:1.12.0-alpha01"
+        );
+        assert_eq!(
+            m3("1.9.0-alpha02"),
+            "org.jetbrains.compose.material:material3:1.9.0-alpha02"
+        );
+    }
+
+    #[test]
+    fn material3_derived_between_1_12_and_1_13() {
+        assert_eq!(
+            m3("1.12.9"),
+            "org.jetbrains.compose.material:material3:1.12.0-alpha03"
+        );
+        assert_eq!(
+            m3("1.12.0"),
+            "org.jetbrains.compose.material:material3:1.12.0-alpha03"
+        );
+    }
+
+    #[test]
+    fn material3_derived_between_1_11_and_1_12() {
+        assert_eq!(
+            m3("1.11.0"),
+            "org.jetbrains.compose.material:material3:1.11.0-alpha07"
+        );
+        assert_eq!(
+            m3("1.11.5"),
+            "org.jetbrains.compose.material:material3:1.11.0-alpha07"
+        );
+    }
+
+    #[test]
+    fn material3_derived_between_1_10_beta02_and_1_11() {
+        // >= 1.10.0-beta02（含边界与 beta03 > beta02 的 qualifier 数字比较）。
+        assert_eq!(
+            m3("1.10.0-beta02"),
+            "org.jetbrains.compose.material:material3:1.10.0-alpha05"
+        );
+        assert_eq!(
+            m3("1.10.0-beta03"),
+            "org.jetbrains.compose.material:material3:1.10.0-alpha05"
+        );
+        assert_eq!(
+            m3("1.10.0"),
+            "org.jetbrains.compose.material:material3:1.10.0-alpha05"
+        );
+    }
+
+    #[test]
+    fn material3_exact_1_10_0_beta01() {
+        assert_eq!(
+            m3("1.10.0-beta01"),
+            "org.jetbrains.compose.material:material3:1.10.0-alpha04"
+        );
+    }
+
+    #[test]
+    fn material3_1_9_x_table() {
+        assert_eq!(m3("1.9.3"), "org.jetbrains.compose.material:material3:1.9.0");
+        assert_eq!(m3("1.9.2"), "org.jetbrains.compose.material:material3:1.9.0");
+        assert_eq!(m3("1.9.1"), "org.jetbrains.compose.material:material3:1.9.0");
+        assert_eq!(m3("1.9.0"), "org.jetbrains.compose.material:material3:1.8.2");
+    }
+
+    #[test]
+    fn material3_below_1_9_non_alpha_aligned() {
+        assert_eq!(m3("1.8.2"), "org.jetbrains.compose.material:material3:1.8.2");
+    }
+
+    #[test]
+    fn material3_missing_version_keeps_bare_coords() {
+        let no_version = |_: &str| None;
+        assert_eq!(
+            builtin_gav("compose.material3", &no_version).as_deref(),
+            Some("org.jetbrains.compose.material:material3")
+        );
+    }
+
+    #[test]
+    fn material3_other_aliases_unaffected() {
+        // 同为 CMP 版本族的非 material3 别名不参与派生。
+        let version_of = |f: &str| (f == "compose").then(|| "1.12.5".to_string());
+        assert_eq!(
+            builtin_gav("compose.foundation", &version_of).as_deref(),
+            Some("org.jetbrains.compose.foundation:foundation:1.12.5")
+        );
+    }
+
+    #[test]
+    fn cmp_maven_ge_qualifier_boundaries() {
+        // 受限比较器自身的关键语义：qualifier 数字、release > beta、
+        // 相等（含 qualified 相等必须判 >= 成立——旧 version_lt 语义缺口）。
+        assert!(cmp_maven_ge("1.13.0", "1.13.0-beta01"));
+        assert!(cmp_maven_ge("1.13.0-beta01", "1.13.0-beta01"));
+        assert!(!cmp_maven_ge("1.13.0-alpha09", "1.13.0-beta01"));
+        assert!(cmp_maven_ge("1.10.0-beta03", "1.10.0-beta02"));
+        assert!(!cmp_maven_ge("1.10.0-beta01", "1.10.0-beta02"));
+        assert!(cmp_maven_ge("1.12.1", "1.12.0"));
+        assert!(cmp_maven_ge("1.12.0", "1.12.0"));
+        assert!(!cmp_maven_ge("1.11.9", "1.12.0"));
+        // 数字段长度补零：1.13 == 1.13.0。
+        assert!(cmp_maven_ge("1.13", "1.13.0"));
     }
 }
