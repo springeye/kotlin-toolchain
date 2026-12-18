@@ -12,17 +12,25 @@ change-notes = """
 ## 0.1.3
 
 ### English
-New Project wizard: create Kotlin Toolchain projects from any of the seven
-official templates (JVM CLI, Compose Desktop, Compose Android, Ktor Server,
-Spring Boot, KMP App, KMP Library) right from Welcome / File › New Project,
-with a JDK picker and a package name field for the KMP forms.
+New Project wizard mirroring the official `kotlin` CLI 0.15.0 flow: five
+entry forms — the parameterized Kotlin Multiplatform application (with a
+checkbox per target platform: Android, iOS, Desktop, Web, Server) and the
+four CLI templates (JVM console application, Kotlin Multiplatform library,
+Ktor server application, Spring Boot application). Generated skeletons match
+the CLI output, and every wizard label reuses the CLI's exact wording.
+The schema surface follows the official 0.15.0 sources (the
+`settings.ktor.openApi` section is no longer accepted) and `$compose.material3`
+version hints follow the official Compose-version derivation.
 Requires OpenIDEA 0.1.61 or newer.
 
 ### 中文
-新建项目向导：在 Welcome / File › New Project 中按七种官方模板（JVM CLI、
-Compose Desktop、Compose Android、Ktor Server、Spring Boot、KMP App、
-KMP Library）创建 Kotlin Toolchain 工程，附 JDK 选择器，KMP 形态带包名
-字段。需要 OpenIDEA 0.1.61 或更高。
+新建项目向导，复刻官方 `kotlin` CLI 0.15.0 交互流：五个入口形态——参数化
+Kotlin Multiplatform application（按目标平台逐项勾选：Android、iOS、
+Desktop、Web、Server）与四个 CLI 模板（JVM console application、Kotlin
+Multiplatform library、Ktor server application、Spring Boot application）。
+生成骨架与 CLI 产物一致，向导用语与 CLI 原文统一。schema 面跟随官方
+0.15.0 源码（不再接受 `settings.ktor.openApi` 段），`$compose.material3`
+版本提示按官方 Compose 版本派生规则。需要 OpenIDEA 0.1.61 或更高。
 
 ## 0.1.2
 
@@ -87,9 +95,11 @@ required = ["project.read", "project.write", "process:kotlin", "events", "storag
 optional = ["code.semantics", "process:powershell"]
 
 # New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
-# the host's built-in generators/*.toml schema and mirrors the seven official
-# kotlin-toolchain CLI template forms; it runs no program, so it derives no
-# capabilities. See generators/kotlin-toolchain.toml for the v1 scope notes.
+# the host's built-in generators/*.toml schema and mirrors the official
+# kotlin-toolchain CLI 0.15.0 flow (the parameterized KMP application with
+# per-platform checkboxes plus the four --from-template templates); it runs
+# no program, so it derives no capabilities. See generators/kotlin-toolchain.toml
+# for the v1 scope notes.
 [[contributes.projectGenerators]]
 path = "generators/kotlin-toolchain.toml"
 

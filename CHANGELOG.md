@@ -11,16 +11,44 @@ The Chinese version of this file lives in
 ### Added
 
 - **New Project wizard** — Welcome / File › New Project › Kotlin now offers
-  a "Kotlin (Toolchain)" entry that creates a ready-to-open project from any
-  of the seven official Kotlin Toolchain templates: JVM CLI, Compose
-  Desktop, Compose Android, Ktor Server, Spring Boot, Kotlin Multiplatform
-  App (desktop app + shared + core modules) and Kotlin Multiplatform
-  Library, with a JDK picker and a package name field for the KMP forms.
-  The generator writes plain-text skeletons; binary artifacts of the full
-  official scaffold (iOS Xcode projects, launcher icons) are not part of
-  the generated output.
+  a "Kotlin (Toolchain)" entry that mirrors the official `kotlin` CLI 0.15.0
+  interactive flow. Five entry forms are offered: the parameterized Kotlin
+  Multiplatform application and the four CLI templates (JVM console
+  application, Kotlin Multiplatform library, Ktor server application,
+  Spring Boot application). The generated skeleton uses the same file
+  contents, project layout, and README wording as the CLI writes, with the
+  CLI 0.15.0 wrapper scripts pinned to the official checksum.
+
+- **Platform picker for the KMP application** — the wizard shows a checkbox
+  per target platform, the same five the CLI's `--target-platform` accepts:
+  Android, iOS, Desktop (fast UI development with Compose Hot Reload),
+  Web (Wasm), and Server (Ktor). The generated `project.yaml`, module
+  layout (including the `app/` grouping and the `core` module when a server
+  is selected), shared-module platform sets, and README all follow the
+  selection exactly as the CLI produces them for the same combination. A
+  server-only selection is better served by the Ktor template — the wizard
+  hint says so, and the shared module is still emitted (unlike the CLI).
+  Binary artifacts of the full official scaffold (launcher icon PNGs, iOS
+  asset-catalog images) are not part of the generated output; every text
+  file, including the iOS Xcode project, is.
+
+- **CLI-aligned wording** — every wizard label, option, and hint reuses the
+  CLI's exact phrasing ("Project id", the platform display names, the
+  template labels), so the IDE flow reads like the command-line one.
 
 ### Changed
+
+- The schema surface follows the official 0.15.0 sources: the
+  `settings.ktor.openApi` section was removed upstream, so its keys
+  (`enabled`, `codeInference`, `onlyCommented`, `debug`, `logDir`) are no
+  longer accepted in `module.yaml` and completion no longer offers them; a
+  hidden `module.tasks` key is now recognized. The version-catalog aliases
+  are unchanged.
+
+- Version hints for `$compose.material3` now follow the official
+  derivation from the Compose Multiplatform version (aligned from 1.13.0
+  beta onward, fixed official versions for the 1.9.0–1.12.x window), so
+  the resolved coordinates match what the official toolchain builds with.
 
 - This release requires OpenIDEA 0.1.61 or newer; the 0.1.60 host is no
   longer supported.

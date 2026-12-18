@@ -43,12 +43,15 @@ plugin itself does no compiler integration (see
   dangling `apply` reference fixes, mirroring the official Amper intentions.
 - **New Project wizard generator** (API 1.24, OpenIDEA 0.1.61+) — a
   "Kotlin (Toolchain)" entry in Welcome / File › New Project › Kotlin that
-  scaffolds a project from any of the seven official template forms (JVM CLI,
-  Compose Desktop, Compose Android, Ktor Server, Spring Boot, KMP App with
-  desktopApp/shared/core modules, KMP Library), with the official template
-  contents, a JDK picker, and a package field for the KMP forms. Declared as
-  `[[contributes.projectGenerators]]` (see `generators/kotlin-toolchain.toml`
-  for the v1 scope notes); it runs no program and needs no capabilities.
+  mirrors the official `kotlin` CLI 0.15.0 flow: the parameterized Kotlin
+  Multiplatform application (with a checkbox per target platform — Android,
+  iOS, Desktop, Web, Server — the same five `--target-platform` accepts)
+  plus the four CLI templates (JVM console application, Kotlin Multiplatform
+  library, Ktor server application, Spring Boot application). Generated
+  skeletons match the CLI output file-for-file, and the wizard reuses the
+  CLI's exact wording. Declared as `[[contributes.projectGenerators]]` (see
+  `generators/kotlin-toolchain.toml` for the v1 scope notes); it runs no
+  program and needs no capabilities.
 - **Run/test configurations** — per-module `kotlin run` / `kotlin test`
   configurations exported from `project.yaml` / `module.yaml`, with
   platform-specific run targets for app products and Compose Hot-Reload

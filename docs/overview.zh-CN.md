@@ -46,9 +46,9 @@
 
 ## 新建项目向导生成器（OpenIDEA 0.1.61+）
 
-- Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口：按七种官方模板形态创建工程骨架——JVM CLI、Compose Desktop、Compose Android、Ktor Server、Spring Boot、KMP App（desktopApp + shared + core 多模块）、KMP Library。
-- 内容取官方模板原文（对照 CLI 自身 templates.json 资源清单核验），附 JDK 选择字段，KMP 形态另有包名字段。经 `[[contributes.projectGenerators]]` 声明；不运行程序、零能力授权。
-- 全部生成骨架经 `kotlin build` 实测验证。
+- Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口，复刻官方 `kotlin` CLI 0.15.0 交互流：参数化 Kotlin Multiplatform application（按目标平台逐项勾选——Android、iOS、Desktop、Web、Server，与 CLI `--target-platform` 的五个平台一致，模块布局、`app/` 分组与 `core` 模块按 CLI 同组合产物生成），加四个 CLI 模板：JVM console application、Kotlin Multiplatform library、Ktor server application、Spring Boot application。
+- 内容取官方模板原文（13 个生成组合逐文件对照 CLI 0.15.0 实测产物核验），附 JDK 选择字段与带 CLI 校验规则的 Project id 字段。经 `[[contributes.projectGenerators]]` 声明；不运行程序、零能力授权。
+- 全部文本文件（含 iOS Xcode 工程）都会生成；唯一省略是启动图标 PNG 与 iOS 资源目录图片。
 
 ## 项目树图标
 

@@ -74,14 +74,20 @@ is `springeye.kotlin-toolchain`.
 ## New Project wizard generator (OpenIDEA 0.1.61+)
 
 - A "Kotlin (Toolchain)" entry in Welcome / File › New Project › Kotlin that
-  scaffolds a project from any of the seven official template forms: JVM
-  CLI, Compose Desktop, Compose Android, Ktor Server, Spring Boot, KMP App
-  (desktopApp + shared + core modules) and KMP Library.
-- Official template contents (verified against the CLI's own templates.json
-  resource lists), a JDK picker, and a package field for the KMP forms.
-  Declared via `[[contributes.projectGenerators]]`; runs no program and
-  needs no capabilities.
-- Every generated skeleton is verified with `kotlin build`.
+  mirrors the official `kotlin` CLI 0.15.0 flow: the parameterized Kotlin
+  Multiplatform application (a checkbox per target platform — Android, iOS,
+  Desktop, Web, Server — the same five `--target-platform` accepts, driving
+  the module layout, the `app/` grouping and the `core` module exactly as
+  the CLI writes them) plus the four CLI templates: JVM console application,
+  Kotlin Multiplatform library, Ktor server application, and Spring Boot
+  application.
+- Official template contents (verified file-for-file against CLI 0.15.0
+  output across 13 generation combinations), a JDK picker, and a Project id
+  field with the CLI's validation pattern. Declared via
+  `[[contributes.projectGenerators]]`; runs no program and needs no
+  capabilities.
+- Every generated text file, including the iOS Xcode project, is produced;
+  launcher icon PNGs and the iOS asset-catalog images are the only omissions.
 
 ## Project tree icons
 

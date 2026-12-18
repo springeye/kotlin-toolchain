@@ -8,14 +8,37 @@
 ### 新增
 
 - **新建项目向导**——Welcome / File › New Project › Kotlin 下新增
-  「Kotlin (Toolchain)」入口，按七种官方 Kotlin Toolchain 模板创建可立即
-  打开的工程：JVM CLI、Compose Desktop、Compose Android、Ktor Server、
-  Spring Boot、Kotlin Multiplatform App（desktop app + shared + core
-  多模块）与 Kotlin Multiplatform Library，附 JDK 选择器，KMP 形态带包名
-  字段。生成器产出纯文本工程骨架；官方完整脚手架中的二进制产物
-  （iOS Xcode 工程、启动图标）不在生成范围内。
+  「Kotlin (Toolchain)」入口，复刻官方 `kotlin` CLI 0.15.0 交互流。提供
+  五个入口形态：参数化 Kotlin Multiplatform application，以及四个 CLI
+  模板（JVM console application、Kotlin Multiplatform library、Ktor
+  server application、Spring Boot application）。生成的工程骨架与 CLI
+  写出的文件内容、工程布局、README 用语逐字一致，wrapper 脚本固定为
+  官方校验和的 CLI 0.15.0 版本。
+
+- **KMP application 平台选择**——向导按目标平台逐项展示复选框，与 CLI
+  `--target-platform` 接受的五个平台一致：Android、iOS、Desktop（快速
+  UI 开发，支持 Compose Hot Reload）、Web (Wasm)、Server (Ktor)。生成的
+  `project.yaml`、模块布局（含 `app/` 分组与选中 Server 时的 `core`
+  模块）、shared 模块平台集、README 全部按所选组合产出，与 CLI 对同一
+  组合的产物一致。纯 Server 需求更适合 Ktor 模板——向导提示会说明，
+  此时 shared 模块仍会生成（与 CLI 不同）。官方完整脚手架中的二进制
+  产物（启动图标 PNG、iOS 资源目录图片）不在生成范围内；其余全部文本
+  文件（含 iOS Xcode 工程）都会生成。
+
+- **用语与 CLI 对齐**——向导的每个标签、选项与提示均复用 CLI 的原文
+  （「Project id」、平台显示名、模板标签），IDE 流程与命令行流程读感
+  一致。
 
 ### 变更
+
+- schema 面跟随官方 0.15.0 源码：上游已移除 `settings.ktor.openApi` 段，
+  其键（`enabled`、`codeInference`、`onlyCommented`、`debug`、`logDir`）
+  不再被 `module.yaml` 接受，补全也不再提供；同时识别新的隐藏键
+  `module.tasks`。版本 catalog 别名无变化。
+
+- `$compose.material3` 的版本提示改为按官方规则从 Compose Multiplatform
+  版本派生（1.13.0 beta 起与 compose 版本对齐，1.9.0–1.12.x 窗口取官方
+  固定版本），解析出的坐标与官方工具链构建时一致。
 
 - 本版本需要 OpenIDEA 0.1.61 或更高；不再支持 0.1.60 宿主。
 
