@@ -36,6 +36,16 @@ The Chinese version of this file lives in
   CLI's exact phrasing ("Project id", the platform display names, the
   template labels), so the IDE flow reads like the command-line one.
 
+- **Wrapper-driven runs & compatibility checks** — run/test configurations
+  drive the project's own pinned `kotlin` wrapper scripts (`kotlin.bat` /
+  `kotlin` at the project root, the self-bootstrapping pair every CLI
+  product layout writes), falling back to a global `kotlin` on PATH when
+  they are absent. The CLI version for the completion gates is read from
+  the wrapper pin (no process spawned). Diagnostics report a missing
+  wrapper ("Kotlin Toolchain is not configured", the official inspection
+  wording) and flag CLI versions older or newer than the modeled 0.15
+  schema; a quick fix adds the missing wrapper scripts.
+
 ### Changed
 
 - The schema surface follows the official 0.15.0 sources: the

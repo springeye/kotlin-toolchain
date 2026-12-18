@@ -55,7 +55,17 @@ plugin itself does no compiler integration (see
 - **Run/test configurations** — per-module `kotlin run` / `kotlin test`
   configurations exported from `project.yaml` / `module.yaml`, with
   platform-specific run targets for app products and Compose Hot-Reload
-  entries.
+  entries. They drive the project's own pinned wrapper scripts when present
+  (see below), falling back to a global `kotlin` on PATH otherwise.
+- **Wrapper support** — the CLI writes self-bootstrapping `kotlin.bat` /
+  `kotlin` scripts pinning the exact CLI version to every project root;
+  the plugin drives them for runs/tests, reads the pinned version for the
+  completion gates (zero process spawns), reports a missing wrapper
+  ("Kotlin Toolchain is not configured", the official inspection wording)
+  and CLI versions outside the modeled 0.15 schema as diagnostics, and
+  offers a quick fix that adds the missing scripts. (A quick-fix-created
+  sh script still needs `chmod +x` on Unix — the CLI-created pair is
+  unaffected.)
 - **Project tree icons** — Amper config files (`module.yaml`, `project.yaml`,
   `plugin.yaml`, `*.module-template.yaml`) carry the Kotlin Toolchain logo;
   each module directory shows its platform icon (Android, iOS, JVM, …),

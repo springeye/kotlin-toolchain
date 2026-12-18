@@ -29,6 +29,14 @@
   （「Project id」、平台显示名、模板标签），IDE 流程与命令行流程读感
   一致。
 
+- **wrapper 驱动的运行与兼容检查**——run/test 配置优先经工程自身的
+  `kotlin` wrapper 脚本运行（工程根的 `kotlin.bat` / `kotlin`，即所有
+  CLI 产物形态都会写出的自举脚本对），缺失时回退全局 PATH 上的
+  `kotlin`。补全的 CLI 版本门控优先读 wrapper pin（零进程派生）。诊断在
+  wrapper 缺失时提示「Kotlin Toolchain is not configured」（官方
+  inspection 原文），并对相对插件建模 0.15 schema 偏老/偏新的 CLI 版本
+  给出提示；quick fix 可一键补齐缺失的 wrapper 脚本。
+
 ### 变更
 
 - schema 面跟随官方 0.15.0 源码：上游已移除 `settings.ktor.openApi` 段，

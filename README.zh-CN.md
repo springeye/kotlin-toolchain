@@ -18,7 +18,8 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **重命名**——`libs.versions.toml` catalog 键的跨文件重命名。
 - **Quick fix 与 intention**——最近键 rename、product 修复，以及官方重构面：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入模板、模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复，对齐官方 Amper intentions。
 - **新建项目向导生成器**（API 1.24，OpenIDEA 0.1.61+）——Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口，复刻官方 `kotlin` CLI 0.15.0 交互流：参数化 Kotlin Multiplatform application（按目标平台逐项勾选——Android、iOS、Desktop、Web、Server，与 CLI `--target-platform` 的五个平台一致），加四个 CLI 模板（JVM console application、Kotlin Multiplatform library、Ktor server application、Spring Boot application）。生成骨架与 CLI 产物逐文件一致，向导用语复用 CLI 原文。以 `[[contributes.projectGenerators]]` 声明（见 `generators/kotlin-toolchain.toml` 的 v1 范围注释）；不运行任何程序、不需要任何能力授权。
-- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。
+- **运行/测试配置**——从 `project.yaml` / `module.yaml` 导出每模块的 `kotlin run` / `kotlin test` 配置，app 型产品的平台专属运行目标，Compose Hot-Reload 配置。存在工程 wrapper 脚本时优先经其运行（见下），缺失时回退全局 PATH 上的 `kotlin`。
+- **wrapper 支持**——CLI 会在每个工程根写出自举脚本 `kotlin.bat` / `kotlin`（内嵌精确的 CLI 版本 pin）；插件在运行/测试时驱动它们，补全门控优先读 pin 值（零进程派生），wrapper 缺失（官方 inspection 原文「Kotlin Toolchain is not configured」）与超出插件建模 0.15 schema 的 CLI 版本以诊断提示，并提供一键补齐缺失脚本的 quick fix。（quick fix 在 Unix 上补建的 sh 脚本仍需 `chmod +x`——CLI 创建的脚本对不受影响。）
 - **项目树图标**——Amper 配置文件（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；每个模块目录显示其平台图标（Android、iOS、JVM 等），与运行配置类型映射一致；库模块/未知产品目录（如 KMP `shared`）与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
 - **Kotlin Modules 工具窗**——项目模块只读树（应用模块挂根、库模块独立分组），IDE 模块图标、工具栏 refresh 按钮、双击打开模块 `module.yaml` 并停靠 `product` 行、依赖引用（`$libs.*`/`$catalog.*`）懒加载展开并解析为 catalog 坐标。
 - **CLI 命令**——`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（从七个官方模板形态之一生成 `module.yaml` 骨架）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令，以及 `Show Problems` 诊断入口。

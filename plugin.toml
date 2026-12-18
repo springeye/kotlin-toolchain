@@ -18,6 +18,9 @@ checkbox per target platform: Android, iOS, Desktop, Web, Server) and the
 four CLI templates (JVM console application, Kotlin Multiplatform library,
 Ktor server application, Spring Boot application). Generated skeletons match
 the CLI output, and every wizard label reuses the CLI's exact wording.
+Run/test configurations now drive the project's own pinned `kotlin` wrapper
+scripts when present; diagnostics report missing wrappers and CLI versions
+outside the modeled 0.15 schema, with a quick fix to add the scripts.
 The schema surface follows the official 0.15.0 sources (the
 `settings.ktor.openApi` section is no longer accepted) and `$compose.material3`
 version hints follow the official Compose-version derivation.
@@ -28,7 +31,10 @@ Requires OpenIDEA 0.1.61 or newer.
 Kotlin Multiplatform application（按目标平台逐项勾选：Android、iOS、
 Desktop、Web、Server）与四个 CLI 模板（JVM console application、Kotlin
 Multiplatform library、Ktor server application、Spring Boot application）。
-生成骨架与 CLI 产物一致，向导用语与 CLI 原文统一。schema 面跟随官方
+生成骨架与 CLI 产物一致，向导用语与 CLI 原文统一。run/test 配置优先经
+工程自身的 `kotlin` wrapper 脚本（版本 pin 的自举脚本）运行；诊断提示
+wrapper 缺失与相对插件建模 0.15 schema 偏老/偏新的 CLI 版本，并提供一键
+补齐脚本。schema 面跟随官方
 0.15.0 源码（不再接受 `settings.ktor.openApi` 段），`$compose.material3`
 版本提示按官方 Compose 版本派生规则。需要 OpenIDEA 0.1.61 或更高。
 
