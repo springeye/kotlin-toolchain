@@ -4,6 +4,9 @@ version = "0.1.3"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
+# Marketplace Overview page (API 1.18+): full Markdown, ≤256 KiB; the host
+# auto-pairs docs/overview.zh-CN.md as the zh-CN locale variant.
+description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
 ## 0.1.3

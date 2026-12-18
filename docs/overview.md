@@ -1,0 +1,121 @@
+# Kotlin Toolchain for OpenIDEA — Overview
+
+An [OpenIDEA](https://github.com/l0ng-ai/openidea) plugin that mirrors the
+editing experience of the official JetBrains **Kotlin Toolchain** plugin for
+projects using the declarative build (`project.yaml` / `module.yaml` /
+`libs.versions.toml`). A thin CLI wrapper: compilation, tests and build
+diagnostics come from the Kotlin Toolchain CLI (`kotlin`) subprocess.
+
+Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). The plugin id
+is `springeye.kotlin-toolchain`.
+
+## YAML editing support
+
+- **Schema completion** for `module.yaml` / `project.yaml` keys, driven by
+  schema data generated from the upstream JetBrains schema sources: hidden
+  keys, platform and product-type gating, `Since` version gating, and
+  already-written-key exclusion.
+- **Reference completion** for `$libs.*` / `$catalog.*` catalog references
+  with Gradle alias normalization (`-`/`_`/`.` fold into segment separators).
+- **Hover documentation** — schema KDoc for keys, parsed
+  `group:artifact:version` for catalog references.
+- **Rename** — cross-file rename of `libs.versions.toml` catalog keys.
+
+## Navigation
+
+- Go-to-definition for catalog references (`$libs.*`, `$catalog.*`),
+  `//path` module references, and `apply` template files, from YAML files.
+- Go-to-definition for Kotlin sources via the host language server when the
+  optional `code.semantics` grant is present (built-in single-file fallback
+  otherwise).
+- A document indexer contributes navigation edges across project files.
+
+## Diagnostics
+
+- Structural YAML validation: unknown-key, missing-product,
+  invalid-product-type, bad-dependency and related checks, with quick-fixes.
+- `kotlin build` output parsed into per-file editor diagnostics via the
+  `Show Problems` command; console `file:line:col` links open the location.
+
+## Quick fixes and intentions
+
+- Nearest-key rename, product fixes, and bad-dependency repairs.
+- The official refactoring surface: catalog ↔ Maven coordinate conversion
+  (extract / inline), template refactoring (move a section into an applied
+  template; inline a template section or element into every referencing
+  module), and dangling `apply` reference repairs.
+
+## Inlay hints
+
+- Resolved `group:artifact:version` for catalog references and product
+  platform expansion.
+- `/* 1.0 → 1.1 */` version-upgrade arrows when the versions catalog
+  declares a newer version of the same artifact.
+
+## Kotlin Modules tool window
+
+- A read-only tree of the project's modules: app modules under the project
+  root, libraries grouped separately, IDE module icons, a refresh button.
+- Double-click opens the module's `module.yaml` docked at its `product`
+  line.
+- Dependencies (`$libs.*` / `$catalog.*`) expand lazily and resolve to their
+  catalog Maven coordinates.
+
+## Run and test configurations
+
+- Per-module `kotlin run` / `kotlin test` configurations exported from
+  `project.yaml` / `module.yaml` (library modules are excluded from run, per
+  the official plugin behavior).
+- Platform-specific run targets for app products (Android, iOS, JVM, macOS,
+  Linux, Windows, Wasm JS, JS) with a plugin-managed command line, plus
+  Compose Hot-Reload entries.
+- A web-based form editor for each configuration type.
+
+## New Project wizard generator (OpenIDEA 0.1.61+)
+
+- A "Kotlin (Toolchain)" entry in Welcome / File › New Project › Kotlin that
+  scaffolds a project from any of the seven official template forms: JVM
+  CLI, Compose Desktop, Compose Android, Ktor Server, Spring Boot, KMP App
+  (desktopApp + shared + core modules) and KMP Library.
+- Official template contents (verified against the CLI's own templates.json
+  resource lists), a JDK picker, and a package field for the KMP forms.
+  Declared via `[[contributes.projectGenerators]]`; runs no program and
+  needs no capabilities.
+- Every generated skeleton is verified with `kotlin build`.
+
+## Project tree icons
+
+- Amper config files (`module.yaml`, `project.yaml`, `plugin.yaml`,
+  `*.module-template.yaml`) carry the Kotlin Toolchain logo; module
+  directories show their platform icon; library/unknown-product directories
+  and the Kotlin Modules tool window carry the official brand triangle logo.
+
+## CLI commands
+
+`Build`, `Check`, `Clean`, `Package`, `Publish`, `Init From Template`,
+`New Project`, `New Module From Template` (a `module.yaml` skeleton from one
+of the seven official template shapes), `Convert Project`, `Jaeger`, custom
+`kotlin do` commands, semi-automatic JetBrains Kotlin LSP installation
+(`Install Kotlin LSP`), quick run/test from editor and project-view menus,
+and a `Show Problems` diagnostic entry point.
+
+## Permissions
+
+Required: `project.read`, `project.write`, `process:kotlin`, `events`,
+`storage`. Optional: `code.semantics` (host language server for Kotlin
+sources), `process:powershell` (semi-automatic Kotlin LSP download performed
+by the host on the user's behalf). No network access from the plugin itself;
+no telemetry. The New Project generator derives no capabilities.
+
+## Screenshots & demo
+
+See the repository README for screenshots and demo GIFs:
+<https://github.com/springeye/kotlin-toolchain#screenshots--demo>
+
+## Trademarks
+
+This is an unofficial community plugin, not affiliated with, endorsed by, or
+connected to JetBrains s.r.o. in any way. JetBrains, IntelliJ IDEA, and
+Kotlin are trademarks of JetBrains s.r.o. Brand graphics are used under the
+upstream Apache-2.0 license with attribution; see the repository
+[NOTICE](https://github.com/springeye/kotlin-toolchain/blob/main/NOTICE).
