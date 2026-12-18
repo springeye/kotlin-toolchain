@@ -25,6 +25,17 @@ desktopApp/shared/core 多模块、KMP Library）创建 Kotlin Toolchain 工程�
 内容取官方模板原文，附 JDK 选择字段。SDK 升级到 v0.1.61 时代的 API 1.24；
 engines 提升到 ^1.24。
 
+## 0.1.2
+
+### English
+Marketplace compatibility: the SDK is pinned to the 1.23-era rev fe8cad305
+(the 0.1.1 component declared API 1.24 and was rejected by the stable 1.23
+IDE/CLI). Zero-behavior change; cargo test 364 green.
+
+### 中文
+市场兼容性修复：SDK 固定到 1.23 时代 rev fe8cad305（0.1.1 组件声明 API
+1.24，被稳定版 1.23 IDE/CLI 拒收）。零行为变化；cargo test 364 全绿。
+
 ## 0.1.1
 
 ### English
