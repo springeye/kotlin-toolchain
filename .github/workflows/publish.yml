@@ -183,41 +183,10 @@ jobs:
             exit 1
           fi
 
-      - name: Append version to registry fork
-        env:
-          TAG: ${{ needs.release.outputs.tag }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh repo clone springeye/openidea-plugins registry
-          cd registry
-          git config user.name "springeye-publish-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git checkout -b "publish/${VERSION}" 2>/dev/null || git checkout "publish/${VERSION}"
-
-          entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
-          python3 - "$VERSION" "$entry_url" <<'EOF'
-          import sys
-          version, url = sys.argv[1], sys.argv[2]
-          path = "plugins/springeye.kotlin-toolchain.toml"
-          try:
-              text = open(path, encoding="utf-8").read()
-          except FileNotFoundError:
-              raise SystemExit(f"{path} missing: run the first-time publisher registration by hand first")
-          if f'version = "{version}"' in text:
-              raise SystemExit(f"version {version} is already registered")
-          entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\n'
-          open(path, "a", encoding="utf-8", newline="\n").write(entry)
-          print(f"appended {version}")
-          EOF
-
-          git add plugins/springeye.kotlin-toolchain.toml
-          git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
-          git push --force origin "publish/${VERSION}"
-
       - name: Compute package SHA-256
         # Downloaded back from the release so the PR body cites the exact bytes
-        # the registry checks will verify.
+        # the registry checks will verify. Runs before the append step so the
+        # [[versions]] entry can carry the sha256 field like existing entries.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release.outputs.tag }}
@@ -227,6 +196,41 @@ jobs:
             -p "springeye.kotlin-toolchain-${VERSION}.oiplugin"
           sha256sum "springeye.kotlin-toolchain-${VERSION}.oiplugin" > pkg.sha256
           echo "SHA256=$(cut -d' ' -f1 pkg.sha256)" >> "$GITHUB_ENV"
+
+      - name: Append version to registry fork
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh repo clone springeye/openidea-plugins registry
+          cd registry
+          # The clone above is anonymous; register the job's GH_TOKEN as a git
+          # credential helper so the force-push below can authenticate.
+          gh auth setup-git
+          git config user.name "springeye-publish-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout -b "publish/${VERSION}" 2>/dev/null || git checkout "publish/${VERSION}"
+
+          entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
+          python3 - "$VERSION" "$entry_url" "$SHA256" <<'EOF'
+          import sys
+          version, url, sha256 = sys.argv[1], sys.argv[2], sys.argv[3]
+          path = "plugins/springeye.kotlin-toolchain.toml"
+          try:
+              text = open(path, encoding="utf-8").read()
+          except FileNotFoundError:
+              raise SystemExit(f"{path} missing: run the first-time publisher registration by hand first")
+          if f'version = "{version}"' in text:
+              raise SystemExit(f"version {version} is already registered")
+          entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\nsha256 = "{sha256}"\n'
+          open(path, "a", encoding="utf-8", newline="\n").write(entry)
+          print(f"appended {version}")
+          EOF
+
+          git add plugins/springeye.kotlin-toolchain.toml
+          git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
+          git push --force origin "publish/${VERSION}"
 
       - name: Create registry PR
         env:
