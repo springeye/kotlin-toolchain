@@ -456,14 +456,14 @@ fn product_type_values() -> Vec<CompletionItem> {
 
 thread_local! {
     /// Cached detected CLI version; `None` = not yet probed. Probe failures
-    /// are cached as the 0.14.1 Stable anchor (conservative: hides New keys).
+    /// are cached as the 0.15.0 Stable anchor (conservative: hides New keys).
     static CLI_VERSION_CACHE: std::cell::Cell<Option<(u32, u32, u32)>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// First `major.minor.patch` triple found in `text` (e.g. `kotlin version
 /// 0.14.1`); `None` when the output carries none.
-fn parse_cli_version(text: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_cli_version(text: &str) -> Option<(u32, u32, u32)> {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -500,10 +500,11 @@ fn parse_cli_version(text: &str) -> Option<(u32, u32, u32)> {
     None
 }
 
-/// The CLI version used to gate `Since::New` keys: probed once via
-/// `host::run_command(kotlin --version)` and cached; a failed probe falls
-/// back to the 0.14.1 Stable anchor. Unit tests inject versions directly
-/// through `module_yaml_completions_with_cli` instead.
+/// The CLI version used to gate `Since::New` keys: the project wrapper's
+/// version pin first (see [`crate::wrapper`], zero spawn), then a probe of
+/// the global `kotlin --version` via [`host::run_command`], cached; a failed
+/// probe falls back to the 0.15.0 Stable anchor. Unit tests inject versions
+/// directly through `module_yaml_completions_with_cli` instead.
 pub fn cached_cli_version() -> (u32, u32, u32) {
     CLI_VERSION_CACHE.with(|cache| {
         if let Some(v) = cache.get() {
@@ -513,10 +514,26 @@ pub fn cached_cli_version() -> (u32, u32, u32) {
             host::run_command(&crate::cli::kotlin_host_command(&["--version"]), None, None)
                 .ok()
                 .and_then(|out| parse_cli_version(&format!("{}{}", out.stdout, out.stderr)))
-                .unwrap_or((0, 14, 1));
+                .unwrap_or((0, 15, 0));
         cache.set(Some(detected));
         detected
     })
+}
+
+/// The cached probe result only: never spawns a process, so it is safe
+/// inside diagnostics budgets. `None` = the probe has not run yet.
+pub fn cached_cli_version_cached_only() -> Option<(u32, u32, u32)> {
+    CLI_VERSION_CACHE.with(|cache| cache.get())
+}
+
+/// CLI version for the completion key gates: the project wrapper's pin when
+/// the wrapper scripts exist (they pin the exact CLI the project uses), else
+/// the global probe cache.
+pub fn cli_version_for(root: &str, read: &dyn Fn(&str) -> Option<String>) -> (u32, u32, u32) {
+    if let Some(v) = crate::wrapper::detect(root, read).pinned_version() {
+        return v;
+    }
+    cached_cli_version()
 }
 
 /// Test hook: clears the cached CLI version so a fresh probe (or fallback)

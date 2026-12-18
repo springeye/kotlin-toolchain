@@ -55,6 +55,10 @@ mod hover;
 // Task 7：quick-fix（unknown-key 最近键 rename + missing-product 插入）。
 mod quickfix;
 
+// 工程根 Kotlin wrapper（kotlin.bat / kotlin 自举脚本）检测：run 配置走
+// wrapper、版本 pin 解析、缺失诊断 + 一键补齐（file action）。
+mod wrapper;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -346,10 +350,11 @@ impl Providers for Main {
                 &find,
             );
         }
-        // CLI 版本（探测结果缓存）注入补全：0.14.1 只给 Stable 键，0.15+ 追加
-        // Since::New 键（Task 5 深度下钻 + Review Focus 3）。P10-B/D3-1 补全
-        // 上下文接线：doc_text 驱动「排除已写键」，product.platforms 驱动
-        // 「平台适用过滤」（p10-b 留下的 with_context 新入口正式接管）。
+        // CLI 版本（wrapper pin 优先，无 wrapper 才探测缓存）注入补全：
+        // 0.14.x 只给 Stable 键，0.15+ 追加 Since::New 键（Task 5 深度下钻 +
+        // Review Focus 3）。P10-B/D3-1 补全上下文接线：doc_text 驱动「排除已
+        // 写键」，product.platforms 驱动「平台适用过滤」（p10-b 留下的
+        // with_context 新入口正式接管）。
         // product.type 驱动官方 @ProductTypeSpecific 门控（pluginInfo 等）。
         let module_platforms = module_platforms_of(&doc.text);
         let product_type = product_type_of(&doc.text);
@@ -357,7 +362,7 @@ impl Providers for Main {
             &prefix,
             at_line_start,
             &parent_path,
-            completion::cached_cli_version(),
+            completion::cli_version_for(&root, &read),
             Some(&doc.text),
             &module_platforms,
             product_type.as_deref(),
@@ -787,6 +792,7 @@ impl DiagnosticsProvider for Main {
                     .code("invalid-yaml"),
                 );
             }
+            out.extend(wrapper_diagnostics(&root, &read));
             out
         } else if file == "project.yaml" {
             let mut out = diagnostics_check::check_project_yaml(&doc.text);
@@ -801,10 +807,119 @@ impl DiagnosticsProvider for Main {
                     .code("invalid-yaml"),
                 );
             }
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            out.extend(wrapper_diagnostics(&root, &read));
             out
         } else {
             Vec::new()
         }
+    }
+}
+
+/// Wrapper diagnostics for module.yaml / project.yaml (official JetBrains
+/// inspection parity): a project root without wrapper scripts reports
+/// "Kotlin Toolchain is not configured" (the official wording). On top of
+/// that, our own compatibility check (2026-12-18 user ruling) compares the
+/// project's CLI version — the wrapper pin, or the cached global probe —
+/// against the 0.15.x schema this plugin models. The cached-probe-only rule
+/// keeps diagnostics spawn-free: no `kotlin --version` process is ever
+/// started from here.
+fn wrapper_diagnostics(
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<openidea_plugin::Diagnostic> {
+    let det = wrapper::detect(root, read);
+    let mut out = Vec::new();
+    if det.bat.is_none() && det.sh.is_none() {
+        out.push(
+            openidea_plugin::Diagnostic::new(
+                Default::default(),
+                openidea_plugin::Severity::Warning,
+                "Kotlin Toolchain is not configured: no kotlin.bat/kotlin wrapper scripts in \
+                 the project root. Use the 'Add Kotlin wrapper scripts' quick fix, or create \
+                 the project with `kotlin init`.",
+            )
+            .code("missing-wrapper"),
+        );
+        return out;
+    }
+    let Some((major, minor, _)) = det
+        .pinned_version()
+        .or_else(completion::cached_cli_version_cached_only)
+    else {
+        return out;
+    };
+    const SCHEMA: (u32, u32) = (0, 15);
+    let (sev, code, message) = match (major, minor) {
+        SCHEMA => return out,
+        (m, n) if (m, n) < SCHEMA => (
+            openidea_plugin::Severity::Warning,
+            "cli-version-older",
+            format!(
+                "This project's Kotlin Toolchain is {m}.{n}, but this plugin models the 0.15 \
+                 schema: completion may offer keys your CLI rejects. Update the wrapper \
+                 scripts (or the global CLI) to 0.15.x."
+            ),
+        ),
+        (m, n) => (
+            openidea_plugin::Severity::Info,
+            "cli-version-newer",
+            format!(
+                "Kotlin Toolchain {m}.{n} is newer than the 0.15 schema this plugin models: \
+                 the newest keys may be missing from completion. A matching plugin release \
+                 may be available on the Marketplace."
+            ),
+        ),
+    };
+    out.push(
+        openidea_plugin::Diagnostic::new(Default::default(), sev, message).code(code),
+    );
+    out
+}
+
+impl openidea_plugin::file_actions::FileActions for Main {
+    /// The 'Add Kotlin wrapper scripts' quick fix on module.yaml /
+    /// project.yaml documents of a wrapper-less project. Data mode: the
+    /// listing carries only title+data (kept cheap — this runs inside the
+    /// 50 ms provider budget); [`Self::resolve_file_action`] re-detects the
+    /// missing set under the command budget and materializes the Creates.
+    fn file_actions(
+        &mut self,
+        doc: &Document,
+        _selection: openidea_plugin::Range,
+    ) -> Vec<openidea_plugin::file_actions::FileAction> {
+        if !is_toolchain_yaml(doc) {
+            return Vec::new();
+        }
+        let handle = host::project_of(&doc.path);
+        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+        let root = project_yaml_root_of(&doc.path, &read);
+        let det = wrapper::detect(&root, &read);
+        if det.scripts_to_create().is_empty() {
+            Vec::new()
+        } else {
+            vec![wrapper::add_wrapper_action()]
+        }
+    }
+
+    fn resolve_file_action(
+        &mut self,
+        doc: &Document,
+        action: openidea_plugin::file_actions::FileAction,
+    ) -> Result<openidea_plugin::file_actions::FileAction, Error> {
+        if !wrapper::is_add_wrapper_action(action.data.as_deref()) {
+            return Ok(action);
+        }
+        let handle = host::project_of(&doc.path);
+        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+        let root = project_yaml_root_of(&doc.path, &read);
+        let det = wrapper::detect(&root, &read);
+        Ok(openidea_plugin::file_actions::FileAction {
+            operations: wrapper::add_wrapper_operations(&det.scripts_to_create()),
+            ..action
+        })
     }
 }
 
@@ -959,6 +1074,9 @@ register_plugin!(
     providers,
     diagnostics,
     execution_configurations,
+    // 文件级 quick-fix（创建/重命名/删除）：wrapper 缺失一键补齐。宿主按
+    // contributes.providers 的 code-actions kind 列出（与 code_actions 同列）。
+    file_actions,
     hover,
     inlay_hints,
     rename,
@@ -983,17 +1101,17 @@ fn run_kotlin(ctx: &Invocation, test: bool) -> Result<Option<String>, Error> {
         .or_else(|| ctx.editor().map(|e| e.path()))
         .unwrap_or_default();
     let read = |p: &str| project.read_file(p).ok();
-    let kind = if test { "test" } else { "run" };
     match runconfigs::config_id_for_file(&root, &path, &read, test) {
-        Some((module, config_id)) => match host::start_run(&config_id, &[], false) {
+        Some((_, config_id)) => match host::start_run(&config_id, &[], false) {
             Ok(run_id) => Ok(Some(format!("started {config_id} ({run_id})"))),
-            Err(_) => {
+            // 展示真实错误：此分支是 start_run 本身失败（程序缺失/被拒等），
+            // 旧文案「没有可用的 {kind} 配置」与事实相反——配置存在才会走到
+            // start_run（2026-12-18 wrapper 批修正）。
+            Err(e) => {
                 host::notify(
                     NotificationLevel::Info,
                     "Kotlin Toolchain",
-                    &format!(
-                        "模块 {module} 没有可用的 {kind} 配置（run 仅支持 product: jvm/app 模块）"
-                    ),
+                    &format!("Failed to start {config_id}: {e}"),
                 );
                 Ok(None)
             }
@@ -1002,7 +1120,7 @@ fn run_kotlin(ctx: &Invocation, test: bool) -> Result<Option<String>, Error> {
             host::notify(
                 NotificationLevel::Info,
                 "Kotlin Toolchain",
-                "未找到 Kotlin Toolchain 模块（向上未找到 module.yaml）",
+                "No Kotlin Toolchain module found (no module.yaml upward from the selection)",
             );
             Ok(None)
         }
@@ -1417,6 +1535,63 @@ mod tests {
             "modules:\n  - //app\n  - //lib\n"
         );
         assert_eq!(project_yaml(&["app"]), "modules:\n  - app\n");
+    }
+
+    // ---- wrapper 诊断（2026-12-18 wrapper 批）----
+
+    const STABLE_WRAPPER_BAT: &str = "@echo off\r\nset kotlin_cli_version=0.15.0\r\n";
+    const OLD_WRAPPER_SH: &str = "#!/bin/sh\nkotlin_cli_version=0.14.1\n";
+    const NEW_WRAPPER_SH: &str = "#!/bin/sh\nkotlin_cli_version=0.16.0\n";
+
+    fn diag_codes(ds: &[openidea_plugin::Diagnostic]) -> Vec<&str> {
+        ds.iter()
+            .map(|d| d.code.as_deref().unwrap_or(""))
+            .collect()
+    }
+
+    #[test]
+    fn diagnostics_report_missing_wrapper_scripts() {
+        let read = |_p: &str| -> Option<String> { None };
+        let ds = wrapper_diagnostics("/proj", &read);
+        assert_eq!(diag_codes(&ds), vec!["missing-wrapper"]);
+        assert_eq!(ds[0].severity, openidea_plugin::Severity::Warning);
+    }
+
+    #[test]
+    fn wrapper_diagnostics_gate_version_hints_on_the_schema_anchor() {
+        // Stable pin (0.15) → no version hint: it matches the modeled schema.
+        let read = |p: &str| {
+            let n = p.replace('\\', "/");
+            if n.ends_with("kotlin.bat") {
+                Some(STABLE_WRAPPER_BAT.into())
+            } else {
+                None
+            }
+        };
+        assert!(wrapper_diagnostics("/proj", &read).is_empty());
+        // Older pin (0.14) → Warning (completion may offer keys the CLI rejects).
+        let read = |p: &str| {
+            let n = p.replace('\\', "/");
+            if n.ends_with("/kotlin") {
+                Some(OLD_WRAPPER_SH.into())
+            } else {
+                None
+            }
+        };
+        let ds = wrapper_diagnostics("/proj", &read);
+        assert_eq!(diag_codes(&ds), vec!["cli-version-older"]);
+        // Newer pin (0.16) → Info (newest keys may be missing from completion).
+        let read = |p: &str| {
+            let n = p.replace('\\', "/");
+            if n.ends_with("/kotlin") {
+                Some(NEW_WRAPPER_SH.into())
+            } else {
+                None
+            }
+        };
+        let ds = wrapper_diagnostics("/proj", &read);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].severity, openidea_plugin::Severity::Info);
     }
 
     #[test]
@@ -1917,7 +2092,13 @@ mod tests {
             text: String::new(),
         };
         let mut m = Main;
-        assert!(m.diagnostics(&doc).is_empty());
+        // 空文本 project.yaml 仍走 wrapper 检查（2026-12-18 wrapper 批）：
+        // mock 工程无 wrapper → 仅 missing-wrapper 提示。
+        assert!(
+            m.diagnostics(&doc)
+                .iter()
+                .all(|d| d.code.as_deref() == Some("missing-wrapper"))
+        );
         assert!(m.execution_configurations("/p").is_empty());
         // Export path must not touch window APIs (pick/input/message).
         assert!(host.message_calls().is_empty());
@@ -1950,13 +2131,22 @@ mod tests {
                     && d.severity == Severity::Error)
         );
 
-        // A clean module.yaml yields nothing (and clears stale entries).
+        // A clean module.yaml carries only the wrapper hint (2026-12-18
+        // wrapper batch: the mock project root has no wrapper scripts) and
+        // clears stale entries.
         mock.open_editor("/proj/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
         mock.refresh_diagnostics(&mut Main);
-        assert!(
-            !mock
-                .provider_diagnostics()
-                .contains_key("/proj/app/module.yaml")
+        let clean = mock
+            .provider_diagnostics()
+            .get("/proj/app/module.yaml")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            clean
+                .iter()
+                .map(|d| d.code.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("missing-wrapper")]
         );
 
         // Non-yaml paths and other yaml files are not checked.
@@ -1971,13 +2161,17 @@ mod tests {
         mock.refresh_diagnostics(&mut Main);
         assert!(!mock.provider_diagnostics().contains_key("/proj/other.yaml"));
 
-        // project.yaml goes through the project rule set (no product required).
+        // project.yaml goes through the project rule set (no product required);
+        // the wrapper hint applies here too (2026-12-18 wrapper batch).
         mock.open_editor("/proj/project.yaml", "yaml", "modules:\n  - //app\n", &[]);
         mock.refresh_diagnostics(&mut Main);
-        assert!(
-            !mock
-                .provider_diagnostics()
-                .contains_key("/proj/project.yaml")
+        let proj_diags = mock.provider_diagnostics()["/proj/project.yaml"].clone();
+        assert_eq!(
+            proj_diags
+                .iter()
+                .map(|d| d.code.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("missing-wrapper")]
         );
 
         // Broken YAML surfaces as an invalid-yaml error.
@@ -2794,10 +2988,12 @@ mod tests {
             .run_command("run-kotlin", &mock.invocation(), None)
             .unwrap();
         assert!(out.is_none());
+        // 库模块的 id 可解析但配置表不导出库 run 条目（2026-12-17 裁定）：
+        // start_run 失败 → 真实错误文案（2026-12-18 wrapper 批）。
         assert!(
             mock.notifications()
                 .iter()
-                .any(|n| n.body.contains("没有可用的 run 配置")),
+                .any(|n| n.body.contains("Failed to start kt-kotlin.lib.run")),
             "{:?}",
             mock.notifications()
         );
@@ -2815,7 +3011,7 @@ mod tests {
         assert!(
             mock.notifications()
                 .iter()
-                .any(|n| n.body.contains("未找到 Kotlin Toolchain 模块")),
+                .any(|n| n.body.contains("No Kotlin Toolchain module found")),
             "{:?}",
             mock.notifications()
         );
@@ -2834,7 +3030,7 @@ mod tests {
         assert!(
             mock.notifications()
                 .iter()
-                .any(|n| n.body.contains("未找到 Kotlin Toolchain 模块"))
+                .any(|n| n.body.contains("No Kotlin Toolchain module found"))
         );
         assert!(mock.configuration_runs().is_empty());
     }

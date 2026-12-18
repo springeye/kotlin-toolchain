@@ -1,0 +1,5 @@
+# Wrapper templates byte-pinned to the CLI product layout (2026-12-18):
+# the .bat must stay CRLF (a cmd requirement) and the sh script LF on every
+# platform's checkout — core.autocrlf alone cannot express this pair.
+src/wrapper/kotlin.bat text eol=crlf
+src/wrapper/kotlin.sh text eol=lf
