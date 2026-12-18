@@ -55,8 +55,9 @@ mod hover;
 // Task 7：quick-fix（unknown-key 最近键 rename + missing-product 插入）。
 mod quickfix;
 
-// 工程根 Kotlin wrapper（kotlin.bat / kotlin 自举脚本）检测：run 配置走
-// wrapper、版本 pin 解析、缺失诊断 + 一键补齐（file action）。
+// 工程根 Kotlin wrapper（kotlin.bat / kotlin 自举脚本）检测：版本 pin
+// 解析、缺失/版本诊断 + 一键补齐（file action）；run/test 配置始终导出
+// 裸 `kotlin` 以匹配声明的 `process:kotlin` pin。
 mod wrapper;
 
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。

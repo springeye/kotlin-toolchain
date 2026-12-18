@@ -113,8 +113,9 @@ pub fn config_id_for(m: &ToolchainModule, kind: &str) -> String {
 
 /// 构造一条配置：`subcommand` 起头的 args + `extra` 透传（计划二 Task 2 的
 /// `-p <platform>` / `--compose-hot-reload` 等）。`kind` 同时决定 id 后缀与
-/// 展示名。`program` 由 [`configurations_for`] 入口按工程 wrapper 检测一次
-/// 传入（wrapper 存在 → 工程根绝对路径；否则全局 `kotlin`，PATH 解析）。
+/// 展示名。program 固定为裸 `kotlin`（`process:kotlin` 声明名）：宿主 run
+/// 检测器要求动态配置的 `program` 与已 pin 的 `Capability::Process` 字符串
+/// 精确相等，绝对路径 wrapper 会被宿主静默丢弃。
 fn config_with(
     root: &str,
     m: &ToolchainModule,
@@ -122,7 +123,6 @@ fn config_with(
     test: bool,
     kind: &str,
     extra: &[String],
-    program: &str,
 ) -> PluginExecutionConfiguration {
     let mut args = vec![subcommand.into(), "-m".into(), m.id.clone()];
     args.extend(extra.iter().cloned());
@@ -134,7 +134,7 @@ fn config_with(
             config: PluginRunConfiguration {
                 id: config_id_for(m, kind),
                 name: format!("{} (Toolchain {})", m.id, kind.replace('.', " ")),
-                program: program.into(),
+                program: crate::cli::KOTLIN_PROGRAM.into(),
                 args,
                 cwd: Some(cwd_for(root, m)),
                 test,
@@ -153,10 +153,9 @@ fn config(
     subcommand: &str,
     test: bool,
     _label: &str,
-    program: &str,
 ) -> PluginExecutionConfiguration {
     let kind = if test { "test" } else { "run" };
-    config_with(root, m, subcommand, test, kind, &[], program)
+    config_with(root, m, subcommand, test, kind, &[])
 }
 
 /// [`config_id_typed`] 的便捷入口已并入 [`config_id_for`]：P9 起平台前缀
@@ -347,17 +346,10 @@ pub fn configurations_for(
     root: &str,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PluginExecutionConfiguration> {
-    // Wrapper detection once per export (2026-12-18 wrapper batch): the run
-    // channel drives the project's pinned wrapper (`{root}/kotlin.bat` /
-    // `{root}/kotlin`, absolute — the host joins multi-component relative
-    // programs against the config cwd, the module directory, which would
-    // miss a root-level wrapper); no wrapper → global `kotlin` from PATH.
-    // Zero spawn: detection is two file reads.
-    let program = crate::wrapper::detect(root, read).command(root);
     let project = read_project(root, read);
     let mut configs = Vec::new();
     for m in &project.modules {
-        configs.push(config(root, m, "test", true, "test", &program));
+        configs.push(config(root, m, "test", true, "test"));
         // P8：compose 判定跟随 apply 模板链（读失败按非 compose），再发
         // 全模块 plain run +（compose 时）hot-reload。
         let dir = if m.path.is_empty() {
@@ -369,15 +361,7 @@ pub fn configurations_for(
             .map(|yaml| module_compose_enabled(root, &dir, &yaml, read))
             .unwrap_or(false);
         for spec in run_specs_for(m, compose) {
-            configs.push(config_with(
-                root,
-                m,
-                "run",
-                false,
-                &spec.kind,
-                &spec.extra,
-                &program,
-            ));
+            configs.push(config_with(root, m, "run", false, &spec.kind, &spec.extra));
         }
     }
     if configs.len() > MAX_CONFIGS {
@@ -652,17 +636,23 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_scripts_switch_the_run_program_to_the_project_wrapper() {
-        // 2026-12-18 wrapper 批：工程根带 wrapper → program 为工程根绝对路径
-        // （宿主把多组件相对 program join 到 config cwd——模块目录——会错位
-        // 到模块目录下找 wrapper）；无 wrapper → 全局 `kotlin`（PATH）。
+    fn wrapper_scripts_keep_the_bare_kotlin_run_program() {
+        // Host exact-match pin constraint: the run detector only accepts a
+        // dynamic configuration whose `program` string exactly equals a
+        // pinned `Capability::Process`; the manifest declares only
+        // `process:kotlin`, so a wrapper absolute path is silently dropped.
+        // Even with wrapper scripts present at the project root, POSIX and
+        // Windows roots both keep the bare `kotlin` program (0.1.2 behavior).
         let read = mem_two_modules_with_wrapper();
-        let configs = configurations_for("proj", &read);
-        assert_eq!(configs[0].launch.config.program, "proj/kotlin");
-        // Windows 形态 root：.bat 优先。
-        let configs = configurations_for("C:/proj", &read);
-        assert_eq!(configs[0].launch.config.program, "C:/proj/kotlin.bat");
-        // 无 wrapper 的既有形态回退全局名（既有断言的 program == "kotlin"）。
+        for root in ["proj", "C:/proj"] {
+            let configs = configurations_for(root, &read);
+            assert!(!configs.is_empty(), "{root}: expected exported configs");
+            assert!(
+                configs.iter().all(|c| c.launch.config.program == "kotlin"),
+                "{root}: every run/test config must export bare kotlin"
+            );
+        }
+        // Without wrapper scripts the program is still bare `kotlin`.
         let read = mem_two_modules();
         let configs = configurations_for("proj", &read);
         assert_eq!(configs[0].launch.config.program, "kotlin");

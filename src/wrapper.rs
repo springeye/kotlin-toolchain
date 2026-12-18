@@ -7,17 +7,22 @@
 //! layout: without the scripts it reports "Kotlin Toolchain is not
 //! configured" and nothing runs.
 //!
-//! This module wires the plugin to that model:
-//! - run/test configurations drive the project wrapper (absolute path into
-//!   the project root — the host resolves multi-component relative programs
-//!   against the config cwd, which is the module directory, so a relative
-//!   `./kotlin.bat` would miss), falling back to a global `kotlin` from PATH
-//!   when the scripts are absent. The global install ships in the same
-//!   wrapper form, so both paths end up version-pinned;
-//! - the pinned version is parsed straight from the script text — zero
-//!   spawn — before any `kotlin --version` probe;
+//! Detection feeds three consumers only:
+//! - the pinned CLI version parsed straight from the script text — zero
+//!   spawn — drives completion gates and the version-compatibility hints
+//!   (before any `kotlin --version` probe);
 //! - diagnostics report missing scripts and a wrapper/CLI version mismatch;
-//!   a file action adds the missing scripts.
+//! - the "Add Kotlin wrapper scripts" quick fix creates the missing scripts.
+//!
+//! Host pin exact-match constraint: dynamic run/test configuration `program`
+//! must equal a declared/pinned `Capability::Process` string. The manifest
+//! declares only `process:kotlin` (bare `kotlin`), so exporting the wrapper's
+//! absolute path gets the configuration silently dropped by the host's run
+//! detector. Run/test configurations therefore always export bare `kotlin`;
+//! a user who wants the project wrapper can explicitly choose a
+//! project-scoped `process:kotlin` executable (the project wrapper) in
+//! Settings → Plugins, after which the host's project pin resolves bare
+//! `kotlin` to it.
 //!
 //! Command-channel deviation (documented, by design): `host::run_command`
 //! resolves bare program names against the host PATH only and cannot run
@@ -104,25 +109,6 @@ impl Detection {
             .as_deref()
             .and_then(wrapper_pin_version)
             .or_else(|| self.sh.as_deref().and_then(wrapper_pin_version))
-    }
-
-    /// Program for run/test configurations: the project wrapper as an
-    /// **absolute** path (the host resolves multi-component relative
-    /// programs against the config cwd — the module directory — which would
-    /// miss a root-level wrapper), else the global `kotlin` from PATH.
-    pub fn command(&self, root: &str) -> String {
-        let root = root.trim_end_matches(['/', '\\']);
-        if self.looks_windows {
-            if self.bat.is_some() {
-                format!("{root}/{}", WRAPPER_BAT_PATH)
-            } else {
-                crate::cli::KOTLIN_PROGRAM.into()
-            }
-        } else if self.sh.is_some() {
-            format!("{root}/{}", WRAPPER_SH_PATH)
-        } else {
-            crate::cli::KOTLIN_PROGRAM.into()
-        }
     }
 
     /// Wrapper scripts missing for this root's OS shape (the Windows-shaped
@@ -311,48 +297,6 @@ mod tests {
         };
         let full = detect("C:/proj", &read);
         assert!(full.missing_scripts().is_empty());
-    }
-
-    #[test]
-    fn command_prefers_the_absolute_wrapper_path() {
-        let none = |_: &str| -> Option<String> { None };
-        // No wrapper → global fallback (PATH).
-        assert_eq!(detect("C:/proj", &none).command("C:/proj"), "kotlin");
-        assert_eq!(
-            detect("/home/me/proj", &none).command("/home/me/proj"),
-            "kotlin"
-        );
-        // Wrapper present → absolute path into the project root (the host
-        // joins multi-component relative programs against the config cwd,
-        // the module directory, which would miss a root-level wrapper).
-        let both = |p: &str| {
-            let norm = p.replace('\\', "/");
-            if norm.ends_with("kotlin.bat") {
-                Some(BAT.to_string())
-            } else if norm.ends_with("/kotlin") {
-                Some(SH.to_string())
-            } else {
-                None
-            }
-        };
-        assert_eq!(
-            detect("C:/proj", &both).command("C:/proj"),
-            "C:/proj/kotlin.bat"
-        );
-        assert_eq!(
-            detect("/home/me/proj", &both).command("/home/me/proj"),
-            "/home/me/proj/kotlin"
-        );
-        // Windows root without the .bat (sh only) → global fallback.
-        let sh_only = |p: &str| {
-            let norm = p.replace('\\', "/");
-            if norm.ends_with("/kotlin") {
-                Some(SH.to_string())
-            } else {
-                None
-            }
-        };
-        assert_eq!(detect("C:/proj", &sh_only).command("C:/proj"), "kotlin");
     }
 
     #[test]

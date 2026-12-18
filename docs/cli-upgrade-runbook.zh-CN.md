@@ -91,7 +91,7 @@ JetBrains/kotlin-toolchain 发布新版 CLI 时，本插件如何快速适配。
 
 | 偏差 | 原因 | 升级时复核点 |
 |---|---|---|
-| 插件**命令**通道（kt-build/check/package/…）走全局 PATH `kotlin`，不用逐工程 wrapper | 宿主 capability pin `(plugin_id, "process:<program>")` 在安装时绑定 program 字符串，逐工程路径进不了 pin（宿主 `ledger.rs:458-484`、`plugins/mod.rs:584-590`） | 关注宿主 API 后续是否解耦 capability/program；run 配置通道已用 wrapper（`./kotlin.bat` / `./kotlin`） |
+| 插件**命令**通道（kt-build/check/package/…）走全局 PATH `kotlin`，不用逐工程 wrapper | 宿主 capability pin `(plugin_id, "process:<program>")` 在安装时绑定 program 字符串，逐工程路径进不了 pin（宿主 `ledger.rs:458-484`、`plugins/mod.rs:584-590`） | 关注宿主 API 后续是否解耦 capability/program；run 配置通道同样导出裸 `kotlin`（宿主精确匹配 pin 约束；可在 `Settings → Plugins` 做项目级 `process:kotlin` 覆盖） |
 | `kmp-app` **仅选 server** 时仍生成 `shared/`（CLI 不生成） | 宿主 `when` 无跨字段 OR；以字段 hint（"至少选一个 UI 平台；纯服务器用 Ktor 模板"）与头部偏差声明缓解 | 宿主 scaffold 引擎支持 OR/NOT 条件后修正生成逻辑 |
 | 生成器文件正文用 **LF** 行尾（CLI Windows 产物为 CRLF） | 宿主 scaffold 引擎无平台行尾逻辑；`kotlin.bat` 是例外（经 `\r` 转义保留 CRLF） | 引擎增加行尾策略后切换 |
 | 缺失 wrapper 的 quick-fix 用**内嵌模板**（官方运行时从 Maven 拉取） | v1 保持零网络生成；内容与 CLI 产物逐字节一致 | 若改为运行时拉取，需镜像 `fetchLatestVersion` 语义 |

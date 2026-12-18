@@ -15,10 +15,10 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 ## Wrapper Bootstrap Model (`src/wrapper.rs`)
 
 - The CLI writes `kotlin.bat` (CRLF) + `kotlin` (LF) bootstrap scripts at project root with an embedded pin (version + sha256); first run downloads dist to `%LOCALAPPDATA%\JetBrains\Kotlin\cli`.
-- Run/test configs use the project wrapper's **absolute path** (`{root}/kotlin.bat` / `{root}/kotlin`) — the host mis-joins multi-component relative programs against the config cwd. Fallback to global `kotlin` (PATH) when no wrapper exists.
+- Host pin exact-match constraint: the host run detector only accepts a dynamic run/test configuration whose `program` string exactly equals a pinned `Capability::Process` string; unmatched dynamic configs are silently dropped. The manifest declares only static process caps (`process:kotlin`), runtime APIs only check existing pins, and `activate` cannot present UI, so pinboot-style auto-approval of the wrapper path is impossible. Run/test configs therefore always export bare `kotlin` (matching `process:kotlin`), never the wrapper absolute path. Wrapper detection remains for the version pin (completion gates), missing/outdated wrapper diagnostics, and the add-wrapper quick fix. Optional: a user can explicitly choose a project-scoped `process:kotlin` executable = project wrapper in Settings → Plugins; the host project pin then resolves bare `kotlin` to it.
 - Version reading prefers the wrapper pin (zero spawn, `completion::cli_version_for`); cache probing only as fallback. Diagnostics flag missing wrapper on module.yaml/project.yaml ("Kotlin Toolchain is not configured") plus cli-version-older/newer hints (baseline 0.15, cache-probed only, zero spawn in diagnostics).
 - "Add Kotlin wrapper scripts" file action creates files only when missing — never overwrites (SDK `Create` fails wholesale on existing files).
-- Known dual-channel deviation (documented, not a bug): the command channel (host::run_command → build/test/problems) resolves only bare names on host PATH (global `kotlin`); only the run-config channel is wrapper-aware. Unix +x for quick-fix-created `sh` requires manual chmod (SDK `Create` has no mode param).
+- Known dual-channel deviation (documented, not a bug): both the command channel (host::run_command → build/test/problems) and dynamic run-config `program` use bare/approved `kotlin` (host PATH or the host project pin; never the wrapper absolute path). Unix +x for quick-fix-created `sh` requires manual chmod (SDK `Create` has no mode param).
 - Stable wrapper SHA pins come from the **Maven dist channel** (`cache-redirector…/kotlin-cli-<ver>-dist.tgz.sha256`), never GitHub raw (tag repo pins are the dev line). Template bodies must be based on CLI template-flow output (preserving UTF-8 chars like em-dash — installed-channel copies may have them transcoded to `?`). Plugin-side templates (`src/wrapper/kotlin.bat` / `kotlin.sh`, line endings pinned by .gitattributes) and the generator TOML wrapper macros are single-sourced.
 
 ## Design Red Lines
@@ -34,7 +34,7 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 
 ## Build & Verify
 
-- `cargo test` (389 tests green). After building, sync wasm via `scripts/sync-install.ps1`; before dogfood verification, confirm the host process StartTime is newer than the wasm build time. CLI version upgrade alignment follows [docs/cli-upgrade-runbook.md](docs/cli-upgrade-runbook.md).
+- `cargo test` (411 tests green). After building, sync wasm via `scripts/sync-install.ps1`; before dogfood verification, confirm the host process StartTime is newer than the wasm build time. CLI version upgrade alignment follows [docs/cli-upgrade-runbook.md](docs/cli-upgrade-runbook.md).
 - `kotlin build` first-time dependency downloads ignore `HTTP_PROXY`/`HTTPS_PROXY` (silent hang). Inject JVM args instead: `$env:JAVA_TOOL_OPTIONS = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`.
 
 ## Release Process
