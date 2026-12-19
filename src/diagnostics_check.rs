@@ -9,7 +9,7 @@
 //! Rules and official counterparts (see `official_id`):
 //! - unknown top-level key → Warning (offline; official is model-level
 //!   UnknownProperty / UnknownQualifiers — kept offline-simplified)
-//! - `product` missing (module.yaml only) → Error (official: MissingProperties)
+//! - `product` missing (module.yaml only) → Error (official: ProductNotDefined)
 //! - `product.type` illegal value → Error (value-level range, D4-3)
 //! - blank `product:` / `type:` value → Error (official: BlankValueNotAllowed)
 //! - `product.type` kmp/lib (alias `lib`) without `platforms` → Warning
@@ -62,7 +62,11 @@ impl Severity3 {
 /// `invalid-product-type`).
 pub fn official_id(code: &str) -> Option<&'static str> {
     match code {
-        "missing-product" => Some("MissingProperties"),
+        // Official completeTree.kt reports the missing top-level `product`
+        // as FrontendDiagnosticId.ProductNotDefined with messageKey
+        // "product.not.defined.empty" (not the MissingPropertiesProblem
+        // class, which is not a DiagnosticId enum entry).
+        "missing-product" => Some("ProductNotDefined"),
         "blank-value" => Some("BlankValueNotAllowed"),
         "product-platforms-missing" => Some("ProductPlatformsShouldNotBeEmpty"),
         // D4-6: unknown-key (top-level and nested) is aligned with the
@@ -868,7 +872,7 @@ mod tests {
 
     #[test]
     fn official_id_maps_aligned_codes() {
-        assert_eq!(official_id("missing-product"), Some("MissingProperties"));
+        assert_eq!(official_id("missing-product"), Some("ProductNotDefined"));
         assert_eq!(official_id("blank-value"), Some("BlankValueNotAllowed"));
         assert_eq!(
             official_id("product-platforms-missing"),

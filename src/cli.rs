@@ -99,10 +99,11 @@ pub const PACKAGE_OPTIONS: OptionSpec = OptionSpec {
     ],
 };
 
-/// `kotlin init` / `kotlin new` 共同的官方脚手架选项（ground-truth-cli.md
-/// init/new 节；非交互模式必须给 `--agent` 或 `--no-ai`——后者由调用方
-/// 作为缺省补齐，不进本表判断）。
-pub const SCAFFOLD_OPTIONS: OptionSpec = OptionSpec {
+/// `kotlin init` 官方脚手架选项（官方 `InitCommand.kt:15-18` 追加
+/// `--target-dir`；`AbstractNewProjectCommand.kt` 为其余共享选项。非交互
+/// 模式必须给 `--agent` 或 `--no-ai`——后者由调用方作为缺省补齐，不进本表
+/// 判断）。
+pub const INIT_OPTIONS: OptionSpec = OptionSpec {
     flags: &[
         "--project-id",
         "--target-platform",
@@ -118,6 +119,27 @@ pub const SCAFFOLD_OPTIONS: OptionSpec = OptionSpec {
         "--target-platform",
         "--from-template",
         "--target-dir",
+        "--agent",
+    ],
+};
+
+/// `kotlin new` 官方脚手架选项：与 init 共享的 `AbstractNewProjectCommand`
+/// 选项，**没有** `--target-dir`（目标目录由位置参数 `<project-path>` 给出，
+/// 官方 `NewCommand.kt` 未声明该选项）。
+pub const NEW_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--project-id",
+        "--target-platform",
+        "--from-template",
+        "--agent",
+        "--overwrite",
+        "--no-git",
+        "--no-ai",
+    ],
+    value_flags: &[
+        "--project-id",
+        "--target-platform",
+        "--from-template",
         "--agent",
     ],
 };

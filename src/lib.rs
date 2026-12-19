@@ -1320,7 +1320,7 @@ fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
 /// 二选一：①模板 id（四模板枚举校验，清单来自本机 `kotlin init --help`
 /// 实测）→ `init --from-template <t> --target-dir <工程根> --no-git
 /// --no-ai`；②官方脚手架选项（--target-platform / --project-id / --agent
-/// 等，经 [`cli::SCAFFOLD_OPTIONS`] 校验透传），使 Compose MPP 参数化流程
+/// 等，经 [`cli::INIT_OPTIONS`] 校验透传），使 Compose MPP 参数化流程
 /// 可达。非交互合规在 [`scaffold_command`] 收口。退出码/stderr 语义见
 /// [`scaffold_result`]（Task 2/P6 判定：非零必失败、stderr 原样透传）。
 fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -1351,13 +1351,19 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
     let cmd = if TEMPLATES.contains(&arg) {
         cli::kotlin_init_command(arg, &root)
     } else {
-        let extra = cli::parse_options(arg, &cli::SCAFFOLD_OPTIONS).map_err(|e| {
+        let extra = cli::parse_options(arg, &cli::INIT_OPTIONS).map_err(|e| {
             Error::Invalid(format!(
                 "kt-init：{arg:?} 既不是合法模板 id（{}）也不是官方脚手架选项（{e}）",
                 TEMPLATES.join(" | ")
             ))
         })?;
-        scaffold_command(&["init"], Some(&root), &extra)
+        // 用户显式给了 --target-dir 时以用户值为准，不再重复追加插件注入
+        // 的工程根（官方 InitCommand 的 --target-dir 语义）。
+        let user_target_dir = extra
+            .iter()
+            .any(|a| a == "--target-dir" || a.starts_with("--target-dir="));
+        let target_dir = if user_target_dir { None } else { Some(root.as_str()) };
+        scaffold_command(&["init"], target_dir, &extra)
     };
     let out = host::run_command(&cmd, Some(&project), None)?;
     scaffold_result("init", arg, &root, out)
@@ -1365,7 +1371,7 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
 
 /// P10-W2C/D1-3：`kt-new <project-path> [官方脚手架选项…]` —— 官方
 /// `kotlin new`（在新目录创建、目录名推导项目名）薄封装；首个 token 是
-/// project-path，其余按 [`cli::SCAFFOLD_OPTIONS`] 校验透传。与 kt-init 共用
+/// project-path，其余按 [`cli::NEW_OPTIONS`] 校验透传（无 `--target-dir`）。与 kt-init 共用
 /// 非交互合规与结果语义。
 fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let arg = arg
@@ -1385,7 +1391,7 @@ fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>,
     };
     let extra = match opts {
         None | Some("") => Vec::new(),
-        Some(opts) => cli::parse_options(opts, &cli::SCAFFOLD_OPTIONS)
+        Some(opts) => cli::parse_options(opts, &cli::NEW_OPTIONS)
             .map_err(|e| Error::Invalid(format!("kt-new：{e}")))?,
     };
     let cmd = scaffold_command(&["new", path], None, &extra);
@@ -2466,6 +2472,15 @@ mod tests {
             .run_command("kt-init", &mock.invocation(), Some("--no-such-flag x"))
             .unwrap_err();
         assert!(err.to_string().contains("--no-such-flag"), "{err}");
+        // kt-new shares the scaffold table minus the init-only --target-dir.
+        let err = m
+            .run_command(
+                "kt-new",
+                &mock.invocation(),
+                Some("/tmp/p --target-dir /tmp/q"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--target-dir"), "{err}");
         assert!(
             mock.process_runs().is_empty(),
             "illegal args must not spawn"
@@ -2508,6 +2523,73 @@ mod tests {
                 "--no-git",
                 "--no-ai",
             ]
+        );
+    }
+
+    /// F2 regression: `kt-init` 选项模式不再重复 `--target-dir`；用户显式给出
+    /// `--target-dir` 时以用户值为准（不覆盖、不重复）。
+    #[test]
+    fn kt_init_option_mode_never_duplicates_target_dir() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "done".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        // Default injected target-dir: exactly one occurrence.
+        m.run_command(
+            "kt-init",
+            &mock.invocation(),
+            Some("--target-platform android"),
+        )
+        .unwrap();
+        let args = mock.process_runs()[0].args.clone();
+        assert_eq!(
+            args.iter().filter(|a| *a == "--target-dir").count(),
+            1,
+            "injected target-dir must appear once: {args:?}"
+        );
+        assert_eq!(args[args.iter().position(|a| a == "--target-dir").unwrap() + 1], "/proj");
+        // User supplied target-dir: kept verbatim, no second occurrence.
+        m.run_command(
+            "kt-init",
+            &mock.invocation(),
+            Some("--target-dir /tmp/custom --no-ai"),
+        )
+        .unwrap();
+        let args = mock.process_runs()[1].args.clone();
+        assert_eq!(
+            args.iter().filter(|a| *a == "--target-dir").count(),
+            1,
+            "user target-dir must not be duplicated: {args:?}"
+        );
+        assert!(args.contains(&"/tmp/custom".to_string()), "{args:?}");
+        assert!(!args.contains(&"/proj".to_string()), "{args:?}");
+    }
+
+    /// F2 regression: `kotlin new` has no `--target-dir`; `kt-new` must reject it.
+    #[test]
+    fn kt_new_rejects_init_only_target_dir() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        let err = m
+            .run_command(
+                "kt-new",
+                &mock.invocation(),
+                Some("/tmp/newproj --target-dir /tmp/elsewhere"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--target-dir"), "{err}");
+        assert!(
+            mock.process_runs().is_empty(),
+            "rejected option must not spawn"
         );
     }
 
