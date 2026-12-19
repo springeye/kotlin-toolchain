@@ -120,15 +120,51 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     let root = project.root().ok().unwrap_or_default();
     let out = host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None)?;
     let text = format!("{}{}", out.stdout, out.stderr);
-    // D4-1 CLI 转发：0.15.0 盒式诊断（diag_forward，含 WEAK_WARNING 档与
-    // 行列定位）优先；解析为空时回退 0.14.1 旧解析（problems.rs），仍不认识
-    // 则通知不发布。
-    let forwarded = diag_forward::forward_diagnostics(&text);
+    match publish_cli_output(&root, &text, true)? {
+        Some(count) => Ok(Some(format!("published {count} diagnostics"))),
+        None => Ok(None),
+    }
+}
+
+/// Range for one forwarded diagnostic: use the CLI snippet-derived span
+/// (`end_line`/`end_column`) when available (F7); otherwise fall back to
+/// one character after the start (same as the old fixed 1-column range).
+fn forwarded_range(d: &diag_forward::ForwardedDiagnostic) -> Range {
+    match (d.line, d.column) {
+        (Some(l), Some(c)) => {
+            let (el, ec) = match (d.end_line, d.end_column) {
+                (Some(el), Some(ec)) if (el, ec) > (l, c) => (el, ec),
+                _ => (l, c + 1),
+            };
+            Range {
+                start: Position::new(l, c),
+                end: Position::new(el, ec),
+            }
+        }
+        (Some(l), None) => Range {
+            start: Position::new(l, 0),
+            end: Position::new(l + 1, 0),
+        },
+        _ => Default::default(),
+    }
+}
+
+/// Parse `kotlin build` output and publish per-file diagnostics, clearing the
+/// previous round's stale paths (D4-1 CLI forwarding). Shared by the
+/// show-problems command and the save-debounced forwarder. Returns the number
+/// of published diagnostics, or `None` when the output format is unknown (the
+/// caller may notify or stay silent).
+fn publish_cli_output(
+    root: &str,
+    text: &str,
+    notify_unrecognized: bool,
+) -> Result<Option<usize>, Error> {
+    let forwarded = diag_forward::forward_diagnostics(text);
     let per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = if !forwarded.is_empty() {
         let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
         for d in forwarded {
-            let path = match d.file {
-                Some(p) => p,
+            let path = match &d.file {
+                Some(p) => p.clone(),
                 // 无文件的全局行（"ERROR: Task ... failed" 汇总行等）不发布：
                 // 内容与逐文件问题重复，挂到 project.yaml 反而制造噪声。
                 None => continue,
@@ -141,37 +177,31 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
             } else {
                 format!("{root}/{path}")
             };
-            let range = match (d.line, d.column) {
-                (Some(l), Some(c)) => {
-                    let start = Position::new(l, c);
-                    let end = Position::new(l, c + 1);
-                    Range { start, end }
-                }
-                (Some(l), None) => Range {
-                    start: Position::new(l, 0),
-                    end: Position::new(l + 1, 0),
-                },
-                _ => Default::default(),
-            };
+            let range = forwarded_range(&d);
+            // F6: official DiagnosticId when the printed wording maps to one;
+            // unmapped messages keep the plugin-local `cli-forward` code.
+            let code = d.official_id.unwrap_or("cli-forward");
             let item = openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message)
-                .code("cli-forward");
+                .code(code);
             match per_file.iter_mut().find(|(p, _)| *p == absolute) {
                 Some((_, items)) => items.push(item),
                 None => per_file.push((absolute, vec![item])),
             }
         }
         per_file
-    } else if problems::output_recognized(&text) {
-        problems::parse_problems_output(&text)
+    } else if problems::output_recognized(text) {
+        problems::parse_problems_output(text)
             .into_iter()
             .map(|(path, diagnostic)| (path, vec![diagnostic]))
             .collect()
     } else {
-        host::notify(
-            NotificationLevel::Warning,
-            "Kotlin Toolchain",
-            "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
-        );
+        if notify_unrecognized {
+            host::notify(
+                NotificationLevel::Warning,
+                "Kotlin Toolchain",
+                "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
+            );
+        }
         return Ok(None);
     };
     // 上一轮发布过的路径（storage 未声明或读失败时按空表处理，功能静默降级）。
@@ -197,7 +227,45 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
         published_paths_key(),
         &serde_json::to_string(&published).unwrap_or_else(|_| "[]".into()),
     );
-    Ok(Some(format!("published {count} diagnostics")))
+    Ok(Some(count))
+}
+
+/// Timer id for the save-debounced CLI diagnostic forwarder (F6).
+pub const DIAG_FORWARD_TIMER_ID: &str = "kt-cli-diag-forward";
+/// Configuration files whose save schedules a debounced `kotlin build`
+/// diagnostic forward (same shape as the files-changed config subscription).
+const DIAG_SAVE_GLOBS: [&str; 7] = [
+    "**/module.yaml",
+    "**/project.yaml",
+    "**/plugin.yaml",
+    "**/*.module-template.yaml",
+    "**/catalog.yaml",
+    "**/libs.versions.toml",
+    "**/*.toml",
+];
+/// Debounce window: a burst of saves replaces the same timer id; the build
+/// runs once 2 s after the last save.
+const DIAG_DEBOUNCE_MS: u32 = 2000;
+
+/// Event-driven CLI diagnostic forwarder (F6): runs inside the timer event
+/// with a status-bar task (60 s background budget) and publishes the same
+/// official-ID, snippet-range diagnostics as show-problems. Silent on
+/// unrecognized output or spawn failure (only logs to the plugin stderr).
+fn run_debounced_cli_forward(ctx: &Invocation) {
+    let Some(project) = ctx.project() else {
+        return;
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let _task = host::begin_task("Kotlin Toolchain: checking diagnostics", false);
+    match host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None) {
+        Ok(out) => {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            if let Err(e) = publish_cli_output(&root, &text, false) {
+                eprintln!("[kc-diag] publish failed: {e}");
+            }
+        }
+        Err(e) => eprintln!("[kc-diag] kotlin build failed to start: {e}"),
+    }
 }
 
 /// Official `FileUtilsKt.isAmperFile`: `module.yaml`, `project.yaml`,
@@ -1177,6 +1245,9 @@ impl Plugin for Main {
         // File-change events drive the status refresh; requires `events`.
         // 精确 glob 订阅：宿主只派发匹配配置文件的改动，非配置文件不唤醒插件。
         let _ = host::subscribe_paths("files-changed", &SUBSCRIBE_GLOBS);
+        // F6: save-debounced CLI diagnostic forwarding listens to config
+        // file saves (debounced via host::schedule in handle_events).
+        let _ = host::subscribe_paths("file-saved", &DIAG_SAVE_GLOBS);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
@@ -1186,29 +1257,41 @@ impl Plugin for Main {
         Ok(())
     }
 
-    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
-            if let Event::FilesChanged(batch) = event {
-                for project in host::projects().unwrap_or_default() {
-                    let root = project.root().unwrap_or_default();
-                    let changed = batch
-                        .created
-                        .iter()
-                        .chain(&batch.modified)
-                        .chain(&batch.removed)
-                        .any(|path| touches_config(path, &root));
-                    if changed {
-                        // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
-                        // 下次补全直读新内容。
-                        cache::invalidate(&root);
-                        // Kotlin Modules 工具窗：树数据随配置文件变化刷新
-                        // （best-effort，视图未打开时宿主忽略）。
-                        let _ = host::refresh_view(moduletree::VIEW_ID);
-                        // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
-                        // 重推（内置 memo，内容未变时零宿主调用）。
-                        fileicons::refresh_all();
+            match event {
+                Event::FilesChanged(batch) => {
+                    for project in host::projects().unwrap_or_default() {
+                        let root = project.root().unwrap_or_default();
+                        let changed = batch
+                            .created
+                            .iter()
+                            .chain(&batch.modified)
+                            .chain(&batch.removed)
+                            .any(|path| touches_config(path, &root));
+                        if changed {
+                            // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
+                            // 下次补全直读新内容。
+                            cache::invalidate(&root);
+                            // Kotlin Modules 工具窗：树数据随配置文件变化刷新
+                            // （best-effort，视图未打开时宿主忽略）。
+                            let _ = host::refresh_view(moduletree::VIEW_ID);
+                            // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
+                            // 重推（内置 memo，内容未变时零宿主调用）。
+                            fileicons::refresh_all();
+                        }
                     }
                 }
+                Event::FileSaved(_) => {
+                    // F6: coalesce save bursts by re-arming the same timer id.
+                    if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
+                        eprintln!("[kc-diag] schedule debounce failed: {e}");
+                    }
+                }
+                Event::Timer(id) if id == DIAG_FORWARD_TIMER_ID => {
+                    run_debounced_cli_forward(ctx);
+                }
+                _ => {}
             }
         }
     }
@@ -1836,6 +1919,113 @@ mod tests {
     }
 
     /// kt-install-lsp：未装 + 授权齐 → 写脚本并 open_log_tab 委托宿主执行。
+    /// F6/F7: forwarded CLI diagnostics carry the official DiagnosticId when
+    /// the printed wording maps, the snippet pointer span as the range end,
+    /// and fall back to `cli-forward` only for unmapped messages.
+    #[test]
+    fn show_problems_uses_official_id_and_snippet_span() {
+        use openidea_plugin::Severity;
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let fixture = [
+            "    ╭─ WARNING: Unknown property `foo`",
+            "    │ → app/module.yaml:3:3 (app)",
+            "    │",
+            "  3 │ foo: bar",
+            "    │   ⌃⌃⌃",
+            "    ╰─",
+            "    ╭─ ERROR: something completely unmapped",
+            "    │ → app/module.yaml:5:1 (app)",
+            "    │",
+            "  5 │ x",
+            "    │ ⌃",
+            "    ╰─",
+        ]
+        .join("\n");
+        mock.on_process("kotlin", move |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        let result = m
+            .run_command("show-problems", &mock.invocation(), None)
+            .unwrap();
+        assert_eq!(result.as_deref(), Some("published 2 diagnostics"));
+        let diags = mock.diagnostics();
+        let file = &diags["/proj/app/module.yaml"];
+        let mapped = file
+            .iter()
+            .find(|d| d.message.contains("Unknown property"))
+            .unwrap();
+        assert_eq!(mapped.severity, Severity::Warning);
+        assert_eq!(mapped.code.as_deref(), Some("UnknownProperty"));
+        assert_eq!(mapped.range.start, Position::new(2, 2));
+        assert_eq!(mapped.range.end, Position::new(2, 5));
+        let unmapped = file
+            .iter()
+            .find(|d| d.message.contains("unmapped"))
+            .unwrap();
+        assert_eq!(unmapped.code.as_deref(), Some("cli-forward"));
+        assert_eq!(unmapped.range.start, Position::new(4, 0));
+        assert_eq!(unmapped.range.end, Position::new(4, 1));
+    }
+
+    /// F6: saving a config file arms a 2 s debounce timer; a second save
+    /// replaces the same timer; when the timer fires the plugin runs
+    /// `kotlin build` inside a task and publishes official-ID diagnostics.
+    #[test]
+    fn save_debounced_cli_forwarding_publishes_on_timer() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin", "storage", "events"]);
+        mock.set_project_root(Some("/proj"));
+        let fixture = [
+            "    ╭─ ERROR: Unknown property `bogus`",
+            "    │ → module.yaml:1:1 (app)",
+            "    │",
+            "  1 │ bogus: 1",
+            "    │ ⌃⌃⌃⌃⌃",
+            "    ╰─",
+        ]
+        .join("\n");
+        mock.on_process("kotlin", move |args, _stdin| {
+            assert_eq!(args, &["build".to_string()]);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        let save = Event::FileSaved("/proj/module.yaml".into());
+        m.handle_events(&[save.clone()], &mock.invocation());
+        assert_eq!(
+            mock.timers().get(DIAG_FORWARD_TIMER_ID),
+            Some(&DIAG_DEBOUNCE_MS)
+        );
+        // Second save before the timer fires re-arms the same timer id.
+        m.handle_events(&[save], &mock.invocation());
+        assert_eq!(mock.timers().len(), 1);
+        assert!(mock.process_runs().is_empty(), "debounced until timer fires");
+        let ev = mock.fire_timer(DIAG_FORWARD_TIMER_ID).unwrap();
+        m.handle_events(&[ev], &mock.invocation());
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "kotlin");
+        assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+        let diags = mock.diagnostics();
+        let items = &diags["/proj/module.yaml"];
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code.as_deref(), Some("UnknownProperty"));
+        assert_eq!(items[0].range.start, Position::new(0, 0));
+        assert_eq!(items[0].range.end, Position::new(0, 5));
+        assert_eq!(mock.tasks().len(), 1);
+        assert!(mock.tasks()[0].ended, "task guard must end with the call");
+    }
+
     #[test]
     fn lsp_installer_opens_log_tab() {
         let mock =
