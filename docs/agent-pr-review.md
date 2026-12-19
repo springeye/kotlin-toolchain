@@ -98,6 +98,12 @@ conventions) and the [Issue patrol runbook](agent-issue-patrol.md).
   findings. Any head drift after the CI run, any CI failure, or any change
   outside docs/scripts still falls back to explicit maintainer confirmation.
   Record each merge (head SHA, merge commit) in `prs.json`.
+- After an `internal-agent` PR (or any PR) is merged, the patrol deletes its
+  head branch on the origin repository (the branch's PR record gets a
+  `branch_deleted` field in `prs.json`). Skip heads hosted in other forks,
+  never touch branches of open PRs or `main`, and record any deletion
+  failure. If a merged PR's branch is already gone (e.g. auto-deleted on
+  merge), record that as deleted-verified.
 
 ## Merge confirmation and label lifecycle
 
