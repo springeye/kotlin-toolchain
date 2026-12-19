@@ -142,7 +142,7 @@ pub fn has_kotlin_main(text: &str) -> bool {
 }
 
 /// The `package` declaration of a Kotlin file (leading comments ignored).
-fn package_of(text: &str) -> Option<String> {
+pub(crate) fn package_of(text: &str) -> Option<String> {
     let mut in_block_comment = false;
     for raw in text.lines() {
         let mut line = raw.trim();

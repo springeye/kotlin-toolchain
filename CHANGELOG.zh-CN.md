@@ -32,6 +32,22 @@
 - **识别 `plugin.yaml`**——共享 Amper 文件门控识别 `plugin.yaml` 与大小写
   混用的 Amper 文件名；`plugin.yaml` 目前仅提供通用 invalid-yaml 诊断
   （plugin schema 支持留待后续批次）。
+- **插件任务补全**——`plugin.yaml` 补全顶层插件键（`tasks` / `checks` /
+  `commands` / `generated`）、`tasks:` 下的任务模板（来自插件模块 Kotlin
+  `@TaskAction` 声明与全项目 `plugin.yaml` 已声明的 `action: !<qualifiedName>`
+  标签，按项目 generation 缓存）、任务子键，以及 `checks` / `commands` 列表
+  与 `performedBy:` 值中的任务名引用。
+- **任务 action `!tag` 补全**——`action: !` 值位补全已知的
+  `!<qualifiedName>` 任务 action 标签。
+- **SwiftPM 依赖补全**——`dependencies` 提供 `swiftPackage` /
+  `localSwiftPackage` 键（CLI ≥ 0.15）；`path` 值补全经 `**/Package.swift`
+  找到的本地包目录，`repository` 值补全项目 `module.yaml` 中已声明的仓库
+  URL（均按 generation 缓存）。
+- **Schema 补全深度**——顶层之下的点连接嵌套属性查找（如
+  `settings.compose.resources`），按嵌套深度排序降级（SDK 无
+  auto-completion-policy 字段，嵌套项排序在直接键之后）、对象 shorthand
+  值补全（`@Shorthand` 标量值，如 `product.type` 枚举值与布尔 shorthand），
+  以及 `@KnownIntValues` 建议（如 `settings.jvm.release`）。
 
 ### 修复
 

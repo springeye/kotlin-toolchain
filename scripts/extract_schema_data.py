@@ -521,6 +521,8 @@ def parse_props(cd: ClassDef, enums):
         ann_text = collect_annotations(lines, i)
         doc = ""
         known = []
+        known_ints = []
+        shorthand = False
         hidden = False
         ptypes = []
         for am in ANNOT_RE.finditer(ann_text):
@@ -534,6 +536,10 @@ def parse_props(cd: ClassDef, enums):
                 hidden = True
             elif base == "KnownStringValues":
                 known = extract_strings(aname)
+            elif base == "KnownIntValues":
+                known_ints = re.findall(r"-?\d+", annotation_arg_text(ann_text, "KnownIntValues"))
+            elif base == "Shorthand":
+                shorthand = True
         # @ProductTypeSpecific：官方语义（annotations.kt）为 vararg OR 列表；
         # 官方生成器转 specificToProducts 集合。此处经 ProductType 枚举映射
         # 转成 module.yaml `product.type` 的字符串值。未知名显式报错退出。
@@ -547,7 +553,7 @@ def parse_props(cd: ClassDef, enums):
                     )
                 ptypes.append(PRODUCT_TYPES_MAP[ename])
         cd.props.append(dict(name=name, decltype=decltype, delegate=delegate, doc=doc, known=known,
-                             hidden=hidden, ptypes=ptypes))
+                             known_ints=known_ints, shorthand=shorthand, hidden=hidden, ptypes=ptypes))
         i += 1
     # 合并父类属性（父在前）
     merged = []
@@ -710,6 +716,8 @@ def build_model():
                 child = node_for_class(bt) if bt in CLASSES else None
                 dep_entries.append(dict(name=pr["name"], kind=kind_for(pr, enums),
                                         doc=pr["doc"], child=child, new=False,
+                                        shorthand=pr.get("shorthand", False),
+                                        known_ints=pr.get("known_ints", []),
                                         hidden=pr.get("hidden", False),
                                         ptypes=pr.get("ptypes", [])))
         for fname, ftype in DEP_UNION_SYNTHETIC:
@@ -717,7 +725,8 @@ def build_model():
                 dep_entries.append(dict(name=fname,
                                         kind="Kind::%s" % rust_kind_name(ftype, enums),
                                         doc="Maven coordinate part of the dependency notation.",
-                                        child=None, new=False, hidden=False))
+                                        child=None, new=False, shorthand=False,
+                                        known_ints=[], hidden=False))
         nodes["__deps__"] = dep_entries
         order.append("__deps__")
         return "N___deps__"
@@ -747,7 +756,10 @@ def build_model():
                 if not doc and child and bt in CLASSES and CLASSES[bt].class_doc:
                     doc = CLASSES[bt].class_doc
                 ents.append(dict(name=pr["name"], kind=kind, doc=doc,
-                                 child=child, new=False, hidden=pr.get("hidden", False),
+                                 child=child, new=False,
+                                 shorthand=pr.get("shorthand", False),
+                                 known_ints=pr.get("known_ints", []),
+                                 hidden=pr.get("hidden", False),
                                  ptypes=pr.get("ptypes", [])))
         nodes[cls_name] = ents
         order.append(cls_name)
@@ -820,9 +832,12 @@ def emit():
         child = "Some(&%s)" % ent["child"] if ent["child"] else "None"
         since = "Since::New" if ent["new"] else "Since::Stable"
         hidden = "true" if ent["hidden"] else "false"
+        shorthand = "true" if ent.get("shorthand", False) else "false"
+        known_ints = "&[" + ", ".join(rust_str(v) for v in ent.get("known_ints", [])) + "]"
         ptypes = "&[" + ", ".join(rust_str(p) for p in ent.get("ptypes", [])) + "]"
         return (f'{pad}Def {{ name: {rust_str(ent["name"])}, kind: {ent["kind"]}, '
                 f'doc: {rust_str(ent["doc"])}, since: {since}, hidden: {hidden}, '
+                f'shorthand: {shorthand}, known_ints: {known_ints}, '
                 f'ptypes: {ptypes}, child: {child} }},\n')
 
     out = []
@@ -833,9 +848,9 @@ def emit():
     out.append("#![allow(non_upper_case_globals)] // 静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
-    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub ptypes: &'static [&'static str],\n}\n\n")
+    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n}\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum SchemaFile {\n    Module,\n    Project,\n}\n\n")
-    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub ptypes: &'static [&'static str],\n    pub child: Option<&'static Node>,\n}\n\n")
+    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n    pub child: Option<&'static Node>,\n}\n\n")
     out.append("pub(crate) struct Node {\n    pub entries: &'static [Def],\n}\n\n")
     for cls in order:
         ent_txt = "".join(emit_entry(e, 4) for e in nodes[cls])
@@ -862,7 +877,7 @@ pub fn top_keys(file: SchemaFile) -> Vec<Entry> {
     };
     node.entries
         .iter()
-        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, ptypes: d.ptypes })
+        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes })
         .collect()
 }
 
@@ -879,7 +894,7 @@ pub fn entries_at(path: &[&str]) -> Vec<Entry> {
         Some(node) => node
             .entries
             .iter()
-            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, ptypes: d.ptypes })
+            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes })
             .collect(),
         None => Vec::new(),
     }
@@ -1060,6 +1075,37 @@ TESTS_SRC = r'''
         assert!(product_type.ptypes.is_empty(), "product.type itself is not gated");
         let deps_key = find(&[DEPS_KEY], "exported").expect("dependencies.exported");
         assert!(deps_key.ptypes.is_empty(), "unannotated keys carry no gate");
+    }
+
+    #[test]
+    fn shorthand_and_known_ints_contract() {
+        // @Shorthand (base-layer object value completion, AmperSchemaCompletionProvider
+        // fillShorthandValues): product.type and settings.compose.enabled.
+        let product_type = find(&["product"], "type").expect("product.type");
+        assert!(product_type.shorthand, "product.type carries @Shorthand");
+        assert!(
+            find(&["product"], "platforms").expect("product.platforms").shorthand == false,
+            "platforms is not a shorthand property"
+        );
+        assert!(
+            find(&[SETTINGS_KEY, "compose"], "enabled")
+                .expect("settings.compose.enabled")
+                .shorthand,
+            "settings.compose.enabled carries @Shorthand"
+        );
+        // @KnownIntValues (fillKnownIntValues): settings.jvm.release and android apiLevel.
+        let release = find(&[SETTINGS_KEY, "jvm"], "release").expect("settings.jvm.release");
+        assert_eq!(
+            release.known_ints,
+            ["25", "21", "17", "11", "8"],
+            "settings.jvm.release carries @KnownIntValues"
+        );
+        let api_level = find(&[SETTINGS_KEY, "android", "compileSdk"], "apiLevel")
+            .expect("settings.android.compileSdk.apiLevel");
+        assert!(
+            api_level.shorthand && api_level.known_ints.contains(&"37"),
+            "android compileSdk.apiLevel shorthand + known ints"
+        );
     }
 '''
 
