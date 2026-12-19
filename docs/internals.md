@@ -3,6 +3,12 @@ repository root (README.md / README.zh-CN.md). This is the English rendering
 of the original internal document; the original Chinese text is preserved in
 [internals.zh-CN.md](internals.zh-CN.md). -->
 
+> **Archived / historical:** this internal working document is kept for
+> background only and does not reflect the current plugin (v0.1.4). Several
+> features described below (document indexer, `sync` command, `kt-build`,
+> test-tree parsing, status item) were removed or never shipped; see
+> [README](../README.md) and [overview](overview.md) for current behavior.
+
 # Kotlin Toolchain (internal working document, archived)
 
 OpenIDEA plugin replicating the core experience of the JetBrains IntelliJ

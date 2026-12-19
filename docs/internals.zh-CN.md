@@ -1,5 +1,7 @@
 <!-- 归档的内部工作文档；面向用户的 README 在仓库根目录（README.md / README.zh-CN.md）。 -->
 
+> **归档 / 历史文档：** 本内部工作文档仅作背景存档，不代表当前插件（v0.1.4）的实际功能。下文提到的若干特性（文档索引器、`sync` 命令、`kt-build`、测试树解析、状态栏项）已被移除或从未发布；当前行为请以 [README](../README.zh-CN.md) 与 [overview](overview.zh-CN.md) 为准。
+
 # Kotlin Toolchain
 
 OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（31850）** 的核心体验——识别使用 Kotlin Toolchain（declarative build，`project.yaml` / `module.yaml` / `catalog.yaml`）的 Kotlin 项目，提供 YAML 补全与导航、结构诊断、每模块 run/test 执行配置，以及 `kotlin test` 输出解析为测试树。

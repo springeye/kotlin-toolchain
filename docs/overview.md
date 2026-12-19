@@ -28,7 +28,6 @@ is `springeye.kotlin-toolchain`.
 - Go-to-definition for Kotlin sources via the host language server when the
   optional `code.semantics` grant is present (built-in single-file fallback
   otherwise).
-- A document indexer contributes navigation edges across project files.
 
 ## Diagnostics
 
@@ -65,10 +64,13 @@ is `springeye.kotlin-toolchain`.
 
 - Per-module `kotlin run` / `kotlin test` configurations exported from
   `project.yaml` / `module.yaml` (library modules are excluded from run, per
-  the official plugin behavior).
-- Platform-specific run targets for app products (Android, iOS, JVM, macOS,
-  Linux, Windows, Wasm JS, JS) with a plugin-managed command line, plus
-  Compose Hot-Reload entries.
+  the official plugin behavior). Run configurations invoke
+  `kotlin run -m <module>`; test configurations invoke
+  `kotlin test -m <module>`.
+- Configurations are typed by the module's platform (Android, iOS, JVM,
+  macOS, Linux, Windows, Wasm JS, JS, plus a generic `Kotlin Module` type)
+  with a per-platform icon and a plugin-managed command line; compose-enabled
+  `jvm/app` modules additionally get a Compose Hot-Reload entry.
 - A web-based form editor for each configuration type.
 
 ## New Project wizard generator (OpenIDEA 0.1.61+)
@@ -98,7 +100,8 @@ is `springeye.kotlin-toolchain`.
 
 ## CLI commands
 
-`Build`, `Check`, `Clean`, `Package`, `Publish`, `Init From Template`,
+`Build` (with the official `-m`/`-p`/`-v` option table), `Check`, `Clean`,
+`Package`, `Publish`, `Init From Template`,
 `New Project`, `New Module From Template` (a `module.yaml` skeleton copied
 byte-for-byte from one of the seven official New File templates: JVM
 Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom),

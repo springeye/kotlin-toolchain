@@ -15,7 +15,6 @@
 
 - YAML 文件内跳转定义：catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件。
 - Kotlin 源码跳转：可选 `code.semantics` 授权时优先走宿主 language server，否则内置单文件降级。
-- 文档索引器为工程文件间贡献导航边。
 
 ## 诊断
 
@@ -40,8 +39,8 @@
 
 ## 运行与测试配置
 
-- 从 `project.yaml` / `module.yaml` 导出每模块 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。
-- app 型产品的平台专属运行目标（Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS），命令行由插件托管，另有 Compose Hot-Reload 配置。
+- 从 `project.yaml` / `module.yaml` 导出每模块 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
+- 配置按模块平台分型（Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型），带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
 - 每种配置类型带 web 表单编辑页。
 
 ## 新建项目向导生成器（OpenIDEA 0.1.61+）
@@ -56,7 +55,7 @@
 
 ## CLI 命令
 
-`Build`、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
+`Build`（含官方 `-m`/`-p`/`-v` 选项表）、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
 
 ## 权限
 
