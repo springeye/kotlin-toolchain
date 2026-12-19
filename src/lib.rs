@@ -1421,6 +1421,18 @@ fn touches_config(path: &str, root: &str) -> bool {
     CONFIG_FILES.contains(&file) && (root.is_empty() || path.starts_with(&format!("{root}/")))
 }
 
+/// True when `path` is a file whose change can alter the plugin's dynamic run
+/// configuration set: `module.yaml` (module added/removed/changed) or
+/// `project.yaml`. Catalog (`catalog.yaml`) and version-catalog `*.toml`
+/// changes only affect completion keys, not run configurations.
+fn touches_run_config(path: &str, root: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let file = path.rsplit('/').next().unwrap_or("");
+    (file == "module.yaml" || file == "project.yaml")
+        && (root.is_empty() || path.starts_with(&format!("{root}/")))
+}
+
 impl Plugin for Main {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         // File-change events drive the status refresh; requires `events`.
@@ -1460,6 +1472,21 @@ impl Plugin for Main {
                             // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
                             // 重推（内置 memo，内容未变时零宿主调用）。
                             fileicons::refresh_all();
+                            // run.refresh-configurations：module.yaml/project.yaml
+                            // 增删改会改变动态运行配置集合，通知宿主异步重列，
+                            // 无需重启宿主。宿主侧对同一项目的快速重复调用自动
+                            // 合并（coalesced），突发批量事件无需插件侧去抖。
+                            // catalog.yaml / *.toml 只影响补全键表，不影响配置集合。
+                            if batch
+                                .created
+                                .iter()
+                                .chain(&batch.modified)
+                                .chain(&batch.removed)
+                                .any(|path| touches_run_config(path, &root))
+                                && let Err(e) = host::refresh_run_configurations(Some(&project))
+                            {
+                                eprintln!("[kc-run] refresh run configurations failed: {e}");
+                            }
                         }
                     }
                 }
@@ -2247,6 +2274,45 @@ mod tests {
         assert_eq!(unmapped.code.as_deref(), Some("cli-forward"));
         assert_eq!(unmapped.range.start, Position::new(4, 0));
         assert_eq!(unmapped.range.end, Position::new(4, 1));
+    }
+
+    /// A `module.yaml` change burst (created + modified in one batch) triggers
+    /// exactly one `refresh_run_configurations` call per project; a toml-only
+    /// batch does not refresh (host re-lists dynamic run configurations).
+    #[test]
+    fn module_change_refreshes_run_configurations_once_per_burst() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "events",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        let batch = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
+            created: vec!["/proj/app/module.yaml".into()],
+            modified: vec![
+                "/proj/app/module.yaml".into(),
+                "/proj/app/module.yaml".into(),
+            ],
+            removed: vec![],
+        });
+        m.handle_events(std::slice::from_ref(&batch), &mock.invocation());
+        assert_eq!(
+            mock.refreshed_run_configurations(),
+            vec![Some("/proj".to_string())]
+        );
+        // A catalog/toml-only change does not alter run configurations.
+        let toml = Event::FilesChanged(openidea_plugin::FilesChanged {
+            project: None,
+            generation: None,
+            created: vec![],
+            modified: vec!["/proj/gradle/libs.versions.toml".into()],
+            removed: vec![],
+        });
+        m.handle_events(&[toml], &mock.invocation());
+        assert_eq!(mock.refreshed_run_configurations().len(), 1);
     }
 
     /// F6: saving a config file arms a 2 s debounce timer; a second save
