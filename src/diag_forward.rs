@@ -173,10 +173,7 @@ pub fn forward_diagnostics_with_skipped(cli_output: &str) -> (Vec<ForwardedDiagn
                                     Some(bottom_pointer.unwrap_or(1).max(1) as u32),
                                 )
                             } else {
-                                (
-                                    Some(l),
-                                    Some(c + bottom_pointer.unwrap_or(1).max(1) as u32),
-                                )
+                                (Some(l), Some(c + bottom_pointer.unwrap_or(1).max(1) as u32))
                             }
                         }
                         (Some(l), None) => (Some(l), None),
@@ -399,9 +396,7 @@ pub fn official_id_for_message(message: &str) -> Option<&'static str> {
     if starts("Module dependencies loop detected") {
         return Some("ModuleDependencyLoopProblem");
     }
-    if starts("Module `")
-        && contains("is configured for publishing but depends on module")
-    {
+    if starts("Module `") && contains("is configured for publishing but depends on module") {
         return Some("PublishingSettingsMissingInDependencies");
     }
     if starts("Version `") && contains("taken from BOM is overridden") {
@@ -659,9 +654,7 @@ pub fn official_id_for_message(message: &str) -> Option<&'static str> {
     if starts("The `directory` path `") && contains("must be an `@Output`") {
         return Some("UndeclaredGeneratedDirectoryOutput");
     }
-    if starts("Input path `")
-        && contains("is located in the build directory but is not produced")
-    {
+    if starts("Input path `") && contains("is located in the build directory but is not produced") {
         return Some("UnproducedInputInBuildDirectory");
     }
 
@@ -735,10 +728,7 @@ mod tests {
         assert_eq!(w.file.as_deref(), Some("androidApp/module.yaml"));
         assert_eq!(w.line, Some(22));
         assert_eq!(w.column, Some(13));
-        assert_eq!(
-            w.official_id,
-            Some("SigningEnabledWithoutPropertiesFile")
-        );
+        assert_eq!(w.official_id, Some("SigningEnabledWithoutPropertiesFile"));
     }
 
     #[test]
@@ -845,10 +835,7 @@ mod tests {
     #[test]
     fn official_id_mapping_snapshot() {
         let cases: &[(&str, Option<&str>)] = &[
-            (
-                "Unknown property `foo`",
-                Some("UnknownProperty"),
-            ),
+            ("Unknown property `foo`", Some("UnknownProperty")),
             (
                 "Unknown property `foo` (inferred type `string`) in `Settings`",
                 Some("UnknownPropertyInUserControlledType"),
@@ -956,10 +943,7 @@ mod tests {
                 "Dependency coordinates `foo:bar:1.0` contain Gradle-specific functions.",
                 Some("CoordinatesInGradleFormat"),
             ),
-            (
-                "Empty reference",
-                Some("ReferenceIsEmpty"),
-            ),
+            ("Empty reference", Some("ReferenceIsEmpty")),
             (
                 "Empty reference path element",
                 Some("ReferenceSegmentIsEmpty"),
@@ -1000,10 +984,7 @@ mod tests {
                 "`plugin.yaml` file is missing in the plugin's module directory, so it will have no effect when enabled",
                 Some("PluginYamlMissing"),
             ),
-            (
-                "Couldn't find module(s) named: nonexistent",
-                None,
-            ),
+            ("Couldn't find module(s) named: nonexistent", None),
         ];
         for (message, expected) in cases {
             assert_eq!(

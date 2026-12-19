@@ -181,8 +181,8 @@ fn publish_cli_output(
             // F6: official DiagnosticId when the printed wording maps to one;
             // unmapped messages keep the plugin-local `cli-forward` code.
             let code = d.official_id.unwrap_or("cli-forward");
-            let item = openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message)
-                .code(code);
+            let item =
+                openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message).code(code);
             match per_file.iter_mut().find(|(p, _)| *p == absolute) {
                 Some((_, items)) => items.push(item),
                 None => per_file.push((absolute, vec![item])),
@@ -900,10 +900,9 @@ impl DiagnosticsProvider for Main {
                     // No project handle: cannot verify -> do not false-report.
                     return true;
                 };
-                names.iter().any(|n| {
-                    pj.exists(&format!("{source_dir}/{n}"))
-                        .unwrap_or(false)
-                })
+                names
+                    .iter()
+                    .any(|n| pj.exists(&format!("{source_dir}/{n}")).unwrap_or(false))
             };
             let ctx = diagnostics_check::ModuleContext {
                 catalog_entries: &catalog_entries,
@@ -1547,7 +1546,11 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
         let user_target_dir = extra
             .iter()
             .any(|a| a == "--target-dir" || a.starts_with("--target-dir="));
-        let target_dir = if user_target_dir { None } else { Some(root.as_str()) };
+        let target_dir = if user_target_dir {
+            None
+        } else {
+            Some(root.as_str())
+        };
         scaffold_command(&["init"], target_dir, &extra)
     };
     let out = host::run_command(&cmd, Some(&project), None)?;
@@ -1978,8 +1981,11 @@ mod tests {
     #[test]
     fn show_problems_uses_official_id_and_snippet_span() {
         use openidea_plugin::Severity;
-        let mock = openidea_plugin::mock::MockHost::install()
-            .with_capabilities(&["project.read", "process:kotlin", "storage"]);
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "storage",
+        ]);
         mock.set_project_root(Some("/proj"));
         let fixture = [
             "    ╭─ WARNING: Unknown property `foo`",
@@ -2032,8 +2038,12 @@ mod tests {
     /// `kotlin build` inside a task and publishes official-ID diagnostics.
     #[test]
     fn save_debounced_cli_forwarding_publishes_on_timer() {
-        let mock = openidea_plugin::mock::MockHost::install()
-            .with_capabilities(&["project.read", "process:kotlin", "storage", "events"]);
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "storage",
+            "events",
+        ]);
         mock.set_project_root(Some("/proj"));
         let fixture = [
             "    ╭─ ERROR: Unknown property `bogus`",
@@ -2062,7 +2072,10 @@ mod tests {
         // Second save before the timer fires re-arms the same timer id.
         m.handle_events(&[save], &mock.invocation());
         assert_eq!(mock.timers().len(), 1);
-        assert!(mock.process_runs().is_empty(), "debounced until timer fires");
+        assert!(
+            mock.process_runs().is_empty(),
+            "debounced until timer fires"
+        );
         let ev = mock.fire_timer(DIAG_FORWARD_TIMER_ID).unwrap();
         m.handle_events(&[ev], &mock.invocation());
         let runs = mock.process_runs();
@@ -2534,7 +2547,11 @@ mod tests {
         mock.open_editor("/proj/app/Module.YAML", "yaml", "dependencies: []\n", &[]);
         mock.refresh_diagnostics(&mut Main);
         let diags = mock.provider_diagnostics()["/proj/app/Module.YAML"].clone();
-        assert!(diags.iter().any(|d| d.code.as_deref() == Some("missing-product")));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("missing-product"))
+        );
     }
 
     #[test]
@@ -2558,9 +2575,15 @@ mod tests {
             .iter()
             .map(|d| d.code.clone().unwrap_or_default())
             .collect();
-        assert!(codes.contains(&"can-convert-to-catalog-version".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"can-convert-to-catalog-version".to_string()),
+            "{codes:?}"
+        );
         assert!(codes.contains(&"empty-module".to_string()), "{codes:?}");
-        assert!(codes.contains(&"module-not-in-project".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"module-not-in-project".to_string()),
+            "{codes:?}"
+        );
         // Registered module with a source folder and a catalog ref: clean.
         let mock2 = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "storage"]);
@@ -2956,7 +2979,10 @@ mod tests {
             1,
             "injected target-dir must appear once: {args:?}"
         );
-        assert_eq!(args[args.iter().position(|a| a == "--target-dir").unwrap() + 1], "/proj");
+        assert_eq!(
+            args[args.iter().position(|a| a == "--target-dir").unwrap() + 1],
+            "/proj"
+        );
         // User supplied target-dir: kept verbatim, no second occurrence.
         m.run_command(
             "kt-init",
@@ -3033,7 +3059,15 @@ mod tests {
         .expect("publish with official options");
         assert_eq!(
             mock.log_tabs().last().unwrap().log.args,
-            vec!["publish", "mavenCentral", "-m", "shared", "-m", "core", "--transitive"]
+            vec![
+                "publish",
+                "mavenCentral",
+                "-m",
+                "shared",
+                "-m",
+                "core",
+                "--transitive"
+            ]
         );
         m.run_command(
             "kt-publish",
@@ -3044,7 +3078,13 @@ mod tests {
         .expect("publish with long module + non-transitive");
         assert_eq!(
             mock.log_tabs().last().unwrap().log.args,
-            vec!["publish", "mavenCentral", "--module", "shared", "--non-transitive"]
+            vec![
+                "publish",
+                "mavenCentral",
+                "--module",
+                "shared",
+                "--non-transitive"
+            ]
         );
         // 表外选项拒绝（不再把多余 token 当作多 repository 参数）。
         let err = m
@@ -3075,7 +3115,9 @@ mod tests {
         assert_eq!(tabs[0].log.program, "kotlin");
         assert_eq!(
             tabs[0].log.args,
-            vec!["build", "-m", "app", "-p", "jvm", "-p", "android", "-v", "debug"]
+            vec![
+                "build", "-m", "app", "-p", "jvm", "-p", "android", "-v", "debug"
+            ]
         );
         // No-arg form is plain `kotlin build`.
         m.run_command("kt-build", &mock.invocation(), None).unwrap();

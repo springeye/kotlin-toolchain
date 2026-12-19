@@ -904,10 +904,11 @@ fn coordinate_parts(s: &str) -> Option<(String, String, Option<String>)> {
     if segs.len() < 2 || segs.len() > 4 {
         return None;
     }
-    if !segs
-        .iter()
-        .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)))
-    {
+    if !segs.iter().all(|x| {
+        !x.is_empty()
+            && x.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+    }) {
         return None;
     }
     let version = segs.get(2).map(|v| (*v).to_string());
@@ -1131,9 +1132,8 @@ fn product_type_info(text: &str) -> Option<ProductTypeInfo<'_>> {
                         }
                         let item = t2.trim_start_matches('-').trim();
                         if !item.is_empty() {
-                            platforms.push(
-                                item.trim_matches('"').trim_matches('\'').trim().to_string(),
-                            );
+                            platforms
+                                .push(item.trim_matches('"').trim_matches('\'').trim().to_string());
                         }
                         k2 += 1;
                     }
@@ -1170,7 +1170,13 @@ fn split_inline_platforms(s: &str) -> Vec<String> {
     let s = s.strip_prefix('[').unwrap_or(s);
     let s = s.split(']').next().unwrap_or(s);
     s.split(',')
-        .map(|p| p.trim().trim_matches('"').trim_matches('\'').trim().to_string())
+        .map(|p| {
+            p.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -1292,15 +1298,17 @@ fn module_not_in_project_diagnostics(text: &str, ctx: &ModuleContext) -> Vec<Dia
         .last()
         .map(|l| l.encode_utf16().count() as u32)
         .unwrap_or(0);
-    vec![Diagnostic::new(
-        Range {
-            start: Position::new(0, 0),
-            end: Position::new(last_line, last_len),
-        },
-        Severity3::Warning.to_sdk(),
-        "Kotlin module is not registered in the project file",
-    )
-    .code("module-not-in-project")]
+    vec![
+        Diagnostic::new(
+            Range {
+                start: Position::new(0, 0),
+                end: Position::new(last_line, last_len),
+            },
+            Severity3::Warning.to_sdk(),
+            "Kotlin module is not registered in the project file",
+        )
+        .code("module-not-in-project"),
+    ]
 }
 
 /// Parse the `modules:` list of a `project.yaml` text (block `- item` list or
@@ -1345,13 +1353,16 @@ pub fn parse_project_modules(text: &str) -> Vec<String> {
 }
 
 fn split_module_inline(value: &str) -> Vec<String> {
-    let inner = value
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
     inner
         .split(',')
-        .map(|s| strip_comment(s.trim()).trim().trim_matches('"').trim_matches('\'').to_string())
+        .map(|s| {
+            strip_comment(s.trim())
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -2082,7 +2093,10 @@ mod tests {
             official_id("can-convert-to-catalog-version"),
             Some("AmperCanConvertToCatalogVersion")
         );
-        assert_eq!(official_id("empty-module"), Some("AmperEmptyModuleInspection"));
+        assert_eq!(
+            official_id("empty-module"),
+            Some("AmperEmptyModuleInspection")
+        );
         assert_eq!(
             official_id("module-not-in-project"),
             Some("AmperModuleNotInProject")
@@ -2091,7 +2105,10 @@ mod tests {
 
     #[test]
     fn can_convert_to_catalog_version_wording_and_span() {
-        let entries = vec![("ktor".to_string(), "io.ktor:ktor-client-core:3.2.0".to_string())];
+        let entries = vec![(
+            "ktor".to_string(),
+            "io.ktor:ktor-client-core:3.2.0".to_string(),
+        )];
         let base_ctx = ModuleContext {
             catalog_entries: &entries,
             ..Default::default()
@@ -2120,7 +2137,8 @@ mod tests {
             "Can be converted to catalog version (with version 3.2.0 instead)"
         );
         // No catalog match / `$` ref: no diagnostic.
-        let text4 = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-other:1.0\n  - $catalog.ktor\n";
+        let text4 =
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-other:1.0\n  - $catalog.ktor\n";
         assert!(
             !codes(&run_with_ctx(text4, &base_ctx)).contains(&"can-convert-to-catalog-version")
         );
@@ -2189,7 +2207,10 @@ mod tests {
             module_dir_rel: Some("app"),
             ..Default::default()
         };
-        assert_eq!(codes(&run_with_ctx("product: jvm/app\n", &ctx_listed)), Vec::<&str>::new());
+        assert_eq!(
+            codes(&run_with_ctx("product: jvm/app\n", &ctx_listed)),
+            Vec::<&str>::new()
+        );
         // Glob match.
         let ctx_glob = ModuleContext {
             module_dir_rel: Some("libs/common"),
@@ -2204,8 +2225,11 @@ mod tests {
         assert!(codes(&run_with_ctx("product: jvm/app\n", &ctx_root)).is_empty());
         // Without project.yaml context: inspection skipped.
         assert!(
-            !codes(&run_with_ctx("product: jvm/app\n", &ModuleContext::default()))
-                .contains(&"module-not-in-project")
+            !codes(&run_with_ctx(
+                "product: jvm/app\n",
+                &ModuleContext::default()
+            ))
+            .contains(&"module-not-in-project")
         );
     }
 

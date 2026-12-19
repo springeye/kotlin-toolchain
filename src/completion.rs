@@ -1214,9 +1214,7 @@ pub fn path_value_completions(
             let rel = match mode {
                 // The directory holding the module.yaml, not the file itself;
                 // a module.yaml at the project root has no `//` reference.
-                Mode::Module | Mode::ProjectModule => {
-                    rel.strip_suffix("/module.yaml")?.to_string()
-                }
+                Mode::Module | Mode::ProjectModule => rel.strip_suffix("/module.yaml")?.to_string(),
                 Mode::Template => {
                     // Defensive: the glob backend must have honored the
                     // pattern — skip anything that is not a template file
@@ -2680,14 +2678,8 @@ mod tests {
         assert_eq!(labels, ["//common.module-template.yaml"]);
         // 依赖站点：只列模块目录（module.yaml 所在目录），项目根本身无 `//` 引用。
         let dep = DEP_LIST_KEYS[0].to_string();
-        let items2 = path_value_completions(
-            &[dep],
-            "//",
-            "/proj",
-            "/proj/app/module.yaml",
-            "",
-            &find,
-        );
+        let items2 =
+            path_value_completions(&[dep], "//", "/proj", "/proj/app/module.yaml", "", &find);
         let labels2: Vec<&str> = items2.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels2, ["//androidApp", "//shared"]);
         // 其他站点：不触发。

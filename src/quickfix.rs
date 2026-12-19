@@ -1901,8 +1901,11 @@ fn compose_enable_edit(text: &str) -> Option<TextEdit> {
         // Inline form `settings: {}` / `settings: { ... }`: replace the
         // whole line with the block form, preserving the indentation.
         let indent = " ".repeat(settings_indent);
-        let replacement =
-            format!("{indent}{section}:\n{}compose:\n{}  enabled: true", " ".repeat(child_indent), " ".repeat(child_indent));
+        let replacement = format!(
+            "{indent}{section}:\n{}compose:\n{}  enabled: true",
+            " ".repeat(child_indent),
+            " ".repeat(child_indent)
+        );
         return Some(TextEdit {
             range: Range {
                 start: Position::new(settings_idx as u32, 0),
@@ -1926,7 +1929,9 @@ fn compose_enable_edit(text: &str) -> Option<TextEdit> {
             block_last = i;
             if indent > settings_indent
                 && compose_idx.is_none()
-                && trimmed.split_once(':').is_some_and(|(k, _)| k.trim() == "compose")
+                && trimmed
+                    .split_once(':')
+                    .is_some_and(|(k, _)| k.trim() == "compose")
             {
                 compose_idx = Some(i);
             }
@@ -1968,7 +1973,9 @@ fn compose_enable_edit(text: &str) -> Option<TextEdit> {
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 compose_last = j;
                 if enabled_idx.is_none()
-                    && trimmed.split_once(':').is_some_and(|(k, _)| k.trim() == "enabled")
+                    && trimmed
+                        .split_once(':')
+                        .is_some_and(|(k, _)| k.trim() == "enabled")
                 {
                     enabled_idx = Some(j);
                 }
@@ -2076,7 +2083,13 @@ fn parse_inline_platforms(s: &str) -> Vec<String> {
     }
     let s = s.split(']').next().unwrap_or(s);
     s.split(',')
-        .map(|p| p.trim().trim_matches('"').trim_matches('\'').trim().to_string())
+        .map(|p| {
+            p.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -2092,10 +2105,7 @@ fn parse_product_doc(text: &str) -> Option<ProductDoc> {
         product_indent: pindent,
         ..Default::default()
     };
-    let pval = pline
-        .split_once(':')
-        .map(|(_, v)| v.trim())
-        .unwrap_or("");
+    let pval = pline.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
     let pval = crate::diagnostics_check::strip_comment(pval).trim();
     if !pval.is_empty() {
         doc.inline_value = Some(pval.to_string());
@@ -2157,9 +2167,8 @@ fn parse_product_doc(text: &str) -> Option<ProductDoc> {
                     }
                     let item = t.trim_start_matches('-').trim();
                     if !item.is_empty() {
-                        doc.platforms.push(
-                            item.trim_matches('"').trim_matches('\'').trim().to_string(),
-                        );
+                        doc.platforms
+                            .push(item.trim_matches('"').trim_matches('\'').trim().to_string());
                     }
                     j += 1;
                 }
@@ -2209,7 +2218,9 @@ fn add_platforms_to_lib_actions(path: &str, text: &str, selection: Range) -> Vec
                 start: Position::new(doc.product_line as u32, 0),
                 end: Position::new(doc.product_line as u32, utf16_len(line)),
             },
-            text: format!("{indent}product:\n{child_indent}type: {type_val}\n{child_indent}platforms: [  ]"),
+            text: format!(
+                "{indent}product:\n{child_indent}type: {type_val}\n{child_indent}platforms: [  ]"
+            ),
         }
     } else if let Some(pl) = doc.platforms_line {
         // Replace an empty inline/platforms declaration (and any block list
@@ -2260,9 +2271,7 @@ fn add_platforms_to_lib_actions(path: &str, text: &str, selection: Range) -> Vec
 
 /// Platforms of the current module: explicit `product.platforms`, or the
 /// platform prefix of a scalar product (`android/app` -> `android`).
-fn product_platforms(
-    doc: &ProductDoc,
-) -> Vec<String> {
+fn product_platforms(doc: &ProductDoc) -> Vec<String> {
     if !doc.platforms.is_empty() {
         return doc.platforms.clone();
     }
@@ -2346,7 +2355,9 @@ fn add_platforms_to_module_actions(path: &str, text: &str, selection: Range) -> 
             continue;
         }
         let in_deps = current_top.as_deref().is_some_and(|k| {
-            DEP_LIST_KEYS.contains(&k) || k.starts_with("dependencies@") || k.starts_with("test-dependencies@")
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
         });
         if !in_deps {
             continue;
@@ -2396,11 +2407,7 @@ fn add_platforms_to_module_actions(path: &str, text: &str, selection: Range) -> 
             continue;
         };
         out.push(CodeAction {
-            title: format!(
-                "Add platforms [{}] to {}",
-                missing.join(", "),
-                module_name
-            ),
+            title: format!("Add platforms [{}] to {}", missing.join(", "), module_name),
             kind: Some("quickfix".into()),
             preferred: false,
             edits: vec![(dep_path, vec![edit])],
@@ -2485,7 +2492,11 @@ fn add_platforms_to_dep_edit(
         ));
     }
     let addition = format!("{child_indent}platforms: [{}]", missing.join(", "));
-    Some(insert_block_at_line(dep_text, doc.block_last + 1, &addition))
+    Some(insert_block_at_line(
+        dep_text,
+        doc.block_last + 1,
+        &addition,
+    ))
 }
 
 /// ---- ⑰ SetEmptyObjectFix ----
@@ -2515,9 +2526,9 @@ fn is_schema_object_key(file: SchemaFile, text: &str, line_idx: usize, key: &str
         .nth(line_idx)
         .map(|l| l.len() - l.trim_start().len())
         .unwrap_or(0);
-    let parent = crate::completion::normalize_schema_path(
-        &crate::completion::key_path_at_indent(text, line_idx, indent),
-    );
+    let parent = crate::completion::normalize_schema_path(&crate::completion::key_path_at_indent(
+        text, line_idx, indent,
+    ));
     let bare = key.split('@').next().unwrap_or(key);
     match file {
         SchemaFile::Module => {
@@ -3566,9 +3577,13 @@ mod tests {
         );
         // Already has platforms -> no action.
         assert!(
-            code_actions_for(PATH, "product:\n  type: kmp/lib\n  platforms: [jvm]\n", sel(1))
-                .iter()
-                .all(|a| a.title != "Add platforms to library")
+            code_actions_for(
+                PATH,
+                "product:\n  type: kmp/lib\n  platforms: [jvm]\n",
+                sel(1)
+            )
+            .iter()
+            .all(|a| a.title != "Add platforms to library")
         );
     }
 
@@ -3599,7 +3614,8 @@ mod tests {
             "product:\n  type: kmp/lib\n  platforms: [jvm, ios]\n"
         );
         // No missing platforms (android allowed via jvm) -> no action.
-        let text2 = "product:\n  type: kmp/lib\n  platforms: [jvm, android]\ndependencies:\n  - //shared\n";
+        let text2 =
+            "product:\n  type: kmp/lib\n  platforms: [jvm, android]\ndependencies:\n  - //shared\n";
         assert!(
             code_actions_for("/p/app/module.yaml", text2, sel(4))
                 .iter()
