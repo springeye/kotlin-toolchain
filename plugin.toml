@@ -328,6 +328,11 @@ category = "Kotlin Toolchain"
 
 # 一次性命令批（计划二 Task 2，P4②③④）：宿主 spawn + 跟随输出的日志 tab。
 [[contributes.commands]]
+id = "kt-build"
+title = "Kotlin Toolchain: Build"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
 id = "kt-check"
 title = "Kotlin Toolchain: Check"
 category = "Kotlin Toolchain"
@@ -345,9 +350,10 @@ id = "kt-do"
 title = "Kotlin Toolchain: Do Custom Command"
 category = "Kotlin Toolchain"
 
-# P10-W2C/D1-1：`kotlin publish <repository-id>` 薄封装（arg=repository-id，
-# 直接透传：mavenCentral / mavenGoogle / testflight / 自定义 id）。ASC 凭据
-# 走宿主环境变量（KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
+# P10-W2C/D1-1 + F3：`kotlin publish <repository-id> [-m module…] [--transitive |
+# --non-transitive]` 薄封装（repository-id 直接透传：mavenCentral /
+# mavenGoogle / testflight / 自定义 id）。ASC 凭据走宿主环境变量
+# （KOTLIN_TOOLCHAIN_ASC_*）或 CLI 交互向导，绝不进插件。
 [[contributes.commands]]
 id = "kt-publish"
 title = "Kotlin Toolchain: Publish"
@@ -382,7 +388,7 @@ title = "Kotlin Toolchain: New Module From Template"
 category = "Kotlin Toolchain"
 
 # P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
-# （新目录创建、目录名推导项目名；与 kt-init 同一选项表）。
+# （新目录创建、目录名推导项目名；共享脚手架选项表，但无 --target-dir）。
 [[contributes.commands]]
 id = "kt-new"
 title = "Kotlin Toolchain: New Project"

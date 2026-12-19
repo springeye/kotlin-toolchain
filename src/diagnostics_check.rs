@@ -9,7 +9,7 @@
 //! Rules and official counterparts (see `official_id`):
 //! - unknown top-level key → Warning (offline; official is model-level
 //!   UnknownProperty / UnknownQualifiers — kept offline-simplified)
-//! - `product` missing (module.yaml only) → Error (official: MissingProperties)
+//! - `product` missing (module.yaml only) → Error (official: ProductNotDefined)
 //! - `product.type` illegal value → Error (value-level range, D4-3)
 //! - blank `product:` / `type:` value → Error (official: BlankValueNotAllowed)
 //! - `product.type` kmp/lib (alias `lib`) without `platforms` → Warning
@@ -62,12 +62,23 @@ impl Severity3 {
 /// `invalid-product-type`).
 pub fn official_id(code: &str) -> Option<&'static str> {
     match code {
-        "missing-product" => Some("MissingProperties"),
+        // Official completeTree.kt reports the missing top-level `product`
+        // as FrontendDiagnosticId.ProductNotDefined with messageKey
+        // "product.not.defined.empty" (not the MissingPropertiesProblem
+        // class, which is not a DiagnosticId enum entry).
+        "missing-product" => Some("ProductNotDefined"),
         "blank-value" => Some("BlankValueNotAllowed"),
         "product-platforms-missing" => Some("ProductPlatformsShouldNotBeEmpty"),
         // D4-6: unknown-key (top-level and nested) is aligned with the
         // official model-level UnknownProperty semantics.
         "unknown-key" => Some("UnknownProperty"),
+        // These three rules mirror official LocalInspectionTools (official
+        // inspection shortNames; they have no FrontendDiagnosticId enum entry):
+        // AmperCanConvertToCatalogVersion / AmperEmptyModuleInspection /
+        // AmperModuleNotInProject (plugin.xml:239,241,243; all WARNING).
+        "can-convert-to-catalog-version" => Some("AmperCanConvertToCatalogVersion"),
+        "empty-module" => Some("AmperEmptyModuleInspection"),
+        "module-not-in-project" => Some("AmperModuleNotInProject"),
         _ => None,
     }
 }
@@ -790,12 +801,33 @@ fn check(
     out
 }
 
+/// Extra host-derived context for the offline inspections that need files
+/// outside the current document text (all optional: `None` means the input is
+/// unavailable, so the rule is skipped instead of guessing).
+#[derive(Default)]
+pub struct ModuleContext<'a> {
+    /// Declared catalog entries `(key, group:artifact[:version])` from
+    /// `catalog.yaml` / `libs.versions.toml` (for AmperCanConvertToCatalogVersion).
+    pub catalog_entries: &'a [(String, String)],
+    /// `project.yaml` `modules:` entries, when a project file exists above the
+    /// module (for AmperModuleNotInProject).
+    pub project_modules: Option<&'a [String]>,
+    /// Module directory path relative to the project root (`""` for the root
+    /// module).
+    pub module_dir_rel: Option<&'a str>,
+    /// True when the module directory has a source folder (official
+    /// AmperEmptyModuleInspection checks `src`, `test`, `src@<platform>`,
+    /// `test@<platform>`).
+    pub has_source_folder: Option<&'a dyn Fn(&[String]) -> bool>,
+}
+
 /// Structural diagnostics for one `module.yaml` text.
 pub fn check_module_yaml(text: &str) -> Vec<Diagnostic> {
     module_yaml_diagnostics(
         text,
         &|f| crate::completion::text_gate_bool(text, f),
         &|| crate::completion::text_feature_version(text, "compose"),
+        None,
     )
 }
 
@@ -806,26 +838,533 @@ pub fn check_module_yaml_with_gates(
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
 ) -> Vec<Diagnostic> {
-    module_yaml_diagnostics(text, feature_state, compose_version)
+    module_yaml_diagnostics(text, feature_state, compose_version, None)
+}
+
+/// Full entry used by the diagnostics provider: gates + host context for the
+/// three offline inspections (catalog conversion, empty module, module not in
+/// project).
+pub fn check_module_yaml_with_context(
+    text: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+    ctx: Option<&ModuleContext>,
+) -> Vec<Diagnostic> {
+    module_yaml_diagnostics(text, feature_state, compose_version, ctx)
 }
 
 fn module_yaml_diagnostics(
     text: &str,
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
+    ctx: Option<&ModuleContext>,
 ) -> Vec<Diagnostic> {
     let keys: Vec<String> = schema_data::top_keys(SchemaFile::Module)
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
-    check(
+    let mut out = check(
         text,
         SchemaFile::Module,
         &keys,
         true,
         feature_state,
         compose_version,
-    )
+    );
+    if let Some(ctx) = ctx {
+        out.extend(can_convert_to_catalog_version_diagnostics(text, ctx));
+        out.extend(empty_module_diagnostics(text, ctx));
+        out.extend(module_not_in_project_diagnostics(text, ctx));
+    }
+    out
+}
+
+// ---- Offline P1 inspections (AmperCanConvertToCatalogVersion,
+//      AmperEmptyModuleInspection, AmperModuleNotInProject) ----
+//
+// Wording/severity evidence:
+// - AmperBundle.properties: inspections.can.convert.to.catalog.version.*,
+//   inspections.empty.module=Empty module without sources,
+//   inspections.module.not.in.project=Kotlin module is not registered in the
+//   project file; all three registered as level="WARNING" (plugin.xml:239-243).
+// - AmperCanConvertToCatalogVersionInspectionBase.kt: message selection by
+//   present/absent dependency/catalog version; processDependency skips text
+//   starting with `$` or `.`; matches group:artifact against the catalog.
+// - AmperEmptyModuleInspectionBase.kt / ForYaml.kt: visits top-level `product`
+//   type element; possible source folders = src/test + src@/test@ for every
+//   platform and its ancestors; reports on the type element.
+// - AmperModuleNotInProjectInspectionBase.kt / ForYaml.kt: module.yaml whose
+//   directory is not in project.yaml modules (root module included by
+//   default); reports on the file.
+
+/// Extract `(group, artifact, version)` from a Maven coordinate-like string.
+/// `version` is `None` when only two segments are present.
+fn coordinate_parts(s: &str) -> Option<(String, String, Option<String>)> {
+    let segs: Vec<&str> = s.split(':').collect();
+    if segs.len() < 2 || segs.len() > 4 {
+        return None;
+    }
+    if !segs.iter().all(|x| {
+        !x.is_empty()
+            && x.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+    }) {
+        return None;
+    }
+    let version = segs.get(2).map(|v| (*v).to_string());
+    Some((segs[0].to_string(), segs[1].to_string(), version))
+}
+
+/// AmperCanConvertToCatalogVersion: a raw GAV dependency matching an already
+/// declared catalog entry (same group:artifact) can be replaced by the catalog
+/// reference. Message variants follow the official bundle strings.
+fn can_convert_to_catalog_version_diagnostics(text: &str, ctx: &ModuleContext) -> Vec<Diagnostic> {
+    if ctx.catalog_entries.is_empty() {
+        return Vec::new();
+    }
+    let catalog: Vec<(String, String, Option<String>)> = ctx
+        .catalog_entries
+        .iter()
+        .filter_map(|(_, gav)| coordinate_parts(gav))
+        .collect();
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let in_deps = current_top.is_some_and(|k| {
+            crate::completion::DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        });
+        if !in_deps {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item_raw) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let item = strip_comment(item_raw.trim()).trim();
+        if item.is_empty()
+            || item.starts_with('$')
+            || item.starts_with('.')
+            || item.contains(char::is_whitespace)
+        {
+            continue;
+        }
+        let Some((group, artifact, dep_ver)) = coordinate_parts(item) else {
+            continue;
+        };
+        let Some((_, _, cat_ver)) = catalog
+            .iter()
+            .find(|(g, a, _)| *g == group && *a == artifact)
+        else {
+            continue;
+        };
+        let message = match (&dep_ver, cat_ver) {
+            (None, None) => "Can be converted to catalog version".to_string(),
+            (Some(d), Some(c)) if d == c => "Can be converted to catalog version".to_string(),
+            (_, None) => {
+                "Can be converted to catalog version (with no version instead)".to_string()
+            }
+            (_, Some(c)) => {
+                format!("Can be converted to catalog version (with version {c} instead)")
+            }
+        };
+        let byte_start = line.len() - trimmed.len() + 2;
+        out.push(value_diagnostic(
+            i,
+            line,
+            byte_start,
+            item,
+            Severity3::Warning,
+            "can-convert-to-catalog-version",
+            message,
+        ));
+    }
+    out
+}
+
+/// Parent chain of official platform pretty names (platform.kt natural
+/// hierarchy, COMMON excluded). Used only to derive source folder names
+/// (`src@<pretty>`, `test@<pretty>`) for the empty-module inspection.
+fn platform_ancestors(platform: &str) -> &'static [&'static str] {
+    match platform {
+        "jvm" => &["jvm"],
+        "android" => &["android"],
+        "js" => &["js", "web"],
+        "wasmJs" => &["wasmJs", "web"],
+        "wasmWasi" => &["wasmWasi", "web"],
+        "linuxX64" => &["linuxX64", "linux", "native"],
+        "linuxArm64" => &["linuxArm64", "linux", "native"],
+        "macosX64" => &["macosX64", "macos", "apple", "native"],
+        "macosArm64" => &["macosArm64", "macos", "apple", "native"],
+        "tvosArm64" => &["tvosArm64", "tvos", "apple", "native"],
+        "tvosX64" => &["tvosX64", "tvos", "apple", "native"],
+        "tvosSimulatorArm64" => &["tvosSimulatorArm64", "tvos", "apple", "native"],
+        "iosArm64" => &["iosArm64", "ios", "apple", "native"],
+        "iosSimulatorArm64" => &["iosSimulatorArm64", "ios", "apple", "native"],
+        "iosX64" => &["iosX64", "ios", "apple", "native"],
+        "watchosArm64" => &["watchosArm64", "watchos", "apple", "native"],
+        "watchosArm32" => &["watchosArm32", "watchos", "apple", "native"],
+        "watchosDeviceArm64" => &["watchosDeviceArm64", "watchos", "apple", "native"],
+        "watchosSimulatorArm64" => &["watchosSimulatorArm64", "watchos", "apple", "native"],
+        "mingwX64" => &["mingwX64", "mingw", "native"],
+        "androidNativeArm32" => &["androidNativeArm32", "androidNative", "native"],
+        "androidNativeArm64" => &["androidNativeArm64", "androidNative", "native"],
+        "androidNativeX64" => &["androidNativeX64", "androidNative", "native"],
+        "androidNativeX86" => &["androidNativeX86", "androidNative", "native"],
+        "web" => &["web"],
+        "native" => &["native"],
+        "apple" => &["apple", "native"],
+        "linux" => &["linux", "native"],
+        "macos" => &["macos", "apple", "native"],
+        "tvos" => &["tvos", "apple", "native"],
+        "ios" => &["ios", "apple", "native"],
+        "watchos" => &["watchos", "apple", "native"],
+        "mingw" => &["mingw", "native"],
+        "androidNative" => &["androidNative", "native"],
+        _ => &[],
+    }
+}
+
+/// Product type value span + platforms for the empty module inspection.
+/// Supports scalar shorthand, block mapping and inline flow mapping.
+struct ProductTypeInfo<'a> {
+    platforms: Vec<String>,
+    line_idx: usize,
+    byte_start: usize,
+    line: &'a str,
+    value: &'a str,
+}
+
+fn product_type_info(text: &str) -> Option<ProductTypeInfo<'_>> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if top_key(line) != Some("product") {
+            continue;
+        }
+        let (byte_start, value) = value_after_colon(line);
+        if !value.is_empty() {
+            let ty = if value.starts_with('{') && value.ends_with('}') {
+                let inner = &value[1..value.len() - 1];
+                let mut ty = None;
+                let mut platforms = Vec::new();
+                let mut saw_platforms = false;
+                for entry in inner.split(',') {
+                    if let Some((k, v)) = entry.split_once(':') {
+                        let (k, v) = (k.trim(), v.trim());
+                        if k == "type" {
+                            ty = Some(v.trim_matches('"').trim_matches('\'').to_string());
+                        } else if k == "platforms" {
+                            saw_platforms = true;
+                            platforms = split_inline_platforms(v);
+                        }
+                    }
+                }
+                let ty = ty?;
+                if !saw_platforms {
+                    platforms = default_platforms_for(&ty);
+                }
+                return Some(ProductTypeInfo {
+                    platforms,
+                    line_idx: i,
+                    byte_start,
+                    line,
+                    value,
+                });
+            } else {
+                value.trim_matches('"').trim_matches('\'').to_string()
+            };
+            let platforms = default_platforms_for(&ty);
+            return Some(ProductTypeInfo {
+                platforms,
+                line_idx: i,
+                byte_start,
+                line,
+                value,
+            });
+        }
+        // Block mapping: collect type + platforms.
+        let pindent = line.len() - line.trim_start().len();
+        let mut ty: Option<String> = None;
+        let mut type_span: Option<(usize, usize)> = None;
+        let mut platforms = Vec::new();
+        let mut platforms_seen = false;
+        let mut j = i + 1;
+        while j < lines.len() {
+            let raw = lines[j];
+            let t = raw.trim_start();
+            let indent = raw.len() - t.len();
+            if !t.is_empty() && !t.starts_with('#') && indent <= pindent {
+                break;
+            }
+            if t.is_empty() || t.starts_with('#') {
+                j += 1;
+                continue;
+            }
+            let (k, v) = t.split_once(':').unwrap_or((t, ""));
+            let k = k.trim();
+            let v = strip_comment(v).trim();
+            if k == "type" && ty.is_none() {
+                ty = Some(v.trim_matches('"').trim_matches('\'').to_string());
+                let colon = raw.find(':')?;
+                let rest = &raw[colon + 1..];
+                type_span = Some((j, colon + 1 + (rest.len() - rest.trim_start().len())));
+            } else if k == "platforms" {
+                platforms_seen = true;
+                if !v.is_empty() {
+                    platforms = split_inline_platforms(v);
+                } else {
+                    let mut k2 = j + 1;
+                    while k2 < lines.len() {
+                        let r = lines[k2];
+                        let t2 = r.trim_start();
+                        let ind2 = r.len() - t2.len();
+                        if t2.is_empty() {
+                            k2 += 1;
+                            continue;
+                        }
+                        if ind2 <= indent || !t2.starts_with('-') {
+                            break;
+                        }
+                        let item = t2.trim_start_matches('-').trim();
+                        if !item.is_empty() {
+                            platforms
+                                .push(item.trim_matches('"').trim_matches('\'').trim().to_string());
+                        }
+                        k2 += 1;
+                    }
+                }
+            }
+            j += 1;
+        }
+        let ty = ty?;
+        if ty.is_empty() {
+            return None;
+        }
+        if !platforms_seen {
+            platforms = default_platforms_for(&ty);
+        }
+        let (tl, tstart) = type_span?;
+        let tline = lines[tl];
+        let value = strip_comment(&tline[tstart..]).trim();
+        if value.is_empty() {
+            return None;
+        }
+        return Some(ProductTypeInfo {
+            platforms,
+            line_idx: tl,
+            byte_start: tstart,
+            line: tline,
+            value,
+        });
+    }
+    None
+}
+
+fn split_inline_platforms(s: &str) -> Vec<String> {
+    let s = s.trim();
+    let s = s.strip_prefix('[').unwrap_or(s);
+    let s = s.split(']').next().unwrap_or(s);
+    s.split(',')
+        .map(|p| {
+            p.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Default platform implied by a product type when `product.platforms` is
+/// omitted (`jvm/app` -> jvm, `ios/app` -> ios; `kmp` types have none).
+fn default_platforms_for(ty: &str) -> Vec<String> {
+    if let Some((pfx, _)) = ty.split_once('/')
+        && pfx != "kmp"
+        && !pfx.is_empty()
+    {
+        return vec![pfx.to_string()];
+    }
+    Vec::new()
+}
+
+/// AmperEmptyModuleInspection: module with a valid product type but no source
+/// folder (`src`, `test`, `src@<platform>`, `test@<platform>` for the
+/// product's platforms and their ancestors). Reports on the type element.
+fn empty_module_diagnostics(text: &str, ctx: &ModuleContext) -> Vec<Diagnostic> {
+    let Some(has_source) = ctx.has_source_folder else {
+        return Vec::new();
+    };
+    let Some(info) = product_type_info(text) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = vec!["src".into(), "test".into()];
+    let mut all_platforms: Vec<&'static str> = Vec::new();
+    for p in &info.platforms {
+        for anc in platform_ancestors(p) {
+            if !all_platforms.contains(anc) {
+                all_platforms.push(anc);
+            }
+        }
+    }
+    for p in all_platforms {
+        if p == "common" || p.is_empty() {
+            continue;
+        }
+        names.push(format!("src@{p}"));
+        names.push(format!("test@{p}"));
+    }
+    if has_source(&names) {
+        return Vec::new();
+    }
+    vec![value_diagnostic(
+        info.line_idx,
+        info.line,
+        info.byte_start,
+        info.value,
+        Severity3::Warning,
+        "empty-module",
+        "Empty module without sources".to_string(),
+    )]
+}
+
+/// Simple path glob matcher for `project.yaml` `modules:` entries (`*` and `?`
+/// within a segment; official `**` is reported separately and not supported in
+/// matching).
+fn module_glob_matches(pattern: &str, rel: &str) -> bool {
+    let psegs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let rsegs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if psegs.len() != rsegs.len() {
+        return false;
+    }
+    psegs.iter().zip(rsegs.iter()).all(|(p, r)| {
+        let pc: Vec<char> = p.chars().collect();
+        let rc: Vec<char> = r.chars().collect();
+        fn match_seg(p: &[char], r: &[char]) -> bool {
+            match (p.first(), r.first()) {
+                (None, None) => true,
+                (Some('*'), _) => match_seg(&p[1..], r) || (!r.is_empty() && match_seg(p, &r[1..])),
+                (Some('?'), _) => !r.is_empty() && match_seg(&p[1..], &r[1..]),
+                (Some(pc), Some(rc)) if pc == rc => match_seg(&p[1..], &r[1..]),
+                _ => false,
+            }
+        }
+        match_seg(&pc, &rc)
+    })
+}
+
+fn normalize_module_entry(entry: &str) -> String {
+    let e = entry.trim().trim_matches('"').trim_matches('\'');
+    let e = e.strip_prefix("//").unwrap_or(e);
+    let e = e.strip_prefix("./").unwrap_or(e);
+    e.trim_end_matches('/').to_string()
+}
+
+/// AmperModuleNotInProject: module.yaml directory not listed in the project
+/// file's `modules:` list (root module is included by default).
+fn module_not_in_project_diagnostics(text: &str, ctx: &ModuleContext) -> Vec<Diagnostic> {
+    let (Some(modules), Some(rel)) = (ctx.project_modules, ctx.module_dir_rel) else {
+        return Vec::new();
+    };
+    // Root module is included by default (ProjectDiagnosticId
+    // ModuleRootIsIncludedByDefault).
+    if rel.is_empty() {
+        return Vec::new();
+    }
+    let rel = normalize_module_entry(rel);
+    let listed = modules.iter().any(|m| {
+        let entry = normalize_module_entry(m);
+        if entry.is_empty() {
+            return false;
+        }
+        if entry.contains('*') || entry.contains('?') {
+            module_glob_matches(&entry, &rel)
+        } else {
+            entry == rel
+        }
+    });
+    if listed {
+        return Vec::new();
+    }
+    // Official registerProblem(file, ...) highlights the whole module file.
+    let lines: Vec<&str> = text.lines().collect();
+    let last_line = lines.len().saturating_sub(1) as u32;
+    let last_len = lines
+        .last()
+        .map(|l| l.encode_utf16().count() as u32)
+        .unwrap_or(0);
+    vec![
+        Diagnostic::new(
+            Range {
+                start: Position::new(0, 0),
+                end: Position::new(last_line, last_len),
+            },
+            Severity3::Warning.to_sdk(),
+            "Kotlin module is not registered in the project file",
+        )
+        .code("module-not-in-project"),
+    ]
+}
+
+/// Parse the `modules:` list of a `project.yaml` text (block `- item` list or
+/// inline `[a, b]` flow list; comments stripped).
+pub fn parse_project_modules(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_modules = false;
+    let mut modules_indent = 0usize;
+    for raw in text.lines() {
+        let t = raw.trim_start();
+        let indent = raw.len() - t.len();
+        if !in_modules {
+            if top_key(raw) == Some("modules") {
+                let value = raw
+                    .split_once(':')
+                    .map(|(_, v)| strip_comment(v).trim())
+                    .unwrap_or("");
+                if value.starts_with('[') {
+                    out.extend(split_module_inline(value));
+                    break;
+                }
+                in_modules = true;
+                modules_indent = indent;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if indent <= modules_indent {
+            break;
+        }
+        if let Some(item) = t.strip_prefix('-') {
+            let item = strip_comment(item.trim()).trim();
+            let item = item.trim_matches('"').trim_matches('\'');
+            if !item.is_empty() {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn split_module_inline(value: &str) -> Vec<String> {
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|s| {
+            strip_comment(s.trim())
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Structural diagnostics for one `project.yaml` text (no `product` rule).
@@ -868,7 +1407,7 @@ mod tests {
 
     #[test]
     fn official_id_maps_aligned_codes() {
-        assert_eq!(official_id("missing-product"), Some("MissingProperties"));
+        assert_eq!(official_id("missing-product"), Some("ProductNotDefined"));
         assert_eq!(official_id("blank-value"), Some("BlankValueNotAllowed"));
         assert_eq!(
             official_id("product-platforms-missing"),
@@ -1533,6 +2072,180 @@ mod tests {
         assert_eq!(
             out[0].message,
             "Product type definition is missing. Define a product using a `product:` declaration"
+        );
+    }
+
+    // ---- Offline P1 inspections: catalog conversion, empty module,
+    //      module not in project ----
+
+    fn run_with_ctx(text: &str, ctx: &ModuleContext) -> Vec<Diagnostic> {
+        module_yaml_diagnostics(
+            text,
+            &|f| crate::completion::text_gate_bool(text, f),
+            &|| crate::completion::text_feature_version(text, "compose"),
+            Some(ctx),
+        )
+    }
+
+    #[test]
+    fn official_id_maps_p1_inspection_codes() {
+        assert_eq!(
+            official_id("can-convert-to-catalog-version"),
+            Some("AmperCanConvertToCatalogVersion")
+        );
+        assert_eq!(
+            official_id("empty-module"),
+            Some("AmperEmptyModuleInspection")
+        );
+        assert_eq!(
+            official_id("module-not-in-project"),
+            Some("AmperModuleNotInProject")
+        );
+    }
+
+    #[test]
+    fn can_convert_to_catalog_version_wording_and_span() {
+        let entries = vec![(
+            "ktor".to_string(),
+            "io.ktor:ktor-client-core:3.2.0".to_string(),
+        )];
+        let base_ctx = ModuleContext {
+            catalog_entries: &entries,
+            ..Default::default()
+        };
+        // No conflict: same version.
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let out = run_with_ctx(text, &base_ctx);
+        assert_eq!(codes(&out), ["can-convert-to-catalog-version"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert_eq!(out[0].message, "Can be converted to catalog version");
+        assert_eq!(out[0].range.start, Position::new(2, 4));
+        assert_eq!(out[0].range.end, Position::new(2, 34));
+        // Conflict: different version.
+        let text2 = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:9.9.9\n";
+        let out2 = run_with_ctx(text2, &base_ctx);
+        assert_eq!(codes(&out2), ["can-convert-to-catalog-version"]);
+        assert_eq!(
+            out2[0].message,
+            "Can be converted to catalog version (with version 3.2.0 instead)"
+        );
+        // Dependency without version.
+        let text3 = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core\n";
+        let out3 = run_with_ctx(text3, &base_ctx);
+        assert_eq!(
+            out3[0].message,
+            "Can be converted to catalog version (with version 3.2.0 instead)"
+        );
+        // No catalog match / `$` ref: no diagnostic.
+        let text4 =
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-other:1.0\n  - $catalog.ktor\n";
+        assert!(
+            !codes(&run_with_ctx(text4, &base_ctx)).contains(&"can-convert-to-catalog-version")
+        );
+    }
+
+    #[test]
+    fn empty_module_inspection_uses_platform_source_folders() {
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let no_source = |names: &[String]| -> bool {
+            *seen.borrow_mut() = names.to_vec();
+            false
+        };
+        let ctx = ModuleContext {
+            has_source_folder: Some(&no_source),
+            ..Default::default()
+        };
+        let text = "product:\n  type: kmp/lib\n  platforms: [iosArm64]\n";
+        let out = run_with_ctx(text, &ctx);
+        assert_eq!(codes(&out), ["empty-module"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert_eq!(out[0].message, "Empty module without sources");
+        assert_eq!(out[0].range.start.line, 1);
+        assert_eq!(out[0].range.start.character, 8);
+        assert_eq!(out[0].range.end.character, 15);
+        let names = seen.borrow().clone();
+        assert!(names.contains(&"src".to_string()));
+        assert!(names.contains(&"test".to_string()));
+        assert!(names.contains(&"src@iosArm64".to_string()));
+        assert!(names.contains(&"src@ios".to_string()));
+        assert!(names.contains(&"src@apple".to_string()));
+        assert!(names.contains(&"src@native".to_string()));
+        // Source folder present: no diagnostic.
+        let has_source = |_names: &[String]| -> bool { true };
+        let ctx_ok = ModuleContext {
+            has_source_folder: Some(&has_source),
+            ..Default::default()
+        };
+        assert!(!codes(&run_with_ctx(text, &ctx_ok)).contains(&"empty-module"));
+        // Scalar shorthand reports the product value span.
+        let out2 = run_with_ctx("product: jvm/app\n", &ctx);
+        assert_eq!(codes(&out2), ["empty-module"]);
+        assert_eq!(out2[0].range.start.character, 9);
+        assert_eq!(out2[0].range.end.character, 16);
+        // Missing product: no empty-module (ProductNotDefined reports instead).
+        assert!(!codes(&run_with_ctx("dependencies: []\n", &ctx)).contains(&"empty-module"));
+    }
+
+    #[test]
+    fn module_not_in_project_inspection_checks_modules_list() {
+        let modules = vec!["app".to_string(), "libs/*".to_string()];
+        let ctx = ModuleContext {
+            project_modules: Some(&modules),
+            module_dir_rel: Some("shared"),
+            ..Default::default()
+        };
+        let out = run_with_ctx("product: jvm/app\n", &ctx);
+        assert_eq!(codes(&out), ["module-not-in-project"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert_eq!(
+            out[0].message,
+            "Kotlin module is not registered in the project file"
+        );
+        assert_eq!(out[0].range.start, Position::new(0, 0));
+        // Listed directly.
+        let ctx_listed = ModuleContext {
+            module_dir_rel: Some("app"),
+            ..Default::default()
+        };
+        assert_eq!(
+            codes(&run_with_ctx("product: jvm/app\n", &ctx_listed)),
+            Vec::<&str>::new()
+        );
+        // Glob match.
+        let ctx_glob = ModuleContext {
+            module_dir_rel: Some("libs/common"),
+            ..Default::default()
+        };
+        assert!(codes(&run_with_ctx("product: jvm/app\n", &ctx_glob)).is_empty());
+        // Root module included by default.
+        let ctx_root = ModuleContext {
+            module_dir_rel: Some(""),
+            ..Default::default()
+        };
+        assert!(codes(&run_with_ctx("product: jvm/app\n", &ctx_root)).is_empty());
+        // Without project.yaml context: inspection skipped.
+        assert!(
+            !codes(&run_with_ctx(
+                "product: jvm/app\n",
+                &ModuleContext::default()
+            ))
+            .contains(&"module-not-in-project")
+        );
+    }
+
+    #[test]
+    fn parse_project_modules_supports_block_and_inline_forms() {
+        assert_eq!(
+            parse_project_modules("modules:\n  - app\n  - //shared # note\n"),
+            vec!["app", "//shared"]
+        );
+        assert_eq!(
+            parse_project_modules("modules: [app, \"libs\"]\n"),
+            vec!["app", "libs"]
+        );
+        assert_eq!(
+            parse_project_modules("modules:\n  - app\ndescription: x\n"),
+            vec!["app"]
         );
     }
 }

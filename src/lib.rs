@@ -120,15 +120,51 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     let root = project.root().ok().unwrap_or_default();
     let out = host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None)?;
     let text = format!("{}{}", out.stdout, out.stderr);
-    // D4-1 CLI 转发：0.15.0 盒式诊断（diag_forward，含 WEAK_WARNING 档与
-    // 行列定位）优先；解析为空时回退 0.14.1 旧解析（problems.rs），仍不认识
-    // 则通知不发布。
-    let forwarded = diag_forward::forward_diagnostics(&text);
+    match publish_cli_output(&root, &text, true)? {
+        Some(count) => Ok(Some(format!("published {count} diagnostics"))),
+        None => Ok(None),
+    }
+}
+
+/// Range for one forwarded diagnostic: use the CLI snippet-derived span
+/// (`end_line`/`end_column`) when available (F7); otherwise fall back to
+/// one character after the start (same as the old fixed 1-column range).
+fn forwarded_range(d: &diag_forward::ForwardedDiagnostic) -> Range {
+    match (d.line, d.column) {
+        (Some(l), Some(c)) => {
+            let (el, ec) = match (d.end_line, d.end_column) {
+                (Some(el), Some(ec)) if (el, ec) > (l, c) => (el, ec),
+                _ => (l, c + 1),
+            };
+            Range {
+                start: Position::new(l, c),
+                end: Position::new(el, ec),
+            }
+        }
+        (Some(l), None) => Range {
+            start: Position::new(l, 0),
+            end: Position::new(l + 1, 0),
+        },
+        _ => Default::default(),
+    }
+}
+
+/// Parse `kotlin build` output and publish per-file diagnostics, clearing the
+/// previous round's stale paths (D4-1 CLI forwarding). Shared by the
+/// show-problems command and the save-debounced forwarder. Returns the number
+/// of published diagnostics, or `None` when the output format is unknown (the
+/// caller may notify or stay silent).
+fn publish_cli_output(
+    root: &str,
+    text: &str,
+    notify_unrecognized: bool,
+) -> Result<Option<usize>, Error> {
+    let forwarded = diag_forward::forward_diagnostics(text);
     let per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = if !forwarded.is_empty() {
         let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
         for d in forwarded {
-            let path = match d.file {
-                Some(p) => p,
+            let path = match &d.file {
+                Some(p) => p.clone(),
                 // 无文件的全局行（"ERROR: Task ... failed" 汇总行等）不发布：
                 // 内容与逐文件问题重复，挂到 project.yaml 反而制造噪声。
                 None => continue,
@@ -141,37 +177,31 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
             } else {
                 format!("{root}/{path}")
             };
-            let range = match (d.line, d.column) {
-                (Some(l), Some(c)) => {
-                    let start = Position::new(l, c);
-                    let end = Position::new(l, c + 1);
-                    Range { start, end }
-                }
-                (Some(l), None) => Range {
-                    start: Position::new(l, 0),
-                    end: Position::new(l + 1, 0),
-                },
-                _ => Default::default(),
-            };
-            let item = openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message)
-                .code("cli-forward");
+            let range = forwarded_range(&d);
+            // F6: official DiagnosticId when the printed wording maps to one;
+            // unmapped messages keep the plugin-local `cli-forward` code.
+            let code = d.official_id.unwrap_or("cli-forward");
+            let item =
+                openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message).code(code);
             match per_file.iter_mut().find(|(p, _)| *p == absolute) {
                 Some((_, items)) => items.push(item),
                 None => per_file.push((absolute, vec![item])),
             }
         }
         per_file
-    } else if problems::output_recognized(&text) {
-        problems::parse_problems_output(&text)
+    } else if problems::output_recognized(text) {
+        problems::parse_problems_output(text)
             .into_iter()
             .map(|(path, diagnostic)| (path, vec![diagnostic]))
             .collect()
     } else {
-        host::notify(
-            NotificationLevel::Warning,
-            "Kotlin Toolchain",
-            "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
-        );
+        if notify_unrecognized {
+            host::notify(
+                NotificationLevel::Warning,
+                "Kotlin Toolchain",
+                "无法解析输出（kotlin build 输出格式未知，未发布诊断）",
+            );
+        }
         return Ok(None);
     };
     // 上一轮发布过的路径（storage 未声明或读失败时按空表处理，功能静默降级）。
@@ -197,19 +227,72 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
         published_paths_key(),
         &serde_json::to_string(&published).unwrap_or_else(|_| "[]".into()),
     );
-    Ok(Some(format!("published {count} diagnostics")))
+    Ok(Some(count))
 }
 
-/// True for the Toolchain YAML files this plugin serves completion/definition on:
-/// `module.yaml`, `project.yaml`, and `*.module-template.yaml` (official
-/// `AmperTemplateCompletionProvider` serves templates with the same schema —
-/// docs/src/user-guide/templates.md:13 "same structure as module.yaml").
-fn is_toolchain_yaml(doc: &Document) -> bool {
+/// Timer id for the save-debounced CLI diagnostic forwarder (F6).
+pub const DIAG_FORWARD_TIMER_ID: &str = "kt-cli-diag-forward";
+/// Configuration files whose save schedules a debounced `kotlin build`
+/// diagnostic forward (same shape as the files-changed config subscription).
+const DIAG_SAVE_GLOBS: [&str; 7] = [
+    "**/module.yaml",
+    "**/project.yaml",
+    "**/plugin.yaml",
+    "**/*.module-template.yaml",
+    "**/catalog.yaml",
+    "**/libs.versions.toml",
+    "**/*.toml",
+];
+/// Debounce window: a burst of saves replaces the same timer id; the build
+/// runs once 2 s after the last save.
+const DIAG_DEBOUNCE_MS: u32 = 2000;
+
+/// Event-driven CLI diagnostic forwarder (F6): runs inside the timer event
+/// with a status-bar task (60 s background budget) and publishes the same
+/// official-ID, snippet-range diagnostics as show-problems. Silent on
+/// unrecognized output or spawn failure (only logs to the plugin stderr).
+fn run_debounced_cli_forward(ctx: &Invocation) {
+    let Some(project) = ctx.project() else {
+        return;
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let _task = host::begin_task("Kotlin Toolchain: checking diagnostics", false);
+    match host::run_command(&cli::kotlin_host_command(&["build"]), Some(&project), None) {
+        Ok(out) => {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            if let Err(e) = publish_cli_output(&root, &text, false) {
+                eprintln!("[kc-diag] publish failed: {e}");
+            }
+        }
+        Err(e) => eprintln!("[kc-diag] kotlin build failed to start: {e}"),
+    }
+}
+
+/// Official `FileUtilsKt.isAmperFile`: `module.yaml`, `project.yaml`,
+/// `plugin.yaml`, and `*.module-template.yaml`, all matched
+/// **case-insensitively** (`equalsIgnoreCase` / `endsWithIgnoreCase`).
+/// Templates share the module.yaml schema (docs/src/user-guide/templates.md:13
+/// "same structure as module.yaml"). `plugin.yaml` is gated in, but plugin
+/// schema data is not available this batch: it only gets the generic
+/// invalid-yaml diagnostic and no schema completion.
+fn is_amper_file(doc: &Document) -> bool {
     if doc.language != "yaml" {
         return false;
     }
     let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-    file == "module.yaml" || file == "project.yaml" || file.ends_with(".module-template.yaml")
+    file.eq_ignore_ascii_case("module.yaml")
+        || file.eq_ignore_ascii_case("project.yaml")
+        || file.eq_ignore_ascii_case("plugin.yaml")
+        || file.to_ascii_lowercase().ends_with(".module-template.yaml")
+}
+
+fn is_plugin_yaml(doc: &Document) -> bool {
+    doc.language == "yaml"
+        && doc
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("plugin.yaml"))
 }
 
 /// Walks up from the document's directory to the nearest directory that
@@ -296,7 +379,7 @@ fn find_upward(
 impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Vec::new();
         }
         quickfix::code_actions_for(&doc.path, &doc.text, selection)
@@ -308,7 +391,12 @@ impl Providers for Main {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
+            return Vec::new();
+        }
+        // plugin.yaml schema data is not modelled this batch (later batch);
+        // keep the gate recognizing the file but serve no schema completions.
+        if is_plugin_yaml(doc) {
             return Vec::new();
         }
         // Reads go through the project resource: host::fs::read_file only
@@ -348,6 +436,7 @@ impl Providers for Main {
                 &draft,
                 &root,
                 doc.path.as_str(),
+                doc.text.as_str(),
                 &find,
             );
         }
@@ -404,7 +493,7 @@ impl Providers for Main {
             );
             return locs.into_iter().collect();
         }
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Vec::new();
         }
         // Project-resource reads (see completion): catalog files live inside
@@ -593,7 +682,7 @@ impl openidea_plugin::hover::HoverProvider for Main {
             return kotlinnav::hover_at_lsp(handle.as_ref(), &doc.path, at)
                 .map(openidea_plugin::hover::Hover::new);
         }
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return None;
         }
         // P10-W4C/D6-2：$catalog.<key> / $libs.<key> 引用 hover——宿主
@@ -701,7 +790,7 @@ impl rename::CatalogRefSource for CatalogRefs {
 
 impl RenameProvider for Main {
     fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return None;
         }
         let root = host::project_of(&doc.path)
@@ -719,7 +808,7 @@ impl RenameProvider for Main {
         at: Position,
         new_name: &str,
     ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Err(Error::Invalid(
                 "rename 只支持 module.yaml / project.yaml".into(),
             ));
@@ -740,7 +829,7 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         doc: &Document,
         _range: Range,
     ) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
         let handle = host::project_of(&doc.path);
@@ -754,9 +843,11 @@ impl DiagnosticsProvider for Main {
         if doc.language != "yaml" {
             return Vec::new();
         }
-        // Exact file-name match (any separator), not `ends_with`: a path like
-        // `my-module.yaml` must not be treated as `module.yaml`.
+        // Exact file-name match (any separator), case-insensitive per official
+        // FileUtilsKt.isAmperFile — a path like `my-module.yaml` must not be
+        // treated as `module.yaml`.
         let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+        let file = file.to_ascii_lowercase();
         if file == "module.yaml" {
             // 内建别名门控沿 apply 链求值（与 CLI 判定权一致）；求值器内聚
             // memoize——逐别名重复 IPC 读会撞宿主 500ms 硬超时（8fdcfc8 教训）。
@@ -768,11 +859,62 @@ impl DiagnosticsProvider for Main {
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
             let (feature_state, compose_version) =
-                completion::chain_alias_gates(&doc.text, root.clone(), dir, &read);
-            let mut out = diagnostics_check::check_module_yaml_with_gates(
+                completion::chain_alias_gates(&doc.text, root.clone(), dir.clone(), &read);
+            // Host context for the three offline P1 inspections: catalog
+            // entries, project.yaml modules list, and source-folder presence.
+            let project_text = read(&format!("{}/project.yaml", root.trim_end_matches('/')));
+            let project_modules = project_text
+                .as_ref()
+                .map(|t| diagnostics_check::parse_project_modules(t));
+            let module_dir_rel = if project_text.is_some() {
+                let d = dir.trim_end_matches('/');
+                let r = root.trim_end_matches('/');
+                if d == r {
+                    Some(String::new())
+                } else {
+                    d.strip_prefix(&format!("{r}/")).map(str::to_string)
+                }
+            } else {
+                None
+            };
+            let mut catalog_entries: Vec<(String, String)> = Vec::new();
+            for (name, extract) in [
+                (
+                    "catalog.yaml",
+                    &quickfix::catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+                ),
+                ("libs.versions.toml", &quickfix::catalog_gav_toml),
+            ] {
+                let p = format!("{}/{}", root.trim_end_matches('/'), name);
+                if let Some(text) = read(&p) {
+                    for (k, g) in extract(&text) {
+                        if !catalog_entries.iter().any(|(ek, _)| *ek == k) {
+                            catalog_entries.push((k, g));
+                        }
+                    }
+                }
+            }
+            let source_dir = dir.trim_end_matches('/').to_string();
+            let check_source = |names: &[String]| -> bool {
+                let Some(pj) = handle.as_ref() else {
+                    // No project handle: cannot verify -> do not false-report.
+                    return true;
+                };
+                names
+                    .iter()
+                    .any(|n| pj.exists(&format!("{source_dir}/{n}")).unwrap_or(false))
+            };
+            let ctx = diagnostics_check::ModuleContext {
+                catalog_entries: &catalog_entries,
+                project_modules: project_modules.as_deref(),
+                module_dir_rel: module_dir_rel.as_deref(),
+                has_source_folder: Some(&check_source),
+            };
+            let mut out = diagnostics_check::check_module_yaml_with_context(
                 &doc.text,
                 &feature_state,
                 &compose_version,
+                Some(&ctx),
             );
             // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
             // whole-document error instead of dropping them silently.
@@ -806,6 +948,22 @@ impl DiagnosticsProvider for Main {
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
             out.extend(wrapper_diagnostics(&root, &read));
+            out
+        } else if file == "plugin.yaml" {
+            // plugin.yaml is recognized as an Amper file (official
+            // isAmperFile), but its schema/inspections belong to a later
+            // batch: only the generic invalid-yaml diagnostic is served here.
+            let mut out = Vec::new();
+            if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
+                out.push(
+                    openidea_plugin::Diagnostic::new(
+                        Default::default(),
+                        openidea_plugin::Severity::Error,
+                        "invalid YAML",
+                    )
+                    .code("invalid-yaml"),
+                );
+            }
             out
         } else {
             Vec::new()
@@ -883,7 +1041,7 @@ impl openidea_plugin::file_actions::FileActions for Main {
         doc: &Document,
         _selection: openidea_plugin::Range,
     ) -> Vec<openidea_plugin::file_actions::FileAction> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
         let handle = host::project_of(&doc.path);
@@ -1139,6 +1297,9 @@ impl Plugin for Main {
         // File-change events drive the status refresh; requires `events`.
         // 精确 glob 订阅：宿主只派发匹配配置文件的改动，非配置文件不唤醒插件。
         let _ = host::subscribe_paths("files-changed", &SUBSCRIBE_GLOBS);
+        // F6: save-debounced CLI diagnostic forwarding listens to config
+        // file saves (debounced via host::schedule in handle_events).
+        let _ = host::subscribe_paths("file-saved", &DIAG_SAVE_GLOBS);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
@@ -1148,29 +1309,41 @@ impl Plugin for Main {
         Ok(())
     }
 
-    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
-            if let Event::FilesChanged(batch) = event {
-                for project in host::projects().unwrap_or_default() {
-                    let root = project.root().unwrap_or_default();
-                    let changed = batch
-                        .created
-                        .iter()
-                        .chain(&batch.modified)
-                        .chain(&batch.removed)
-                        .any(|path| touches_config(path, &root));
-                    if changed {
-                        // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
-                        // 下次补全直读新内容。
-                        cache::invalidate(&root);
-                        // Kotlin Modules 工具窗：树数据随配置文件变化刷新
-                        // （best-effort，视图未打开时宿主忽略）。
-                        let _ = host::refresh_view(moduletree::VIEW_ID);
-                        // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
-                        // 重推（内置 memo，内容未变时零宿主调用）。
-                        fileicons::refresh_all();
+            match event {
+                Event::FilesChanged(batch) => {
+                    for project in host::projects().unwrap_or_default() {
+                        let root = project.root().unwrap_or_default();
+                        let changed = batch
+                            .created
+                            .iter()
+                            .chain(&batch.modified)
+                            .chain(&batch.removed)
+                            .any(|path| touches_config(path, &root));
+                        if changed {
+                            // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
+                            // 下次补全直读新内容。
+                            cache::invalidate(&root);
+                            // Kotlin Modules 工具窗：树数据随配置文件变化刷新
+                            // （best-effort，视图未打开时宿主忽略）。
+                            let _ = host::refresh_view(moduletree::VIEW_ID);
+                            // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
+                            // 重推（内置 memo，内容未变时零宿主调用）。
+                            fileicons::refresh_all();
+                        }
                     }
                 }
+                Event::FileSaved(_) => {
+                    // F6: coalesce save bursts by re-arming the same timer id.
+                    if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
+                        eprintln!("[kc-diag] schedule debounce failed: {e}");
+                    }
+                }
+                Event::Timer(id) if id == DIAG_FORWARD_TIMER_ID => {
+                    run_debounced_cli_forward(ctx);
+                }
+                _ => {}
             }
         }
     }
@@ -1187,6 +1360,7 @@ impl Plugin for Main {
             "test-kotlin" => run_kotlin(ctx, true),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
             "kt-clean" => clean_command(ctx, arg),
+            "kt-build" => passthrough_batch(ctx, "kt-build", &["build"], arg, &cli::BUILD_OPTIONS),
             "kt-check" => passthrough_batch(ctx, "kt-check", &["check"], arg, &cli::CHECK_OPTIONS),
             "kt-package" => {
                 passthrough_batch(ctx, "kt-package", &["package"], arg, &cli::PACKAGE_OPTIONS)
@@ -1292,13 +1466,16 @@ fn kt_do_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, 
     batch_command(ctx, "kt-do", &refs)
 }
 
-/// P10-W2C/D1-1：`kt-publish <repository-id>` —— 官方 publish 薄封装。
-/// repository-id 直接透传（内置 `mavenCentral` / `mavenGoogle`、iOS 特殊
-/// id `testflight`、以及模块 `repositories` 自定义 id 一律由 CLI 接受）。
-/// App Store Connect 凭据（ASC 三环境变量 / 交互向导）完全不进插件：本命令
-/// 不读不设任何环境变量，凭据留宿主进程环境与 CLI 交互。
+/// P10-W2C/D1-1 + F3：`kt-publish <repository-id> [官方 publish 选项…]` —
+/// 官方 publish 薄封装。repository-id 取首个 token 直接透传（内置
+/// `mavenCentral` / `mavenGoogle`、iOS 特殊 id `testflight`、以及模块
+/// `repositories` 自定义 id 一律由 CLI 接受）；其后的选项按官方
+/// [`cli::PUBLISH_OPTIONS`]（`-m/--module` 可重复、`--transitive` /
+/// `--non-transitive`）校验透传。App Store Connect 凭据（ASC 三环境变量 /
+/// 交互向导）完全不进插件：本命令不读不设任何环境变量，凭据留宿主进程环境
+/// 与 CLI 交互。
 fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let repo = arg
+    let arg = arg
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1308,19 +1485,26 @@ fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
                     .into(),
             )
         })?;
-    if repo.split_whitespace().count() != 1 {
-        return Err(Error::Invalid(format!(
-            "kt-publish：repository-id 必须是单个参数，收到 {repo:?}"
-        )));
+    let (repo, opts) = match arg.split_once(char::is_whitespace) {
+        Some((r, rest)) => (r, Some(rest.trim())),
+        None => (arg, None),
+    };
+    let mut args: Vec<String> = vec!["publish".into(), repo.into()];
+    if let Some(opts) = opts.filter(|o| !o.is_empty()) {
+        args.extend(
+            cli::parse_options(opts, &cli::PUBLISH_OPTIONS)
+                .map_err(|e| Error::Invalid(format!("kt-publish：{e}")))?,
+        );
     }
-    batch_command(ctx, "kt-publish", &["publish", repo])
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, "kt-publish", &refs)
 }
 
 /// Task 4（P5）+ P10-W2C/D1-3：`kt-init` —— `kotlin init` 薄封装。arg
 /// 二选一：①模板 id（四模板枚举校验，清单来自本机 `kotlin init --help`
 /// 实测）→ `init --from-template <t> --target-dir <工程根> --no-git
 /// --no-ai`；②官方脚手架选项（--target-platform / --project-id / --agent
-/// 等，经 [`cli::SCAFFOLD_OPTIONS`] 校验透传），使 Compose MPP 参数化流程
+/// 等，经 [`cli::INIT_OPTIONS`] 校验透传），使 Compose MPP 参数化流程
 /// 可达。非交互合规在 [`scaffold_command`] 收口。退出码/stderr 语义见
 /// [`scaffold_result`]（Task 2/P6 判定：非零必失败、stderr 原样透传）。
 fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -1351,13 +1535,23 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
     let cmd = if TEMPLATES.contains(&arg) {
         cli::kotlin_init_command(arg, &root)
     } else {
-        let extra = cli::parse_options(arg, &cli::SCAFFOLD_OPTIONS).map_err(|e| {
+        let extra = cli::parse_options(arg, &cli::INIT_OPTIONS).map_err(|e| {
             Error::Invalid(format!(
                 "kt-init：{arg:?} 既不是合法模板 id（{}）也不是官方脚手架选项（{e}）",
                 TEMPLATES.join(" | ")
             ))
         })?;
-        scaffold_command(&["init"], Some(&root), &extra)
+        // 用户显式给了 --target-dir 时以用户值为准，不再重复追加插件注入
+        // 的工程根（官方 InitCommand 的 --target-dir 语义）。
+        let user_target_dir = extra
+            .iter()
+            .any(|a| a == "--target-dir" || a.starts_with("--target-dir="));
+        let target_dir = if user_target_dir {
+            None
+        } else {
+            Some(root.as_str())
+        };
+        scaffold_command(&["init"], target_dir, &extra)
     };
     let out = host::run_command(&cmd, Some(&project), None)?;
     scaffold_result("init", arg, &root, out)
@@ -1365,7 +1559,7 @@ fn kt_init_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
 
 /// P10-W2C/D1-3：`kt-new <project-path> [官方脚手架选项…]` —— 官方
 /// `kotlin new`（在新目录创建、目录名推导项目名）薄封装；首个 token 是
-/// project-path，其余按 [`cli::SCAFFOLD_OPTIONS`] 校验透传。与 kt-init 共用
+/// project-path，其余按 [`cli::NEW_OPTIONS`] 校验透传（无 `--target-dir`）。与 kt-init 共用
 /// 非交互合规与结果语义。
 fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let arg = arg
@@ -1385,7 +1579,7 @@ fn kt_new_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>,
     };
     let extra = match opts {
         None | Some("") => Vec::new(),
-        Some(opts) => cli::parse_options(opts, &cli::SCAFFOLD_OPTIONS)
+        Some(opts) => cli::parse_options(opts, &cli::NEW_OPTIONS)
             .map_err(|e| Error::Invalid(format!("kt-new：{e}")))?,
     };
     let cmd = scaffold_command(&["new", path], None, &extra);
@@ -1781,6 +1975,123 @@ mod tests {
     }
 
     /// kt-install-lsp：未装 + 授权齐 → 写脚本并 open_log_tab 委托宿主执行。
+    /// F6/F7: forwarded CLI diagnostics carry the official DiagnosticId when
+    /// the printed wording maps, the snippet pointer span as the range end,
+    /// and fall back to `cli-forward` only for unmapped messages.
+    #[test]
+    fn show_problems_uses_official_id_and_snippet_span() {
+        use openidea_plugin::Severity;
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        let fixture = [
+            "    ╭─ WARNING: Unknown property `foo`",
+            "    │ → app/module.yaml:3:3 (app)",
+            "    │",
+            "  3 │ foo: bar",
+            "    │   ⌃⌃⌃",
+            "    ╰─",
+            "    ╭─ ERROR: something completely unmapped",
+            "    │ → app/module.yaml:5:1 (app)",
+            "    │",
+            "  5 │ x",
+            "    │ ⌃",
+            "    ╰─",
+        ]
+        .join("\n");
+        mock.on_process("kotlin", move |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        let result = m
+            .run_command("show-problems", &mock.invocation(), None)
+            .unwrap();
+        assert_eq!(result.as_deref(), Some("published 2 diagnostics"));
+        let diags = mock.diagnostics();
+        let file = &diags["/proj/app/module.yaml"];
+        let mapped = file
+            .iter()
+            .find(|d| d.message.contains("Unknown property"))
+            .unwrap();
+        assert_eq!(mapped.severity, Severity::Warning);
+        assert_eq!(mapped.code.as_deref(), Some("UnknownProperty"));
+        assert_eq!(mapped.range.start, Position::new(2, 2));
+        assert_eq!(mapped.range.end, Position::new(2, 5));
+        let unmapped = file
+            .iter()
+            .find(|d| d.message.contains("unmapped"))
+            .unwrap();
+        assert_eq!(unmapped.code.as_deref(), Some("cli-forward"));
+        assert_eq!(unmapped.range.start, Position::new(4, 0));
+        assert_eq!(unmapped.range.end, Position::new(4, 1));
+    }
+
+    /// F6: saving a config file arms a 2 s debounce timer; a second save
+    /// replaces the same timer; when the timer fires the plugin runs
+    /// `kotlin build` inside a task and publishes official-ID diagnostics.
+    #[test]
+    fn save_debounced_cli_forwarding_publishes_on_timer() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        let fixture = [
+            "    ╭─ ERROR: Unknown property `bogus`",
+            "    │ → module.yaml:1:1 (app)",
+            "    │",
+            "  1 │ bogus: 1",
+            "    │ ⌃⌃⌃⌃⌃",
+            "    ╰─",
+        ]
+        .join("\n");
+        mock.on_process("kotlin", move |args, _stdin| {
+            assert_eq!(args, &["build".to_string()]);
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: fixture.clone(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        let save = Event::FileSaved("/proj/module.yaml".into());
+        m.handle_events(&[save.clone()], &mock.invocation());
+        assert_eq!(
+            mock.timers().get(DIAG_FORWARD_TIMER_ID),
+            Some(&DIAG_DEBOUNCE_MS)
+        );
+        // Second save before the timer fires re-arms the same timer id.
+        m.handle_events(&[save], &mock.invocation());
+        assert_eq!(mock.timers().len(), 1);
+        assert!(
+            mock.process_runs().is_empty(),
+            "debounced until timer fires"
+        );
+        let ev = mock.fire_timer(DIAG_FORWARD_TIMER_ID).unwrap();
+        m.handle_events(&[ev], &mock.invocation());
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "kotlin");
+        assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+        let diags = mock.diagnostics();
+        let items = &diags["/proj/module.yaml"];
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code.as_deref(), Some("UnknownProperty"));
+        assert_eq!(items[0].range.start, Position::new(0, 0));
+        assert_eq!(items[0].range.end, Position::new(0, 5));
+        assert_eq!(mock.tasks().len(), 1);
+        assert!(mock.tasks()[0].ended, "task guard must end with the call");
+    }
+
     #[test]
     fn lsp_installer_opens_log_tab() {
         let mock =
@@ -2005,7 +2316,7 @@ mod tests {
         assert!(top.iter().any(|i| i.label == "product"));
     }
 
-    /// 模板文件得到补全服务（is_toolchain_yaml 放行）+ `//path` 值位补全：
+    /// 模板文件得到补全服务（is_amper_file 放行）+ `//path` 值位补全：
     /// apply 行列模板文件、依赖行列模块目录（find_files 走 mock 的
     /// project_find，project.read 授权内）。
     #[test]
@@ -2070,6 +2381,26 @@ mod tests {
         let items3 = m.completion(&doc, Position::new(dep_line as u32 + 1, 6), None);
         let ls3: Vec<String> = items3.iter().map(|i| i.label.clone()).collect();
         assert!(ls3.iter().any(|l| l == "//shared"), "module dirs: {ls3:?}");
+
+        // 4. project.yaml modules list: `//dir` candidates for module
+        // directories not yet listed (AmperModuleDirectoryCompletionProvider).
+        let proj_text = "modules:\n  - //shared\n  - //\n";
+        let proj_doc = Document {
+            path: format!("{root_path}/project.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: proj_text.to_string(),
+        };
+        let items4 = m.completion(&proj_doc, Position::new(2, 5), None);
+        let ls4: Vec<String> = items4.iter().map(|i| i.label.clone()).collect();
+        assert!(
+            !ls4.contains(&"//shared".to_string()),
+            "already listed module excluded: {ls4:?}"
+        );
+        assert!(
+            !ls4.contains(&"//".to_string()),
+            "root module not suggested: {ls4:?}"
+        );
     }
 
     #[test]
@@ -2171,6 +2502,106 @@ mod tests {
                 .iter()
                 .any(|d| d.code.as_deref() == Some("invalid-yaml"))
         );
+    }
+
+    #[test]
+    fn amper_file_gate_is_case_insensitive_and_recognizes_plugin_yaml() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        // Uppercase MODULE.YAML gets module schema completion.
+        let upper = Document {
+            path: "/proj/app/MODULE.YAML".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: String::new(),
+        };
+        let items = m.completion(&upper, Position::new(0, 0), None);
+        assert!(items.iter().any(|i| i.label == "product"), "{items:?}");
+        // plugin.yaml is gated in but has no schema completions yet.
+        let plugin = Document {
+            path: "/proj/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "tasks:\n  build: {}\n".into(),
+        };
+        assert!(m.completion(&plugin, Position::new(0, 0), None).is_empty());
+        // Valid plugin.yaml: only generic diagnostics (nothing for valid YAML).
+        mock.open_editor("/proj/plugin.yaml", "yaml", "tasks:\n  build: {}\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(
+            mock.provider_diagnostics()
+                .get("/proj/plugin.yaml")
+                .is_none_or(|d| d.is_empty())
+        );
+        // Invalid plugin.yaml: generic invalid-yaml diagnostic.
+        mock.open_editor("/proj/plugin.yaml", "yaml", "tasks: [unclosed\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/plugin.yaml"].clone();
+        assert_eq!(
+            diags.iter().map(|d| d.code.as_deref()).collect::<Vec<_>>(),
+            vec![Some("invalid-yaml")]
+        );
+        // Mixed-case module file is diagnosed as a module.
+        mock.open_editor("/proj/app/Module.YAML", "yaml", "dependencies: []\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/app/Module.YAML"].clone();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("missing-product"))
+        );
+    }
+
+    #[test]
+    fn diagnostics_provider_runs_p1_offline_inspections() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - app\n");
+        mock.add_file(
+            "/proj/catalog.yaml",
+            "versions:\n  ktor: io.ktor:ktor-client-core:3.2.0\n",
+        );
+        mock.open_editor(
+            "/proj/shared/module.yaml",
+            "yaml",
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n",
+            &[],
+        );
+        mock.refresh_diagnostics(&mut Main);
+        let codes: Vec<String> = mock.provider_diagnostics()["/proj/shared/module.yaml"]
+            .iter()
+            .map(|d| d.code.clone().unwrap_or_default())
+            .collect();
+        assert!(
+            codes.contains(&"can-convert-to-catalog-version".to_string()),
+            "{codes:?}"
+        );
+        assert!(codes.contains(&"empty-module".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"module-not-in-project".to_string()),
+            "{codes:?}"
+        );
+        // Registered module with a source folder and a catalog ref: clean.
+        let mock2 = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock2.set_project_root(Some("/proj"));
+        mock2.add_file("/proj/project.yaml", "modules:\n  - shared\n");
+        mock2.add_dir("/proj/shared/src");
+        mock2.open_editor(
+            "/proj/shared/module.yaml",
+            "yaml",
+            "product: jvm/app\ndependencies:\n  - $catalog.ktor\n",
+            &[],
+        );
+        mock2.refresh_diagnostics(&mut Main);
+        let codes2: Vec<String> = mock2.provider_diagnostics()["/proj/shared/module.yaml"]
+            .iter()
+            .map(|d| d.code.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(codes2, vec!["missing-wrapper".to_string()]);
     }
 
     #[test]
@@ -2466,6 +2897,15 @@ mod tests {
             .run_command("kt-init", &mock.invocation(), Some("--no-such-flag x"))
             .unwrap_err();
         assert!(err.to_string().contains("--no-such-flag"), "{err}");
+        // kt-new shares the scaffold table minus the init-only --target-dir.
+        let err = m
+            .run_command(
+                "kt-new",
+                &mock.invocation(),
+                Some("/tmp/p --target-dir /tmp/q"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--target-dir"), "{err}");
         assert!(
             mock.process_runs().is_empty(),
             "illegal args must not spawn"
@@ -2511,6 +2951,76 @@ mod tests {
         );
     }
 
+    /// F2 regression: `kt-init` 选项模式不再重复 `--target-dir`；用户显式给出
+    /// `--target-dir` 时以用户值为准（不覆盖、不重复）。
+    #[test]
+    fn kt_init_option_mode_never_duplicates_target_dir() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "done".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = Main;
+        // Default injected target-dir: exactly one occurrence.
+        m.run_command(
+            "kt-init",
+            &mock.invocation(),
+            Some("--target-platform android"),
+        )
+        .unwrap();
+        let args = mock.process_runs()[0].args.clone();
+        assert_eq!(
+            args.iter().filter(|a| *a == "--target-dir").count(),
+            1,
+            "injected target-dir must appear once: {args:?}"
+        );
+        assert_eq!(
+            args[args.iter().position(|a| a == "--target-dir").unwrap() + 1],
+            "/proj"
+        );
+        // User supplied target-dir: kept verbatim, no second occurrence.
+        m.run_command(
+            "kt-init",
+            &mock.invocation(),
+            Some("--target-dir /tmp/custom --no-ai"),
+        )
+        .unwrap();
+        let args = mock.process_runs()[1].args.clone();
+        assert_eq!(
+            args.iter().filter(|a| *a == "--target-dir").count(),
+            1,
+            "user target-dir must not be duplicated: {args:?}"
+        );
+        assert!(args.contains(&"/tmp/custom".to_string()), "{args:?}");
+        assert!(!args.contains(&"/proj".to_string()), "{args:?}");
+    }
+
+    /// F2 regression: `kotlin new` has no `--target-dir`; `kt-new` must reject it.
+    #[test]
+    fn kt_new_rejects_init_only_target_dir() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        let err = m
+            .run_command(
+                "kt-new",
+                &mock.invocation(),
+                Some("/tmp/newproj --target-dir /tmp/elsewhere"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--target-dir"), "{err}");
+        assert!(
+            mock.process_runs().is_empty(),
+            "rejected option must not spawn"
+        );
+    }
+
     /// P10-W2C/D1-1：kt-publish 透传 repository-id（内置与自定义 id 均交
     /// CLI 裁决），空/多 token 拒绝；ASC 凭据绝不进插件（无环境变量写入）。
     #[test]
@@ -2538,11 +3048,89 @@ mod tests {
             .run_command("kt-publish", &mock.invocation(), None)
             .unwrap_err();
         assert!(err.to_string().contains("repository-id"), "{err}");
-        // 多 token 拒绝。
+        // F3: 官方 publish 选项在 repository-id 之后透传（-m 可重复，
+        // --transitive/--non-transitive 互斥语义交 CLI 裁决）。
+        m.run_command(
+            "kt-publish",
+            &mock.invocation(),
+            Some("mavenCentral -m shared -m core --transitive"),
+        )
+        .unwrap()
+        .expect("publish with official options");
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec![
+                "publish",
+                "mavenCentral",
+                "-m",
+                "shared",
+                "-m",
+                "core",
+                "--transitive"
+            ]
+        );
+        m.run_command(
+            "kt-publish",
+            &mock.invocation(),
+            Some("mavenCentral --module shared --non-transitive"),
+        )
+        .unwrap()
+        .expect("publish with long module + non-transitive");
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec![
+                "publish",
+                "mavenCentral",
+                "--module",
+                "shared",
+                "--non-transitive"
+            ]
+        );
+        // 表外选项拒绝（不再把多余 token 当作多 repository 参数）。
         let err = m
             .run_command("kt-publish", &mock.invocation(), Some("a b"))
             .unwrap_err();
-        assert!(err.to_string().contains("repository-id"), "{err}");
+        assert!(err.to_string().contains("unsupported option"), "{err}");
+    }
+
+    /// §3.1 #1 `kt-build`：复用 batch_command 开 ProcessLog 日志页签，按官方
+    /// BuildCommand 选项表（-m/--module、-p/--platform、-v/--variant）透传；
+    /// 表外选项拒绝且不开新 tab。诊断仍由 show-problems 负责。
+    #[test]
+    fn kt_build_opens_log_tab_with_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        m.run_command(
+            "kt-build",
+            &mock.invocation(),
+            Some("-m app -p jvm -p android -v debug"),
+        )
+        .unwrap()
+        .expect("kt-build opens a log tab");
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].key, "kt-build");
+        assert_eq!(tabs[0].log.program, "kotlin");
+        assert_eq!(
+            tabs[0].log.args,
+            vec![
+                "build", "-m", "app", "-p", "jvm", "-p", "android", "-v", "debug"
+            ]
+        );
+        // No-arg form is plain `kotlin build`.
+        m.run_command("kt-build", &mock.invocation(), None).unwrap();
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec!["build".to_string()]
+        );
+        // Unknown option rejected without replacing the tab.
+        let err = m
+            .run_command("kt-build", &mock.invocation(), Some("--nope"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--nope"), "{err}");
+        assert_eq!(mock.log_tabs().len(), 1);
     }
 
     /// P10-W2C/D1-2：clean 的 `old` 快捷形态与官方选项表透传；check/package
@@ -3164,7 +3752,7 @@ mod tests {
         assert_eq!(lib.1[0].text, "ktor2");
     }
 
-    /// inlay-hints 接线：is_toolchain_yaml 门 + GAV / product 平台提示。
+    /// inlay-hints 接线：is_amper_file 门 + GAV / product 平台提示。
     #[test]
     fn inlay_hints_wires_gav_and_product_hints_on_yaml_docs() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);

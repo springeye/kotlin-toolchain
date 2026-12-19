@@ -12,22 +12,22 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ### 编写 YAML
 
-- **补全**——`module.yaml` / `project.yaml` 的 schema 键补全，以及 `$libs.*` / `$catalog.*` 引用补全。
-- **诊断与快速修复**——YAML 错误边写边报，一键修复。
+- **补全**——`module.yaml` / `project.yaml` 的 schema 键补全，`project.yaml` 的 `modules` 列表 `//dir` 模块目录补全，以及 `$libs.*` / `$catalog.*` 引用补全。`plugin.yaml` 与大小写混用的 Amper 文件名由共享 Amper 文件门控识别（`plugin.yaml` 目前仅提供通用 YAML 诊断）。
+- **诊断与快速修复**——YAML 错误边写边报，一键修复（Enable Compose support、Add platforms to library、Add platforms to a module dependency、Set empty object as value）；离线 inspection 提示可转换为 catalog 条目的依赖、空模块、以及未登记进 `project.yaml` 的模块。
 - **Hover 文档与 Inlay 提示**——悬停显示键文档；行内解析出 `group:artifact:version` 与版本升级提示。
 - **导航与重命名**——从引用跳转到 catalog / 模板定义；跨文件重命名 catalog 键。
 
 ### 运行与构建
 
 - **运行/测试配置**——按模块生成，源自你的 YAML。
-- **构建诊断**——`kotlin build` 的错误按文件落进编辑器。
+- **构建诊断**——`kotlin build` 的错误按文件落进编辑器：可经 `Show Problems` 按需触发，也会在配置文件保存后经 2 秒防抖自动重跑；诊断携带官方规则 ID 与盒式片段的键值 span（无法映射的消息保留 `cli-forward`）。
 - **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
 
 ### 管理工程
 
 - **Kotlin Modules 工具窗**——一览工程的模块树。
 - **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
-- **CLI 命令**——Build、Check、Clean、Package 等整套 `kotlin` CLI 命令都能从 IDE 里调。
+- **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）等整套 `kotlin` CLI 命令都能从 IDE 里调。
 
 ### 新建工程
 

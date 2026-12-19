@@ -6,6 +6,44 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The Chinese version of this file lives in
 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## [Unreleased]
+
+### Added
+
+- **Offline P1 inspections** — catalog-convertible dependency hints
+  (`AmperCanConvertToCatalogVersion`), empty-module warnings
+  (`AmperEmptyModuleInspection`), and unregistered-module warnings
+  (`AmperModuleNotInProject`), using the official wording and WARNING tier.
+- **Quick fixes** — Enable Compose support / Enable Compose in module, Add
+  platforms to library, Add platforms [..] to a module dependency, and Set
+  empty object as value (blank object values become `{ }`).
+- **`kt-build` command** — runs `kotlin build` in a log tab with the
+  official `-m`/`--module`, `-p`/`--platform`, `-v`/`--variant` option table.
+- **Save-debounced CLI diagnostics** — saving config files schedules a
+  2-second debounced `kotlin build`; boxed CLI diagnostics are published
+  under their official rule IDs with the snippet's value span (unmapped
+  messages keep `cli-forward`).
+- **Module directory completion** — `project.yaml` `modules` lists complete
+  `//dir` module directories not already listed.
+- **`kt-publish` options** — `-m`/`--module` (repeatable) and
+  `--transitive` / `--non-transitive` after the repository id.
+- **`plugin.yaml` recognition** — `plugin.yaml` and mixed-case Amper file
+  names are recognized by the shared Amper file gate; `plugin.yaml` currently
+  serves only generic invalid-yaml diagnostics (plugin schema support is a
+  later batch).
+
+### Fixed
+
+- **`missing-product` official ID** — now maps to
+  `FrontendDiagnosticId.ProductNotDefined` instead of the non-existent
+  `MissingProperties` ID.
+- **`kt-init` / `kt-new` option tables** — split into `INIT_OPTIONS` /
+  `NEW_OPTIONS`: `kt-init` no longer passes `--target-dir` twice and honors a
+  user-supplied value; `kt-new` rejects the init-only `--target-dir`.
+- **Test configurations** — removed the dead `--format=teamcity` flag and
+  `framework = "plugin"` field until the test-results parser is restored in
+  a later batch.
+
 ## [0.1.4] - 2026-12-19
 
 ### Fixed

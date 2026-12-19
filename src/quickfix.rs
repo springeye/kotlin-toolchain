@@ -70,7 +70,9 @@ use openidea_plugin::{Position, Range, TextEdit};
 const MAX_EDIT_DISTANCE: usize = 2;
 
 fn file_kind(path: &str) -> Option<SchemaFile> {
+    // Official FileUtilsKt.isAmperFile matches file names case-insensitively.
     let file = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let file = file.to_ascii_lowercase();
     if file == "module.yaml" || file.ends_with(".module-template.yaml") {
         // `*.module-template.yaml` shares the module.yaml schema (P0 放行先例)，
         // so rename fixes etc. serve template files too.
@@ -87,7 +89,7 @@ fn file_kind(path: &str) -> Option<SchemaFile> {
 fn is_template_path(path: &str) -> bool {
     path.rsplit(['/', '\\'])
         .next()
-        .is_some_and(|f| f.ends_with(".module-template.yaml"))
+        .is_some_and(|f| f.to_ascii_lowercase().ends_with(".module-template.yaml"))
 }
 
 /// Levenshtein 编辑距离（小键表、短键名，O(mn) 足够）。
@@ -403,6 +405,15 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     // ⑭ 官方 Fix/RemoveTemplateReferenceFix（dangling apply 引用的
     //    intention 形态；无对应诊断码，光标触发）。
     out.extend(template_reference_actions(path, text, selection));
+    // ⑮ 官方 Compose 启用族：EnableComposeFix（intention）与
+    //    AmperEnableComposeInModuleQuickFix（module-level quickfix）。
+    out.extend(enable_compose_actions(path, text, selection));
+    // ⑯ 官方平台补齐族：AddPlatformsToLibQuickFix（kmp/lib 缺 platforms）
+    //    与 AddPlatformsToModuleFix（本地模块依赖缺平台）。
+    out.extend(add_platforms_to_lib_actions(path, text, selection));
+    out.extend(add_platforms_to_module_actions(path, text, selection));
+    // ⑰ 官方 MissingValueQuickFixFactory.SetEmptyObjectFix（空值 → `{ }`）。
+    out.extend(set_empty_object_actions(path, text, selection));
 
     out
 }
@@ -1852,6 +1863,821 @@ fn template_reference_actions(doc_path: &str, doc_text: &str, selection: Range) 
     out
 }
 
+// ---- ⑮ Compose enable fixes (EnableComposeFix / AmperEnableComposeInModuleQuickFix) ----
+//
+// Official evidence:
+// - EnableComposeFix.kt: title `intentions.enable.compose.name` = "Enable
+//   Compose support"; sets top-level `settings` -> `compose` -> `enabled:
+//   true` (creating missing `settings:` / `compose:` levels), triggered by
+//   ComposeVersionWithoutCompose and NoCatalogValue for `$compose...`.
+// - AmperEnableComposeInModuleQuickFix.kt: title
+//   `quickfix.enable.compose.in.module` = "Enable Compose in module"; calls
+//   `setAmperSetting(["compose", "enabled"], "true", isTest())` on the
+//   module's module.yaml (settings.compose.enabled = true).
+
+/// `settings.compose.enabled = true` as a single text edit, or `None` when
+/// compose is already enabled / the shape is unsupported.
+fn compose_enable_edit(text: &str) -> Option<TextEdit> {
+    if matches!(
+        crate::completion::text_feature_state(text, "compose"),
+        crate::completion::FeatureState::Enabled
+    ) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let line_count = lines.len();
+    let section = "settings";
+    let settings_idx = lines.iter().position(|l| top_key(l) == Some(section));
+    let Some(settings_idx) = settings_idx else {
+        let block = format!("{section}:\n  compose:\n    enabled: true");
+        return Some(eof_block_edit(text, &block));
+    };
+    let settings_line = lines[settings_idx];
+    let settings_indent = settings_line.len() - settings_line.trim_start().len();
+    let settings_colon = settings_line.find(':')?;
+    let settings_rest = settings_line[settings_colon + 1..].trim();
+    let child_indent = settings_indent + 2;
+    if !settings_rest.is_empty() {
+        // Inline form `settings: {}` / `settings: { ... }`: replace the
+        // whole line with the block form, preserving the indentation.
+        let indent = " ".repeat(settings_indent);
+        let replacement = format!(
+            "{indent}{section}:\n{}compose:\n{}  enabled: true",
+            " ".repeat(child_indent),
+            " ".repeat(child_indent)
+        );
+        return Some(TextEdit {
+            range: Range {
+                start: Position::new(settings_idx as u32, 0),
+                end: Position::new(settings_idx as u32, utf16_len(settings_line)),
+            },
+            text: replacement,
+        });
+    }
+    // Find the settings block end and a direct `compose:` child.
+    let mut block_last = settings_idx;
+    let mut compose_idx: Option<usize> = None;
+    let mut i = settings_idx + 1;
+    while i < line_count {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        let indent = raw.len() - trimmed.len();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= settings_indent {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            block_last = i;
+            if indent > settings_indent
+                && compose_idx.is_none()
+                && trimmed
+                    .split_once(':')
+                    .is_some_and(|(k, _)| k.trim() == "compose")
+            {
+                compose_idx = Some(i);
+            }
+        }
+        i += 1;
+    }
+    if let Some(ci) = compose_idx {
+        let cline = lines[ci];
+        let cindent = cline.len() - cline.trim_start().len();
+        let trimmed = cline.trim_start();
+        let rest = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+        // `compose: enabled` is already enabled; scalar forms (`compose:
+        // disabled`, `compose: {}`) are replaced with the explicit block.
+        if !rest.is_empty() && !rest.starts_with("enabled") && !rest.starts_with("true") {
+            let indent = " ".repeat(cindent);
+            return Some(TextEdit {
+                range: Range {
+                    start: Position::new(ci as u32, 0),
+                    end: Position::new(ci as u32, utf16_len(cline)),
+                },
+                text: format!("{indent}compose:\n{indent}  enabled: true"),
+            });
+        }
+        if rest.starts_with("enabled") || rest.starts_with("true") {
+            return None;
+        }
+        // Block form: locate a direct `enabled:` child or append one after
+        // the compose block's last content line.
+        let mut compose_last = ci;
+        let mut enabled_idx: Option<usize> = None;
+        let mut j = ci + 1;
+        while j < line_count {
+            let raw = lines[j];
+            let trimmed = raw.trim_start();
+            let indent = raw.len() - trimmed.len();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= cindent {
+                break;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                compose_last = j;
+                if enabled_idx.is_none()
+                    && trimmed
+                        .split_once(':')
+                        .is_some_and(|(k, _)| k.trim() == "enabled")
+                {
+                    enabled_idx = Some(j);
+                }
+            }
+            j += 1;
+        }
+        if let Some(ei) = enabled_idx {
+            let eline = lines[ei];
+            let eindent = eline.len() - eline.trim_start().len();
+            return Some(TextEdit {
+                range: Range {
+                    start: Position::new(ei as u32, 0),
+                    end: Position::new(ei as u32, utf16_len(eline)),
+                },
+                text: format!("{}enabled: true", " ".repeat(eindent)),
+            });
+        }
+        let addition = format!("{}enabled: true", " ".repeat(cindent + 2));
+        return Some(insert_block_at_line(text, compose_last + 1, &addition));
+    }
+    let addition = format!(
+        "{}compose:\n{}  enabled: true",
+        " ".repeat(child_indent),
+        " ".repeat(child_indent)
+    );
+    Some(insert_block_at_line(text, block_last + 1, &addition))
+}
+
+fn enable_compose_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let in_scoped_compose_context = |idx: usize| -> bool {
+        let Some(line) = lines.get(idx) else {
+            return false;
+        };
+        let trimmed = line.trim_start();
+        if trimmed.contains("$compose") {
+            return true;
+        }
+        let indent = line.len() - trimmed.len();
+        if top_key(line) == Some("settings") || top_key(line) == Some("test-settings") {
+            return true;
+        }
+        if trimmed.starts_with("compose:") {
+            return true;
+        }
+        // Inside a `compose:` block under settings (e.g. version / enabled).
+        let keys = crate::completion::key_path_at_indent(text, idx, indent);
+        keys.iter().any(|k| k == "compose")
+    };
+    let lo = selection.start.line as usize;
+    let hi = (selection.end.line as usize).min(lines.len().saturating_sub(1));
+    if lo > hi || !(lo..=hi).any(in_scoped_compose_context) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(edit) = compose_enable_edit(text) {
+        out.push(CodeAction {
+            title: "Enable Compose support".into(),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(path.to_string(), vec![edit.clone()])],
+            data: None,
+        });
+        // AmperEnableComposeInModuleQuickFix: module-level quickfix variant
+        // (only on real module.yaml, not templates).
+        if !is_template_path(path) {
+            out.push(CodeAction {
+                title: "Enable Compose in module".into(),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![(path.to_string(), vec![edit])],
+                data: None,
+            });
+        }
+    }
+    out
+}
+
+// ---- ⑯ Platform fixes (AddPlatformsToLibQuickFix / AddPlatformsToModuleFix) ----
+
+/// Parsed shape of one module.yaml `product:` declaration.
+#[derive(Default)]
+struct ProductDoc {
+    product_line: usize,
+    /// Non-empty value written on the `product:` line (scalar shorthand or
+    /// inline flow mapping).
+    inline_value: Option<String>,
+    /// Last non-empty content line of the product mapping (or product_line).
+    block_last: usize,
+    type_value: Option<String>,
+    type_line: Option<usize>,
+    platforms: Vec<String>,
+    platforms_line: Option<usize>,
+    platforms_has_key: bool,
+    product_indent: usize,
+}
+
+fn parse_inline_platforms(s: &str) -> Vec<String> {
+    let mut s = s.trim();
+    if let Some(r) = s.strip_prefix('[') {
+        s = r;
+    }
+    let s = s.split(']').next().unwrap_or(s);
+    s.split(',')
+        .map(|p| {
+            p.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn parse_product_doc(text: &str) -> Option<ProductDoc> {
+    let lines: Vec<&str> = text.lines().collect();
+    let pidx = lines.iter().position(|l| top_key(l) == Some("product"))?;
+    let pline = lines[pidx];
+    let pindent = pline.len() - pline.trim_start().len();
+    let mut doc = ProductDoc {
+        product_line: pidx,
+        block_last: pidx,
+        product_indent: pindent,
+        ..Default::default()
+    };
+    let pval = pline.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+    let pval = crate::diagnostics_check::strip_comment(pval).trim();
+    if !pval.is_empty() {
+        doc.inline_value = Some(pval.to_string());
+        if pval.starts_with('{') && pval.ends_with('}') {
+            let inner = &pval[1..pval.len() - 1];
+            for entry in inner.split(',') {
+                if let Some((k, v)) = entry.split_once(':') {
+                    let (k, v) = (k.trim(), v.trim());
+                    if k == "type" {
+                        doc.type_value = Some(v.trim_matches('"').trim_matches('\'').to_string());
+                    } else if k == "platforms" {
+                        doc.platforms_has_key = true;
+                        doc.platforms = parse_inline_platforms(v);
+                    }
+                }
+            }
+        } else {
+            doc.type_value = Some(pval.trim_matches('"').trim_matches('\'').to_string());
+        }
+        return Some(doc);
+    }
+    let mut i = pidx + 1;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        let indent = raw.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if indent <= pindent {
+            break;
+        }
+        doc.block_last = i;
+        let (key, value) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+        let key = key.trim();
+        let value = crate::diagnostics_check::strip_comment(value).trim();
+        if key == "type" && doc.type_line.is_none() {
+            doc.type_line = Some(i);
+            doc.type_value = Some(value.trim_matches('"').trim_matches('\'').to_string());
+        } else if key == "platforms" && doc.platforms_line.is_none() {
+            doc.platforms_line = Some(i);
+            doc.platforms_has_key = true;
+            if !value.is_empty() {
+                doc.platforms = parse_inline_platforms(value);
+            } else {
+                // Block list items following `platforms:`.
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let r = lines[j];
+                    let t = r.trim_start();
+                    let ind = r.len() - t.len();
+                    if t.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    if ind <= indent || !t.starts_with('-') {
+                        break;
+                    }
+                    let item = t.trim_start_matches('-').trim();
+                    if !item.is_empty() {
+                        doc.platforms
+                            .push(item.trim_matches('"').trim_matches('\'').trim().to_string());
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(doc)
+}
+
+fn is_kmp_lib_type(ty: &str) -> bool {
+    ty == "kmp/lib" || ty == "lib"
+}
+
+/// `AddPlatformsToLibQuickFix`: title `quickfix.add.platforms.to.library` =
+/// "Add platforms to library". Offered on the `kmp/lib` product declaration
+/// when it has no non-empty `platforms` (paired with the
+/// `product-platforms-missing` diagnostic). Official edit inserts/replaces
+/// with the `platforms: [  ]` template.
+fn add_platforms_to_lib_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) {
+        return Vec::new();
+    }
+    let Some(doc) = parse_product_doc(text) else {
+        return Vec::new();
+    };
+    let type_val = doc.type_value.as_deref().unwrap_or("");
+    if !is_kmp_lib_type(type_val) || !doc.platforms.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let lo = selection.start.line as usize;
+    let hi = selection.end.line as usize;
+    let relevant = [Some(doc.product_line), doc.type_line, doc.platforms_line]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if !relevant.iter().any(|l| *l >= lo && *l <= hi) {
+        return Vec::new();
+    }
+    let indent = " ".repeat(doc.product_indent);
+    let child_indent = " ".repeat(doc.product_indent + 2);
+    let edit = if doc.inline_value.is_some() {
+        let line = lines[doc.product_line];
+        TextEdit {
+            range: Range {
+                start: Position::new(doc.product_line as u32, 0),
+                end: Position::new(doc.product_line as u32, utf16_len(line)),
+            },
+            text: format!(
+                "{indent}product:\n{child_indent}type: {type_val}\n{child_indent}platforms: [  ]"
+            ),
+        }
+    } else if let Some(pl) = doc.platforms_line {
+        // Replace an empty inline/platforms declaration (and any block list
+        // items under it) with the template `platforms: [  ]`.
+        let mut end = pl;
+        let value = lines[pl]
+            .split_once(':')
+            .map(|(_, v)| crate::diagnostics_check::strip_comment(v).trim())
+            .unwrap_or("");
+        if value.is_empty() {
+            let pl_indent = lines[pl].len() - lines[pl].trim_start().len();
+            let mut j = pl + 1;
+            while j < lines.len() {
+                let t = lines[j].trim_start();
+                let ind = lines[j].len() - t.len();
+                if t.is_empty() {
+                    j += 1;
+                    continue;
+                }
+                if ind > pl_indent && t.starts_with('-') {
+                    end = j;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let pl_indent = lines[pl].len() - lines[pl].trim_start().len();
+        TextEdit {
+            range: Range {
+                start: Position::new(pl as u32, 0),
+                end: Position::new(end as u32, utf16_len(lines[end])),
+            },
+            text: format!("{}platforms: [  ]", " ".repeat(pl_indent)),
+        }
+    } else {
+        let addition = format!("{child_indent}platforms: [  ]");
+        insert_block_at_line(text, doc.block_last + 1, &addition)
+    };
+    vec![CodeAction {
+        title: "Add platforms to library".into(),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(path.to_string(), vec![edit])],
+        data: None,
+    }]
+}
+
+/// Platforms of the current module: explicit `product.platforms`, or the
+/// platform prefix of a scalar product (`android/app` -> `android`).
+fn product_platforms(doc: &ProductDoc) -> Vec<String> {
+    if !doc.platforms.is_empty() {
+        return doc.platforms.clone();
+    }
+    if let Some(v) = &doc.inline_value
+        && !v.starts_with('{')
+        && let Some((pfx, _)) = v.split_once('/')
+        && pfx != "kmp"
+    {
+        return vec![pfx.to_string()];
+    }
+    Vec::new()
+}
+
+/// Resolve a local module reference (`//dir` project-relative or
+/// `./`/`../` doc-relative) against `doc_path` to `<module-dir>/module.yaml`.
+fn resolve_module_ref(doc_path: &str, root: &str, reference: &str) -> Option<(String, String)> {
+    let doc_dir = std::path::Path::new(doc_path)
+        .parent()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let abs_dir = if let Some(rel) = reference.strip_prefix("//") {
+        let rel = rel.trim_matches('/');
+        if rel.is_empty() {
+            root.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/{}", root.trim_end_matches('/'), rel)
+        }
+    } else if reference.starts_with("./") || reference.starts_with("../") {
+        let mut parts: Vec<&str> = doc_dir.split('/').filter(|s| !s.is_empty()).collect();
+        for seg in reference.split('/') {
+            match seg {
+                "." | "" => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        let prefix = if doc_dir.starts_with('/') { "/" } else { "" };
+        format!("{prefix}{}", parts.join("/"))
+    } else {
+        return None;
+    };
+    let name = abs_dir
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("module")
+        .to_string();
+    Some((format!("{abs_dir}/module.yaml"), name))
+}
+
+/// `AddPlatformsToModuleFix`: title `quickfix.add.platforms.to.module` =
+/// "Add platforms {0} to {1}" (set of unsupported platform pretty names,
+/// target module name). Official ModuleDependencyPlatformsQuickFixFactory
+/// offers it when the dependency module is `kmp/lib`; the edit adds the
+/// missing platform values to that module's `product.platforms`.
+fn add_platforms_to_module_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) {
+        return Vec::new();
+    }
+    let root = find_project_root(path);
+    let lines: Vec<&str> = text.lines().collect();
+    let lo = selection.start.line as usize;
+    let hi = (selection.end.line as usize).min(lines.len().saturating_sub(1));
+    if lo > hi || lines.is_empty() {
+        return Vec::new();
+    }
+    let current = parse_product_doc(text);
+    let current_platforms = current.as_ref().map(product_platforms).unwrap_or_default();
+    if current_platforms.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current_top: Option<String> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key.to_string());
+            continue;
+        }
+        if i < lo || i > hi {
+            continue;
+        }
+        let in_deps = current_top.as_deref().is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        });
+        if !in_deps {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ").map(str::trim) else {
+            continue;
+        };
+        let Some(reference) = item
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .next()
+            .filter(|r| r.starts_with("//") || r.starts_with("./") || r.starts_with("../"))
+        else {
+            continue;
+        };
+        let Some((dep_path, module_name)) = resolve_module_ref(path, &root, reference) else {
+            continue;
+        };
+        let Some(dep_text) = read_doc_text(&dep_path) else {
+            continue;
+        };
+        let Some(dep_doc) = parse_product_doc(&dep_text) else {
+            continue;
+        };
+        if dep_doc.type_value.as_deref() != Some("kmp/lib") {
+            continue;
+        }
+        let dep_platforms = dep_doc.platforms.clone();
+        let mut missing: Vec<String> = Vec::new();
+        for p in &current_platforms {
+            if p.is_empty() || dep_platforms.contains(p) {
+                continue;
+            }
+            // Official isAllowedJvmDependencyForAndroid: android depending on
+            // a jvm-only module is allowed.
+            if p == "android" && dep_platforms.iter().any(|d| d == "jvm") {
+                continue;
+            }
+            if !missing.contains(p) {
+                missing.push(p.clone());
+            }
+        }
+        if missing.is_empty() {
+            continue;
+        }
+        let Some(edit) = add_platforms_to_dep_edit(&dep_text, &dep_doc, &missing) else {
+            continue;
+        };
+        out.push(CodeAction {
+            title: format!("Add platforms [{}] to {}", missing.join(", "), module_name),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(dep_path, vec![edit])],
+            data: None,
+        });
+    }
+    out
+}
+
+fn add_platforms_to_dep_edit(
+    dep_text: &str,
+    doc: &ProductDoc,
+    missing: &[String],
+) -> Option<TextEdit> {
+    let lines: Vec<&str> = dep_text.lines().collect();
+    let indent = " ".repeat(doc.product_indent);
+    let child_indent = " ".repeat(doc.product_indent + 2);
+    if doc.inline_value.is_some() {
+        let line = *lines.get(doc.product_line)?;
+        return Some(TextEdit {
+            range: Range {
+                start: Position::new(doc.product_line as u32, 0),
+                end: Position::new(doc.product_line as u32, utf16_len(line)),
+            },
+            text: format!(
+                "{indent}product:\n{child_indent}type: kmp/lib\n{child_indent}platforms: [{}]",
+                missing.join(", ")
+            ),
+        });
+    }
+    if let Some(pl) = doc.platforms_line {
+        let line = *lines.get(pl)?;
+        let pl_indent = line.len() - line.trim_start().len();
+        let value = line
+            .split_once(':')
+            .map(|(_, v)| crate::diagnostics_check::strip_comment(v).trim())
+            .unwrap_or("");
+        if value.starts_with('[') || (value.is_empty() && doc.platforms.is_empty()) {
+            // Inline list (or blank with no block items): replace with inline
+            // list of existing + missing.
+            let mut all = doc.platforms.clone();
+            for m in missing {
+                if !all.contains(m) {
+                    all.push(m.clone());
+                }
+            }
+            return Some(TextEdit {
+                range: Range {
+                    start: Position::new(pl as u32, 0),
+                    end: Position::new(pl as u32, utf16_len(line)),
+                },
+                text: format!("{}platforms: [{}]", " ".repeat(pl_indent), all.join(", ")),
+            });
+        }
+        // Block list form (`platforms:` + `- item` lines): append items after
+        // the last list item.
+        let mut last_item = pl;
+        let mut k = pl + 1;
+        while k < lines.len() {
+            let t = lines[k].trim_start();
+            let ind = lines[k].len() - t.len();
+            if t.is_empty() {
+                k += 1;
+                continue;
+            }
+            if ind > pl_indent && t.starts_with('-') {
+                last_item = k;
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        let item_indent = " ".repeat(pl_indent + 2);
+        let addition: Vec<String> = missing
+            .iter()
+            .map(|m| format!("{item_indent}- {m}"))
+            .collect();
+        return Some(insert_block_at_line(
+            dep_text,
+            last_item + 1,
+            &addition.join("\n"),
+        ));
+    }
+    let addition = format!("{child_indent}platforms: [{}]", missing.join(", "));
+    Some(insert_block_at_line(
+        dep_text,
+        doc.block_last + 1,
+        &addition,
+    ))
+}
+
+/// ---- ⑰ SetEmptyObjectFix ----
+
+/// Blank scalar value on `line` (after `key:`): returns the byte index of a
+/// trailing comment's `#` when present. Only lines whose value is empty
+/// (optionally a comment) qualify; quoted/quoted-empty (`key: ""`) does not.
+fn blank_object_value_comment(line: &str) -> Option<Option<usize>> {
+    let colon = line.find(':')?;
+    let rest = &line[colon + 1..];
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    if let Some(h) = trimmed.find('#') {
+        if trimmed[..h].trim().is_empty() {
+            let byte = colon + 1 + (rest.len() - trimmed.len()) + h;
+            return Some(Some(byte));
+        }
+    }
+    None
+}
+
+fn is_schema_object_key(file: SchemaFile, text: &str, line_idx: usize, key: &str) -> bool {
+    let indent = text
+        .lines()
+        .nth(line_idx)
+        .map(|l| l.len() - l.trim_start().len())
+        .unwrap_or(0);
+    let parent = crate::completion::normalize_schema_path(&crate::completion::key_path_at_indent(
+        text, line_idx, indent,
+    ));
+    let bare = key.split('@').next().unwrap_or(key);
+    match file {
+        SchemaFile::Module => {
+            let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+            schema_data::entries_at(&refs)
+                .into_iter()
+                .find(|e| e.name == bare)
+                .is_some_and(|e| matches!(e.kind, schema_data::Kind::Object))
+        }
+        SchemaFile::Project => {
+            if !parent.is_empty() {
+                return false;
+            }
+            schema_data::top_keys(SchemaFile::Project)
+                .into_iter()
+                .find(|e| e.name == bare)
+                .is_some_and(|e| matches!(e.kind, schema_data::Kind::Object))
+        }
+    }
+}
+
+/// Official MissingValueQuickFixFactory.SetEmptyObjectFix: title
+/// `quickfix.set.empty.object.name` = "Set empty object as value"; replaces
+/// the blank value of a key expecting an object with `{ }`. Offered on blank
+/// `key:` lines whose schema node is an ObjectType and that have no nested
+/// block content.
+fn set_empty_object_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    let Some(file) = file_kind(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let lo = selection.start.line as usize;
+    let hi = (selection.end.line as usize).min(lines.len().saturating_sub(1));
+    if lo > hi || lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in lo..=hi {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        let key = trimmed[..colon].trim();
+        if key.is_empty() {
+            continue;
+        }
+        let Some(comment) = blank_object_value_comment(line) else {
+            continue;
+        };
+        // Block content below (`key:` followed by indented lines) means the
+        // value is a mapping, not missing.
+        let indent = line.len() - trimmed.len();
+        let mut has_block = false;
+        for next in &lines[i + 1..] {
+            let t = next.trim_start();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let ni = next.len() - t.len();
+            if ni > indent {
+                has_block = true;
+            }
+            break;
+        }
+        if has_block {
+            continue;
+        }
+        if !is_schema_object_key(file, text, i, key) {
+            continue;
+        }
+        let colon_byte = line.find(':').unwrap();
+        let before = &line[..=colon_byte];
+        let tail = match comment {
+            Some(h) => &line[h..],
+            None => "",
+        };
+        let replacement = if tail.is_empty() {
+            format!("{before} {{ }}")
+        } else {
+            format!("{before} {{ }} {tail}")
+        };
+        out.push(CodeAction {
+            title: "Set empty object as value".into(),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(i as u32, 0),
+                        end: Position::new(i as u32, utf16_len(line)),
+                    },
+                    text: replacement,
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
+/// Insert an (already indented) block at the start of `line_idx`, or append
+/// it after EOF with newline normalization when `line_idx` is past the last
+/// line.
+fn insert_block_at_line(text: &str, line_idx: usize, block: &str) -> TextEdit {
+    let line_count = text.lines().count();
+    if line_idx >= line_count {
+        return eof_block_edit(text, block);
+    }
+    TextEdit {
+        range: Range {
+            start: Position::new(line_idx as u32, 0),
+            end: Position::new(line_idx as u32, 0),
+        },
+        text: format!("{block}\n"),
+    }
+}
+
+/// Append `block` at the end of the document, adding a separating newline if
+/// the text does not already end with one.
+fn eof_block_edit(text: &str, block: &str) -> TextEdit {
+    if !text.is_empty() && !text.ends_with('\n') {
+        let lines = text.lines().count();
+        let last_line = text.lines().last().unwrap_or("");
+        let pos = Position::new(lines.saturating_sub(1) as u32, utf16_len(last_line));
+        TextEdit {
+            range: Range {
+                start: pos,
+                end: pos,
+            },
+            text: format!("\n{block}\n"),
+        }
+    } else {
+        let line = text.lines().count() as u32;
+        let pos = Position::new(line, 0);
+        TextEdit {
+            range: Range {
+                start: pos,
+                end: pos,
+            },
+            text: format!("{block}\n"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2621,5 +3447,244 @@ mod tests {
             "SDK 07f28f1 has no file-creation channel: no catalog file, no action"
         );
         let _ = mock;
+    }
+
+    // ---- P1 quickfix batch: compose enable, platforms, empty object ----
+
+    fn apply_edit(text: &str, edit: &TextEdit) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let offset = |pos: Position| -> usize {
+            let mut off = 0usize;
+            for line in lines.iter().take(pos.line as usize) {
+                off += line.len() + 1;
+            }
+            let line = lines.get(pos.line as usize).copied().unwrap_or("");
+            off + line
+                .char_indices()
+                .scan(0usize, |u16off, (b, c)| {
+                    let cur = *u16off;
+                    *u16off += c.len_utf16();
+                    Some((cur, b))
+                })
+                .find(|(u, _)| *u == pos.character as usize)
+                .map(|(_, b)| b)
+                .unwrap_or(line.len())
+        };
+        let s = offset(edit.range.start);
+        let e = offset(edit.range.end);
+        format!("{}{}{}", &text[..s], edit.text, &text[e..])
+    }
+
+    #[test]
+    fn enable_compose_actions_edit_settings_compose_enabled() {
+        let _mock = mock_host("/p");
+        // 1. No settings block: append settings.compose.enabled.
+        let text = "product: jvm/app\ndependencies:\n  - $compose.preview\n";
+        let actions = code_actions_for(PATH, text, sel(2));
+        let support = actions
+            .iter()
+            .find(|a| a.title == "Enable Compose support")
+            .expect("EnableComposeFix");
+        let in_module = actions
+            .iter()
+            .find(|a| a.title == "Enable Compose in module")
+            .expect("AmperEnableComposeInModuleQuickFix");
+        assert_eq!(support.edits, in_module.edits);
+        let updated = apply_edit(text, &support.edits[0].1[0]);
+        assert_eq!(
+            updated,
+            "product: jvm/app\ndependencies:\n  - $compose.preview\nsettings:\n  compose:\n    enabled: true\n"
+        );
+        // 2. Existing settings block without compose: append under settings.
+        let text2 = "product: jvm/app\nsettings:\n  jvm:\n    release: 21\n";
+        let actions2 = code_actions_for(PATH, text2, sel(1));
+        let fix2 = actions2
+            .iter()
+            .find(|a| a.title == "Enable Compose support")
+            .unwrap();
+        let updated2 = apply_edit(text2, &fix2.edits[0].1[0]);
+        assert_eq!(
+            updated2,
+            "product: jvm/app\nsettings:\n  jvm:\n    release: 21\n  compose:\n    enabled: true\n"
+        );
+        // 3. compose block with version but no enabled: insert enabled child.
+        let text3 = "product: jvm/app\nsettings:\n  compose:\n    version: 1.7.5\n";
+        let actions3 = code_actions_for(PATH, text3, sel(2));
+        let fix3 = actions3
+            .iter()
+            .find(|a| a.title == "Enable Compose support")
+            .unwrap();
+        let updated3 = apply_edit(text3, &fix3.edits[0].1[0]);
+        assert_eq!(
+            updated3,
+            "product: jvm/app\nsettings:\n  compose:\n    version: 1.7.5\n    enabled: true\n"
+        );
+        // 4. compose: disabled scalar: replaced with block.
+        let text4 = "product: jvm/app\nsettings:\n  compose: disabled\n";
+        let actions4 = code_actions_for(PATH, text4, sel(2));
+        let fix4 = actions4
+            .iter()
+            .find(|a| a.title == "Enable Compose support")
+            .unwrap();
+        assert_eq!(
+            apply_edit(text4, &fix4.edits[0].1[0]),
+            "product: jvm/app\nsettings:\n  compose:\n    enabled: true\n"
+        );
+        // 5. Already enabled: no compose action.
+        let text5 = "product: jvm/app\nsettings:\n  compose:\n    enabled: true\n";
+        assert!(
+            code_actions_for(PATH, text5, sel(0))
+                .iter()
+                .all(|a| !a.title.contains("Compose"))
+        );
+    }
+
+    #[test]
+    fn add_platforms_to_lib_edits_kmp_lib_product() {
+        let _mock = mock_host("/p");
+        // Scalar shorthand -> expand to block with platforms template.
+        let text = "product: kmp/lib\n";
+        let actions = code_actions_for(PATH, text, sel(0));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Add platforms to library")
+            .expect("AddPlatformsToLibQuickFix");
+        assert_eq!(
+            apply_edit(text, &fix.edits[0].1[0]),
+            "product:\n  type: kmp/lib\n  platforms: [  ]\n"
+        );
+        // Block form missing platforms -> append after block.
+        let text2 = "product:\n  type: kmp/lib\ndescription: x\n";
+        let actions2 = code_actions_for(PATH, text2, sel(1));
+        let fix2 = actions2
+            .iter()
+            .find(|a| a.title == "Add platforms to library")
+            .unwrap();
+        assert_eq!(
+            apply_edit(text2, &fix2.edits[0].1[0]),
+            "product:\n  type: kmp/lib\n  platforms: [  ]\ndescription: x\n"
+        );
+        // Empty platforms list -> replaced with template.
+        let text3 = "product:\n  type: kmp/lib\n  platforms: []\n";
+        let actions3 = code_actions_for(PATH, text3, sel(2));
+        let fix3 = actions3
+            .iter()
+            .find(|a| a.title == "Add platforms to library")
+            .unwrap();
+        assert_eq!(
+            apply_edit(text3, &fix3.edits[0].1[0]),
+            "product:\n  type: kmp/lib\n  platforms: [  ]\n"
+        );
+        // Already has platforms -> no action.
+        assert!(
+            code_actions_for(
+                PATH,
+                "product:\n  type: kmp/lib\n  platforms: [jvm]\n",
+                sel(1)
+            )
+            .iter()
+            .all(|a| a.title != "Add platforms to library")
+        );
+    }
+
+    #[test]
+    fn add_platforms_to_module_edits_dependency_module() {
+        let mock = mock_host("/p");
+        mock.add_file("/p/project.yaml", "modules:\n  - app\n  - shared\n");
+        mock.add_file(
+            "/p/app/module.yaml",
+            "product:\n  type: kmp/lib\n  platforms: [jvm, android, ios]\ndependencies:\n  - //shared\n",
+        );
+        mock.add_file(
+            "/p/shared/module.yaml",
+            "product:\n  type: kmp/lib\n  platforms: [jvm]\n",
+        );
+        let text = "product:\n  type: kmp/lib\n  platforms: [jvm, android, ios]\ndependencies:\n  - //shared\n";
+        let actions = code_actions_for("/p/app/module.yaml", text, sel(4));
+        // android is allowed against a jvm-only dependency (official
+        // isAllowedJvmDependencyForAndroid), so only ios is missing.
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Add platforms [ios] to shared")
+            .expect("AddPlatformsToModuleFix");
+        assert_eq!(fix.edits[0].0, "/p/shared/module.yaml");
+        let dep_text = "product:\n  type: kmp/lib\n  platforms: [jvm]\n";
+        assert_eq!(
+            apply_edit(dep_text, &fix.edits[0].1[0]),
+            "product:\n  type: kmp/lib\n  platforms: [jvm, ios]\n"
+        );
+        // No missing platforms (android allowed via jvm) -> no action.
+        let text2 =
+            "product:\n  type: kmp/lib\n  platforms: [jvm, android]\ndependencies:\n  - //shared\n";
+        assert!(
+            code_actions_for("/p/app/module.yaml", text2, sel(4))
+                .iter()
+                .all(|a| !a.title.starts_with("Add platforms ["))
+        );
+    }
+
+    #[test]
+    fn set_empty_object_fix_replaces_blank_object_value() {
+        let _mock = mock_host("/p");
+        // Blank top-level object key (with block consumed? none here) -> `{ }`.
+        let text = "product:\n";
+        let actions = code_actions_for(PATH, text, sel(0));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Set empty object as value")
+            .expect("SetEmptyObjectFix");
+        assert_eq!(apply_edit(text, &fix.edits[0].1[0]), "product: { }\n");
+        // settings: blank with no children -> object.
+        let text2 = "description: x\nsettings:\nproduct: jvm/app\n";
+        let actions2 = code_actions_for(PATH, text2, sel(1));
+        let fix2 = actions2
+            .iter()
+            .find(|a| a.title == "Set empty object as value")
+            .unwrap();
+        assert_eq!(
+            apply_edit(text2, &fix2.edits[0].1[0]),
+            "description: x\nsettings: { }\nproduct: jvm/app\n"
+        );
+        // Comment is preserved.
+        let text3 = "settings: # note\n";
+        let actions3 = code_actions_for(PATH, text3, sel(0));
+        let fix3 = actions3
+            .iter()
+            .find(|a| a.title == "Set empty object as value")
+            .unwrap();
+        assert_eq!(
+            apply_edit(text3, &fix3.edits[0].1[0]),
+            "settings: { } # note\n"
+        );
+        // Non-object blank (string) and blank with nested block: no fix.
+        assert!(
+            code_actions_for(PATH, "description:\n", sel(0))
+                .iter()
+                .all(|a| a.title != "Set empty object as value")
+        );
+        assert!(
+            code_actions_for(PATH, "product:\n  type: jvm/app\n", sel(0))
+                .iter()
+                .all(|a| a.title != "Set empty object as value")
+        );
+        // Nested object key (settings.compose blank, no children).
+        let text4 = "product: jvm/app\nsettings:\n  compose:\n    version: 1.0\ndescription: x\n";
+        let actions4 = code_actions_for(PATH, text4, sel(2));
+        assert!(
+            actions4
+                .iter()
+                .all(|a| a.title != "Set empty object as value"),
+            "compose has nested child block, not a missing value"
+        );
+        let text5 = "product: jvm/app\nsettings:\n  compose:\ndescription: x\n";
+        let actions5 = code_actions_for(PATH, text5, sel(2));
+        let fix5 = actions5
+            .iter()
+            .find(|a| a.title == "Set empty object as value")
+            .expect("nested object key");
+        assert_eq!(
+            apply_edit(text5, &fix5.edits[0].1[0]),
+            "product: jvm/app\nsettings:\n  compose: { }\ndescription: x\n"
+        );
     }
 }
