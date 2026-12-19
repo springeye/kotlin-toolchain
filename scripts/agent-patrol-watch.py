@@ -6,7 +6,17 @@ Polls GitHub state for:
   * this repository (resolved from `git remote get-url origin`), and
   * automatic registry PRs on l0ng-ai/openidea-plugins (head repo owned by the
     origin owner, e.g. springeye/openidea-plugins or springeye/kotlin-toolchain,
-    or branch publish/*).
+    or branch publish/*), and
+  * stable releases of the upstream JetBrains/kotlin-toolchain repository
+    (prerelease/draft and `-dev-` builds are filtered out). A new stable
+    release emits an `upstream_release` event that wakes the upgrade-adaptation
+    patrol (diff-audit first, report before any code change), and
+  * Issues and PRs on the host repository l0ng-ai/openidea, filtered for
+    relevance to the maintainer (origin owner) or this plugin: the author is
+    the origin owner, an assignee is the origin owner, or the title/body
+    mentions `springeye` or `kotlin-toolchain`. Relevant host events wake the
+    host patrol (investigate and report in Chinese; no GitHub writes or code
+    changes without explicit maintainer confirmation).
 
 On real events it prints one JSON object to stdout and exits with code 2 (watch
 mode) or prints the JSON and exits 2 (--once). With no events, --watch stays
@@ -20,9 +30,9 @@ a baseline and reports "已建立基线，无事件".
 API access uses `gh api` when `gh` is on PATH and authenticated; otherwise it
 falls back to unauthenticated urllib requests against api.github.com (proxy env
 vars are honored automatically by urllib). In anonymous mode each round uses
-at most two base endpoints by alternating between [issues, open pulls] and
-[action runs, registry pulls]; on-demand detail fetches happen only for items
-that changed. Rate limit responses (403/429) double the next watch interval up
+at most two base endpoints per round, rotated modulo 3: [issues, open pulls],
+[action runs, registry pulls], [upstream releases]; on-demand detail fetches
+happen only for items that changed. Rate limit responses (403/429) double the next watch interval up
 to 1800 seconds.
 
 Python 3.8+, standard library only.
@@ -41,6 +51,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REGISTRY_REPO = "l0ng-ai/openidea-plugins"
+UPSTREAM_REPO = "JetBrains/kotlin-toolchain"
+HOST_REPO = "l0ng-ai/openidea"
 EXIT_EVENT = 2
 DEFAULT_INTERVAL = 300
 MAX_BACKOFF_INTERVAL = 1800
@@ -329,7 +341,347 @@ def fetch_registry_pulls(client):
     return data if isinstance(data, list) else []
 
 
+def is_stable_release(release):
+    """True for a stable upstream release: not draft/prerelease, no `-dev-`."""
+    if not isinstance(release, dict):
+        return False
+    if release.get("draft") or release.get("prerelease"):
+        return False
+    for value in (release.get("tag_name"), release.get("name")):
+        if isinstance(value, str) and "-dev-" in value:
+            return False
+    return True
+
+
+def fetch_upstream_releases(client):
+    data = client.get("repos/%s/releases?per_page=30" % UPSTREAM_REPO)
+    return data if isinstance(data, list) else []
+
+
+def upstream_release_event(release):
+    event = make_base_event("upstream_release", "upstream", UPSTREAM_REPO)
+    event.update({
+        "tag": release.get("tag_name"),
+        "name": release.get("name"),
+        "url": release.get("html_url"),
+        "published_at": release.get("published_at"),
+        "body_preview": body_preview(release.get("body")),
+        "prerelease": False,
+    })
+    return event
+
+
+def process_upstream_releases(state, releases, emit, events):
+    """Record seen stable upstream releases; emit events for new ones.
+
+    State compat: `upstream_releases` bucket missing (old state file or fresh
+    baseline) means the newest stable release currently visible becomes the
+    baseline silently — no event is emitted for it. A new stable release only
+    produces an event once a baseline exists and its id is unseen.
+    """
+    bucket = state.get("upstream_releases")
+    fresh_bucket = not isinstance(bucket, dict)
+    bucket = bucket if isinstance(bucket, dict) else {}
+    stable = [r for r in releases or [] if is_stable_release(r)]
+    stable.sort(key=lambda r: parse_ts(r.get("published_at")), reverse=True)
+    if fresh_bucket:
+        # Baseline: record current latest stable release without events.
+        for release in stable[:1]:
+            bucket[str(release.get("id"))] = {
+                "tag_name": release.get("tag_name"),
+                "published_at": release.get("published_at"),
+                "html_url": release.get("html_url"),
+            }
+        state["upstream_releases"] = bucket
+        return
+    for release in stable:
+        release_id = release.get("id")
+        if release_id is None:
+            continue
+        key = str(release_id)
+        if key in bucket:
+            continue
+        if emit:
+            # Only report releases published after the baseline was taken,
+            # so a release already visible at baseline never fires an event.
+            baseline_seen = max(
+                (parse_ts(v.get("published_at")) for v in bucket.values()),
+                default=0.0,
+            )
+            if parse_ts(release.get("published_at")) > baseline_seen:
+                events.append(upstream_release_event(release))
+        bucket[key] = {
+            "tag_name": release.get("tag_name"),
+            "published_at": release.get("published_at"),
+            "html_url": release.get("html_url"),
+        }
+    state["upstream_releases"] = bucket
+
+
+def fetch_host_issues(client, since=None):
+    """Fetch l0ng-ai/openidea issues+PRs (the issues API returns both)."""
+    query = "state=all&sort=updated&direction=desc&per_page=100"
+    if since:
+        query += "&since=" + urllib.parse.quote(since)
+    data = client.get("repos/%s/issues?%s" % (HOST_REPO, query))
+    return data if isinstance(data, list) else []
+
+
+def is_host_relevant(item, origin_repo):
+    """True when a host repo Issue/PR concerns the origin owner or this plugin.
+
+    Matches: author is the origin owner; any assignee is the origin owner; or
+    the title/body (case-insensitive) mentions `springeye` (covers @springeye)
+    or `kotlin-toolchain` (covers the springeye.kotlin-toolchain plugin).
+    """
+    if not isinstance(item, dict):
+        return False
+    owner = origin_repo.split("/", 1)[0]
+    if owner and (item.get("user") or {}).get("login") == owner:
+        return True
+    assignees = item.get("assignees") or []
+    if owner and any((a or {}).get("login") == owner for a in assignees if isinstance(a, dict)):
+        return True
+    if not owner:
+        return False
+    haystack = ((item.get("title") or "") + "\n" + (item.get("body") or "")).lower()
+    return "springeye" in haystack or "kotlin-toolchain" in haystack
+
+
+def host_issue_event(event_type, number, item):
+    event = make_base_event(event_type, "host", HOST_REPO)
+    event.update({
+        "number": number,
+        "title": item.get("title"),
+        "author": (item.get("user") or {}).get("login"),
+        "url": item.get("html_url"),
+        "created_at": item.get("created_at"),
+    })
+    return event
+
+
+def emit_host_comments(client, number, cutoff_iso, events):
+    if not cutoff_iso:
+        return
+    cutoff = parse_ts(cutoff_iso)
+    comments = fetch_issue_comments(client, HOST_REPO, number, cutoff_iso)
+    for comment in comments:
+        if parse_ts(comment.get("created_at")) > cutoff:
+            events.append(comment_event(
+                "issue_comment", "host", HOST_REPO, number, comment
+            ))
+
+
+def emit_host_pr_details(client, number, pr, cutoff_iso, events):
+    if not cutoff_iso:
+        return
+    cutoff = parse_ts(cutoff_iso)
+    comments = fetch_issue_comments(client, HOST_REPO, number, cutoff_iso)
+    for comment in comments:
+        if parse_ts(comment.get("created_at")) > cutoff:
+            events.append(comment_event(
+                "pr_comment", "host", HOST_REPO, number, comment
+            ))
+    review_comments = fetch_review_comments(client, HOST_REPO, number, cutoff_iso)
+    for comment in review_comments:
+        if parse_ts(comment.get("created_at")) > cutoff:
+            events.append(comment_event(
+                "pr_comment", "host", HOST_REPO, number, comment, source="review_comment"
+            ))
+    reviews = fetch_reviews(client, HOST_REPO, number)
+    for review in reviews:
+        submitted = review.get("submitted_at") or review.get("created_at")
+        if not submitted or parse_ts(submitted) <= cutoff:
+            continue
+        event = make_base_event("pr_review", "host", HOST_REPO)
+        event.update({
+            "number": number,
+            "title": pr.get("title"),
+            "review_id": review.get("id"),
+            "author": (review.get("user") or {}).get("login"),
+            "state": review.get("state"),
+            "created_at": submitted,
+            "url": review.get("html_url"),
+            "body_preview": body_preview(review.get("body")),
+        })
+        events.append(event)
+
+
+def process_host_items(client, origin_repo, state, items, emit, baseline_at, events):
+    """Track relevant host Issues and PRs; emit scoped events on change.
+
+    State compat: the `host_issues` / `host_prs` buckets being absent means an
+    old state file — the first incremental run silently records currently
+    visible relevant items as the baseline and emits nothing (same approach as
+    upstream_releases, so historical items never fire a burst of events after
+    an upgrade). Intentionally no setdefault: an empty bucket created too
+    early would defeat the "missing bucket = first-sight baseline" check.
+
+    Once tracked, an item stays tracked even if it later stops matching the
+    relevance filter, so its follow-up comments are not missed. Detail events
+    (comments/reviews) only fire for relevant items, after the watermark.
+    """
+    issues_bucket = state.get("host_issues")
+    prs_bucket = state.get("host_prs")
+    first_sight = not (isinstance(issues_bucket, dict) and isinstance(prs_bucket, dict))
+    issues_bucket = issues_bucket if isinstance(issues_bucket, dict) else {}
+    prs_bucket = prs_bucket if isinstance(prs_bucket, dict) else {}
+    watermark = state.get("host_watermark")
+    now = iso_now()
+
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        number = item.get("number")
+        if number is None:
+            continue
+        is_pr = bool(item.get("pull_request"))
+        bucket = prs_bucket if is_pr else issues_bucket
+        key = str(number)
+        known = key in bucket
+        relevant = is_host_relevant(item, origin_repo)
+        if first_sight:
+            # Silent baseline: record relevant items only, never emit.
+            if relevant:
+                record = host_pr_record(item) if is_pr else {
+                    "number": number,
+                    "title": item.get("title"),
+                    "state": item.get("state"),
+                    "updated_at": item.get("updated_at"),
+                    "created_at": item.get("created_at"),
+                    "user": (item.get("user") or {}).get("login"),
+                    "html_url": item.get("html_url"),
+                    "comments": item.get("comments", 0),
+                }
+                bucket[key] = record
+            continue
+        if not known and not relevant:
+            continue
+        if is_pr:
+            process_host_pr(client, bucket, key, item, relevant, emit, baseline_at, events)
+        else:
+            process_host_issue(client, bucket, key, item, relevant, emit, baseline_at, events)
+
+    state["host_issues"] = issues_bucket
+    state["host_prs"] = prs_bucket
+    state["host_watermark"] = now
+
+
+def process_host_issue(client, bucket, key, item, relevant, emit, baseline_at, events):
+    number = item.get("number")
+    old = bucket.get(key)
+    record = {
+        "number": item.get("number"),
+        "title": item.get("title"),
+        "state": item.get("state"),
+        "updated_at": item.get("updated_at"),
+        "created_at": item.get("created_at"),
+        "user": (item.get("user") or {}).get("login"),
+        "html_url": item.get("html_url"),
+        "comments": item.get("comments", 0),
+    }
+    if old is None:
+        if emit and relevant:
+            if parse_ts(item.get("created_at")) > parse_ts(baseline_at):
+                events.append(host_issue_event("new_issue", number, item))
+            else:
+                emit_host_comments(client, number, baseline_at, events)
+        bucket[key] = record
+        return
+    if emit and relevant:
+        old_updated = old.get("updated_at")
+        suspect = (
+            old_updated != item.get("updated_at")
+            or old.get("comments", 0) != item.get("comments", 0)
+        )
+        if suspect and old_updated:
+            emit_host_comments(client, number, old_updated, events)
+    bucket[key] = record
+
+
+def process_host_pr(client, bucket, key, item, relevant, emit, baseline_at, events):
+    number = item.get("number")
+    pull_request = item.get("pull_request") or {}
+    old = bucket.get(key)
+    new_record = host_pr_record(item)
+    if old is None:
+        if emit and relevant:
+            if parse_ts(item.get("created_at")) > parse_ts(baseline_at):
+                event = make_base_event("new_pr", "host", HOST_REPO)
+                event.update({
+                    "number": number,
+                    "title": item.get("title"),
+                    "author": new_record["user"],
+                    "url": item.get("html_url"),
+                    "created_at": item.get("created_at"),
+                })
+                events.append(event)
+            else:
+                emit_host_pr_details(client, number, new_record, baseline_at, events)
+        bucket[key] = new_record
+        return
+
+    if emit and relevant:
+        old_state = old.get("state")
+        new_state = item.get("state")
+        old_draft = bool(old.get("draft"))
+        new_draft = bool(item.get("draft"))
+        old_merged = bool(old.get("merged"))
+        new_merged = bool(pull_request.get("merged_at")) or new_record["merged"]
+        if (new_state and new_state != old_state) or (new_merged and not old_merged):
+            event = make_base_event("pr_state_change", "host", HOST_REPO)
+            event.update({
+                "number": number,
+                "title": item.get("title"),
+                "author": new_record["user"],
+                "url": item.get("html_url"),
+                "created_at": item.get("created_at"),
+                "from_state": old_state,
+                "to_state": new_state,
+                "merged": new_merged,
+            })
+            events.append(event)
+        if new_draft != old_draft:
+            event = make_base_event("pr_state_change", "host", HOST_REPO)
+            event.update({
+                "number": number,
+                "title": item.get("title"),
+                "author": new_record["user"],
+                "url": item.get("html_url"),
+                "from_state": old_state,
+                "to_state": new_state,
+                "from_draft": old_draft,
+                "to_draft": new_draft,
+                "merged": new_merged,
+            })
+            events.append(event)
+
+        old_updated = old.get("updated_at")
+        suspect = (
+            old_updated != item.get("updated_at")
+            or old.get("comments", 0) != item.get("comments", 0)
+        )
+        if suspect and old_updated:
+            emit_host_pr_details(client, number, new_record, old_updated, events)
+
+    merged_record = dict(old)
+    for field, value in new_record.items():
+        if value not in (None, ""):
+            merged_record[field] = value
+    merged_record["merged"] = bool(old.get("merged")) or new_record["merged"]
+    bucket[key] = merged_record
+
+
 def is_registry_auto_pr(pr, origin_repo):
+    """True only for registry auto-PRs belonging to the origin owner.
+
+    Strictness note: other publishers also create `publish/*` head branches on
+    their own forks (e.g. l0ng-ai/openidea-plugins#901: author antlordGit,
+    head antlordGit/openidea-plugins-1, head_ref publish/antlord-v0.1.9). The
+    head_ref prefix alone is therefore not a safe signal and is only used as a
+    fallback when the head repo is unknown, and even then only when the PR
+    author is the origin owner.
+    """
     if not isinstance(pr, dict):
         return False
     base = pr.get("base") or {}
@@ -338,15 +690,47 @@ def is_registry_auto_pr(pr, origin_repo):
         return False
     if base.get("ref") != "main":
         return False
+    owner = origin_repo.split("/", 1)[0]
     head = pr.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name") or ""
     if head_repo == origin_repo:
         return True
-    owner = origin_repo.split("/", 1)[0]
     if owner and head_repo == owner + "/openidea-plugins":
         return True
     head_ref = head.get("ref") or ""
-    return head_ref.startswith("publish/")
+    if head_ref.startswith("publish/") and (not head_repo) and owner:
+        author = (pr.get("user") or {}).get("login") or (pr.get("author") or {}).get("login")
+        return author == owner
+    return False
+
+
+def prune_registry_state(state, origin_repo):
+    """Drop registry PRs recorded under rules looser than the current filter.
+
+    Old state files may contain entries that the tightened
+    is_registry_auto_pr no longer matches (e.g. other publishers' auto-PRs).
+    Removing them prevents future comments/state changes on those PRs from
+    emitting events. Runs on every load; cheap relative to API calls.
+    """
+    bucket = state.get("registry_prs")
+    if not isinstance(bucket, dict):
+        return
+    for key in list(bucket.keys()):
+        record = bucket.get(key)
+        if not isinstance(record, dict):
+            continue
+        fake = {
+            "base": {"ref": "main", "repo": {"full_name": REGISTRY_REPO}},
+            "head": {
+                "ref": record.get("head_ref"),
+                "repo": {"full_name": record.get("head_repo")},
+                "sha": record.get("head_sha"),
+            },
+            "user": {"login": record.get("user")},
+            "number": record.get("number"),
+        }
+        if not is_registry_auto_pr(fake, origin_repo):
+            del bucket[key]
 
 
 def fetch_issue_comments(client, repo, number, since=None):
@@ -793,6 +1177,10 @@ def new_state(repo):
         "registry_prs": {},
         "actions_runs": {},
         "registry_checks": {},
+        "upstream_releases": {},
+        "host_issues": {},
+        "host_prs": {},
+        "host_watermark": None,
     }
 
 
@@ -821,6 +1209,8 @@ def build_baseline(client, repo, state_path):
             "registry", False, now, [],
         )
     process_registry_checks(client, state, list(registry_map.values()), False, [])
+    process_upstream_releases(state, fetch_upstream_releases(client), False, [])
+    process_host_items(client, repo, state, fetch_host_issues(client), False, now, [])
 
     state["issues_watermark"] = now
     state["last_checked_at"] = now
@@ -835,7 +1225,11 @@ def run_incremental(client, repo, state):
     state.setdefault("registry_prs", {})
     state.setdefault("actions_runs", {})
     state.setdefault("registry_checks", {})
+    # Note: intentionally no setdefault for "upstream_releases" here — its
+    # absence signals an old state file, and process_upstream_releases must
+    # treat the first sight as a silent baseline.
     baseline_at = state.get("baseline_at") or iso_now()
+    prune_registry_state(state, repo)
     events = []
     now = iso_now()
 
@@ -846,21 +1240,42 @@ def run_incremental(client, repo, state):
         runs = fetch_actions_runs(client, repo)
         raw_registry = fetch_registry_pulls(client)
         registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
+        upstream_releases = fetch_upstream_releases(client)
+        host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
     else:
-        # Anonymous budget: at most 2 base endpoints per round, rotated in pairs.
+        # Anonymous budget: at most 2 base endpoints per round, rotated mod 4.
         round_index = int(state.get("round") or 0)
-        if round_index % 2 == 0:
+        slot = round_index % 4
+        if slot == 0:
             issues_since = subtract_seconds(state.get("issues_watermark"), 120)
             issues = fetch_issues(client, repo, issues_since)
             open_pulls = fetch_open_pulls(client, repo)
             runs = None
             registry_raw = None
-        else:
+            upstream_releases = None
+            host_items = None
+        elif slot == 1:
             issues = None
             open_pulls = None
             runs = fetch_actions_runs(client, repo)
             raw_registry = fetch_registry_pulls(client)
             registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
+            upstream_releases = None
+            host_items = None
+        elif slot == 2:
+            issues = None
+            open_pulls = None
+            runs = None
+            registry_raw = None
+            upstream_releases = fetch_upstream_releases(client)
+            host_items = None
+        else:
+            issues = None
+            open_pulls = None
+            runs = None
+            registry_raw = None
+            upstream_releases = None
+            host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
         state["round"] = round_index + 1
 
     if issues is not None:
@@ -891,6 +1306,12 @@ def run_incremental(client, repo, state):
             )
         process_registry_checks(client, state, list(registry_map.values()), True, events)
 
+    if upstream_releases is not None:
+        process_upstream_releases(state, upstream_releases, True, events)
+
+    if host_items is not None:
+        process_host_items(client, repo, state, host_items, True, baseline_at, events)
+
     if issues is not None:
         state["issues_watermark"] = now
     state["last_checked_at"] = now
@@ -900,6 +1321,8 @@ def run_incremental(client, repo, state):
         "events": events,
         "repo": repo,
         "registry": REGISTRY_REPO,
+        "upstream": UPSTREAM_REPO,
+        "host": HOST_REPO,
         "baseline": False,
         "api": client.api_label,
         "checked_at": now,
@@ -920,6 +1343,7 @@ def run_once(client, repo, state_path):
             "events": [],
             "repo": repo,
             "registry": REGISTRY_REPO,
+            "host": HOST_REPO,
             "baseline": True,
             "api": client.api_label,
             "message": "已建立基线，无事件",

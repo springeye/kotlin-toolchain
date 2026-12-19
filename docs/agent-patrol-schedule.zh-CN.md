@@ -8,7 +8,7 @@
 
 ## 触发机制
 
-1. **会话存活期间的会话内事件侦测**：后台轻量进程监控本仓库 Issue、PR 以及范围内注册表 PR 的 GitHub 状态；只在真实事件发生时唤醒对应巡检：新 Issue、新评论、PR 状态变化（打开、关闭、重开、head 或 base 更新、提交评审、转 Draft）或 CI 失败。无变化时常规轮询不得唤醒整个会话，也不得以固定间隔全量巡检替代事件侦测。事件发生后由主会话按上述规则派发对应巡检子代理；利用巡检状态与上次已见基线避免重复唤醒。
+1. **会话存活期间的会话内事件侦测**：后台轻量进程监控本仓库 Issue、PR、范围内注册表 PR、上游 JetBrains/kotlin-toolchain 的稳定版发布，以及宿主仓库 l0ng-ai/openidea 中与维护者或本插件相关的 Issue/PR（作者或被指派人为 origin owner `springeye`，或标题/正文包含 `springeye` 或 `kotlin-toolchain`）；只在真实事件发生时唤醒对应巡检：新 Issue、新评论、PR 状态变化（打开、关闭、重开、head 或 base 更新、提交评审、转 Draft）、CI 失败、上游新稳定版发布（prerelease、draft 与 `-dev-` 构建均被过滤），或相关宿主 Issue/PR 事件。无变化时常规轮询不得唤醒整个会话，也不得以固定间隔全量巡检替代事件侦测。事件发生后由主会话按上述规则派发对应巡检子代理；利用巡检状态与上次已见基线避免重复唤醒。
 2. **每日兜底全量扫描**：由 automation（或等价调度器）每天为两类巡检各触发一次全量扫描，覆盖会话离线期间遗漏的事件。建议放在低峰时段（例如北京时间夜间，具体时刻与承载工具由维护者配置）。同样使用下方薄入口提示词，并依靠共享状态与水位避免重复写入。
 
 事件侦测脚本为 `scripts/agent-patrol-watch.py`（状态文件 `<git-common-dir>/agent-patrol/watch-state.json`），单次检查与后台轮询用法：
@@ -34,12 +34,32 @@ python scripts/agent-patrol-watch.py --watch --interval 300
 读取仓库根目录 AGENTS.md 和 docs/agent-pr-review.zh-CN.md，严格按其中规则与默认授权边界执行。
 ```
 
+### 上游 CLI 新版巡检（升级适配）
+
+```text
+侦测到 JetBrains/kotlin-toolchain 发布了新的稳定版。
+读取仓库根目录 AGENTS.md 和 docs/cli-upgrade-runbook.zh-CN.md，严格按其中规则执行。
+先做插件与新 CLI 版本的 diff-audit 盘点，产出带风险分级的中文适配报告。
+不得改动任何代码：实现动作必须待维护者确认报告后再进行。
+```
+
+### OpenIDEA 宿主 Issue/PR 巡检
+
+```text
+侦测到宿主仓库 l0ng-ai/openidea 出现相关 Issue/PR 事件。
+读取仓库根目录 AGENTS.md 和 docs/agent-host-patrol.zh-CN.md，严格按其中规则与授权边界执行。
+调查该 Issue/PR（含其对本插件的影响），产出中文报告（含建议行动与证据引用）。
+未经维护者明确确认，不得在 GitHub 评论、提 PR 或改动任何代码。
+```
+
 ## 参考排程
 
 | 巡检 | 主触发（会话存活期间） | 每日兜底 | 规则文档 |
 | --- | --- | --- | --- |
 | Issue 巡检与修复 | 后台事件侦测：新 Issue、新评论或相关状态变化 | automation 每日一次全量扫描 | [Issue 巡检细则](agent-issue-patrol.zh-CN.md) |
 | PR 跟踪评审 | 后台事件侦测：PR 状态变化、新评论/评审或 CI 失败 | automation 每日一次全量扫描 | [PR 评审细则](agent-pr-review.zh-CN.md) |
+| 上游 CLI 新版巡检 | 后台事件侦测：JetBrains/kotlin-toolchain 新稳定版发布（过滤 prerelease/`-dev-`） | automation 每日一次兜底扫描 | [CLI 升级 Runbook](cli-upgrade-runbook.zh-CN.md) |
+| OpenIDEA 宿主 Issue/PR 巡检 | 后台事件侦测：l0ng-ai/openidea 相关 Issue/PR 事件（相关性过滤：作者/被指派人为 origin owner，或标题/正文含 `springeye`/`kotlin-toolchain`） | automation 每日一次兜底扫描 | [宿主巡检细则](agent-host-patrol.zh-CN.md) |
 | 重构巡检（预留，未启用） | 为未来定时或事件触发预留槽位 | — | 暂缓，规则文档待建 |
 
 实际触发时间与承载工具由维护者在外部调度器中配置。
@@ -58,7 +78,7 @@ python scripts/agent-patrol-watch.py --watch --interval 300
 1. 读取仓库根目录 AGENTS.md 的「AI 巡检」节与 docs/agent-patrol-schedule.zh-CN.md，严格遵循其中的规则、授权边界、薄入口原则与分时段模型规则。
 2. 检查 GitHub CLI：运行 `gh auth status`。如果 gh 不可用或未登录，提示我安装并登录 gh，或退回脚本的匿名模式（未认证 api.github.com 请求）；无论哪种方式都确认代理是否可用（常用 http://127.0.0.1:7897），需要时设置 HTTP_PROXY/HTTPS_PROXY。
 3. 校验脚本并建立基线：先运行 `python -m py_compile scripts/agent-patrol-watch.py` 确认脚本可运行，再运行 `python scripts/agent-patrol-watch.py --once` 建立巡检基线（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY；首次运行只记录基线，预期无事件）。
-4. 在后台 shell 启动事件侦测常驻进程：`python scripts/agent-patrol-watch.py --watch --interval 300`（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY），并确认进程正常启动。
+4. 在后台 shell 启动事件侦测常驻进程：`python scripts/agent-patrol-watch.py --watch --interval 300`（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY），并确认进程正常启动。事件侦测范围包含 JetBrains/kotlin-toolchain 的新稳定版发布（upstream_release 事件），以及宿主仓库 l0ng-ai/openidea 中与维护者或本插件相关的 Issue/PR 事件（scope=host，见 docs/agent-host-patrol.zh-CN.md）。
 5. 创建每日兜底 automation：cron 表达式 "30 9 * * *"，时区 Asia/Shanghai；prompt 使用本文档的标准薄入口提示词（Issue 巡检 + PR 巡检合并的全量扫描，读取仓库根目录 AGENTS.md、docs/agent-issue-patrol.zh-CN.md 与 docs/agent-pr-review.zh-CN.md 并严格按其中规则与默认授权边界执行），由主会话派发 general 子代理执行；模型按分时段规则选择（09:30 属工作日高峰时段，只用 GLM 系模型，如 magpie/mrj/glm-5.3-flash；周末及法定节假日等空闲时段可用 DeepSeek）。
 6. 全部完成后用中文汇报：每一步的执行结果、实际命令输出，以及未能验证或需要我确认的事项。
 ```
