@@ -39,6 +39,25 @@ The Chinese version of this file lives in
   names are recognized by the shared Amper file gate; `plugin.yaml` currently
   serves only generic invalid-yaml diagnostics (plugin schema support is a
   later batch).
+- **Plugin task completion** — `plugin.yaml` completes the top-level plugin
+  keys (`tasks` / `checks` / `commands` / `generated`), task templates under
+  `tasks:` (built from `@TaskAction` Kotlin declarations in the plugin module
+  plus `action: !<qualifiedName>` tags declared across project `plugin.yaml`
+  files, cached by project generation), task sub-keys, and task-name
+  references in `checks` / `commands` lists and `performedBy:` values.
+- **Task action `!tag` completion** — `action: !` values complete the known
+  `!<qualifiedName>` task action tags.
+- **SwiftPM dependency completion** — `dependencies` offers the
+  `swiftPackage` / `localSwiftPackage` keys (CLI >= 0.15); `path` values
+  complete local package directories found via `**/Package.swift` and
+  `repository` values complete repository URLs declared in project
+  `module.yaml` files (both cached by generation).
+- **Schema completion depth** — nested dot-joined property lookups below the
+  top level (e.g. `settings.compose.resources`) with depth-based sort
+  deprioritization (the SDK has no auto-completion-policy field, so nested
+  items are sorted after direct keys), object shorthand value completion
+  (`@Shorthand` scalar values such as `product.type` enum values and boolean
+  shorthands), and `@KnownIntValues` suggestions (e.g. `settings.jvm.release`).
 
 ### Fixed
 

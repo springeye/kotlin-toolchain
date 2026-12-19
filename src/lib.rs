@@ -27,6 +27,12 @@ mod testparse;
 // Heuristic Kotlin main-class value completion (settings.jvm.mainClass).
 mod mainclass;
 
+// plugin.yaml completion depth (task action / task name / !tag providers).
+mod plugincompletion;
+
+// SwiftPM dependency value completion helpers.
+mod swiftpm;
+
 // Shared 0.14.1 top-level key tables (completion + diagnostics single source).
 #[allow(dead_code)]
 mod schema_keys;
@@ -420,11 +426,6 @@ impl Providers for Main {
         if !is_amper_file(doc) {
             return Vec::new();
         }
-        // plugin.yaml schema data is not modelled this batch (later batch);
-        // keep the gate recognizing the file but serve no schema completions.
-        if is_plugin_yaml(doc) {
-            return Vec::new();
-        }
         // Reads go through the project resource: host::fs::read_file only
         // serves files outside the open projects (fs.read:<path> grants).
         let handle = host::project_of(&doc.path);
@@ -432,7 +433,40 @@ impl Providers for Main {
         let root = project_yaml_root_of(&doc.path, &read);
         let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
         let prefix = line_prefix_u16(line, at.character);
+        if is_plugin_yaml(doc) {
+            // plugin.yaml completion depth (batch C): task action templates
+            // (AmperPluginTaskCompletionProvider), task-name references
+            // (AmperTaskNameCompletionProvider) and `!tag` variant tags
+            // (handleVariantTypeCompletion). Full plugin.yaml schema keys are
+            // out of this batch's scope; these providers are targeted.
+            let find = |glob: &str, limit: u32| {
+                handle
+                    .as_ref()
+                    .and_then(|pj| pj.find_files(glob, limit).ok())
+                    .unwrap_or_default()
+            };
+            let generation = handle.as_ref().and_then(|pj| pj.generation().ok());
+            let cli = completion::cli_version_for(&root, &read);
+            return plugincompletion::completions(
+                doc.path.as_str(),
+                doc.text.as_str(),
+                at.line as usize,
+                &prefix,
+                &root,
+                cli,
+                generation,
+                &find,
+                &read,
+            );
+        }
         let at_line_start = prefix.trim().is_empty();
+        let generation = handle.as_ref().and_then(|pj| pj.generation().ok());
+        let find = |glob: &str, limit: u32| {
+            handle
+                .as_ref()
+                .and_then(|pj| pj.find_files(glob, limit).ok())
+                .unwrap_or_default()
+        };
         // Catalog keys（referenced ∪ declared）经 storage 缓存取数（Task 3）：
         // cache::catalog_keys 内部聚合 read_project 引用键与向上找到的
         // catalog.yaml / libs.versions.toml 声明键；配置文件变化时 handle_events 调
@@ -451,12 +485,6 @@ impl Providers for Main {
         // `fs.read` 授权，项目内不可用）。命中即返回——与键补全/catalog
         // 引用互斥（值位输入态的 `//` token 与键名/`$` 引用不重叠）。
         if let Some(draft) = completion::path_value_draft(&prefix) {
-            let find = |glob: &str, limit: u32| {
-                handle
-                    .as_ref()
-                    .and_then(|pj| pj.find_files(glob, limit).ok())
-                    .unwrap_or_default()
-            };
             return completion::path_value_completions(
                 &parent_path,
                 &draft,
@@ -480,13 +508,22 @@ impl Providers for Main {
         if let Some(typed) =
             mainclass::value_position(&prefix, &parent_path, product_type.as_deref())
         {
-            let find = |glob: &str, limit: u32| {
-                handle
-                    .as_ref()
-                    .and_then(|pj| pj.find_files(glob, limit).ok())
-                    .unwrap_or_default()
-            };
             return mainclass::completions(&root, doc.path.as_str(), &typed, &find, &read);
+        }
+        // SwiftPM value completion (documented heuristics): local package
+        // paths from `**/Package.swift` and remote repository URLs from
+        // declared `swiftPackage:` blocks across project module.yaml files.
+        if let Some(items) = swiftpm::value_completions(
+            &root,
+            doc.path.as_str(),
+            &doc.text,
+            at.line as usize,
+            &prefix,
+            generation,
+            &find,
+            &read,
+        ) {
+            return items;
         }
         let mut items = completion::module_yaml_completions_with_context(
             &prefix,
@@ -796,7 +833,7 @@ impl openidea_plugin::hover::HoverProvider for Main {
             };
             if let Some(gav) = lookup.gav_of(&key) {
                 // 前缀按引用实际形态回显（$catalog. / $libs. 都服务解析值 hover）。
-                let prefix = kotlinnav::catalog_prefix_at(&line, range.start.character);
+                let prefix = kotlinnav::catalog_prefix_at(line, range.start.character);
                 let md = format!("### `{prefix}{key}`\n\nCatalog entry: `{gav}`\n");
                 return Some(openidea_plugin::hover::Hover::new(md).range(range));
             }
@@ -1370,7 +1407,7 @@ impl Plugin for Main {
                             cache::invalidate(&root);
                             // Kotlin Modules 工具窗：树数据随配置文件变化刷新
                             // （best-effort，视图未打开时宿主忽略）。
-                            let _ = host::refresh_view(moduletree::VIEW_ID);
+                            host::refresh_view(moduletree::VIEW_ID);
                             // 项目树图标：module.yaml 增删/产品变化 → 目录图标整集
                             // 重推（内置 memo，内容未变时零宿主调用）。
                             fileicons::refresh_all();
@@ -2107,7 +2144,7 @@ mod tests {
         });
         let mut m = Main::default();
         let save = Event::FileSaved("/proj/module.yaml".into());
-        m.handle_events(&[save.clone()], &mock.invocation());
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
         assert_eq!(
             mock.timers().get(DIAG_FORWARD_TIMER_ID),
             Some(&DIAG_DEBOUNCE_MS)
@@ -2630,14 +2667,20 @@ mod tests {
         };
         let items = m.completion(&upper, Position::new(0, 0), None);
         assert!(items.iter().any(|i| i.label == "product"), "{items:?}");
-        // plugin.yaml is gated in but has no schema completions yet.
+        // plugin.yaml is gated in and serves its targeted completion depth
+        // (top-level plugin schema keys, task action templates, task names).
         let plugin = Document {
             path: "/proj/plugin.yaml".into(),
             language: "yaml".into(),
             version: 1,
             text: "tasks:\n  build: {}\n".into(),
         };
-        assert!(m.completion(&plugin, Position::new(0, 0), None).is_empty());
+        let plugin_items = m.completion(&plugin, Position::new(0, 0), None);
+        let plugin_labels: Vec<&str> = plugin_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(
+            plugin_labels.contains(&"tasks") && plugin_labels.contains(&"checks"),
+            "plugin.yaml top-level keys: {plugin_labels:?}"
+        );
         // Valid plugin.yaml: only generic diagnostics (nothing for valid YAML).
         mock.open_editor("/proj/plugin.yaml", "yaml", "tasks:\n  build: {}\n", &[]);
         mock.refresh_diagnostics(&mut Main::default());

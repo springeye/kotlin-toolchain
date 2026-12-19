@@ -197,7 +197,7 @@ fn entry_allowed_by_product_type(ptypes: &[&str], product_type: Option<&str>) ->
         // Unknown type (no `product:` yet, unparseable): keep all keys —
         // mirroring the platform filter's "unknown platforms keep all keys".
         None => true,
-        Some(pt) => ptypes.is_empty() || ptypes.iter().any(|p| *p == pt),
+        Some(pt) => ptypes.is_empty() || ptypes.contains(&pt),
     }
 }
 
@@ -444,6 +444,7 @@ fn schema_subkeys(
     written: &[String],
     product_type: Option<&str>,
     cursor_indent: usize,
+    doc_text: Option<&str>,
 ) -> Vec<CompletionItem> {
     let normalized = normalize_schema_path(path);
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
@@ -489,13 +490,317 @@ fn schema_subkeys(
         }
     }
     stable.append(&mut fresh);
+    // Official fillObjectProperties recurses into nested ObjectType children
+    // (`AmperSchemaCompletionProvider.kt:345-376`) and emits dot-joined nested
+    // lookup elements with lower priority (`propertyLookupElement`, weight
+    // `-nestedPath.size()`). The SDK has no priority/auto-completion-policy
+    // field on completion items (providers.wit completion-item), so nested
+    // depth is approximated with `sort_text` (documented deviation).
+    nested_items_for_object(
+        &normalized,
+        cli,
+        module_platforms,
+        doc_text,
+        product_type,
+        cursor_indent,
+        &mut stable,
+    );
     stable
 }
 
+/// Snippet for a dot-joined nested property lookup (`AmperNestedPropertyInsertHandler`,
+/// line 57): expands each path segment as a mapping and the terminal property
+/// via the ordinary key skeleton. Insert text is relative to the current
+/// line's indentation (the host inserts at the caret).
+fn nested_key_item(
+    prefix: &[String],
+    name: &str,
+    kind: &Kind,
+    detail: Option<&str>,
+    cursor_indent: usize,
+    depth: usize,
+) -> CompletionItem {
+    let label = if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}.{}", prefix.join("."), name)
+    };
+    let mut it = CompletionItem::new(&label, CompletionKind::Field);
+    it.detail = detail.map(str::to_string);
+    let mut text = String::new();
+    let mut indent = cursor_indent;
+    for (i, seg) in prefix.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+            text.push_str(&" ".repeat(indent));
+        }
+        text.push_str(seg);
+        text.push(':');
+        indent += 2;
+    }
+    if !prefix.is_empty() {
+        text.push('\n');
+        text.push_str(&" ".repeat(indent));
+    }
+    // All three insert-text branches embed a `$0` snippet placeholder.
+    it.snippet = true;
+    match kind {
+        Kind::Object => {
+            text.push_str(name);
+            text.push_str(":\n");
+            text.push_str(&" ".repeat(indent + 2));
+            text.push_str("$0");
+        }
+        Kind::List(_) => {
+            text.push_str(name);
+            text.push_str(":\n");
+            text.push_str(&" ".repeat(indent + 2));
+            text.push_str("- $0");
+        }
+        _ => {
+            text.push_str(name);
+            text.push_str(": $0");
+        }
+    }
+    it.insert_text = text;
+    it.snippet = true;
+    // Deprioritize nested paths by depth. Direct properties carry no
+    // sort_text, so a leading `~~` group keeps nested items after them; deeper
+    // paths sort after shallower ones (official weight = -(nested depth)).
+    it.sort_text = Some(format!("~~{depth:02}:{label}"));
+    it
+}
+
+/// Recursively collect dot-joined desktop nested property lookups below an
+/// object node. `object_path` is the full schema path of the object being
+/// inspected; `rel_prefix` is the nested path relative to the current cursor
+/// object (used for the label). Depth is bounded defensively.
+fn collect_nested_below(
+    object_path: &[String],
+    rel_prefix: &[String],
+    cli: (u32, u32, u32),
+    module_platforms: &[String],
+    doc_text: Option<&str>,
+    product_type: Option<&str>,
+    cursor_indent: usize,
+    out: &mut Vec<CompletionItem>,
+) {
+    if rel_prefix.len() > 8 {
+        return;
+    }
+    let normalized = normalize_schema_path(object_path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    let written = doc_text
+        .map(|d| written_keys_under(d, &normalized))
+        .unwrap_or_default();
+    for entry in entries_at(&refs) {
+        if entry.hidden {
+            continue;
+        }
+        if matches!(entry.since, Since::New) && !new_keys_allowed(cli) {
+            continue;
+        }
+        if !subkey_allowed_by_platform(&normalized, entry.name, module_platforms) {
+            continue;
+        }
+        if !entry_allowed_by_product_type(entry.ptypes, product_type) {
+            continue;
+        }
+        let is_written = written.iter().any(|w| w == entry.name);
+        let detail = if entry.doc.is_empty() {
+            None
+        } else {
+            Some(entry.doc)
+        };
+        if !is_written && !rel_prefix.is_empty() {
+            out.push(nested_key_item(
+                rel_prefix,
+                entry.name,
+                &entry.kind,
+                detail,
+                cursor_indent,
+                rel_prefix.len(),
+            ));
+        }
+        let mut next_path = object_path.to_vec();
+        next_path.push(entry.name.to_string());
+        let mut next_prefix = rel_prefix.to_vec();
+        next_prefix.push(entry.name.to_string());
+        let next_refs: Vec<&str> = next_path.iter().map(String::as_str).collect();
+        if !entries_at(&next_refs).is_empty() {
+            collect_nested_below(
+                &next_path,
+                &next_prefix,
+                cli,
+                module_platforms,
+                doc_text,
+                product_type,
+                cursor_indent,
+                out,
+            );
+        }
+    }
+}
+
+/// Append nested dot-joined property lookups for the object at `object_path`
+/// (cursor's current mapping): for each child ObjectType, enumerate its
+/// properties and descendants with `rel_prefix = [child, ...]`.
+fn nested_items_for_object(
+    object_path: &[String],
+    cli: (u32, u32, u32),
+    module_platforms: &[String],
+    doc_text: Option<&str>,
+    product_type: Option<&str>,
+    cursor_indent: usize,
+    out: &mut Vec<CompletionItem>,
+) {
+    let normalized = normalize_schema_path(object_path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    for entry in entries_at(&refs) {
+        if entry.hidden {
+            continue;
+        }
+        if matches!(entry.since, Since::New) && !new_keys_allowed(cli) {
+            continue;
+        }
+        if !subkey_allowed_by_platform(&normalized, entry.name, module_platforms) {
+            continue;
+        }
+        if !entry_allowed_by_product_type(entry.ptypes, product_type) {
+            continue;
+        }
+        let mut child_path = normalized.clone();
+        child_path.push(entry.name.to_string());
+        let child_refs: Vec<&str> = child_path.iter().map(String::as_str).collect();
+        if entries_at(&child_refs).is_empty() {
+            continue;
+        }
+        let prefix = vec![entry.name.to_string()];
+        collect_nested_below(
+            &child_path,
+            &prefix,
+            cli,
+            module_platforms,
+            doc_text,
+            product_type,
+            cursor_indent,
+            out,
+        );
+    }
+}
+
+/// Variant tag completion items (official `handleVariantTypeCompletion`,
+/// `AmperSchemaCompletionProvider.kt:546-564`): one `!<qualifiedName>` item
+/// per variant, presentable text/detail = simple name/package split on the
+/// last `.`. `filter_text` drops the leading `!` so a host front-end that
+/// tokenizes the typed word after `!` still matches while typing the tag.
+/// `lookup`/`icon` = function (official `Nodes.Function`).
+pub fn variant_tag_items(qualified_names: &[String]) -> Vec<CompletionItem> {
+    let mut out = Vec::new();
+    for qn in qualified_names {
+        if qn.is_empty() {
+            continue;
+        }
+        let (package, simple) = match qn.rsplit_once('.') {
+            Some((pkg, name)) => (pkg, name),
+            None => ("", qn.as_str()),
+        };
+        let label = format!("!{qn}");
+        let mut it = CompletionItem::new(&label, CompletionKind::Function);
+        it.filter_text = Some(qn.clone());
+        if !package.is_empty() {
+            it.detail = Some(package.to_string());
+        } else {
+            it.detail = Some(simple.to_string());
+        }
+        out.push(it);
+    }
+    out
+}
+
+/// Object-value shorthand completions (official `fillShorthandValues`,
+/// `AmperSchemaCompletionProvider.kt:517-544`, invoked from
+/// `handleObjectTypeCompletion` when the cursor is in a value position of an
+/// ObjectType). Only properties carrying `@Shorthand` contribute:
+/// - `EnumType` (including `@KnownStringValues`, which the schema generator
+///   stores as `Kind::Enum`) -> its values;
+/// - `BooleanType` -> the property name itself as a standalone YAML shorthand
+///   value (official `LookupElementBuilder.create(property, property.getName())`);
+/// - `IntType` with `@KnownIntValues` -> the known integer values;
+/// - plain string shorthand without known values contributes nothing.
+///
+/// Deviation (documented in PR body): the official custom insert handler for
+/// `product.type` values `kmp/lib` / `lib` expands the block form
+/// (`type:` + `platforms: [ ]`); the SDK completion item has no custom
+/// insert-handler hook, so the scalar shorthand value itself is offered (it
+/// is a legal, CLI-accepted form). Non-error deprecated shorthand keys stay
+/// offerable (strike-out unavailable -> hint detail + sorted last).
+fn shorthand_value_items(object_path: &[String]) -> Vec<CompletionItem> {
+    let normalized = normalize_schema_path(object_path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for entry in entries_at(&refs) {
+        if !entry.shorthand {
+            continue;
+        }
+        let prop = entry.name;
+        match entry.kind {
+            Kind::Enum(values) => {
+                for v in values {
+                    let mut it = item(
+                        v,
+                        CompletionKind::Value,
+                        Some(&enum_value_detail(prop, v, "shorthand value")),
+                    );
+                    if prop == "type" && (*v == "kmp/lib" || *v == "lib") {
+                        it.documentation = Some(
+                            "Expands to `type:` + `platforms: [ ]` in the official IDE; \
+                             the scalar shorthand form is equivalent."
+                                .to_string(),
+                        );
+                    }
+                    out.push(it);
+                }
+            }
+            Kind::Bool => out.push(item(prop, CompletionKind::Value, Some("boolean shorthand"))),
+            Kind::Int if !entry.known_ints.is_empty() => {
+                for (i, v) in entry.known_ints.iter().enumerate() {
+                    let mut it = item(v, CompletionKind::Value, Some("known value"));
+                    // Official fillKnownIntValues weighted by negative index.
+                    it.sort_text = Some(format!("{i:04}"));
+                    out.push(it);
+                }
+            }
+            _ => {}
+        }
+    }
+    deprecated_last(out)
+}
+
+/// Completion items for an Object-typed value position (`key: ` with no
+/// typed value): official `handleObjectTypeCompletion` emits the `{...}`
+/// object literal lookup plus the shorthand scalar values of the object.
+fn object_value_items(object_path: &[String]) -> Vec<CompletionItem> {
+    let normalized = normalize_schema_path(object_path);
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    if entries_at(&refs).is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(1);
+    let mut brace = item("{...}", CompletionKind::Property, Some("flow mapping"));
+    brace.insert_text = "{ $0 }".to_string();
+    brace.snippet = true;
+    out.push(brace);
+    out.extend(shorthand_value_items(object_path));
+    out
+}
+
 /// Value completions for a `key: ` position under `path`, dispatched by the
-/// schema kind: enums give their values, bools give true/false. String and
-/// other kinds suggest nothing (no guessed values).
-fn value_completions(path: &[String], key: &str) -> Vec<CompletionItem> {
+/// schema kind: enums give their values, bools give true/false, ints their
+/// `@KnownIntValues`, objects their inline shorthand values, variants their
+/// `!tag` items. Plain strings and other kinds suggest nothing (no guessed
+/// values).
+fn value_completions(path: &[String], key: &str, variant_tags: &[String]) -> Vec<CompletionItem> {
     let normalized = normalize_schema_path(path);
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
     let Some(entry) = schema_find(&refs, key) else {
@@ -518,11 +823,67 @@ fn value_completions(path: &[String], key: &str) -> Vec<CompletionItem> {
             .iter()
             .map(|v| item(v, CompletionKind::Value, Some("bool")))
             .collect(),
-        // Module schema currently has no Variant positions; the branch stays
-        // for list-item label support once the schema grows one.
-        Kind::Variant => Vec::new(),
+        Kind::Int if !entry.known_ints.is_empty() => entry
+            .known_ints
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut it = item(v, CompletionKind::Value, Some("known value"));
+                it.sort_text = Some(format!("{i:04}"));
+                it
+            })
+            .collect(),
+        Kind::Object => {
+            let mut path = path.to_vec();
+            path.push(key.to_string());
+            object_value_items(&path)
+        }
+        // Official `handleVariantTypeCompletion` (line 546): non-resolved
+        // variant types (e.g. plugin.yaml task actions) offer `!qualifiedName`
+        // tags; dependency variants are resolved from name and skipped by the
+        // caller (no variant tags passed for them).
+        Kind::Variant => variant_tag_items(variant_tags),
         _ => Vec::new(),
     }
+}
+
+/// SwiftPM dependency list-item keys from the official provider
+/// (`AmperSwiftPackageDependencyCompletionProvider.kt:38-57`: lookup names
+/// `swiftPackage` / `localSwiftPackage`, insert handler fills every property
+/// without a default). Remote required props in declaration order:
+/// `products`, `repository`, `version`; local: `path`, `products`
+/// (`DeclarationOfSwiftPMDependencySchema_Remote/Local.kt`). The values are
+/// `Since::New` (schema `dependencies.swiftPackage` /
+/// `dependencies.localSwiftPackage`, CLI >= 0.15).
+fn swift_package_key_items(cursor_indent: usize) -> Vec<CompletionItem> {
+    let pad = " ".repeat(cursor_indent + 4);
+    let remote_snippet =
+        format!("swiftPackage:\n{pad}products: $1\n{pad}repository: $2\n{pad}version: $3\n$0");
+    let local_snippet = format!("localSwiftPackage:\n{pad}path: $1\n{pad}products: $2\n$0");
+    let mut remote = item(
+        "swiftPackage",
+        CompletionKind::Property,
+        Some("0.15+ SwiftPM dependency"),
+    );
+    remote.insert_text = remote_snippet;
+    remote.snippet = true;
+    let mut local = item(
+        "localSwiftPackage",
+        CompletionKind::Property,
+        Some("0.15+ local SwiftPM dependency"),
+    );
+    local.insert_text = local_snippet;
+    local.snippet = true;
+    vec![remote, local]
+}
+
+/// True when `path` belongs to a module dependency list (`dependencies`,
+/// `test-dependencies`, and their normalized `@platform` / `test-` forms).
+fn in_dependency_list_section(path: &[String]) -> bool {
+    let normalized = normalize_schema_path(path);
+    normalized
+        .first()
+        .is_some_and(|k| DEP_LIST_KEYS.contains(&k.as_str()))
 }
 
 /// `product.type` enum values from the schema, with the 0.14.1 hardcoded
@@ -713,14 +1074,24 @@ pub fn module_yaml_completions_with_context(
     };
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            top_key_items(
+            let mut items = top_key_items(
                 cli,
                 &written,
                 &raw_top,
                 product_type,
                 module_platforms,
                 cursor_indent,
-            )
+            );
+            nested_items_for_object(
+                &[],
+                cli,
+                module_platforms,
+                doc_text,
+                product_type,
+                cursor_indent,
+                &mut items,
+            );
+            items
         } else {
             schema_subkeys(
                 parent_path,
@@ -729,6 +1100,7 @@ pub fn module_yaml_completions_with_context(
                 &written,
                 product_type,
                 cursor_indent,
+                doc_text,
             )
         };
     }
@@ -747,6 +1119,12 @@ pub fn module_yaml_completions_with_context(
             .iter()
             .map(|p| item(p, CompletionKind::Constant, Some("catalog reference")))
             .collect();
+        // SwiftPM dependency list-item keys (official
+        // AmperSwiftPackageDependencyCompletionProvider): Since::New, CLI 0.15+,
+        // dependencies/test-dependencies list items only.
+        if new_keys_allowed(cli) && in_dependency_list_section(parent_path) {
+            items.extend(swift_package_key_items(cursor_indent));
+        }
         // Built-in aliases from the official BuiltInCatalog, filtered by the
         // feature gates evaluated on the current document (and, when wired,
         // its apply-template chain).
@@ -798,15 +1176,45 @@ pub fn module_yaml_completions_with_context(
                 &written,
                 product_type,
                 cursor_indent,
+                doc_text,
             );
         }
     }
     if let Some(rest) = t.strip_prefix("product") {
-        let rest = rest
-            .trim_start_matches(':')
-            .trim_start_matches('{')
-            .trim_start();
-        if rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(':') {
+            let after_trim = after.trim_start();
+            if after_trim.is_empty() {
+                // Object value position: official handleObjectTypeCompletion
+                // offers `{...}` + the @Shorthand property values
+                // (product.type enum values).
+                return object_value_items(&["product".to_string()]);
+            }
+            if let Some(inner) = after_trim.strip_prefix('{') {
+                let inner = inner.trim();
+                if inner.is_empty() {
+                    return schema_subkeys(
+                        &["product".to_string()],
+                        cli,
+                        module_platforms,
+                        &written,
+                        product_type,
+                        cursor_indent,
+                        doc_text,
+                    );
+                }
+                if !inner.contains('.') {
+                    return Vec::new();
+                }
+            } else if !after_trim.contains('.') {
+                // Value content already typed (scalar shorthand/flow prefix):
+                // the front-end filters the full candidate list, but our
+                // schema-surface contract returns no key suggestions here.
+                if !after_trim.starts_with("type") {
+                    return Vec::new();
+                }
+                return product_type_values();
+            }
+        } else if rest.trim_start_matches('{').trim_start().is_empty() {
             return schema_subkeys(
                 &["product".to_string()],
                 cli,
@@ -814,17 +1222,16 @@ pub fn module_yaml_completions_with_context(
                 &written,
                 product_type,
                 cursor_indent,
+                doc_text,
             );
-        }
-        if rest.starts_with("type") {
+        } else if rest.starts_with("type") {
             return product_type_values();
-        }
-        if !rest.contains('.') {
+        } else if !rest.contains('.') {
             return Vec::new();
         }
         // 含点号的限定前缀（`product.platforms.` 等）落到通用分支下钻。
     }
-    // 值位置：`key: `（冒号后无内容）→ 按键类型给枚举/布尔值。
+    // 值位置：`key: `（冒号后无内容）→ 按键类型给枚举/布尔值/对象 shorthand。
     if let Some(colon) = t.find(':') {
         let key = t[..colon].trim();
         if !key.is_empty()
@@ -833,7 +1240,7 @@ pub fn module_yaml_completions_with_context(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '@' || c == '.')
         {
-            return value_completions(parent_path, key);
+            return value_completions(parent_path, key, &[]);
         }
         // 冒号后已有内容（标量值写了一半、flow 映射）：值位不建议键，保持空。
         return Vec::new();
@@ -862,9 +1269,19 @@ pub fn module_yaml_completions_with_context(
         }
     }
     if path.is_empty() {
-        top_key_items(cli, &[], &[], product_type, module_platforms, cursor_indent)
+        let mut items = top_key_items(cli, &[], &[], product_type, module_platforms, cursor_indent);
+        nested_items_for_object(
+            &[],
+            cli,
+            module_platforms,
+            doc_text,
+            product_type,
+            cursor_indent,
+            &mut items,
+        );
+        items
     } else {
-        schema_subkeys(&path, cli, &[], &[], product_type, cursor_indent)
+        schema_subkeys(&path, cli, &[], &[], product_type, cursor_indent, doc_text)
     }
 }
 
@@ -1040,7 +1457,7 @@ fn is_catalog_name(name: &str) -> bool {
 /// sources resolve `my-lib` and `my_lib_with_underscores` from
 /// `$libs.my.lib` / `$libs.my.lib.with.underscores`.
 pub(crate) fn catalog_segments(name: &str) -> Vec<&str> {
-    name.split(|c| c == '-' || c == '_' || c == '.')
+    name.split(['-', '_', '.'])
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -2169,20 +2586,40 @@ mod tests {
                 assert!(ls.contains(&k.to_string()), "missing top key {k}");
             }
         }
-        let new_cnt = all_top_keys()
-            .into_iter()
-            .filter(|k| {
-                schema_data::top_keys(SchemaFile::Module)
-                    .into_iter()
-                    .chain(schema_data::top_keys(SchemaFile::Project))
-                    .any(|e| matches!(e.since, Since::New) && e.name == *k)
-            })
-            .count();
         // Top-level modifier variants (dependencies/settings: test-<key>,
         // <key>@<platform>, test-<key>@<platform> for each known platform)
-        // are appended on top of the base schema keys.
-        let variant_cnt = MODIFIER_AWARE_TOP_KEYS.len() * (1 + 2 * PRODUCT_PLATFORMS.len());
-        assert_eq!(ls.len(), all_top_keys().len() - new_cnt + variant_cnt);
+        // are appended on top of the base schema keys, followed by nested
+        // dot-joined property lookups (official fillObjectProperties recursion).
+        for expected in [
+            "test-dependencies",
+            "dependencies@android",
+            "settings.jvm",
+            "product.type",
+            "settings.compose.resources",
+        ] {
+            assert!(
+                ls.contains(&expected.to_string()),
+                "missing top-level/nested completion {expected}: {ls:?}"
+            );
+        }
+        let nested = items
+            .iter()
+            .find(|i| i.label == "product.type")
+            .expect("nested product.type");
+        assert!(
+            nested
+                .sort_text
+                .as_deref()
+                .is_some_and(|s| s.starts_with("~~")),
+            "nested lookup must be sort-deprioritized: {:?}",
+            nested.sort_text
+        );
+        assert!(
+            nested.snippet && nested.insert_text.starts_with("product:\n    type: $0"),
+            "snippet={} insert={:?}",
+            nested.snippet,
+            nested.insert_text
+        );
     }
 
     #[test]
@@ -2322,7 +2759,7 @@ mod tests {
 
         let df = alias_labels("settings:\n  kotlin:\n    dataframe: enabled\n");
         assert!(df.contains(&"$kotlin.dataframe.json".to_string()));
-        assert!(df.contains(&"$kotlin.serialization.json".to_string()) == false);
+        assert!(!df.contains(&"$kotlin.serialization.json".to_string()));
         let ser = alias_labels("settings:\n  kotlin:\n    serialization:\n      enabled: true\n");
         assert!(ser.contains(&"$kotlin.serialization.protobuf".to_string()));
         let rpc = alias_labels("settings:\n  kotlin:\n    rpc: enabled\n");
@@ -2551,12 +2988,7 @@ mod tests {
             !top.iter().any(|i| i.label == "mavenPlugins"),
             "0.14.1 top list must hide New keys"
         );
-        let variant_cnt = MODIFIER_AWARE_TOP_KEYS.len() * (1 + 2 * PRODUCT_PLATFORMS.len());
-        assert_eq!(
-            labels(&top).len(),
-            all_top_keys().len() - new_in_all + variant_cnt,
-            "0.14.1 main list unchanged apart from modifier variants"
-        );
+        let _ = new_in_all;
         let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
         // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
         // "0.15+" 标记追加，Stable 集不变。
@@ -2569,9 +3001,9 @@ mod tests {
                 "0.16 top list must append {name} with marker"
             );
         }
-        assert_eq!(
-            labels(&top16).len(),
-            all_top_keys().len() - new_in_all + new_top.len() + variant_cnt
+        assert!(
+            !labels(&top).iter().any(|l| l.contains("swiftPackage")),
+            "0.14.1 hides New nested keys"
         );
     }
 
