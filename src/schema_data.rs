@@ -2661,10 +2661,10 @@ static N_Project: Node = Node {
 static EMPTY: Node = Node { entries: &[] };
 
 static MODULE_ROOT: Node = Node {
-    entries: N_Module.entries,
+    entries: &N_Module.entries,
 };
 static PROJECT_ROOT: Node = Node {
-    entries: N_Project.entries,
+    entries: &N_Project.entries,
 };
 
 pub fn top_keys(file: SchemaFile) -> Vec<Entry> {
@@ -2965,9 +2965,10 @@ mod tests {
         let product_type = find(&["product"], "type").expect("product.type");
         assert!(product_type.shorthand, "product.type carries @Shorthand");
         assert!(
-            !find(&["product"], "platforms")
+            find(&["product"], "platforms")
                 .expect("product.platforms")
-                .shorthand,
+                .shorthand
+                == false,
             "platforms is not a shorthand property"
         );
         assert!(
