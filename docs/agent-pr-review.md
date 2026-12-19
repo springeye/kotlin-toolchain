@@ -91,6 +91,13 @@ conventions) and the [Issue patrol runbook](agent-issue-patrol.md).
   "author" (the author is the maintainer account `springeye` itself).
 - Merging an `internal-agent` PR still requires explicit maintainer
   authorization, unchanged.
+- **Standing grant (2026-12-19)**: as an exception to the rule above, the
+  maintainer has granted a standing authorization for the patrol/lead session
+  to auto-merge `internal-agent` PRs by numeric order when (a) the exact
+  current head SHA has all CI checks green, and (b) review found no blocking
+  findings. Any head drift after the CI run, any CI failure, or any change
+  outside docs/scripts still falls back to explicit maintainer confirmation.
+  Record each merge (head SHA, merge commit) in `prs.json`.
 
 ## Merge confirmation and label lifecycle
 
