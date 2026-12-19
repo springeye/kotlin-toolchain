@@ -79,7 +79,9 @@ pub fn official_id(code: &str) -> Option<&'static str> {
         "can-convert-to-catalog-version" => Some("AmperCanConvertToCatalogVersion"),
         "empty-module" => Some("AmperEmptyModuleInspection"),
         "module-not-in-project" => Some("AmperModuleNotInProject"),
-        _ => None,
+        // Batch F plugin.yaml rules (pluginschema::official_id): shared so a
+        // future CLI-forwarded plugin diagnostic keeps its official ID.
+        _ => crate::pluginschema::official_id(code),
     }
 }
 
@@ -97,7 +99,7 @@ fn type_has_no_default_platforms(value: &str) -> bool {
 }
 
 /// One diagnostic covering the whole `line` (0-based).
-fn line_diagnostic(
+pub(crate) fn line_diagnostic(
     line_idx: usize,
     line: &str,
     severity: Severity3,

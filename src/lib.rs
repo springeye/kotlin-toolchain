@@ -29,6 +29,8 @@ mod mainclass;
 
 // plugin.yaml completion depth (task action / task name / !tag providers).
 mod plugincompletion;
+// plugin.yaml schema model, offline diagnostics and action-tag folding (batch F).
+mod pluginschema;
 
 // SwiftPM dependency value completion helpers.
 mod swiftpm;
@@ -434,11 +436,12 @@ impl Providers for Main {
         let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
         let prefix = line_prefix_u16(line, at.character);
         if is_plugin_yaml(doc) {
-            // plugin.yaml completion depth (batch C): task action templates
+            // plugin.yaml completion (batches C+F): task action templates
             // (AmperPluginTaskCompletionProvider), task-name references
-            // (AmperTaskNameCompletionProvider) and `!tag` variant tags
-            // (handleVariantTypeCompletion). Full plugin.yaml schema keys are
-            // out of this batch's scope; these providers are targeted.
+            // (AmperTaskNameCompletionProvider), `!tag` variant tags
+            // (handleVariantTypeCompletion), plus the plugin.yaml schema
+            // keys (pluginInfo / product.type / generated / checks /
+            // commands item keys).
             let find = |glob: &str, limit: u32| {
                 handle
                     .as_ref()
@@ -915,6 +918,28 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
     }
 }
 
+/// Task-action type folding for `plugin.yaml`
+/// (`AmperTaskActionTypeFoldingBuilder` parity, verdict §2 row 28 可做):
+/// `action: !<qualified.Name>` tag lines fold; the host renders the
+/// placeholder. Declared under `contributes.providers kinds = ["folding"]`.
+impl openidea_plugin::language_features::LanguageFeatures for Main {
+    fn folding(&mut self, doc: &Document) -> Vec<openidea_plugin::language_features::FoldRange> {
+        if doc.language != "yaml" || !is_plugin_yaml(doc) {
+            return Vec::new();
+        }
+        pluginschema::fold_ranges(&doc.text)
+            .into_iter()
+            .map(
+                |(start_line, end_line, kind)| openidea_plugin::language_features::FoldRange {
+                    start_line,
+                    end_line,
+                    kind: kind.to_string(),
+                },
+            )
+            .collect()
+    }
+}
+
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
         if doc.language != "yaml" {
@@ -1028,10 +1053,12 @@ impl DiagnosticsProvider for Main {
             out
         } else if file == "plugin.yaml" {
             // plugin.yaml is recognized as an Amper file (official
-            // isAmperFile), but its schema/inspections belong to a later
-            // batch: only the generic invalid-yaml diagnostic is served here.
+            // isAmperFile). Batch F adds the offline schema diagnostics
+            // (pluginschema::check_plugin_yaml) on top of the generic
+            // invalid-yaml error.
             let mut out = Vec::new();
-            if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
+            let parsed = serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_ok();
+            if !parsed {
                 out.push(
                     openidea_plugin::Diagnostic::new(
                         Default::default(),
@@ -1040,6 +1067,11 @@ impl DiagnosticsProvider for Main {
                     )
                     .code("invalid-yaml"),
                 );
+            }
+            // Schema checks only make sense on a parseable document; the
+            // generic invalid-yaml error above covers the broken case.
+            if parsed {
+                out.extend(pluginschema::check_plugin_yaml(&doc.text));
             }
             out
         } else {
@@ -1317,6 +1349,9 @@ register_plugin!(
     hover,
     inlay_hints,
     rename,
+    // plugin.yaml task-action tag folding (batch F; declared under
+    // contributes.providers kinds = ["folding"]).
+    language_features,
     views
 );
 
