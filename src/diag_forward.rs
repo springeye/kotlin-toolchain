@@ -55,6 +55,8 @@
 //! report the skipped count. This module does NOT spawn any CLI process — the
 //! caller (lib.rs) runs the command and hands over stdout.
 
+#![allow(dead_code)]
+
 use crate::diagnostics_check::Severity3;
 
 /// One forwarded CLI diagnostic, before (or without) binding to an open file.
