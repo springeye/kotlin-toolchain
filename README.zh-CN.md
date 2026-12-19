@@ -27,7 +27,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **Kotlin Modules 工具窗**——一览工程的模块树。
 - **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
-- **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）等整套 `kotlin` CLI 命令都能从 IDE 里调。
+- **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）、Convert Project、Jaeger、Generate Keystore、隐藏命令 `kotlin task`、带完整官方选项表的 Run 与 Test、六个 `kotlin show` 报表等整套 `kotlin` CLI 命令都能从 IDE 里调。
 
 ### 新建工程
 

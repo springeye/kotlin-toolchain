@@ -35,6 +35,36 @@ The Chinese version of this file lives in
   `jvm/app`).
 - **`kt-publish` options** — `-m`/`--module` (repeatable) and
   `--transitive` / `--non-transitive` after the repository id.
+- **Batch D command surface** — the remaining P2-feasible official CLI
+  commands, each a log-tab wrapper validated against its official option
+  table (evidence: the official `Command.kt` sources):
+  - `kt-show-modules` / `kt-show-settings` / `kt-show-dependencies` /
+    `kt-show-tasks` / `kt-show-checks` / `kt-show-commands` — the six
+    `kotlin show` reports with their official options (`--format`,
+    `--fields`, `-m`/`--module`, `-a`/`--all-modules`, `-p`/`--platform-group`,
+    `--include-tests`/`--exclude-tests`, `--filter`, `--scope`, `--plugin`).
+  - `kt-task` — the hidden `kotlin task` command with repeatable task
+    names.
+  - `kt-generate-keystore` — `kotlin tool generate-keystore` with all
+    six official options; passwords pass straight to the CLI process and are
+    never stored by the plugin.
+  - `kt-convert` / `kt-jaeger` upgraded from bare wrappers to full official
+    option tables (`--pom`, `--overwrite-existing`,
+    `--enable-compatibility-plugins`; `--open-browser`,
+    `--preload-existing-traces`, `--jaeger-port`, `--jaeger-version`).
+  - `kt-run` / `kt-test` — `kotlin run` / `kotlin test` with the full
+    official option tables (`-m`/`-p`/`-d`/`-v`, `--main-class`,
+    `--jvm-args`, `--working-dir`, `--compose-hot-reload`, `--port`,
+    `--include-test`, `--include-classes`/`--exclude-classes`,
+    `--include-tag`/`--exclude-tag`, `--include-module`/`--exclude-module`,
+    `--format`), complementing the existing per-module run/test
+    configurations.
+  - Descoped (P3 per the feasibility verdict): `clean-shared-caches`,
+    `data-collection-consent`, `generate-completion`, `ide-integration`
+    (hidden internal steps), `update`, `tool jdk`, `tool klib`,
+    `tool xcode-integration` (hidden), and
+    `compose-hot-reload-mcp-server` (blocked: no external stdio/HTTP
+    server listener API in SDK 1.24).
 - **`plugin.yaml` recognition** — `plugin.yaml` and mixed-case Amper file
   names are recognized by the shared Amper file gate; `plugin.yaml` currently
   serves only generic invalid-yaml diagnostics (plugin schema support is a
