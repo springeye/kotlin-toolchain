@@ -255,6 +255,74 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
     cli >= (0, 15, 0)
 }
 
+/// Top-level properties carrying the official `@ModifierAware` annotation
+/// (FragmentBase in `sources/frontend-api/.../schema/root.kt`: `dependencies`
+/// and `settings`). `test-` variants are only legal for these two keys:
+/// CLI 0.15.0 probes confirmed `test-settings`/`test-dependencies` fold to
+/// the base keys while any other `test-` prefix (e.g. `test-deps`) is
+/// rejected as an unknown property (`diagnostics_check::normalize_top_key`).
+const MODIFIER_AWARE_TOP_KEYS: [&str; 2] = ["dependencies", "settings"];
+
+/// Platform modifiers offered for `@ModifierAware` top-level keys. Mirrors
+/// official `AmperProduct.allModifiers`: each declared `product.platforms`
+/// value expands through the platform hierarchy (COMMON excluded), and the
+/// known platform list (`PRODUCT_PLATFORMS`) is merged in so suggestions
+/// still work before a platform list is written (same fallback principle as
+/// the existing `dependencies@<platform>` value completion).
+fn modifier_platforms(module_platforms: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        if !p.is_empty() && p != "common" && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    for p in module_platforms {
+        let ancestors = crate::diagnostics_check::platform_ancestors(p);
+        if ancestors.is_empty() {
+            push(p);
+        } else {
+            for a in ancestors {
+                push(a);
+            }
+        }
+    }
+    for p in PRODUCT_PLATFORMS {
+        push(p);
+    }
+    out
+}
+
+/// Top-level keys written verbatim in `doc_text` (indent 0, `key:` lines),
+/// without variant normalization. Used to hide only the exact modifier
+/// variant already present (`dependencies@android` hides itself while
+/// `dependencies` / `test-dependencies` remain offerable, matching official
+/// `addPropertyWithModifiers`'s `existingProperties.contains(exact)` check).
+fn written_raw_top_keys(doc_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in doc_text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        let key = trimmed[..colon].trim();
+        if !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '+'))
+            && !out.iter().any(|k| k == key)
+        {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
 /// Full top-level key table (shared by the at-line-start branch and the
 /// typed-prefix branch below): keys newly added by `Since::New` stay out of
 /// the base table and are appended with a "0.15+" marker when the CLI is new
@@ -263,10 +331,14 @@ fn new_keys_allowed(cli: (u32, u32, u32)) -> bool {
 /// suggestion path passes the real set, while a typed key prefix passes
 /// empty: the user may be about to re-suggest an existing key, and the
 /// official path-walk model does not exclude written keys either.
+/// `raw_written` is the verbatim top-level key set used to suppress only
+/// exact modifier variants (`addPropertyWithModifiers` semantics).
 fn top_key_items(
     cli: (u32, u32, u32),
     written: &[String],
+    raw_written: &[String],
     product_type: Option<&str>,
+    module_platforms: &[String],
     cursor_indent: usize,
 ) -> Vec<CompletionItem> {
     let module_top = schema_data::top_keys(SchemaFile::Module);
@@ -317,6 +389,32 @@ fn top_key_items(
                     cursor_indent,
                 ));
             }
+        }
+    }
+    // Official `addPropertyWithModifiers` (AmperSchemaCompletionProvider.kt
+    // line 566): modifier-aware properties add `test-<key>`, and for every
+    // modifier `allModifiers` add `<key>@<modifier>` and
+    // `test-<key>@<modifier>`. Only `dependencies`/`settings` carry
+    // `@ModifierAware` in the official schema.
+    let modifiers = modifier_platforms(module_platforms);
+    for base in MODIFIER_AWARE_TOP_KEYS {
+        let kind = kind_of(base);
+        let mut push_variant = |label: String, detail: &str| {
+            if raw_written.iter().any(|w| w == &label) || items.iter().any(|i| i.label == label) {
+                return;
+            }
+            items.push(key_item(
+                &label,
+                kind,
+                CompletionKind::Property,
+                Some(detail),
+                cursor_indent,
+            ));
+        };
+        push_variant(format!("test-{base}"), "test variant");
+        for modifier in &modifiers {
+            push_variant(format!("{base}@{modifier}"), "platform variant");
+            push_variant(format!("test-{base}@{modifier}"), "platform test variant");
         }
     }
     items
@@ -608,9 +706,21 @@ pub fn module_yaml_completions_with_context(
     let written: Vec<String> = doc_text
         .map(|doc| written_keys_under(doc, parent_path))
         .unwrap_or_default();
+    let raw_top: Vec<String> = if parent_path.is_empty() {
+        doc_text.map(written_raw_top_keys).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if at_line_start || t.is_empty() {
         return if parent_path.is_empty() {
-            top_key_items(cli, &written, product_type, cursor_indent)
+            top_key_items(
+                cli,
+                &written,
+                &raw_top,
+                product_type,
+                module_platforms,
+                cursor_indent,
+            )
         } else {
             schema_subkeys(
                 parent_path,
@@ -752,7 +862,7 @@ pub fn module_yaml_completions_with_context(
         }
     }
     if path.is_empty() {
-        top_key_items(cli, &[], product_type, cursor_indent)
+        top_key_items(cli, &[], &[], product_type, module_platforms, cursor_indent)
     } else {
         schema_subkeys(&path, cli, &[], &[], product_type, cursor_indent)
     }
@@ -2068,7 +2178,11 @@ mod tests {
                     .any(|e| matches!(e.since, Since::New) && e.name == *k)
             })
             .count();
-        assert_eq!(ls.len(), all_top_keys().len() - new_cnt);
+        // Top-level modifier variants (dependencies/settings: test-<key>,
+        // <key>@<platform>, test-<key>@<platform> for each known platform)
+        // are appended on top of the base schema keys.
+        let variant_cnt = MODIFIER_AWARE_TOP_KEYS.len() * (1 + 2 * PRODUCT_PLATFORMS.len());
+        assert_eq!(ls.len(), all_top_keys().len() - new_cnt + variant_cnt);
     }
 
     #[test]
@@ -2437,10 +2551,11 @@ mod tests {
             !top.iter().any(|i| i.label == "mavenPlugins"),
             "0.14.1 top list must hide New keys"
         );
+        let variant_cnt = MODIFIER_AWARE_TOP_KEYS.len() * (1 + 2 * PRODUCT_PLATFORMS.len());
         assert_eq!(
             labels(&top).len(),
-            all_top_keys().len() - new_in_all,
-            "0.14.1 main list unchanged"
+            all_top_keys().len() - new_in_all + variant_cnt,
+            "0.14.1 main list unchanged apart from modifier variants"
         );
         let top16 = module_yaml_completions_with_cli("  ", true, &[], (0, 16, 0));
         // 每个 schema Since::New 顶层键（mavenPlugins、pluginInfo）都以
@@ -2456,7 +2571,7 @@ mod tests {
         }
         assert_eq!(
             labels(&top16).len(),
-            all_top_keys().len() - new_in_all + new_top.len()
+            all_top_keys().len() - new_in_all + new_top.len() + variant_cnt
         );
     }
 
@@ -3069,5 +3184,84 @@ mod tests {
                 .unwrap_or(false),
             "doc-bearing subkeys carry a non-empty detail: {jvm:?}"
         );
+    }
+
+    #[test]
+    fn modifier_variants_for_dependencies_and_settings() {
+        // Official addPropertyWithModifiers: @ModifierAware properties
+        // (dependencies/settings) offer test-<key>, <key>@<platform> and
+        // test-<key>@<platform>. Known platform list is used when the module
+        // has no platforms context.
+        let items = module_yaml_completions("  ", true, &[]);
+        let ls = labels(&items);
+        for expected in [
+            "test-dependencies",
+            "dependencies@android",
+            "dependencies@ios",
+            "dependencies@jvm",
+            "test-dependencies@android",
+            "test-dependencies@ios",
+            "test-dependencies@jvm",
+            "test-settings",
+            "settings@android",
+            "settings@ios",
+            "settings@jvm",
+            "test-settings@android",
+            "test-settings@ios",
+            "test-settings@jvm",
+        ] {
+            assert!(
+                ls.contains(&expected.to_string()),
+                "missing modifier variant {expected}: {ls:?}"
+            );
+        }
+        // Only the two official modifier-aware keys get variants.
+        assert!(!ls.contains(&"test-product".to_string()));
+        assert!(!ls.contains(&"product@android".to_string()));
+        assert!(!ls.contains(&"test-deps".to_string()));
+        // Variants are key items with the base key's insert skeleton.
+        let settings_variant = items.iter().find(|i| i.label == "settings@jvm").unwrap();
+        assert_eq!(settings_variant.detail.as_deref(), Some("platform variant"));
+        assert_eq!(settings_variant.insert_text, "settings@jvm:\n    $0");
+        assert!(settings_variant.snippet);
+        // Module platforms are expanded through the platform hierarchy and
+        // merged with the known platform list.
+        let contextual = labels(&module_yaml_completions_with_context(
+            "  ",
+            true,
+            &[],
+            (0, 14, 1),
+            None,
+            &["iosArm64".to_string()],
+            Some("kmp/lib"),
+            None,
+        ));
+        for expected in [
+            "dependencies@iosArm64",
+            "dependencies@ios",
+            "dependencies@native",
+            "dependencies@jvm",
+            "test-settings@iosArm64",
+        ] {
+            assert!(
+                contextual.contains(&expected.to_string()),
+                "module platform modifier {expected}: {contextual:?}"
+            );
+        }
+        // An exact variant already written is hidden; its siblings remain.
+        let doc = "dependencies@android:\n  - x\n";
+        let written = labels(&module_yaml_completions_with_context(
+            "  ",
+            true,
+            &[],
+            (0, 14, 1),
+            Some(doc),
+            &[],
+            None,
+            None,
+        ));
+        assert!(!written.contains(&"dependencies@android".to_string()));
+        assert!(written.contains(&"dependencies@ios".to_string()));
+        assert!(written.contains(&"test-dependencies".to_string()));
     }
 }

@@ -990,7 +990,7 @@ fn can_convert_to_catalog_version_diagnostics(text: &str, ctx: &ModuleContext) -
 /// Parent chain of official platform pretty names (platform.kt natural
 /// hierarchy, COMMON excluded). Used only to derive source folder names
 /// (`src@<pretty>`, `test@<pretty>`) for the empty-module inspection.
-fn platform_ancestors(platform: &str) -> &'static [&'static str] {
+pub(crate) fn platform_ancestors(platform: &str) -> &'static [&'static str] {
     match platform {
         "jvm" => &["jvm"],
         "android" => &["android"],

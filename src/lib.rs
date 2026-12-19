@@ -21,6 +21,12 @@ mod diagnostics_check;
 #[allow(dead_code)]
 mod runconfigs;
 
+// kotlin test output -> test-tree events (Task 6, restored after P10).
+mod testparse;
+
+// Heuristic Kotlin main-class value completion (settings.jvm.mainClass).
+mod mainclass;
+
 // Shared 0.14.1 top-level key tables (completion + diagnostics single source).
 #[allow(dead_code)]
 mod schema_keys;
@@ -83,17 +89,37 @@ mod newmodule;
 
 use openidea_plugin::{
     Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
-    Plugin, PluginExecutionConfiguration, Position, Range, TextEdit,
+    Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range, TestResults, TextEdit,
     diagnostics::DiagnosticsProvider,
     host,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
     views::{self, Body, View, ViewEvent, Viewport},
 };
+use std::collections::HashMap;
 
 /// One instance lives as long as the plugin's Wasm instance.
 #[derive(Default)]
-pub struct Main;
+pub struct Main {
+    /// One incremental parser per test-run configuration id.
+    parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+}
+
+impl TestResults for Main {
+    fn parse(&mut self, config: &str, chunk: &str) -> Vec<PluginTestEvent> {
+        // Per-config buckets keep residual-line buffers and pending-failure
+        // state apart when several test runs stream concurrently.
+        self.parsers
+            .borrow_mut()
+            .entry(config.to_string())
+            .or_default()
+            .feed(chunk)
+    }
+
+    fn select_tests(&mut self, _config: &str, tests: &[Vec<String>]) -> Option<Vec<String>> {
+        testparse::TestOutputParser::new().select_args(tests)
+    }
+}
 
 /// storage 键（Task 3 复用）：值为 JSON 数组，记录上一轮 `show-problems`
 /// 实际发布过诊断的绝对路径。构建通过后对其中已不在本轮清单的路径发布
@@ -448,6 +474,20 @@ impl Providers for Main {
         // product.type 驱动官方 @ProductTypeSpecific 门控（pluginInfo 等）。
         let module_platforms = module_platforms_of(&doc.text);
         let product_type = product_type_of(&doc.text);
+        // `settings.jvm.mainClass` value completion (heuristic Kotlin scan):
+        // gated to jvm/app via mainclass::value_position; returns early only
+        // on that exact value position so other values keep normal behavior.
+        if let Some(typed) =
+            mainclass::value_position(&prefix, &parent_path, product_type.as_deref())
+        {
+            let find = |glob: &str, limit: u32| {
+                handle
+                    .as_ref()
+                    .and_then(|pj| pj.find_files(glob, limit).ok())
+                    .unwrap_or_default()
+            };
+            return mainclass::completions(&root, doc.path.as_str(), &typed, &find, &read);
+        }
         let mut items = completion::module_yaml_completions_with_context(
             &prefix,
             at_line_start,
@@ -1225,6 +1265,9 @@ register_plugin!(
     providers,
     diagnostics,
     execution_configurations,
+    // Test tree + Rerun Failed Tests: consumes the teamcity/pretty output of
+    // module test configurations (`framework = "plugin"`).
+    test_results,
     // 文件级 quick-fix（创建/重命名/删除）：wrapper 缺失一键补齐。宿主按
     // contributes.providers 的 code-actions kind 列出（与 code_actions 同列）。
     file_actions,
@@ -1782,7 +1825,7 @@ mod tests {
     #[test]
     fn unknown_command_errors() {
         let host = openidea_plugin::mock::MockHost::install();
-        let err = Main
+        let err = Main::default()
             .run_command("nope", &host.invocation(), None)
             .unwrap_err();
         assert_eq!(err.to_string(), "unknown command nope");
@@ -1798,7 +1841,7 @@ mod tests {
         mock.on_own_command(console_view::OPEN_LOCATION_COMMAND, |_| Ok(None));
         mock.set_project_root(Some("/proj"));
         mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
-        let mut m = Main;
+        let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain"))
             .unwrap();
 
@@ -1866,7 +1909,7 @@ mod tests {
     fn open_location_command_joins_project_root() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command(
                 console_view::OPEN_LOCATION_COMMAND,
@@ -1884,7 +1927,7 @@ mod tests {
     fn open_location_command_keeps_absolute_paths() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command(
             console_view::OPEN_LOCATION_COMMAND,
             &mock.invocation(),
@@ -1899,7 +1942,7 @@ mod tests {
     fn open_location_command_unparseable_notifies_without_jump() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command(
                 console_view::OPEN_LOCATION_COMMAND,
@@ -1919,7 +1962,7 @@ mod tests {
     #[test]
     fn open_location_command_without_arg_errors() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let err = m
             .run_command(
                 console_view::OPEN_LOCATION_COMMAND,
@@ -1949,7 +1992,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("show-problems", &mock.invocation(), None)
             .unwrap();
@@ -2009,7 +2052,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("show-problems", &mock.invocation(), None)
             .unwrap();
@@ -2062,7 +2105,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let save = Event::FileSaved("/proj/module.yaml".into());
         m.handle_events(&[save.clone()], &mock.invocation());
         assert_eq!(
@@ -2096,7 +2139,7 @@ mod tests {
     fn lsp_installer_opens_log_tab() {
         let mock =
             openidea_plugin::mock::MockHost::install().with_capabilities(&["process:powershell"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("kt-install-lsp", &mock.invocation(), None)
             .unwrap();
@@ -2124,7 +2167,7 @@ mod tests {
         let marker = format!("{dir}/.installed-kotlin-lsp-{}", lsinstall::LSP_VERSION);
         openidea_plugin::host::fs::write_file(&marker, "C:\\lsp\\bin\\intellij-server.exe")
             .unwrap();
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("kt-install-lsp", &mock.invocation(), None)
             .unwrap();
@@ -2139,7 +2182,7 @@ mod tests {
     #[test]
     fn lsp_installer_falls_back_to_manual_hint() {
         let mock = openidea_plugin::mock::MockHost::install();
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("kt-install-lsp", &mock.invocation(), None)
             .unwrap();
@@ -2179,7 +2222,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("show-problems", &mock.invocation(), None)
             .unwrap();
@@ -2209,7 +2252,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let result = m
             .run_command("show-problems", &mock.invocation(), None)
             .unwrap();
@@ -2229,7 +2272,7 @@ mod tests {
             version: 1,
             text: String::new(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         assert!(m.completion(&doc, Default::default(), None).is_empty());
         assert!(m.definition(&doc, Default::default()).is_empty());
     }
@@ -2246,7 +2289,7 @@ mod tests {
             version: 1,
             text: "productt:\n  type: jvm/app\n".into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         let sel = Range {
             start: Position::new(0, 0),
             end: Position::new(0, 5),
@@ -2294,7 +2337,7 @@ mod tests {
             version: 1,
             text: text.to_string(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         // Completion on the `- ` line: catalog refs and keys.
         let items = m.completion(&doc, Position::new(1, 4), None);
         let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
@@ -2339,7 +2382,7 @@ mod tests {
             &format!("{root_path}/shared/module.yaml"),
             "product: kmp/lib\n",
         );
-        let mut m = Main;
+        let mut m = Main::default();
 
         // 1. 模板文件本身得到补全服务（顶层键表）。
         let tpl_text = "settings:\n  kotlin:\n    version: 2.4.10\n";
@@ -2404,6 +2447,74 @@ mod tests {
     }
 
     #[test]
+    fn completion_wires_main_class_heuristic_for_jvm_app_only() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        let root = "/ktc-main-wire";
+        mock.set_project_root(Some(root));
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        mock.add_file(&format!("{root}/app/module.yaml"), "product: jvm/app\n");
+        mock.add_file(
+            &format!("{root}/app/src/main.kt"),
+            "package com.example\n\nfun main() {\n}\n",
+        );
+        mock.add_file(
+            &format!("{root}/app/src@jvm/Entry.kt"),
+            "package com.example.jvm\nsuspend fun main() {}\n",
+        );
+        let text = "product: jvm/app\nsettings:\n  jvm:\n    mainClass: ";
+        let doc = Document {
+            path: format!("{root}/app/module.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: text.to_string(),
+        };
+        let mut m = Main::default();
+        let items = m.completion(&doc, Position::new(3, 15), None);
+        let ls: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        assert!(
+            ls.contains(&"com.example.MainKt".to_string()),
+            "mainClass completion must offer MainKt: {ls:?}"
+        );
+        assert!(
+            ls.contains(&"com.example.jvm.EntryKt".to_string()),
+            "src@jvm main class must be offered: {ls:?}"
+        );
+        // Non-jvm/app modules are gated out (settings.jvm.mainClass hidden).
+        let lib_doc = Document {
+            path: format!("{root}/app/module.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: kmp/lib\nsettings:\n  jvm:\n    mainClass: ".to_string(),
+        };
+        assert!(
+            m.completion(&lib_doc, Position::new(3, 15), None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn main_wires_test_results_parse_and_select_tests() {
+        let mut m = Main::default();
+        let chunk = "##teamcity[testStarted name='A: t()' locationHint='java:test://A/t']\n\
+                     ##teamcity[testFinished name='A: t()' duration='7']\n";
+        let events = m.parse("kt-jvm.app.test", chunk);
+        assert!(matches!(
+            events.as_slice(),
+            [PluginTestEvent::TestStarted(_), PluginTestEvent::Passed(_)]
+        ));
+        assert_eq!(
+            m.select_tests(
+                "kt-jvm.app.test",
+                &[vec!["com.example.A".into(), "t()".into()]]
+            ),
+            Some(vec![
+                "test".to_string(),
+                "--include-classes=com.example.A".to_string()
+            ])
+        );
+    }
+
+    #[test]
     fn providers_return_empty() {
         // execution_configurations now consults the host; a mock must be installed.
         let host = openidea_plugin::mock::MockHost::install();
@@ -2413,7 +2524,7 @@ mod tests {
             version: 1,
             text: String::new(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         // 空文本 project.yaml 仍走 wrapper 检查（2026-12-18 wrapper 批）：
         // mock 工程无 wrapper → 仅 missing-wrapper 提示。
         assert!(
@@ -2439,7 +2550,7 @@ mod tests {
             "dependencies:\n  - a::b\n",
             &[],
         );
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/app/module.yaml"].clone();
         assert!(
             diags
@@ -2457,7 +2568,7 @@ mod tests {
         // wrapper batch: the mock project root has no wrapper scripts) and
         // clears stale entries.
         mock.open_editor("/proj/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let clean = mock
             .provider_diagnostics()
             .get("/proj/app/module.yaml")
@@ -2470,20 +2581,20 @@ mod tests {
 
         // Non-yaml paths and other yaml files are not checked.
         mock.open_editor("/proj/app/main.rs", "rust", "bogus: 1\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(
             !mock
                 .provider_diagnostics()
                 .contains_key("/proj/app/main.rs")
         );
         mock.open_editor("/proj/other.yaml", "yaml", "bogus: 1\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(!mock.provider_diagnostics().contains_key("/proj/other.yaml"));
 
         // project.yaml goes through the project rule set (no product required);
         // the wrapper hint applies here too (2026-12-18 wrapper batch).
         mock.open_editor("/proj/project.yaml", "yaml", "modules:\n  - //app\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let proj_diags = mock.provider_diagnostics()["/proj/project.yaml"].clone();
         assert_eq!(
             proj_diags
@@ -2495,7 +2606,7 @@ mod tests {
 
         // Broken YAML surfaces as an invalid-yaml error.
         mock.open_editor("/proj/project.yaml", "yaml", "modules: [unclosed\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/project.yaml"].clone();
         assert!(
             diags
@@ -2509,7 +2620,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "storage"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         // Uppercase MODULE.YAML gets module schema completion.
         let upper = Document {
             path: "/proj/app/MODULE.YAML".into(),
@@ -2529,7 +2640,7 @@ mod tests {
         assert!(m.completion(&plugin, Position::new(0, 0), None).is_empty());
         // Valid plugin.yaml: only generic diagnostics (nothing for valid YAML).
         mock.open_editor("/proj/plugin.yaml", "yaml", "tasks:\n  build: {}\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         assert!(
             mock.provider_diagnostics()
                 .get("/proj/plugin.yaml")
@@ -2537,7 +2648,7 @@ mod tests {
         );
         // Invalid plugin.yaml: generic invalid-yaml diagnostic.
         mock.open_editor("/proj/plugin.yaml", "yaml", "tasks: [unclosed\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/plugin.yaml"].clone();
         assert_eq!(
             diags.iter().map(|d| d.code.as_deref()).collect::<Vec<_>>(),
@@ -2545,7 +2656,7 @@ mod tests {
         );
         // Mixed-case module file is diagnosed as a module.
         mock.open_editor("/proj/app/Module.YAML", "yaml", "dependencies: []\n", &[]);
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let diags = mock.provider_diagnostics()["/proj/app/Module.YAML"].clone();
         assert!(
             diags
@@ -2570,7 +2681,7 @@ mod tests {
             "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n",
             &[],
         );
-        mock.refresh_diagnostics(&mut Main);
+        mock.refresh_diagnostics(&mut Main::default());
         let codes: Vec<String> = mock.provider_diagnostics()["/proj/shared/module.yaml"]
             .iter()
             .map(|d| d.code.clone().unwrap_or_default())
@@ -2596,7 +2707,7 @@ mod tests {
             "product: jvm/app\ndependencies:\n  - $catalog.ktor\n",
             &[],
         );
-        mock2.refresh_diagnostics(&mut Main);
+        mock2.refresh_diagnostics(&mut Main::default());
         let codes2: Vec<String> = mock2.provider_diagnostics()["/proj/shared/module.yaml"]
             .iter()
             .map(|d| d.code.clone().unwrap_or_default())
@@ -2620,7 +2731,7 @@ mod tests {
             .with_capabilities(&["project.read", "events"]);
         mock.set_project_root(Some("/proj"));
         mock_project(&mock, "/proj", &[("app", APP_MODULE_YAML)]);
-        let mut m = Main;
+        let mut m = Main::default();
         m.activate(&mock.context("springeye.kotlin-toolchain"))
             .unwrap();
         let path_subscriptions = mock.path_subscriptions();
@@ -2655,7 +2766,7 @@ mod tests {
         // LSP-first 后 definition 会走 host::project_of——mock 宿主必须装好；
         // 无 code.semantics 授权 → LSP 报错 → 落自研正则路线（既有断言不变）。
         let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let doc = Document {
             path: "/proj/app/src/Main.kt".into(),
             language: "kotlin".into(),
@@ -2687,7 +2798,7 @@ mod tests {
             ("kt-convert", vec!["tool", "convert-project"]),
             ("kt-jaeger", vec!["tool", "jaeger"]),
         ];
-        let mut m = Main;
+        let mut m = Main::default();
         for (id, _) in &cases {
             m.run_command(id, &mock.invocation(), None)
                 .unwrap()
@@ -2708,7 +2819,7 @@ mod tests {
         let mock =
             openidea_plugin::mock::MockHost::install().with_capabilities(&["process:kotlin"]);
         mock.set_project_root(None);
-        let mut m = Main;
+        let mut m = Main::default();
         match m.run_command("kt-clean", &mock.invocation(), None) {
             Err(e) => assert!(e.to_string().contains("project window")),
             // mock 仍给默认项目时允许成功开 tab（与 sync 同样的降级口径）。
@@ -2722,7 +2833,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command("kt-clean", &mock.invocation(), None).unwrap();
         m.run_command("kt-clean", &mock.invocation(), None).unwrap();
         assert_eq!(mock.log_tabs().len(), 1);
@@ -2736,7 +2847,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         let err = m
             .run_command("kt-init", &mock.invocation(), Some("no-such-template"))
             .unwrap_err();
@@ -2769,7 +2880,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("kt-init", &mock.invocation(), Some("jvm-cli"))
             .unwrap()
@@ -2806,7 +2917,7 @@ mod tests {
                 stderr: "warning: Picked up JAVA_TOOL_OPTIONS".into(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("kt-init", &mock.invocation(), Some("jvm-cli"))
             .unwrap()
@@ -2831,7 +2942,7 @@ mod tests {
                 stderr: "error: target dir not empty".into(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let err = m
             .run_command("kt-init", &mock.invocation(), Some("ktor-server"))
             .unwrap_err();
@@ -2855,7 +2966,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command(
             "kt-init",
             &mock.invocation(),
@@ -2888,7 +2999,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         for (id, arg) in [("kt-init", None), ("kt-new", None)] {
             let err = m.run_command(id, &mock.invocation(), arg).unwrap_err();
             assert!(err.to_string().contains("needs an argument"), "{id}: {err}");
@@ -2926,7 +3037,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command(
                 "kt-new",
@@ -2965,7 +3076,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let mut m = Main;
+        let mut m = Main::default();
         // Default injected target-dir: exactly one occurrence.
         m.run_command(
             "kt-init",
@@ -3006,7 +3117,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         let err = m
             .run_command(
                 "kt-new",
@@ -3028,7 +3139,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         for repo in ["mavenCentral", "testflight", "my-custom-repo"] {
             m.run_command("kt-publish", &mock.invocation(), Some(repo))
                 .unwrap()
@@ -3101,7 +3212,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command(
             "kt-build",
             &mock.invocation(),
@@ -3140,7 +3251,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command("kt-clean", &mock.invocation(), Some("old"))
             .unwrap();
         m.run_command("kt-check", &mock.invocation(), Some("-m app --skip lint"))
@@ -3274,7 +3385,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install()
             .with_capabilities(&["project.read", "process:kotlin"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         m.run_command(
             "kt-do",
             &mock.invocation(),
@@ -3320,7 +3431,7 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         use openidea_plugin::hover::HoverProvider as _;
         // 光标落在引用上（行 2，列 6）：markdown 带实际 GAV，range 覆盖整段引用。
         let h = m
@@ -3359,7 +3470,7 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         use openidea_plugin::hover::HoverProvider as _;
         let h = m
             .hover(&doc, Position::new(6, 15))
@@ -3408,7 +3519,7 @@ mod tests {
     fn completion_wiring_excludes_already_written_keys() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        let mut m = Main;
+        let mut m = Main::default();
         let doc = Document {
             path: "/proj/app/module.yaml".into(),
             language: "yaml".into(),
@@ -3515,7 +3626,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("C:/proj"));
         mock_project(&mock, "C:/proj", &[("app", APP_MODULE_YAML)]);
-        let mut m = Main;
+        let mut m = Main::default();
         // IPC 正斜杠形式。
         assert!(!m.execution_configurations("C:/proj").is_empty());
         // 原生反斜杠形式（修复前静默空返回）。
@@ -3531,7 +3642,7 @@ mod tests {
     fn test_kotlin_on_app_module_starts_test_config() {
         let mock = mock_toolchain_project();
         mock.select_paths(&["/proj/app/src/Main.kt"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("test-kotlin", &mock.invocation(), None)
             .unwrap();
@@ -3547,7 +3658,7 @@ mod tests {
         let mock = mock_toolchain_project();
         // 无选中路径：退化为当前编辑器文件。
         mock.open_editor("/proj/app/src/Main.kt", "kotlin", "fun main() {}\n", &[]);
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("run-kotlin", &mock.invocation(), None)
             .unwrap();
@@ -3559,7 +3670,7 @@ mod tests {
     fn run_kotlin_on_lib_module_notifies_no_run_config() {
         let mock = mock_toolchain_project();
         mock.select_paths(&["/proj/lib/src/L.kt"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("run-kotlin", &mock.invocation(), None)
             .unwrap();
@@ -3579,7 +3690,7 @@ mod tests {
     fn run_kotlin_outside_any_module_notifies() {
         let mock = mock_toolchain_project();
         mock.select_paths(&["/proj/README.md"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("run-kotlin", &mock.invocation(), None)
             .unwrap();
@@ -3598,7 +3709,7 @@ mod tests {
     fn test_kotlin_outside_project_notifies() {
         let mock = mock_toolchain_project();
         mock.select_paths(&["/elsewhere/src/Main.kt"]);
-        let mut m = Main;
+        let mut m = Main::default();
         let out = m
             .run_command("test-kotlin", &mock.invocation(), None)
             .unwrap();
@@ -3640,7 +3751,7 @@ mod tests {
                 range: Range::new(Position::new(3, 6), Position::new(3, 13)),
             }],
         );
-        let mut m = Main;
+        let mut m = Main::default();
         let locs = m.definition(&kt_lsp_doc(path), at);
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, "/ktc-lsp2/lib/Greeter.kt");
@@ -3652,7 +3763,7 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/ktc-fb2"));
         let path = "/ktc-fb2/src/Main.kt";
-        let mut m = Main;
+        let mut m = Main::default();
         let locs = m.definition(&kt_lsp_doc(path), Position::new(6, 13));
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, path);
@@ -3668,7 +3779,7 @@ mod tests {
         let path = "/ktc-hv/src/Main.kt";
         let at = Position::new(6, 13);
         mock.set_lsp_hover("/ktc-hv", path, at, "**fun** greet(): Unit");
-        let mut m = Main;
+        let mut m = Main::default();
         let h = m.hover(&kt_lsp_doc(path), at).expect("lsp hover");
         assert_eq!(h.markdown, "**fun** greet(): Unit");
         // 无 LSP 结果的位置 → None。
@@ -3693,7 +3804,7 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         let locs = m.definition(&doc, Position::new(1, 14));
         assert_eq!(locs.len(), 1);
         assert!(locs[0].path.replace('\\', "/").ends_with("/catalog.yaml"));
@@ -3731,7 +3842,7 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         use openidea_plugin::RenameProvider as _;
         // 光标落在 key 段内（`$` 在列 4，前缀 "$catalog." 长 9，key 段 13..17，
         // 取列 15）。
@@ -3769,7 +3880,7 @@ mod tests {
             version: 1,
             text: text.into(),
         };
-        let mut m = Main;
+        let mut m = Main::default();
         use openidea_plugin::inlay_hints::InlayHints as _;
         let hints = m.inlay_hints(&doc, Range::new(Position::new(0, 0), Position::new(3, 0)));
         assert!(

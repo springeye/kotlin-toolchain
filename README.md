@@ -21,14 +21,14 @@ plugin itself does no compiler integration (see
 
 ### Writing YAML
 
-- **Completion** — schema-aware key completion for `module.yaml` / `project.yaml`, `//dir` module-directory completion in `project.yaml`'s `modules` list, plus `$libs.*` / `$catalog.*` reference completion. `plugin.yaml` and mixed-case Amper file names are recognized by the shared Amper file gate (`plugin.yaml` currently gets generic YAML diagnostics only).
+- **Completion** — schema-aware key completion for `module.yaml` / `project.yaml` (including `test-<key>` / `<key>@<platform>` modifier variants for top-level `dependencies` and `settings`), `//dir` module-directory completion in `project.yaml`'s `modules` list, `settings.jvm.mainClass` Kotlin file-facade completion (`fun main` scan of `src` / `src@jvm`), plus `$libs.*` / `$catalog.*` reference completion. `plugin.yaml` and mixed-case Amper file names are recognized by the shared Amper file gate (`plugin.yaml` currently gets generic YAML diagnostics only).
 - **Diagnostics & quick fixes** — YAML mistakes are caught as you type, with one-click fixes (Enable Compose support, Add platforms to library, Add platforms to a module dependency, Set empty object as value); offline inspections flag catalog-convertible dependencies, empty modules, and modules missing from `project.yaml`.
 - **Hover & inlay hints** — key documentation on hover; resolved `group:artifact:version` and version-upgrade hints inline.
 - **Navigation & rename** — jump from a reference to its catalog or template definition; rename a catalog key across files.
 
 ### Running & building
 
-- **Run / test configurations** — one per module, generated from your YAML.
+- **Run / test configurations** — one per module, generated from your YAML. Test runs stream TeamCity events into the IDE test tree, with selected-test filtering mapped to `--include-classes`.
 - **Build diagnostics** — `kotlin build` errors land in the editor, per file: on demand via `Show Problems` and automatically after a 2-second debounced save of config files, carrying official rule IDs and the boxed snippet's value span (unmapped messages keep `cli-forward`).
 - **Wrapper support** — wrapper scripts (`kotlin` / `kotlin.bat`) are recognized for pinned-CLI version hints, missing/outdated wrapper diagnostics, and a quick fix. Run/test configurations execute the approved `kotlin` program (you can optionally override `process:kotlin` to the project wrapper in Settings → Plugins).
 
