@@ -10,6 +10,15 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **Find Usages and project-wide navigation** — references now work across
+  files: `$catalog.ktor` / `$libs.…` dependency references, `//module` and
+  template-file paths, bare module names in `project.yaml`, and `product.type`
+  values all resolve to their declaration (for example the key's line in
+  `catalog.yaml` or the target `module.yaml`), and Find Usages lists every
+  place they are used.
+- **Rename via the navigation graph** — renaming a reference updates every
+  occurrence across the project in one previewed step (the referenced file or
+  directory itself must still be renamed separately, e.g. in the project tree).
 - **Offline code checks** — the editor now warns you when a dependency can be
   converted to a version catalog, when a module directory is empty, and when a
   module is not registered in `project.yaml` (inspections

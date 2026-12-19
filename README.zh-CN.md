@@ -15,7 +15,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **补全**——`module.yaml` / `project.yaml` 的 schema 键补全（顶层 `dependencies` / `settings` 同时提供 `test-<key>` / `<key>@<platform>` 修饰符变体），`project.yaml` 的 `modules` 列表 `//dir` 模块目录补全，`settings.jvm.mainClass` 的 Kotlin 文件门面类补全（扫描 `src` / `src@jvm` 的 `fun main`），以及 `$libs.*` / `$catalog.*` 引用补全。含点连接嵌套属性查找（如 `settings.compose.resources`）、`@Shorthand` 标量值与 `@KnownIntValues` 建议；嵌套项排序在直接键之后。`plugin.yaml` 与大小写混用的 Amper 文件名由共享 Amper 文件门控识别：`plugin.yaml` 补全插件顶层键、来自 Kotlin `@TaskAction` 声明与已声明 `action: !<qualifiedName>` 标签的任务模板、`checks` / `commands` 中的任务名引用以及 `!tag` action 值；SwiftPM `swiftPackage` / `localSwiftPackage` 键及其 `path` / `repository` 值经缓存的项目扫描补全。
 - **诊断与快速修复**——YAML 错误边写边报，一键修复（Enable Compose support、Add platforms to library、Add platforms to a module dependency、Set empty object as value）；离线 inspection 提示可转换为 catalog 条目的依赖、空模块、以及未登记进 `project.yaml` 的模块。`plugin.yaml` 新增离线 schema 检查（产品类型不符、缺少 tasks、无效任务名引用、重复的 check/command 名、未知键、已废弃的 `markOutputsAs`），并折叠过长的 `action: !<qualifiedName>` 标签。
 - **Hover 文档与 Inlay 提示**——悬停显示键文档；行内解析出 `group:artifact:version` 与版本升级提示。
-- **导航与重命名**——从引用跳转到 catalog / 模板定义；跨文件重命名 catalog 键。
+- **导航与重命名**——从引用跳转到 catalog / 模板定义；`$catalog.`/`$libs.` 键、`//模块` 与模板路径、`project.yaml` 模块名、`product.type` 值均支持跨文件 Find Usages；对引用重命名会一次更新项目内全部出现位置。
 
 ### 运行与构建
 

@@ -294,6 +294,15 @@ languages = ["yaml"]
 kinds = ["definition"]
 languages = ["kotlin"]
 
+# Batch G：跨文件关联图（indexing export）。配置/模板/目录 YAML +
+# Gradle 目录 TOML 建边：$catalog./$libs. 键 ↔ catalog.yaml /
+# libs.versions.toml 声明，//path 模板/模块引用 ↔ 目标文件，
+# project.yaml modules 裸名，product.type 枚举值。宿主据此回答
+# Go to Declaration / Find Usages / Rename（API 1.3）。
+[[contributes.documentIndexers]]
+extensions = ["yaml"]
+filenames = ["libs.versions.toml"]
+
 # Run `kotlin build` and publish its per-file diagnostics (Task 7).
 [[contributes.commands]]
 id = "show-problems"
