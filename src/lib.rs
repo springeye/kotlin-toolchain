@@ -200,16 +200,31 @@ fn show_problems(ctx: &Invocation) -> Result<Option<String>, Error> {
     Ok(Some(format!("published {count} diagnostics")))
 }
 
-/// True for the Toolchain YAML files this plugin serves completion/definition on:
-/// `module.yaml`, `project.yaml`, and `*.module-template.yaml` (official
-/// `AmperTemplateCompletionProvider` serves templates with the same schema —
-/// docs/src/user-guide/templates.md:13 "same structure as module.yaml").
-fn is_toolchain_yaml(doc: &Document) -> bool {
+/// Official `FileUtilsKt.isAmperFile`: `module.yaml`, `project.yaml`,
+/// `plugin.yaml`, and `*.module-template.yaml`, all matched
+/// **case-insensitively** (`equalsIgnoreCase` / `endsWithIgnoreCase`).
+/// Templates share the module.yaml schema (docs/src/user-guide/templates.md:13
+/// "same structure as module.yaml"). `plugin.yaml` is gated in, but plugin
+/// schema data is not available this batch: it only gets the generic
+/// invalid-yaml diagnostic and no schema completion.
+fn is_amper_file(doc: &Document) -> bool {
     if doc.language != "yaml" {
         return false;
     }
     let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-    file == "module.yaml" || file == "project.yaml" || file.ends_with(".module-template.yaml")
+    file.eq_ignore_ascii_case("module.yaml")
+        || file.eq_ignore_ascii_case("project.yaml")
+        || file.eq_ignore_ascii_case("plugin.yaml")
+        || file.to_ascii_lowercase().ends_with(".module-template.yaml")
+}
+
+fn is_plugin_yaml(doc: &Document) -> bool {
+    doc.language == "yaml"
+        && doc
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("plugin.yaml"))
 }
 
 /// Walks up from the document's directory to the nearest directory that
@@ -296,7 +311,7 @@ fn find_upward(
 impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Vec::new();
         }
         quickfix::code_actions_for(&doc.path, &doc.text, selection)
@@ -308,7 +323,12 @@ impl Providers for Main {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
+            return Vec::new();
+        }
+        // plugin.yaml schema data is not modelled this batch (later batch);
+        // keep the gate recognizing the file but serve no schema completions.
+        if is_plugin_yaml(doc) {
             return Vec::new();
         }
         // Reads go through the project resource: host::fs::read_file only
@@ -404,7 +424,7 @@ impl Providers for Main {
             );
             return locs.into_iter().collect();
         }
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Vec::new();
         }
         // Project-resource reads (see completion): catalog files live inside
@@ -593,7 +613,7 @@ impl openidea_plugin::hover::HoverProvider for Main {
             return kotlinnav::hover_at_lsp(handle.as_ref(), &doc.path, at)
                 .map(openidea_plugin::hover::Hover::new);
         }
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return None;
         }
         // P10-W4C/D6-2：$catalog.<key> / $libs.<key> 引用 hover——宿主
@@ -701,7 +721,7 @@ impl rename::CatalogRefSource for CatalogRefs {
 
 impl RenameProvider for Main {
     fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return None;
         }
         let root = host::project_of(&doc.path)
@@ -719,7 +739,7 @@ impl RenameProvider for Main {
         at: Position,
         new_name: &str,
     ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) {
             return Err(Error::Invalid(
                 "rename 只支持 module.yaml / project.yaml".into(),
             ));
@@ -740,7 +760,7 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         doc: &Document,
         _range: Range,
     ) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
         let handle = host::project_of(&doc.path);
@@ -754,9 +774,11 @@ impl DiagnosticsProvider for Main {
         if doc.language != "yaml" {
             return Vec::new();
         }
-        // Exact file-name match (any separator), not `ends_with`: a path like
-        // `my-module.yaml` must not be treated as `module.yaml`.
+        // Exact file-name match (any separator), case-insensitive per official
+        // FileUtilsKt.isAmperFile — a path like `my-module.yaml` must not be
+        // treated as `module.yaml`.
         let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+        let file = file.to_ascii_lowercase();
         if file == "module.yaml" {
             // 内建别名门控沿 apply 链求值（与 CLI 判定权一致）；求值器内聚
             // memoize——逐别名重复 IPC 读会撞宿主 500ms 硬超时（8fdcfc8 教训）。
@@ -806,6 +828,22 @@ impl DiagnosticsProvider for Main {
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
             out.extend(wrapper_diagnostics(&root, &read));
+            out
+        } else if file == "plugin.yaml" {
+            // plugin.yaml is recognized as an Amper file (official
+            // isAmperFile), but its schema/inspections belong to a later
+            // batch: only the generic invalid-yaml diagnostic is served here.
+            let mut out = Vec::new();
+            if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
+                out.push(
+                    openidea_plugin::Diagnostic::new(
+                        Default::default(),
+                        openidea_plugin::Severity::Error,
+                        "invalid YAML",
+                    )
+                    .code("invalid-yaml"),
+                );
+            }
             out
         } else {
             Vec::new()
@@ -883,7 +921,7 @@ impl openidea_plugin::file_actions::FileActions for Main {
         doc: &Document,
         _selection: openidea_plugin::Range,
     ) -> Vec<openidea_plugin::file_actions::FileAction> {
-        if !is_toolchain_yaml(doc) {
+        if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
         let handle = host::project_of(&doc.path);
@@ -2022,7 +2060,7 @@ mod tests {
         assert!(top.iter().any(|i| i.label == "product"));
     }
 
-    /// 模板文件得到补全服务（is_toolchain_yaml 放行）+ `//path` 值位补全：
+    /// 模板文件得到补全服务（is_amper_file 放行）+ `//path` 值位补全：
     /// apply 行列模板文件、依赖行列模块目录（find_files 走 mock 的
     /// project_find，project.read 授权内）。
     #[test]
@@ -2188,6 +2226,52 @@ mod tests {
                 .iter()
                 .any(|d| d.code.as_deref() == Some("invalid-yaml"))
         );
+    }
+
+    #[test]
+    fn amper_file_gate_is_case_insensitive_and_recognizes_plugin_yaml() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        // Uppercase MODULE.YAML gets module schema completion.
+        let upper = Document {
+            path: "/proj/app/MODULE.YAML".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: String::new(),
+        };
+        let items = m.completion(&upper, Position::new(0, 0), None);
+        assert!(items.iter().any(|i| i.label == "product"), "{items:?}");
+        // plugin.yaml is gated in but has no schema completions yet.
+        let plugin = Document {
+            path: "/proj/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "tasks:\n  build: {}\n".into(),
+        };
+        assert!(m.completion(&plugin, Position::new(0, 0), None).is_empty());
+        // Valid plugin.yaml: only generic diagnostics (nothing for valid YAML).
+        mock.open_editor("/proj/plugin.yaml", "yaml", "tasks:\n  build: {}\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        assert!(
+            mock.provider_diagnostics()
+                .get("/proj/plugin.yaml")
+                .is_none_or(|d| d.is_empty())
+        );
+        // Invalid plugin.yaml: generic invalid-yaml diagnostic.
+        mock.open_editor("/proj/plugin.yaml", "yaml", "tasks: [unclosed\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/plugin.yaml"].clone();
+        assert_eq!(
+            diags.iter().map(|d| d.code.as_deref()).collect::<Vec<_>>(),
+            vec![Some("invalid-yaml")]
+        );
+        // Mixed-case module file is diagnosed as a module.
+        mock.open_editor("/proj/app/Module.YAML", "yaml", "dependencies: []\n", &[]);
+        mock.refresh_diagnostics(&mut Main);
+        let diags = mock.provider_diagnostics()["/proj/app/Module.YAML"].clone();
+        assert!(diags.iter().any(|d| d.code.as_deref() == Some("missing-product")));
     }
 
     #[test]
@@ -3319,7 +3403,7 @@ mod tests {
         assert_eq!(lib.1[0].text, "ktor2");
     }
 
-    /// inlay-hints 接线：is_toolchain_yaml 门 + GAV / product 平台提示。
+    /// inlay-hints 接线：is_amper_file 门 + GAV / product 平台提示。
     #[test]
     fn inlay_hints_wires_gav_and_product_hints_on_yaml_docs() {
         let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);

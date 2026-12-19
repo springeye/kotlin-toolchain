@@ -126,9 +126,6 @@ fn config_with(
 ) -> PluginExecutionConfiguration {
     let mut args = vec![subcommand.into(), "-m".into(), m.id.clone()];
     args.extend(extra.iter().cloned());
-    if test {
-        args.push("--format=teamcity".into());
-    }
     PluginExecutionConfiguration {
         launch: PluginLaunchConfiguration {
             config: PluginRunConfiguration {
@@ -138,7 +135,11 @@ fn config_with(
                 args,
                 cwd: Some(cwd_for(root, m)),
                 test,
-                framework: Some("plugin".into()),
+                // P10 removed the test_results provider; until a later batch
+                // restores the teamcity test-tree parser, test output is
+                // plain text and no `--format=teamcity` / `framework="plugin"`
+                // consumer exists (reverted-by-later-batch).
+                framework: None,
             },
             env: Vec::new(),
             debugger: None,
@@ -676,15 +677,12 @@ mod tests {
         assert_eq!(test_app.program, "kotlin");
         assert_eq!(
             test_app.args,
-            vec![
-                "test".to_string(),
-                "-m".to_string(),
-                "app".to_string(),
-                "--format=teamcity".to_string()
-            ]
+            vec!["test".to_string(), "-m".to_string(), "app".to_string()]
         );
         assert!(test_app.test, "test configuration must set test: true");
-        assert_eq!(test_app.framework.as_deref(), Some("plugin"));
+        // No test_results provider is registered this batch, so the dead
+        // teamcity flag and framework field were removed.
+        assert_eq!(test_app.framework, None);
         assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
 
         let run_app = &configs[1].launch.config;

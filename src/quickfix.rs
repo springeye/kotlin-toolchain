@@ -70,7 +70,9 @@ use openidea_plugin::{Position, Range, TextEdit};
 const MAX_EDIT_DISTANCE: usize = 2;
 
 fn file_kind(path: &str) -> Option<SchemaFile> {
+    // Official FileUtilsKt.isAmperFile matches file names case-insensitively.
     let file = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let file = file.to_ascii_lowercase();
     if file == "module.yaml" || file.ends_with(".module-template.yaml") {
         // `*.module-template.yaml` shares the module.yaml schema (P0 放行先例)，
         // so rename fixes etc. serve template files too.
@@ -87,7 +89,7 @@ fn file_kind(path: &str) -> Option<SchemaFile> {
 fn is_template_path(path: &str) -> bool {
     path.rsplit(['/', '\\'])
         .next()
-        .is_some_and(|f| f.ends_with(".module-template.yaml"))
+        .is_some_and(|f| f.to_ascii_lowercase().ends_with(".module-template.yaml"))
 }
 
 /// Levenshtein 编辑距离（小键表、短键名，O(mn) 足够）。
