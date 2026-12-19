@@ -87,6 +87,11 @@ mod rename;
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
 
+// Batch G（P2）：document-indexer 跨文件关联图（$catalog/$libs、//path、
+// product.type 枚举值、project.yaml modules）→ Go to Declaration / Find
+// Usages / Rename（SDK 1.24 indexing export，API 1.3）。
+mod indexer;
+
 // 项目树图标（2026-12-17）：module.yaml 静态 logo + 模块目录平台图标
 // （API 1.8 fileIcons 动态指派，映射同 runconfigs::config_type）。
 mod fileicons;
@@ -1352,6 +1357,9 @@ register_plugin!(
     // plugin.yaml task-action tag folding (batch F; declared under
     // contributes.providers kinds = ["folding"]).
     language_features,
+    // Batch G：跨文件关联图（Find Usages / Rename 由图谱驱动，无需
+    // references export——feasibility-verdict §2 #15/#23 裁定）。
+    indexing,
     views
 );
 

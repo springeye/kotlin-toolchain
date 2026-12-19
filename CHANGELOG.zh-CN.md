@@ -7,6 +7,12 @@
 
 ### 新增
 
+- **Find Usages 与跨文件导航**——引用现在跨文件生效：`$catalog.ktor` /
+  `$libs.…` 依赖引用、`//模块` 与模板文件路径、`project.yaml` 里的裸模块名、
+  `product.type` 枚举值都能跳到声明处（例如 `catalog.yaml` 里键所在行，或
+  目标 `module.yaml`），Find Usages 能列出全部使用位置。
+- **基于导航图的重命名**——对引用执行重命名会在一次预览中更新项目内全部
+  出现位置（被引用的文件或目录本身仍需单独改名，如在项目树中操作）。
 - **离线代码检查**——编辑器现在会提示：依赖可转换为版本 catalog、模块目录为空、
   模块未登记进 `project.yaml`（inspection
   `AmperCanConvertToCatalogVersion`、`AmperEmptyModuleInspection`、
