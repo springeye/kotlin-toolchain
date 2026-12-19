@@ -1125,11 +1125,17 @@ impl openidea_plugin::file_actions::FileActions for Main {
         let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         let root = project_yaml_root_of(&doc.path, &read);
         let det = wrapper::detect(&root, &read);
-        if det.scripts_to_create().is_empty() {
-            Vec::new()
-        } else {
-            vec![wrapper::add_wrapper_action()]
+        let mut out = Vec::new();
+        if !det.scripts_to_create().is_empty() {
+            out.push(wrapper::add_wrapper_action());
         }
+        // Batch E：Create/Rename/Delete 形态的官方 quick fix
+        // （CreateModuleFix / CreateProjectFileWithModule / RenameTemplateFileFix /
+        // InlineAllUsagesAndRemoveTemplate），同通道原子应用。
+        out.extend(quickfix::batch_e_file_actions(
+            &doc.path, &doc.text, _selection,
+        ));
+        out
     }
 
     fn resolve_file_action(

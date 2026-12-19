@@ -414,6 +414,17 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(add_platforms_to_module_actions(path, text, selection));
     // ⑰ 官方 MissingValueQuickFixFactory.SetEmptyObjectFix（空值 → `{ }`）。
     out.extend(set_empty_object_actions(path, text, selection));
+    // ②③④⑤⑥⑦⑧⑨⑩ Batch E: project.yaml list removal/sort, redundant
+    //    setting removal, module path fix, dependency move, plugin enable,
+    //    publishing dual fixes, module registration, inline-all-usages.
+    out.extend(module_list_removal_actions(path, text, selection));
+    out.extend(sort_project_modules_actions(path, text, selection));
+    out.extend(fix_module_path_actions(path, text, selection));
+    out.extend(move_dependency_actions(path, text, selection));
+    out.extend(enable_plugin_actions(path, text, selection));
+    out.extend(publishing_actions(path, text, selection));
+    out.extend(register_module_actions(path, text));
+    out.extend(inline_all_usages_actions(path, text));
 
     out
 }
@@ -2678,6 +2689,1119 @@ fn eof_block_edit(text: &str, block: &str) -> TextEdit {
     }
 }
 
+// ---- 批次 E（P2）quick fix 扩展 ----
+//
+// 官方证据（_ref_official-plugin/decompiled 反编译类 + AmperBundle.properties
+// 原文标题，逐键核实）：
+// - AbstractRemoveListElementFix 族：invoke = 删光标列表元素；唯一元素时
+//   连 `modules` 键整段删。标题：RemoveExplicitRootModuleReferenceFix =
+//   "Remove explicit root module reference"、RemoveGlobFix = "Remove glob
+//   not matching any modules"、RemoveModuleReferenceFix = "Remove
+//   unresolved module"。
+// - SortProjectModuleListFix = "Sort project modules list"：modules 列表按
+//   unquote 后元素文本排序（官方 block/flow 双形态；本插件只处理 block）。
+// - RemoveRedundantSettingFix = "Remove redundant setting": NOT replicated.
+//   The official fix binds to FrontendDiagnosticId.UselessSetting, emitted by
+//   the frontend only; no verifiable local trigger exists (upstream frontend
+//   source for that diagnostic is unavailable), so per the no-guess red line
+//   the plugin offers no such action.
+// - FixModulePath = "Fix module path"（UnresolvedModuleDependency 的
+//   possibleCorrectPathString）：无解析模型 → project.yaml modules 词表 +
+//   编辑距离（≤2）最近候选近似（终裁 §3.3.2 #37 同口径）。
+// - MoveDependencyUnderContext(WithChoice) = "Move dependency to ''{0}''"：
+//   依赖项移入 dependencies@alias / test-dependencies 段。无选择弹窗 API →
+//   每个目标上下文各给一个 action（终裁 §2 表 #11 注明的「勉强可做」偏差；
+//   DependencyIsNotMultiplatform / PlatformsAreNotSupported 两工厂的
+//   可行切片同为 move-under-context，平台目标由既有 alias 段承载）。
+// - EnablePluginFix = "Enable plugin ''{0}'' in the current module"：配置块
+//   补 `enabled: true`（EnableConfiguredPluginFixFactory 与之配对）。
+// - PublishingSettingsMissingInDependenciesQuickFixFactory：
+//   DisablePublishingInModuleFix = "Disable publishing in the current
+//   module"；EnablePublishingInDependencyFix = "Enable publishing for
+//   module ''{0}''"（多文件编辑）。
+// - RegisterModuleFix / CreateProjectFileWithModule 共用
+//   inspections.module.not.in.project.add.fix = "Add Kotlin module to
+//   project"：前者 code-actions 追加进既有 project.yaml；后者经
+//   file-actions Create 新建（终裁 §2 表 #8）。
+// - InlineAllUsagesAndKeepTemplate / …RemoveTemplate =
+//   "Inline all usages ({0}) and keep/remove the template"：全部引用模块
+//   整模板内联；remove 变体经 file-actions Delete 删模板文件（终裁
+//   §2 表 #13）。偏差：官方语义是引用项原位替换为内容，文本模型下 =
+//   删 apply 项 + 段内容按既有 ⑬ 合并规则追加；键冲突段沿用放弃规则。
+// - RenameTemplateFileFix = "Rename template file"（adjustName 补
+//   .module-template 后缀）：经 file-actions Rename 改名并同步本文件
+//   apply 引用（终裁 §2 表 #12；其余引用模块的同步靠既有 ⑭
+//   FixTemplateReferenceFix 兜底）。
+// - CreateModuleFix = "Create module"：file-actions Create module.yaml
+//   骨架 + 登记 project.yaml。偏差：官方 choosePlatformsForNewModule 弹
+//   平台清单，listing 预算内不弹窗 → 骨架固定 `product: jvm/lib`；官方
+//   另建空 src/ test/ 目录，SDK 无空目录操作（终裁 §2 表 #9）→ 不建。
+
+use openidea_plugin::file_actions::{FileAction, FileOperation};
+
+/// 自 doc 目录向上找最近的 `project.yaml`（路径 + 文本）。
+fn project_yaml_doc(doc_path: &str) -> Option<(String, String, String)> {
+    let mut dir = std::path::Path::new(doc_path)
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let p = d.join("project.yaml").to_string_lossy().replace('\\', "/");
+        if let Some(text) = read_doc_text(&p) {
+            return Some((d.to_string_lossy().replace('\\', "/"), p, text));
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+/// project.yaml `modules` 列表条目（unquote、剥注释、保序）。
+fn project_modules_entries(py_text: &str) -> Vec<String> {
+    let mut current_top: Option<&str> = None;
+    let mut out = Vec::new();
+    for line in py_text.lines() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        if current_top != Some("modules") {
+            continue;
+        }
+        let Some(entry) = line.trim_start().strip_prefix("- ").map(|s| {
+            crate::diagnostics_check::strip_comment(s)
+                .trim()
+                .trim_matches('"')
+        }) else {
+            continue;
+        };
+        if !entry.is_empty() {
+            out.push(entry.to_string());
+        }
+    }
+    out
+}
+
+/// `a/b/../c` → `a/c`（纯词法规范化，不碰磁盘）。
+fn normalize_rel(p: &str) -> String {
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in p.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    segs.join("/")
+}
+
+/// 模块依赖引用项（`//x` / `../x`）→ 被引用模块的 `module.yaml` 绝对路径。
+/// 坐标 / `$catalog` 引用返回 None。
+fn module_dep_target_path(doc_path: &str, item: &str) -> Option<String> {
+    let item = crate::diagnostics_check::strip_comment(item)
+        .trim()
+        .trim_matches('"');
+    if item.is_empty() || item.starts_with('$') || item.contains(':') || item.contains('*') {
+        return None;
+    }
+    if let Some(rel) = item.strip_prefix("//") {
+        let rel = rel.trim_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        let (root, _, _) = project_yaml_doc(doc_path)?;
+        return Some(format!("{root}/{rel}/module.yaml"));
+    }
+    if item.starts_with('.') {
+        let dir = std::path::Path::new(doc_path)
+            .parent()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let joined = normalize_rel(&format!("{dir}/{item}"));
+        if joined.is_empty() {
+            return None;
+        }
+        return Some(format!("{joined}/module.yaml"));
+    }
+    None
+}
+
+/// `publishing` 段状态（单趟扫描）。
+enum PublishingState {
+    /// 无段。
+    Missing,
+    /// 有段但无 `enabled` 键（段头行下标）。
+    MissingEnabled(usize),
+    /// 有 `enabled` 键（行下标，值）。
+    Enabled(usize, bool),
+}
+
+fn publishing_state(text: &str) -> PublishingState {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(ki) = lines.iter().position(|l| top_key(l) == Some("publishing")) else {
+        return PublishingState::Missing;
+    };
+    let Some((_, seg_end)) = top_section_span(&lines, ki) else {
+        return PublishingState::MissingEnabled(ki);
+    };
+    for (j, line) in lines.iter().enumerate().skip(ki + 1).take(seg_end - ki - 1) {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("enabled:") {
+            return PublishingState::Enabled(j, rest.trim() == "true");
+        }
+    }
+    PublishingState::MissingEnabled(ki)
+}
+
+/// ⑮ 官方 AbstractRemoveListElementFix 族：project.yaml `modules` 条目删除。
+/// 条目形态决定标题（`//` 根引用 / glob / 未解析模块引用）；唯一元素时
+/// 连 `modules` 键整段删（官方 AbstractRemoveListElementFix 语义）。
+fn module_list_removal_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Project)) {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(ki) = lines.iter().position(|l| top_key(l) == Some("modules")) else {
+        return Vec::new();
+    };
+    let Some((_, seg_end)) = top_section_span(&lines, ki) else {
+        return Vec::new();
+    };
+    // 段内元素块（首行下标、块行数）。
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    let mut j = ki + 1;
+    while j < seg_end {
+        match list_item_span(&lines, j) {
+            Some((istart, iend, _)) => {
+                items.push((istart, iend));
+                j = iend;
+            }
+            None => j += 1,
+        }
+    }
+    let mut out = Vec::new();
+    for (istart, iend) in &items {
+        let idx = *istart as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        let entry = lines[*istart]
+            .trim_start()
+            .strip_prefix("- ")
+            .map(|s| {
+                crate::diagnostics_check::strip_comment(s)
+                    .trim()
+                    .trim_matches('"')
+            })
+            .unwrap_or("");
+        if entry.is_empty() {
+            continue;
+        }
+        let title = if entry.starts_with("//") {
+            "Remove explicit root module reference"
+        } else if entry.contains('*') || entry.contains('?') {
+            "Remove glob not matching any modules"
+        } else {
+            "Remove unresolved module"
+        };
+        // 官方：唯一元素 → 连键整段删。
+        let (del_start, del_end) = if items.len() == 1 {
+            (ki, seg_end)
+        } else {
+            (*istart, *iend)
+        };
+        let end_pos = if del_end < lines.len() {
+            Position::new(del_end as u32, 0)
+        } else {
+            Position::new(lines.len() as u32, 0)
+        };
+        out.push(CodeAction {
+            title: title.to_string(),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(del_start as u32, 0),
+                        end: end_pos,
+                    },
+                    text: String::new(),
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
+/// ⑯ 官方 SortProjectModuleListFix：modules 块列表按 unquote 元素文本排序。
+fn sort_project_modules_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Project)) {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(ki) = lines.iter().position(|l| top_key(l) == Some("modules")) else {
+        return Vec::new();
+    };
+    let Some((_, seg_end)) = top_section_span(&lines, ki) else {
+        return Vec::new();
+    };
+    // 光标须落在 modules 段内（官方要求光标在序列上）。
+    let sel_lo = selection.start.line as usize;
+    let sel_hi = selection.end.line as usize;
+    if (sel_lo < ki || sel_lo > seg_end.saturating_sub(1)) && (sel_hi < ki || sel_lo >= seg_end) {
+        return Vec::new();
+    }
+    let mut items: Vec<(usize, usize, String)> = Vec::new();
+    let mut j = ki + 1;
+    while j < seg_end {
+        match list_item_span(&lines, j) {
+            Some((istart, iend, _)) => {
+                let entry = lines[istart]
+                    .trim_start()
+                    .strip_prefix("- ")
+                    .map(|s| {
+                        crate::diagnostics_check::strip_comment(s)
+                            .trim()
+                            .trim_matches('"')
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                items.push((istart, iend, entry));
+                j = iend;
+            }
+            None => j += 1,
+        }
+    }
+    if items.len() < 2 {
+        return Vec::new();
+    }
+    let keys: Vec<&str> = items.iter().map(|(_, _, e)| e.as_str()).collect();
+    let mut sorted_keys = keys.clone();
+    sorted_keys.sort();
+    if keys == sorted_keys {
+        return Vec::new(); // 已排序：官方不动文本
+    }
+    let mut sorted = items.clone();
+    sorted.sort_by(|a, b| a.2.cmp(&b.2));
+    let first_indent = lines[items[0].0].len() - lines[items[0].0].trim_start().len();
+    let mut body = String::new();
+    for (k, (istart, iend, _)) in sorted.iter().enumerate() {
+        let block: Vec<String> = lines[*istart..*iend]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if k > 0 {
+            body.push('\n');
+        }
+        body.push_str(&reindent(&block, first_indent, first_indent));
+    }
+    let end_pos = if seg_end < lines.len() {
+        Position::new(seg_end as u32, 0)
+    } else {
+        Position::new(lines.len() as u32, 0)
+    };
+    vec![CodeAction {
+        title: "Sort project modules list".into(),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(
+            path.to_string(),
+            vec![TextEdit {
+                range: Range {
+                    start: Position::new(items[0].0 as u32, 0),
+                    end: end_pos,
+                },
+                text: body,
+            }],
+        )],
+        data: None,
+    }]
+}
+
+/// ⑱ 官方 FixModulePath：光标模块依赖引用 → project.yaml modules 词表中
+/// 编辑距离最近的候选（≤2，等值不给）。
+fn fix_module_path_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let Some((root, _, py_text)) = project_yaml_doc(path) else {
+        return Vec::new();
+    };
+    let cands = project_modules_entries(&py_text);
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let norm = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .trim_start_matches("//")
+            .trim_matches('/')
+            .trim_start_matches(['.', '/'])
+            .to_string()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut current_top: Option<&str> = None;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let Some((start_col, end_col, item)) = dep_item_span(line) else {
+            continue;
+        };
+        let inorm = norm(item);
+        if inorm.is_empty() || inorm.starts_with('$') || inorm.contains(':') {
+            continue; // $catalog/$libs 引用与坐标不是模块路径
+        }
+        // 最近候选：距离 > 0（等值说明没坏）且 ≤ 阈值。
+        let best = cands
+            .iter()
+            .filter_map(|c| {
+                let d = edit_distance(&norm(c), &inorm);
+                (d > 0 && d <= MAX_EDIT_DISTANCE).then_some((d, c))
+            })
+            .min_by_key(|(d, _)| *d);
+        let Some((_, cand)) = best else {
+            continue;
+        };
+        let cnorm = norm(cand);
+        let replacement = if item.trim().trim_matches('"').starts_with("//") {
+            format!("//{cnorm}")
+        } else {
+            // 相对形态：doc 目录相对项目根的深度补 `../`。
+            let dir = std::path::Path::new(path)
+                .parent()
+                .map(|p| normalize_rel(&p.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_default();
+            let depth = if dir.is_empty() || dir == norm(&root) {
+                0
+            } else {
+                dir.strip_prefix(&norm(&root))
+                    .unwrap_or("")
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .count()
+            };
+            format!("{}{}", "../".repeat(depth), cnorm)
+        };
+        out.push(CodeAction {
+            title: "Fix module path".into(),
+            kind: Some("quickfix".into()),
+            preferred: true,
+            edits: vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: replacement,
+                }],
+            )],
+            data: None,
+        });
+    }
+    out
+}
+
+/// ⑲ 官方 MoveDependencyUnderContext(WithChoice)：依赖项移入其他
+/// dependencies/test-dependencies(-@alias) 段；每目标一个 action（选择弹窗偏差）。
+fn move_dependency_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    // 依赖段键表（保序去重）。
+    let mut dep_keys: Vec<String> = Vec::new();
+    for line in &lines {
+        if let Some(k) = top_key(line)
+            && (DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@"))
+            && !dep_keys.iter().any(|x| x == k)
+        {
+            dep_keys.push(k.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for i in selection.start.line..=selection.end.line.min((lines.len().max(1) - 1) as u32) {
+        let idx = i as usize;
+        let Some((si, ei)) = section_containing(&lines, idx) else {
+            continue;
+        };
+        let Some(cur_key) = top_key(lines[si]) else {
+            continue;
+        };
+        if !(DEP_LIST_KEYS.contains(&cur_key)
+            || cur_key.starts_with("dependencies@")
+            || cur_key.starts_with("test-dependencies@"))
+        {
+            continue;
+        }
+        let Some((istart, iend, _items)) = list_item_span(&lines, idx) else {
+            continue;
+        };
+        let iend = iend.min(ei);
+        let plain_items: Vec<String> = lines[istart..iend].iter().map(|s| s.to_string()).collect();
+        // 目标：其他既有依赖段（官方目标来自诊断给定的上下文/别名；无
+        // 诊断通道时不凭空造 `test-dependencies` 段，避免每个依赖项常驻
+        // 一条移动动作）。
+        let mut targets = dep_keys.clone();
+        targets.retain(|k| k != cur_key);
+        for target in &targets {
+            // 既有段 → append_items_to_section 一定可合并；None 保守放弃。
+            let Some(append) = append_items_to_section(text, target, &plain_items) else {
+                continue;
+            };
+            let del_end = if iend < lines.len() {
+                Position::new(iend as u32, 0)
+            } else {
+                Position::new(lines.len() as u32, 0)
+            };
+            out.push(CodeAction {
+                title: format!("Move dependency to '{target}'"),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![(
+                    path.to_string(),
+                    vec![
+                        TextEdit {
+                            range: Range {
+                                start: Position::new(istart as u32, 0),
+                                end: del_end,
+                            },
+                            text: String::new(),
+                        },
+                        append,
+                    ],
+                )],
+                data: None,
+            });
+        }
+    }
+    out
+}
+
+/// ⑳ 官方 EnablePluginFix：plugins 段内已配置（映射形态）但缺 `enabled`
+/// 键的插件块 → 补 `enabled: true`。
+fn enable_plugin_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(ki) = lines.iter().position(|l| top_key(l) == Some("plugins")) else {
+        return Vec::new();
+    };
+    let Some((_, seg_end)) = top_section_span(&lines, ki) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut j = ki + 1;
+    while j < seg_end {
+        let Some((istart, iend, _)) = list_item_span(&lines, j) else {
+            j += 1;
+            continue;
+        };
+        let iend = iend.min(seg_end);
+        let first = lines[istart];
+        let indent = first.len() - first.trim_start().len();
+        let after_dash = first.trim_start().strip_prefix("- ").unwrap_or("").trim();
+        let configured = iend > istart + 1 || after_dash.contains(':');
+        let idx = istart as u32;
+        let in_range = idx >= selection.start.line && idx <= selection.end.line;
+        let id = lines[istart..iend]
+            .iter()
+            .enumerate()
+            .filter_map(|(k, l)| {
+                let mut t = l.trim_start();
+                if k == 0 {
+                    t = t.strip_prefix("- ").unwrap_or(t);
+                }
+                t.strip_prefix("id:").map(|v| {
+                    crate::diagnostics_check::strip_comment(v)
+                        .trim()
+                        .trim_matches('"')
+                        .to_string()
+                })
+            })
+            .find(|s| !s.is_empty())
+            .or_else(|| {
+                (!after_dash.contains(':')).then(|| after_dash.trim_matches('"').to_string())
+            });
+        let Some(id) = id.filter(|s| !s.is_empty()) else {
+            j = iend.max(j + 1);
+            continue;
+        };
+        if in_range && configured {
+            let has_enabled = lines[istart..iend]
+                .iter()
+                .any(|l| l.trim_start().starts_with("enabled:"));
+            if !has_enabled {
+                // 子键缩进：块内续行的缩进，退化取首项 + 2。
+                let child_indent = lines
+                    .get(istart + 1)
+                    .map(|l| l.len() - l.trim_start().len())
+                    .filter(|_| iend > istart + 1)
+                    .unwrap_or(indent + 2);
+                let at = Position::new(idx, utf16_len(first));
+                out.push(CodeAction {
+                    title: format!("Enable plugin '{id}' in the current module"),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        path.to_string(),
+                        vec![TextEdit {
+                            range: Range { start: at, end: at },
+                            text: format!("\n{}enabled: true", " ".repeat(child_indent)),
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+        }
+        j = iend.max(j + 1);
+    }
+    out
+}
+
+/// ㉑ 官方 PublishingSettingsMissingInDependenciesQuickFixFactory 两修复：
+/// 当前模块关发布 + 被依赖模块开发布（多文件编辑）。
+fn publishing_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // DisablePublishingInModuleFix。官方由 PublishingSettingsMissingInDependency
+    // 诊断触发；无诊断通道 → 门控：文档已有 `publishing:` 段（改值/补键
+    // 有意义），或光标在模块依赖项上（官方双修复的成对场景）。空文档上
+    // 常驻会给每个 module.yaml 加一条无关动作，不给。
+    let lines0: Vec<&str> = text.lines().collect();
+    // 光标须在依赖段内的模块引用项上（官方双修复的成对场景；apply 段的
+    // `//path` 模板引用不是依赖，排除）。
+    let mut current_top0: Option<&str> = None;
+    let mut sel_on_dep = false;
+    for (l, ln) in lines0.iter().enumerate() {
+        if let Some(k) = top_key(ln) {
+            current_top0 = Some(k);
+        }
+        if (l as u32) < selection.start.line || (l as u32) > selection.end.line {
+            continue;
+        }
+        if current_top0.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) && let Some((_, _, item)) = dep_item_span(ln)
+        {
+            let it = item.trim().trim_matches('"');
+            if it.starts_with("//") || it.starts_with("..") {
+                sel_on_dep = true;
+            }
+        }
+    }
+    let has_publishing = lines0.iter().any(|l| top_key(l) == Some("publishing"));
+    if has_publishing || sel_on_dep {
+        match publishing_state(text) {
+            PublishingState::Enabled(j, true) => {
+                let line = text.lines().nth(j).unwrap_or("");
+                let indent = " ".repeat(line.len() - line.trim_start().len());
+                out.push(CodeAction {
+                    title: "Disable publishing in the current module".into(),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        path.to_string(),
+                        vec![TextEdit {
+                            range: Range {
+                                start: Position::new(j as u32, 0),
+                                end: Position::new(j as u32, utf16_len(line)),
+                            },
+                            text: format!("{indent}enabled: false"),
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+            PublishingState::Enabled(_, false) => {}
+            PublishingState::MissingEnabled(ki) => {
+                let line = text.lines().nth(ki).unwrap_or("");
+                let at = Position::new(ki as u32, utf16_len(line));
+                out.push(CodeAction {
+                    title: "Disable publishing in the current module".into(),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        path.to_string(),
+                        vec![TextEdit {
+                            range: Range { start: at, end: at },
+                            text: "\n  enabled: false".into(),
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+            PublishingState::Missing => {
+                out.push(CodeAction {
+                    title: "Disable publishing in the current module".into(),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        path.to_string(),
+                        vec![eof_append_edit(text, "publishing:\n  enabled: false")],
+                    )],
+                    data: None,
+                });
+            }
+        }
+    }
+    // EnablePublishingInDependencyFix：光标模块依赖引用 → 被引用模块
+    // module.yaml 开发布（读得到才给）。
+    let lines: Vec<&str> = text.lines().collect();
+    for i in selection.start.line..=selection.end.line.min((lines.len().max(1) - 1) as u32) {
+        let idx = i as usize;
+        let Some((_, _, item)) = lines.get(idx).and_then(|l| dep_item_span(l)) else {
+            continue;
+        };
+        let Some(tpath) = module_dep_target_path(path, item) else {
+            continue;
+        };
+        let Some(ttext) = read_doc_text(&tpath) else {
+            continue;
+        };
+        let name = tpath.rsplit(['/', '\\']).nth(1).unwrap_or(item).to_string();
+        let edit = match publishing_state(&ttext) {
+            PublishingState::Enabled(j, false) => {
+                let line = ttext.lines().nth(j).unwrap_or("");
+                let indent = " ".repeat(line.len() - line.trim_start().len());
+                Some(TextEdit {
+                    range: Range {
+                        start: Position::new(j as u32, 0),
+                        end: Position::new(j as u32, utf16_len(line)),
+                    },
+                    text: format!("{indent}enabled: true"),
+                })
+            }
+            PublishingState::MissingEnabled(ki) => {
+                let line = ttext.lines().nth(ki).unwrap_or("");
+                let at = Position::new(ki as u32, utf16_len(line));
+                Some(TextEdit {
+                    range: Range { start: at, end: at },
+                    text: "\n  enabled: true".into(),
+                })
+            }
+            PublishingState::Missing => Some(append_section_to_eof(
+                &ttext,
+                "publishing",
+                &["  enabled: true".to_string()],
+            )),
+            PublishingState::Enabled(_, true) => None,
+        };
+        let Some(edit) = edit else {
+            continue;
+        };
+        out.push(CodeAction {
+            title: format!("Enable publishing for module '{name}'"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![(tpath, vec![edit])],
+            data: None,
+        });
+    }
+    out
+}
+
+/// ㉒ 官方 RegisterModuleFix：module.yaml 未登记进 project.yaml →
+/// 追加 `//<rel>` 条目（"Add Kotlin module to project"）。
+fn register_module_actions(path: &str, _text: &str) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let Some((root, _, py_text)) = project_yaml_doc(path) else {
+        return Vec::new(); // 无 project.yaml → file-actions 的 CreateProjectFileWithModule
+    };
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| normalize_rel(&p.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_default();
+    let root_n = normalize_rel(&root);
+    let Some(rel) = dir
+        .strip_prefix(&root_n)
+        .map(|r| r.trim_matches('/').to_string())
+    else {
+        return Vec::new();
+    };
+    if rel.is_empty() {
+        return Vec::new(); // 模块就在项目根：官方登记条目同样过滤 "."
+    }
+    let entries = project_modules_entries(&py_text);
+    let already = entries
+        .iter()
+        .any(|e| normalize_rel(e.trim_start_matches("//")) == rel);
+    if already {
+        return Vec::new();
+    }
+    let item = format!("  - //{rel}");
+    let Some(edit) = append_items_to_section(&py_text, "modules", std::slice::from_ref(&item))
+        .or_else(|| Some(append_section_to_eof(&py_text, "modules", &[item])))
+    else {
+        return Vec::new();
+    };
+    vec![CodeAction {
+        title: "Add Kotlin module to project".into(),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(
+            project_yaml_doc(path)
+                .map(|(_, p, _)| p)
+                .unwrap_or_default(),
+            vec![edit],
+        )],
+        data: None,
+    }]
+}
+
+/// 整模板全量内联：所有非空顶层段 → 全部引用模块（删 apply 项 + 内容合并）。
+/// 任一模块不可合并 → None（沿用 ⑬ 的保守放弃规则）。
+fn inline_all_template_edits(
+    doc_path: &str,
+    doc_text: &str,
+) -> Option<(usize, Vec<(String, TextEdit)>)> {
+    if !is_template_path(doc_path) {
+        return None;
+    }
+    let refs = modules_referencing(doc_path);
+    if refs.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let mut sections: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if top_key(lines[i]).is_some() {
+            let (si, ei) = top_section_span(&lines, i)?;
+            if lines[si + 1..ei].iter().any(|l| !l.trim().is_empty()) {
+                sections.push((si, ei));
+            }
+            i = ei;
+        } else {
+            i += 1;
+        }
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    let root = find_project_root(doc_path);
+    let target = doc_path.replace('\\', "/");
+    let mut edits: Vec<(String, TextEdit)> = Vec::new();
+    for (rpath, rtext, rdir) in &refs {
+        // 1) 删 apply 引用项。
+        let mut dels: Vec<usize> = Vec::new();
+        let mut current_top: Option<&str> = None;
+        for (j, line) in rtext.lines().enumerate() {
+            if let Some(k) = top_key(line) {
+                current_top = Some(k);
+                continue;
+            }
+            if current_top != Some("apply") {
+                continue;
+            }
+            let Some(entry) = line.trim_start().strip_prefix("- ").map(|s| {
+                crate::diagnostics_check::strip_comment(s)
+                    .trim()
+                    .trim_matches('"')
+            }) else {
+                continue;
+            };
+            let resolved = resolve_apply_path_local(&root, rdir, entry);
+            if !resolved.is_empty() && resolved.replace('\\', "/") == target {
+                dels.push(j);
+            }
+        }
+        if dels.is_empty() {
+            return None;
+        }
+        for j in dels {
+            edits.push((
+                rpath.clone(),
+                TextEdit {
+                    range: Range {
+                        start: Position::new(j as u32, 0),
+                        end: Position::new(j as u32 + 1, 0),
+                    },
+                    text: String::new(),
+                },
+            ));
+        }
+        // 2) 段内容合并进引用模块。
+        for (si, ei) in &sections {
+            let key = top_key(lines[*si]).unwrap_or("");
+            let body: Vec<String> = lines[si + 1..*ei].iter().map(|s| s.to_string()).collect();
+            let edit = if rtext.lines().any(|l| top_key(l) == Some(key)) {
+                append_items_to_section(rtext, key, &body)
+            } else {
+                Some(append_section_to_eof(rtext, key, &body))
+            };
+            edits.push((rpath.clone(), edit?));
+        }
+    }
+    Some((refs.len(), edits))
+}
+
+fn group_edits(edits: Vec<(String, TextEdit)>) -> Vec<(String, Vec<TextEdit>)> {
+    let mut out: Vec<(String, Vec<TextEdit>)> = Vec::new();
+    for (path, edit) in edits {
+        match out.last_mut() {
+            Some((p, list)) if *p == path => list.push(edit),
+            _ => out.push((path, vec![edit])),
+        }
+    }
+    out
+}
+
+/// ㉓ 官方 InlineAllUsagesAndKeepTemplate（code action 形态：保留模板文件）。
+fn inline_all_usages_actions(doc_path: &str, doc_text: &str) -> Vec<CodeAction> {
+    let Some((n, edits)) = inline_all_template_edits(doc_path, doc_text) else {
+        return Vec::new();
+    };
+    vec![CodeAction {
+        title: format!("Inline all usages ({n}) and keep the template"),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: group_edits(edits),
+        data: None,
+    }]
+}
+
+// ---- 批次 E file-actions 通道 ----
+// 官方需 create/rename/delete 的修复经 `file_actions` 导出交付（多文件
+// 编辑 + 文件操作一次原子应用、一次撤销；终裁 §1.1 已验证通道）。
+
+/// 批次 E file-actions 入口（lib.rs `file_actions` 调用）。
+pub(crate) fn batch_e_file_actions(
+    doc_path: &str,
+    doc_text: &str,
+    selection: Range,
+) -> Vec<FileAction> {
+    let Some(file) = file_kind(doc_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match file {
+        SchemaFile::Project => out.extend(fa_create_module(doc_path, doc_text, selection)),
+        SchemaFile::Module => {
+            if is_template_path(doc_path) {
+                out.extend(fa_inline_all_remove_template(doc_path, doc_text));
+            } else {
+                out.extend(fa_create_project_file(doc_path));
+                out.extend(fa_rename_template(doc_path, doc_text, selection));
+            }
+        }
+    }
+    out
+}
+
+fn file_action(
+    title: String,
+    operations: Vec<FileOperation>,
+    edits: Vec<(String, Vec<TextEdit>)>,
+    open: Option<String>,
+) -> FileAction {
+    FileAction {
+        title,
+        kind: Some("quickfix".into()),
+        preferred: false,
+        operations,
+        edits,
+        open,
+        data: None,
+    }
+}
+
+/// 官方 CreateModuleFix：project.yaml `modules` 条目目录缺 module.yaml →
+/// 创建骨架并登记（骨架固定 `product: jvm/lib`；无平台弹窗/空目录，见族注）。
+fn fa_create_module(path: &str, text: &str, selection: Range) -> Vec<FileAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut current_top: Option<&str> = None;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if current_top != Some("modules") {
+            continue;
+        }
+        let Some(entry) = line.trim_start().strip_prefix("- ").map(|s| {
+            crate::diagnostics_check::strip_comment(s)
+                .trim()
+                .trim_matches('"')
+        }) else {
+            continue;
+        };
+        let rel = entry.trim_start_matches("//").trim_matches('/');
+        if rel.is_empty() || rel.contains('*') {
+            continue;
+        }
+        let root = find_project_root(path);
+        let abs = format!("{root}/{rel}/module.yaml");
+        if read_doc_text(&abs).is_some() {
+            continue;
+        }
+        let edits = match append_items_to_section(text, "modules", &[format!("  - //{rel}")]) {
+            Some(e) => vec![(path.to_string(), vec![e])],
+            None => vec![],
+        };
+        out.push(file_action(
+            "Create module".into(),
+            vec![FileOperation::Create {
+                path: format!("{rel}/module.yaml"),
+                text: "product: jvm/lib\n".into(),
+                overwrite: false,
+            }],
+            edits,
+            Some(format!("{rel}/module.yaml")),
+        ));
+    }
+    out
+}
+
+/// 官方 CreateProjectFileWithModule：整树无 project.yaml → 在项目根新建
+/// 列出本模块的 project.yaml。
+fn fa_create_project_file(path: &str) -> Vec<FileAction> {
+    if project_yaml_doc(path).is_some() {
+        return Vec::new();
+    }
+    let Some(handle) = openidea_plugin::host::project_of(path) else {
+        return Vec::new();
+    };
+    let Ok(root) = handle.root() else {
+        return Vec::new();
+    };
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let rel = dir
+        .strip_prefix(root)
+        .map(|r| r.trim_start_matches('/'))
+        .unwrap_or("");
+    if rel.is_empty() {
+        return Vec::new(); // 模块就在根目录：登记条目无效（官方过滤 "."）
+    }
+    vec![file_action(
+        "Add Kotlin module to project".into(),
+        vec![FileOperation::Create {
+            path: "project.yaml".into(),
+            text: format!("modules:\n  - //{}\n", normalize_rel(rel)),
+            overwrite: false,
+        }],
+        Vec::new(),
+        Some("project.yaml".into()),
+    )]
+}
+
+/// 官方 RenameTemplateFileFix（adjustName 补 .module-template.yaml 后缀）：
+/// apply 段引用的可读文件缺模板后缀 → Rename + 本文件引用同步。
+fn fa_rename_template(path: &str, text: &str, selection: Range) -> Vec<FileAction> {
+    let root = find_project_root(path);
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut current_top: Option<&str> = None;
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(k) = top_key(line) {
+            current_top = Some(k);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if current_top != Some("apply") {
+            continue;
+        }
+        let Some((start_col, end_col, raw)) = dep_item_span(line) else {
+            continue;
+        };
+        let entry = crate::diagnostics_check::strip_comment(raw)
+            .trim()
+            .trim_matches('"');
+        if entry.is_empty() || entry.ends_with(".module-template.yaml") {
+            continue;
+        }
+        let tpath = resolve_apply_path_local(&root, &dir, entry);
+        if tpath.is_empty() || read_doc_text(&tpath).is_none() {
+            continue;
+        }
+        let file = tpath.rsplit(['/', '\\']).next().unwrap_or("");
+        let new_name = if file.ends_with(".yaml") {
+            file.replacen(".yaml", ".module-template.yaml", 1)
+        } else {
+            format!("{file}.module-template.yaml")
+        };
+        let to = match tpath.rfind(['/', '\\']) {
+            Some(pos) => format!("{}/{}", &tpath[..pos], new_name),
+            None => new_name.clone(),
+        };
+        out.push(file_action(
+            "Rename template file".into(),
+            vec![FileOperation::Rename {
+                from: tpath.clone(),
+                to: to.clone(),
+            }],
+            vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(idx, start_col),
+                        end: Position::new(idx, end_col),
+                    },
+                    text: new_name.clone(),
+                }],
+            )],
+            Some(to),
+        ));
+    }
+    out
+}
+
+/// 官方 InlineAllUsagesAndRemoveTemplate：全量内联 + file-actions 删模板。
+fn fa_inline_all_remove_template(doc_path: &str, doc_text: &str) -> Vec<FileAction> {
+    let Some((n, edits)) = inline_all_template_edits(doc_path, doc_text) else {
+        return Vec::new();
+    };
+    vec![file_action(
+        format!("Inline all usages ({n}) and remove the template"),
+        vec![FileOperation::Delete {
+            path: doc_path.to_string(),
+        }],
+        group_edits(edits),
+        None,
+    )]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2918,6 +4042,19 @@ mod tests {
             end: Position::new(1, 10),
         };
         assert!(code_actions_for(PATH, text, selection).is_empty());
+    }
+    // temporary probe: which batch-E action fires on the collapse-rejection input
+    #[test]
+    fn probe_actions_on_multikey_product_block() {
+        let _mock = mock_host("/p");
+        let text = "product:\n  type: jvm/app\n  platforms: [jvm]\n";
+        let selection = Range {
+            start: Position::new(0, 0),
+            end: Position::new(1, 10),
+        };
+        for a in code_actions_for(PATH, text, selection) {
+            println!("PROBE title: {:?}", a.title);
+        }
     }
 
     #[test]

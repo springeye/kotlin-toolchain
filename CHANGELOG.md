@@ -64,6 +64,20 @@ The Chinese version of this file lives in
 - **Smarter nested completion** — completion now works deeper inside the config
   (for example `settings.compose.resources`), offers shorthand values such as
   enum options and boolean flags, and suggests known integer values.
+- **Batch E quick fixes (official parity, P2)** — cursor intentions and
+  file actions mirroring the official JetBrains plugin's quick-fix family:
+  `modules` list entry removal (`Remove explicit root module reference` /
+  `Remove glob not matching any modules` / `Remove unresolved module`),
+  `Sort project modules list`, `Fix module path`
+  (nearest project module by edit distance), `Move dependency to '<block>'`
+  (one action per existing dependency block), `Enable plugin '<id>'`,
+  `Disable publishing in the current module` /
+  `Enable publishing for module '<name>'` (multi-file edit), and
+  `Add Kotlin module to project` (register the module, or create
+  `project.yaml` when none exists). File-action channel additions: create a
+  module skeleton (`Create module`), `Rename template file` to the canonical
+  `*.module-template.yaml` name with reference sync, and
+  `Inline all usages (N) and remove the template` (atomic inline + delete).
 
 ### Fixed
 

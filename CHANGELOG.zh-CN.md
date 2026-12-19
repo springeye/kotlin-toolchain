@@ -50,6 +50,19 @@
 - **更深的补全**——补全现在能深入配置内部（如 `settings.compose.resources`），
   提供 shorthand 值（枚举选项、布尔开关），并建议已知整数值。
 
+- **批次 E quick fix（官方对齐，P2）** — 光标 intention 与文件操作镜像
+  官方 JetBrains 插件的 quick fix 家族：`modules` 列表条目删除
+  （`Remove explicit root module reference` / `Remove glob not matching any
+  modules` / `Remove unresolved module`）、`Sort project modules list`、
+  `Fix module path`（按编辑距离取最近项目
+  模块）、`Move dependency to '<block>'`（每个既有依赖块各一条动作）、
+  `Enable plugin '<id>'`、`Disable publishing in the current module` /
+  `Enable publishing for module '<name>'`（多文件编辑）、`Add Kotlin module
+  to project`（登记模块，无 `project.yaml` 时新建）。file-actions 通道新增：
+  创建模块骨架（`Create module`）、`Rename template file` 改名为规范的
+  `*.module-template.yaml` 并同步引用、`Inline all usages (N) and remove the
+  template`（内联 + 删除原子应用）。
+
 ### 修复
 
 - **product 缺失提示纠正**——「product 缺失」诊断改用官方规则 ID
