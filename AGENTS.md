@@ -49,6 +49,7 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 
 - Commit messages: English with Conventional Commits prefixes (`feat:`/`fix:`/`docs:`/`ci:`/`chore:`/`refactor:`/`test:`/`perf:`). Multi-line messages go in a UTF-8 file with `git commit -F <file>`, never long `-m`. Run `git status` immediately after every commit.
 - Human-facing docs (README, docs/, GLOSSARY) are bilingual: unsuffixed English master + `.zh-CN.md` Chinese twin (AGENTS.md and AI-session-internal files exempt). After every task, check whether the change makes docs diverge from reality; if so, update them (bilingual rule), otherwise state "docs need no update" in the completion report.
+- CHANGELOG.md (+ `.zh-CN.md` twin) is written FOR HUMANS: plain, understandable language describing what users can now do — not internal class names or implementation detail (identifiers only as a secondary mention in parentheses), grouped by Added/Fixed/Improved with clean formatting (bold short title + one plain sentence per bullet). Applies to the English master and the Chinese twin alike.
 
 ## Agent Patrol
 

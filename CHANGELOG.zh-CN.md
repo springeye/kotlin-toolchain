@@ -7,86 +7,58 @@
 
 ### 新增
 
-- **离线 P1 inspection**——可转换为 catalog 条目的依赖提示
-  （`AmperCanConvertToCatalogVersion`）、空模块提示
-  （`AmperEmptyModuleInspection`）与未登记进 `project.yaml` 的模块提示
-  （`AmperModuleNotInProject`），沿用官方文案与 WARNING 级别。
-- **快速修复**——Enable Compose support / Enable Compose in module、Add
-  platforms to library、Add platforms [..] to a module dependency、Set
-  empty object as value（空对象值补成 `{ }`）。
-- **`kt-build` 命令**——在日志页签运行 `kotlin build`，透传官方
-  `-m`/`--module`、`-p`/`--platform`、`-v`/`--variant` 选项表。
-- **保存防抖 CLI 诊断**——保存配置文件后 2 秒防抖调度 `kotlin build`；
-  盒式 CLI 诊断携带官方规则 ID 与片段的键值 span 发布（无法映射的消息
-  保留 `cli-forward`）。
-- **模块目录补全**——`project.yaml` `modules` 列表补全尚未登记的 `//dir`
-  模块目录。
-- **修饰符变体补全**——顶层 `dependencies` / `settings` 键补全同时给出
-  官方 `@ModifierAware` 变体：`test-<key>`、`<key>@<platform>` 与
-  `test-<key>@<platform>`（平台取自模块 platforms 与已知平台列表）。
-- **Kotlin mainClass 补全**——`settings.jvm.mainClass` 通过缓存的启发式
-  扫描（模块 `src` / `src@jvm` Kotlin 源码）补全 `fun main` 文件门面类名
-  如 `com.example.MainKt`（仅 `jvm/app` 门控）。
-- **`kt-publish` 选项**——repository id 之后支持 `-m`/`--module`（可重复）
-  与 `--transitive` / `--non-transitive`。
-- **Batch D 命令面** — 剩余 P2 可做的官方 CLI 命令，均为按官方
-  选项表校验的日志 tab 薄封装（证据：官方 `Command.kt` 源码）：
-  - `kt-show-modules` / `kt-show-settings` / `kt-show-dependencies` /
-    `kt-show-tasks` / `kt-show-checks` / `kt-show-commands` — 六个
-    `kotlin show` 报表，含官方选项（`--format`、`--fields`、
-    `-m`/`--module`、`-a`/`--all-modules`、`-p`/`--platform-group`、
-    `--include-tests`/`--exclude-tests`、`--filter`、`--scope`、`--plugin`）。
-  - `kt-task` — 隐藏命令 `kotlin task`，task 名可重复。
-  - `kt-generate-keystore` — `kotlin tool generate-keystore` 全部六个
-    官方选项；密码直传 CLI 进程，插件不存储。
-  - `kt-convert` / `kt-jaeger` 从裸封装升级为完整官方选项表
-    （`--pom`、`--overwrite-existing`、`--enable-compatibility-plugins`；
-    `--open-browser`、`--preload-existing-traces`、`--jaeger-port`、
-    `--jaeger-version`）。
-  - `kt-run` / `kt-test` — `kotlin run` / `kotlin test` 完整官方选项表
-    （`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--working-dir`、
-    `--compose-hot-reload`、`--port`、`--include-test`、
-    `--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、
-    `--include-module`/`--exclude-module`、`--format`），与既有的每模块
-    run/test 配置互补。
-  - 降级不做（按可行性结论为 P3）：`clean-shared-caches`、
-    `data-collection-consent`、`generate-completion`、`ide-integration`
-    （隐藏内部步骤）、`update`、`tool jdk`、`tool klib`、
-    `tool xcode-integration`（隐藏），以及
-    `compose-hot-reload-mcp-server`（阻塞：SDK 1.24 无外部
-    stdio/HTTP 服务监听 API）。
-- **识别 `plugin.yaml`**——共享 Amper 文件门控识别 `plugin.yaml` 与大小写
-  混用的 Amper 文件名；`plugin.yaml` 目前仅提供通用 invalid-yaml 诊断
-  （plugin schema 支持留待后续批次）。
-- **插件任务补全**——`plugin.yaml` 补全顶层插件键（`tasks` / `checks` /
-  `commands` / `generated`）、`tasks:` 下的任务模板（来自插件模块 Kotlin
-  `@TaskAction` 声明与全项目 `plugin.yaml` 已声明的 `action: !<qualifiedName>`
-  标签，按项目 generation 缓存）、任务子键，以及 `checks` / `commands` 列表
-  与 `performedBy:` 值中的任务名引用。
-- **任务 action `!tag` 补全**——`action: !` 值位补全已知的
-  `!<qualifiedName>` 任务 action 标签。
-- **SwiftPM 依赖补全**——`dependencies` 提供 `swiftPackage` /
-  `localSwiftPackage` 键（CLI ≥ 0.15）；`path` 值补全经 `**/Package.swift`
-  找到的本地包目录，`repository` 值补全项目 `module.yaml` 中已声明的仓库
-  URL（均按 generation 缓存）。
-- **Schema 补全深度**——顶层之下的点连接嵌套属性查找（如
-  `settings.compose.resources`），按嵌套深度排序降级（SDK 无
-  auto-completion-policy 字段，嵌套项排序在直接键之后）、对象 shorthand
-  值补全（`@Shorthand` 标量值，如 `product.type` 枚举值与布尔 shorthand），
-  以及 `@KnownIntValues` 建议（如 `settings.jvm.release`）。
+- **离线代码检查**——编辑器现在会提示：依赖可转换为版本 catalog、模块目录为空、
+  模块未登记进 `project.yaml`（inspection
+  `AmperCanConvertToCatalogVersion`、`AmperEmptyModuleInspection`、
+  `AmperModuleNotInProject`），沿用官方文案与 WARNING 级别。
+- **一键快速修复**——在文件或模块中启用 Compose 支持、为 library 或模块依赖补齐
+  缺失的 platform、把空对象值补成 `{ }`。
+- **IDE 里构建**——新增 `kt-build` 命令，在日志页签运行 `kotlin build`，
+  支持官方的模块 / platform / variant 选项
+  （`-m`/`--module`、`-p`/`--platform`、`-v`/`--variant`）。
+- **保存时自动检查**——保存配置文件后 2 秒自动调度一次 `kotlin build`，
+  检查结果按官方规则 ID 显示在编辑器里（无法映射的消息保留通用
+  `cli-forward` ID）。
+- **模块路径补全**——`project.yaml` 的 `modules` 列表现在能补全磁盘上存在
+  但尚未登记的模块目录。
+- **测试与 platform 键变体**——键补全现在同时给出官方的测试、platform
+  变体，如 `test-<key>`、`<key>@<platform>`（`@ModifierAware` 形式）。
+- **mainClass 补全**——`settings.jvm.mainClass` 会建议包含 `fun main` 的类
+  （如 `com.example.MainKt`），来自对模块 Kotlin 源码的扫描（仅 JVM 应用模块）。
+- **更多 publish 选项**——`kt-publish` 支持选择模块（`-m`/`--module`，可重复）
+  与传递性开关（`--transitive` / `--non-transitive`）。
+- **完整的官方命令集**——其余全部官方 CLI 命令现在都可在 IDE 中以日志页签命令使用：
+  六个 `kotlin show` 报表（`kt-show-modules`、`kt-show-settings`、
+  `kt-show-dependencies`、`kt-show-tasks`、`kt-show-checks`、`kt-show-commands`）、
+  运行单个 task（`kt-task`）、生成签名 keystore（`kt-generate-keystore`；
+  密码直传 CLI，插件不存储）、带完整选项的工程转换与 Jaeger 追踪
+  （`kt-convert` / `kt-jaeger`），以及选项齐全的 `kotlin run` / `kotlin test`
+  （`kt-run` / `kt-test`：模块、platform、主类、JVM 参数、工作目录、测试过滤等），
+  与既有的每模块 run/test 配置互补。隐藏的内部命令按可行性结论不提供
+  （如 `clean-shared-caches`、`data-collection-consent`、`tool jdk`）。
+- **识别 `plugin.yaml`**——编辑器现在把 `plugin.yaml`（以及大小写混用的 Amper
+  文件名）当作 Amper 文件。完整 schema 支持留待后续；当前先提供通用 YAML
+  错误检查。
+- **插件任务编写支持**——`plugin.yaml` 现在补全顶层插件键、`tasks:` 下的任务
+  模板（来自插件模块的 `@TaskAction` 声明）、任务子键，以及 `checks` /
+  `commands` 列表与 `performedBy:` 值中的任务名引用。
+- **任务 action 标签补全**——`action: !` 的值可补全已知的任务 action 标签
+  （`!<qualifiedName>`）。
+- **SwiftPM 依赖**——补全新增的 `swiftPackage` / `localSwiftPackage` 依赖键
+  （CLI 0.15+）、本地包目录（经 `Package.swift` 找到），以及项目 `module.yaml`
+  中声明的仓库 URL。
+- **更深的补全**——补全现在能深入配置内部（如 `settings.compose.resources`），
+  提供 shorthand 值（枚举选项、布尔开关），并建议已知整数值。
 
 ### 修复
 
-- **`missing-product` 官方 ID**——改为映射
-  `FrontendDiagnosticId.ProductNotDefined`，不再使用不存在的
-  `MissingProperties` ID。
-- **`kt-init` / `kt-new` 选项表**——拆分为 `INIT_OPTIONS` / `NEW_OPTIONS`：
-  `kt-init` 不再重复传 `--target-dir` 并尊重用户给出的值；`kt-new` 拒绝
-  init 专属的 `--target-dir`。
-- **测试结果树恢复**——测试配置重新传入 `--format=teamcity` 与
-  `framework = "plugin"`，插件恢复导出 `test_results` provider
-  （`parse` + `select_tests`）：测试运行重新发布测试树，选中测试映射为
-  `--include-classes=<FQN>` 过滤（pretty 输出仍作解析回退）。
+- **product 缺失提示纠正**——「product 缺失」诊断改用官方规则 ID
+  （`FrontendDiagnosticId.ProductNotDefined`），不再使用不存在的 ID。
+- **`kt-init` / `kt-new` 接受正确的选项**——`kt-init` 不再重复传
+  `--target-dir`，并尊重用户给出的值；`kt-new` 不再接受 init 专属的
+  `--target-dir`。
+- **测试结果树恢复**——测试运行重新显示结果树，在树中选中测试可据此过滤运行
+  （解析 `--format=teamcity` 输出，pretty 文本作回退）。
 
 ## [0.1.4] - 2026-12-19
 

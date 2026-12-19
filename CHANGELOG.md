@@ -10,99 +10,72 @@ The Chinese version of this file lives in
 
 ### Added
 
-- **Offline P1 inspections** — catalog-convertible dependency hints
-  (`AmperCanConvertToCatalogVersion`), empty-module warnings
-  (`AmperEmptyModuleInspection`), and unregistered-module warnings
-  (`AmperModuleNotInProject`), using the official wording and WARNING tier.
-- **Quick fixes** — Enable Compose support / Enable Compose in module, Add
-  platforms to library, Add platforms [..] to a module dependency, and Set
-  empty object as value (blank object values become `{ }`).
-- **`kt-build` command** — runs `kotlin build` in a log tab with the
-  official `-m`/`--module`, `-p`/`--platform`, `-v`/`--variant` option table.
-- **Save-debounced CLI diagnostics** — saving config files schedules a
-  2-second debounced `kotlin build`; boxed CLI diagnostics are published
-  under their official rule IDs with the snippet's value span (unmapped
-  messages keep `cli-forward`).
-- **Module directory completion** — `project.yaml` `modules` lists complete
-  `//dir` module directories not already listed.
-- **Modifier-variant completion** — top-level `dependencies` / `settings`
-  key completion also offers the official `@ModifierAware` variants
-  `test-<key>`, `<key>@<platform>` and `test-<key>@<platform>` for the
-  module's platforms plus the known platform list.
-- **Kotlin main-class completion** — `settings.jvm.mainClass` completes
-  `fun main` file-facade names such as `com.example.MainKt` from a cached
-  heuristic scan of the module's `src` / `src@jvm` Kotlin sources (gated to
-  `jvm/app`).
-- **`kt-publish` options** — `-m`/`--module` (repeatable) and
-  `--transitive` / `--non-transitive` after the repository id.
-- **Batch D command surface** — the remaining P2-feasible official CLI
-  commands, each a log-tab wrapper validated against its official option
-  table (evidence: the official `Command.kt` sources):
-  - `kt-show-modules` / `kt-show-settings` / `kt-show-dependencies` /
-    `kt-show-tasks` / `kt-show-checks` / `kt-show-commands` — the six
-    `kotlin show` reports with their official options (`--format`,
-    `--fields`, `-m`/`--module`, `-a`/`--all-modules`, `-p`/`--platform-group`,
-    `--include-tests`/`--exclude-tests`, `--filter`, `--scope`, `--plugin`).
-  - `kt-task` — the hidden `kotlin task` command with repeatable task
-    names.
-  - `kt-generate-keystore` — `kotlin tool generate-keystore` with all
-    six official options; passwords pass straight to the CLI process and are
-    never stored by the plugin.
-  - `kt-convert` / `kt-jaeger` upgraded from bare wrappers to full official
-    option tables (`--pom`, `--overwrite-existing`,
-    `--enable-compatibility-plugins`; `--open-browser`,
-    `--preload-existing-traces`, `--jaeger-port`, `--jaeger-version`).
-  - `kt-run` / `kt-test` — `kotlin run` / `kotlin test` with the full
-    official option tables (`-m`/`-p`/`-d`/`-v`, `--main-class`,
-    `--jvm-args`, `--working-dir`, `--compose-hot-reload`, `--port`,
-    `--include-test`, `--include-classes`/`--exclude-classes`,
-    `--include-tag`/`--exclude-tag`, `--include-module`/`--exclude-module`,
-    `--format`), complementing the existing per-module run/test
-    configurations.
-  - Descoped (P3 per the feasibility verdict): `clean-shared-caches`,
-    `data-collection-consent`, `generate-completion`, `ide-integration`
-    (hidden internal steps), `update`, `tool jdk`, `tool klib`,
-    `tool xcode-integration` (hidden), and
-    `compose-hot-reload-mcp-server` (blocked: no external stdio/HTTP
-    server listener API in SDK 1.24).
-- **`plugin.yaml` recognition** — `plugin.yaml` and mixed-case Amper file
-  names are recognized by the shared Amper file gate; `plugin.yaml` currently
-  serves only generic invalid-yaml diagnostics (plugin schema support is a
-  later batch).
-- **Plugin task completion** — `plugin.yaml` completes the top-level plugin
-  keys (`tasks` / `checks` / `commands` / `generated`), task templates under
-  `tasks:` (built from `@TaskAction` Kotlin declarations in the plugin module
-  plus `action: !<qualifiedName>` tags declared across project `plugin.yaml`
-  files, cached by project generation), task sub-keys, and task-name
-  references in `checks` / `commands` lists and `performedBy:` values.
-- **Task action `!tag` completion** — `action: !` values complete the known
-  `!<qualifiedName>` task action tags.
-- **SwiftPM dependency completion** — `dependencies` offers the
-  `swiftPackage` / `localSwiftPackage` keys (CLI >= 0.15); `path` values
-  complete local package directories found via `**/Package.swift` and
-  `repository` values complete repository URLs declared in project
-  `module.yaml` files (both cached by generation).
-- **Schema completion depth** — nested dot-joined property lookups below the
-  top level (e.g. `settings.compose.resources`) with depth-based sort
-  deprioritization (the SDK has no auto-completion-policy field, so nested
-  items are sorted after direct keys), object shorthand value completion
-  (`@Shorthand` scalar values such as `product.type` enum values and boolean
-  shorthands), and `@KnownIntValues` suggestions (e.g. `settings.jvm.release`).
+- **Offline code checks** — the editor now warns you when a dependency can be
+  converted to a version catalog, when a module directory is empty, and when a
+  module is not registered in `project.yaml` (inspections
+  `AmperCanConvertToCatalogVersion`, `AmperEmptyModuleInspection`,
+  `AmperModuleNotInProject`), using the official wording and warning tier.
+- **One-click quick fixes** — enable Compose support in a file or a module, add
+  the missing platforms to a library or a module dependency, and turn a
+  blank object value into `{ }`.
+- **Build from the IDE** — a new `kt-build` command runs `kotlin build` in a log
+  tab, supporting the official module / platform / variant options
+  (`-m`/`--module`, `-p`/`--platform`, `-v`/`--variant`).
+- **Automatic checks on save** — saving a config file schedules a `kotlin build`
+  two seconds later, and its findings appear in the editor under the official
+  rule IDs (messages the plugin cannot map keep the generic `cli-forward` ID).
+- **Module path completion** — the `modules` list in `project.yaml` now
+  completes module directories that exist on disk but are not yet listed.
+- **Test and platform key variants** — key completion now also offers the
+  official test- and platform-specific variants of a key, such as
+  `test-<key>` and `<key>@<platform>` (the `@ModifierAware` forms).
+- **Main class completion** — `settings.jvm.mainClass` suggests the classes that
+  contain your `fun main` (for example `com.example.MainKt`), found by scanning
+  the module's Kotlin sources (JVM application modules only).
+- **More publish options** — `kt-publish` now accepts module selection
+  (`-m`/`--module`, repeatable) and transitivity switches
+  (`--transitive` / `--non-transitive`).
+- **The full official command set** — every remaining official CLI command is
+  now available in the IDE as a log-tab command:
+  the six `kotlin show` reports (`kt-show-modules`, `kt-show-settings`,
+  `kt-show-dependencies`, `kt-show-tasks`, `kt-show-checks`, `kt-show-commands`),
+  running a single task (`kt-task`), generating a signing keystore
+  (`kt-generate-keystore`; passwords go straight to the CLI and are never
+  stored), project conversion and Jaeger tracing with their full options
+  (`kt-convert` / `kt-jaeger`), and `kotlin run` / `kotlin test` with their full
+  option tables (`kt-run` / `kt-test`: modules, platforms, main class, JVM
+  args, working directory, test filters, and more), complementing the existing
+  per-module run/test configurations. Hidden internal commands stay out of
+  scope per the feasibility verdict (e.g. `clean-shared-caches`,
+  `data-collection-consent`, `tool jdk`).
+- **`plugin.yaml` is recognized** — the editor now treats `plugin.yaml` (and
+  mixed-case Amper file names) as Amper files. Full schema support comes later;
+  for now the file gets generic YAML error checking.
+- **Plugin task authoring support** — `plugin.yaml` now completes the top-level
+  plugin keys, task templates under `tasks:` (collected from the plugin module's
+  `@TaskAction` declarations), task sub-keys, and task-name references in
+  `checks` / `commands` lists and `performedBy:` values.
+- **Task action tag completion** — the `action: !` value completes the known
+  task action tags (`!<qualifiedName>`).
+- **SwiftPM dependencies** — completion for the new `swiftPackage` /
+  `localSwiftPackage` dependency keys (CLI 0.15+), for local package directories
+  (found via `Package.swift`), and for repository URLs declared in the
+  project's `module.yaml` files.
+- **Smarter nested completion** — completion now works deeper inside the config
+  (for example `settings.compose.resources`), offers shorthand values such as
+  enum options and boolean flags, and suggests known integer values.
 
 ### Fixed
 
-- **`missing-product` official ID** — now maps to
-  `FrontendDiagnosticId.ProductNotDefined` instead of the non-existent
-  `MissingProperties` ID.
-- **`kt-init` / `kt-new` option tables** — split into `INIT_OPTIONS` /
-  `NEW_OPTIONS`: `kt-init` no longer passes `--target-dir` twice and honors a
-  user-supplied value; `kt-new` rejects the init-only `--target-dir`.
-- **Test results tree restored** — test configurations request
-  `--format=teamcity` with `framework = "plugin"` again and the plugin
-  exports the `test_results` provider (`parse` + `select_tests`), so test
-  runs publish the test tree and selected tests map to
-  `--include-classes=<FQN>` filtering (pretty output remains the parser
-  fallback).
+- **Correct warning for a missing product** — the "product missing" diagnostic
+  now uses the official rule ID (`FrontendDiagnosticId.ProductNotDefined`)
+  instead of a non-existent one.
+- **`kt-init` and `kt-new` accept the right options** — `kt-init` no longer
+  passes `--target-dir` twice and honors a value you supply; `kt-new` no longer
+  accepts the init-only `--target-dir`.
+- **Test results tree works again** — test runs publish their results tree
+  again, and selecting tests in it filters the run accordingly
+  (`--format=teamcity` output parsing with a pretty-text fallback).
 
 ## [0.1.4] - 2026-12-19
 
