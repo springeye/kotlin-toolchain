@@ -99,6 +99,17 @@ wording, "Kotlin Toolchain is not configured".
 A wrapper pinned to an older CLI is reported against the modeled 0.15 schema,
 with the fix surfaced via Alt+Enter.
 
+Beyond the diagnostic-paired fixes above, cursor intentions cover the
+official project-level fix family: removing or sorting `project.yaml`
+`modules` entries, removing a redundant setting, fixing an unresolved module
+path against the project module list, moving a dependency between
+dependency blocks, enabling a configured plugin, publishing toggles for the
+current module or a dependency, and registering the current module in
+`project.yaml`. File-level operations (create `project.yaml` / a module
+skeleton, rename a template file to the canonical
+`*.module-template.yaml` name, inline all template usages and delete the
+template) are offered atomically with one undo.
+
 ## Installation
 
 Build or download the plugin package and load it in OpenIDEA

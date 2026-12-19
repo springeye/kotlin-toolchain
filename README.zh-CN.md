@@ -81,6 +81,13 @@ quick fix 将裸坐标转换为 catalog 引用，带修改前后预览。
 
 wrapper pin 的 CLI 版本低于建模的 0.15 schema 时给出提示，修复入口在 Alt+Enter。
 
+在上述诊断配对修复之外，光标 intention 覆盖官方项目级修复族：删除/排序
+`project.yaml` 的 `modules` 条目、删除冗余设置、按项目模块表修正未解析
+模块路径、在依赖块之间移动依赖、启用已配置插件、当前模块或被依赖模块
+的 publishing 开关、把当前模块登记进 `project.yaml`。文件级操作（新建
+`project.yaml` / 模块骨架、把模板文件改名成规范的 `*.module-template.yaml`、
+内联模板全部用法并删除模板文件）以一次原子应用、一次撤销的方式提供。
+
 ## 安装
 
 构建或下载插件包后在 OpenIDEA 中加载（`Settings › Plugins`），开发期可 link 本仓库目录：
