@@ -6,7 +6,7 @@ JetBrains/kotlin-toolchain 发布新版 CLI 时，本插件如何快速适配。
 
 ## 1. 目的与范围
 
-- **触发条件**：Kotlin Toolchain CLI 发布新的稳定版（或有显著变化的 dev 版）——GitHub releases，或官方插件 quick-fix 消费的 Maven metadata。
+- **触发条件**：Kotlin Toolchain CLI 发布新的稳定版（或有显著变化的 dev 版）——GitHub releases，或官方插件 quick-fix 消费的 Maven metadata。巡检事件侦测脚本（`scripts/agent-patrol-watch.py`）会对新稳定版发出 `upstream_release` 事件：对应巡检先做 diff-audit 盘点并交付适配报告；实现动作待维护者确认后再进行。
 - **目标**：让插件所有功能面跟随新 CLI 行为——schema 键面、内建 catalog 别名、向导生成器产物、命令选项表、诊断、run/test 解析、wrapper 机制——以最小、有实证依据的改动完成对齐。
 - **维护约定**：每次升级都要重读并更新本 runbook；某一步被证伪或不完整时，在同一批次内连同修正一起更新文档。
 

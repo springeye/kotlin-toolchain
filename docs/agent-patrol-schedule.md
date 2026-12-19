@@ -36,10 +36,13 @@ and hand off seamlessly.
 ## Trigger model
 
 1. **Event detector while a session is alive**: a lightweight background
-   process watches GitHub state for this repository's Issues and PRs and the
-   registry PRs in scope. It wakes the relevant patrol only on actual events:
-   a new Issue, a new comment, a PR state change (opened, closed, reopened,
-   head or base update, review submitted, Draft conversion), or a CI failure.
+   process watches GitHub state for this repository's Issues and PRs, the
+   registry PRs in scope, and the stable releases of the upstream
+   JetBrains/kotlin-toolchain repository. It wakes the relevant patrol only
+   on actual events: a new Issue, a new comment, a PR state change (opened,
+   closed, reopened, head or base update, review submitted, Draft
+   conversion), a CI failure, or a new stable upstream release (prerelease,
+   draft, and `-dev-` builds are filtered out).
    Routine polls with no change must not wake the whole session; do not
    replace the event detector with a fixed-interval full patrol. On an event,
    the main session dispatches the corresponding patrol subagent under the
@@ -76,12 +79,22 @@ Run the scheduled PR patrol for this repository.
 Read AGENTS.md and docs/agent-pr-review.md at the repository root and follow their rules and default authorization boundaries strictly.
 ```
 
+### Upstream CLI release patrol (upgrade adaptation)
+
+```text
+A new stable Kotlin Toolchain CLI release was detected on JetBrains/kotlin-toolchain.
+Read AGENTS.md and docs/cli-upgrade-runbook.md at the repository root and follow them strictly.
+First perform a diff-audit inventory of the plugin against the new CLI release and produce a Chinese adaptation report with risk ratings.
+Do not modify any code: implementation only happens after explicit maintainer confirmation of the report.
+```
+
 ## Reference schedule
 
 | Patrol | Primary trigger (session alive) | Daily fallback | Rule document |
 | --- | --- | --- | --- |
 | Issue patrol and fix | Background event detector on new Issue, new comment, or relevant state change | One full scan per day via automation | [Issue patrol runbook](agent-issue-patrol.md) |
 | PR tracking and review | Background event detector on PR state change, new comment/review, or CI failure | One full scan per day via automation | [PR review runbook](agent-pr-review.md) |
+| Upstream CLI release patrol | Background event detector on a new stable JetBrains/kotlin-toolchain release (prerelease/`-dev-` filtered) | One fallback scan per day via automation | [CLI upgrade runbook](cli-upgrade-runbook.md) |
 | Refactor patrol (reserved, not enabled) | Reserved slot for a future periodic or event trigger | — | Deferred; no rule document yet |
 
 Actual trigger times and hosting tools are configured by the maintainer in

@@ -6,7 +6,11 @@ Polls GitHub state for:
   * this repository (resolved from `git remote get-url origin`), and
   * automatic registry PRs on l0ng-ai/openidea-plugins (head repo owned by the
     origin owner, e.g. springeye/openidea-plugins or springeye/kotlin-toolchain,
-    or branch publish/*).
+    or branch publish/*), and
+  * stable releases of the upstream JetBrains/kotlin-toolchain repository
+    (prerelease/draft and `-dev-` builds are filtered out). A new stable
+    release emits an `upstream_release` event that wakes the upgrade-adaptation
+    patrol (diff-audit first, report before any code change).
 
 On real events it prints one JSON object to stdout and exits with code 2 (watch
 mode) or prints the JSON and exits 2 (--once). With no events, --watch stays
@@ -20,9 +24,9 @@ a baseline and reports "已建立基线，无事件".
 API access uses `gh api` when `gh` is on PATH and authenticated; otherwise it
 falls back to unauthenticated urllib requests against api.github.com (proxy env
 vars are honored automatically by urllib). In anonymous mode each round uses
-at most two base endpoints by alternating between [issues, open pulls] and
-[action runs, registry pulls]; on-demand detail fetches happen only for items
-that changed. Rate limit responses (403/429) double the next watch interval up
+at most two base endpoints per round, rotated modulo 3: [issues, open pulls],
+[action runs, registry pulls], [upstream releases]; on-demand detail fetches
+happen only for items that changed. Rate limit responses (403/429) double the next watch interval up
 to 1800 seconds.
 
 Python 3.8+, standard library only.
@@ -41,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REGISTRY_REPO = "l0ng-ai/openidea-plugins"
+UPSTREAM_REPO = "JetBrains/kotlin-toolchain"
 EXIT_EVENT = 2
 DEFAULT_INTERVAL = 300
 MAX_BACKOFF_INTERVAL = 1800
@@ -327,6 +332,83 @@ def fetch_registry_pulls(client):
     query = "state=all&sort=updated&direction=desc&per_page=50&base=main"
     data = client.get("repos/%s/pulls?%s" % (REGISTRY_REPO, query))
     return data if isinstance(data, list) else []
+
+
+def is_stable_release(release):
+    """True for a stable upstream release: not draft/prerelease, no `-dev-`."""
+    if not isinstance(release, dict):
+        return False
+    if release.get("draft") or release.get("prerelease"):
+        return False
+    for value in (release.get("tag_name"), release.get("name")):
+        if isinstance(value, str) and "-dev-" in value:
+            return False
+    return True
+
+
+def fetch_upstream_releases(client):
+    data = client.get("repos/%s/releases?per_page=30" % UPSTREAM_REPO)
+    return data if isinstance(data, list) else []
+
+
+def upstream_release_event(release):
+    event = make_base_event("upstream_release", "upstream", UPSTREAM_REPO)
+    event.update({
+        "tag": release.get("tag_name"),
+        "name": release.get("name"),
+        "url": release.get("html_url"),
+        "published_at": release.get("published_at"),
+        "body_preview": body_preview(release.get("body")),
+        "prerelease": False,
+    })
+    return event
+
+
+def process_upstream_releases(state, releases, emit, events):
+    """Record seen stable upstream releases; emit events for new ones.
+
+    State compat: `upstream_releases` bucket missing (old state file or fresh
+    baseline) means the newest stable release currently visible becomes the
+    baseline silently — no event is emitted for it. A new stable release only
+    produces an event once a baseline exists and its id is unseen.
+    """
+    bucket = state.get("upstream_releases")
+    fresh_bucket = not isinstance(bucket, dict)
+    bucket = bucket if isinstance(bucket, dict) else {}
+    stable = [r for r in releases or [] if is_stable_release(r)]
+    stable.sort(key=lambda r: parse_ts(r.get("published_at")), reverse=True)
+    if fresh_bucket:
+        # Baseline: record current latest stable release without events.
+        for release in stable[:1]:
+            bucket[str(release.get("id"))] = {
+                "tag_name": release.get("tag_name"),
+                "published_at": release.get("published_at"),
+                "html_url": release.get("html_url"),
+            }
+        state["upstream_releases"] = bucket
+        return
+    for release in stable:
+        release_id = release.get("id")
+        if release_id is None:
+            continue
+        key = str(release_id)
+        if key in bucket:
+            continue
+        if emit:
+            # Only report releases published after the baseline was taken,
+            # so a release already visible at baseline never fires an event.
+            baseline_seen = max(
+                (parse_ts(v.get("published_at")) for v in bucket.values()),
+                default=0.0,
+            )
+            if parse_ts(release.get("published_at")) > baseline_seen:
+                events.append(upstream_release_event(release))
+        bucket[key] = {
+            "tag_name": release.get("tag_name"),
+            "published_at": release.get("published_at"),
+            "html_url": release.get("html_url"),
+        }
+    state["upstream_releases"] = bucket
 
 
 def is_registry_auto_pr(pr, origin_repo):
@@ -793,6 +875,7 @@ def new_state(repo):
         "registry_prs": {},
         "actions_runs": {},
         "registry_checks": {},
+        "upstream_releases": {},
     }
 
 
@@ -821,6 +904,7 @@ def build_baseline(client, repo, state_path):
             "registry", False, now, [],
         )
     process_registry_checks(client, state, list(registry_map.values()), False, [])
+    process_upstream_releases(state, fetch_upstream_releases(client), False, [])
 
     state["issues_watermark"] = now
     state["last_checked_at"] = now
@@ -835,6 +919,9 @@ def run_incremental(client, repo, state):
     state.setdefault("registry_prs", {})
     state.setdefault("actions_runs", {})
     state.setdefault("registry_checks", {})
+    # Note: intentionally no setdefault for "upstream_releases" here — its
+    # absence signals an old state file, and process_upstream_releases must
+    # treat the first sight as a silent baseline.
     baseline_at = state.get("baseline_at") or iso_now()
     events = []
     now = iso_now()
@@ -846,21 +933,31 @@ def run_incremental(client, repo, state):
         runs = fetch_actions_runs(client, repo)
         raw_registry = fetch_registry_pulls(client)
         registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
+        upstream_releases = fetch_upstream_releases(client)
     else:
-        # Anonymous budget: at most 2 base endpoints per round, rotated in pairs.
+        # Anonymous budget: at most 2 base endpoints per round, rotated mod 3.
         round_index = int(state.get("round") or 0)
-        if round_index % 2 == 0:
+        slot = round_index % 3
+        if slot == 0:
             issues_since = subtract_seconds(state.get("issues_watermark"), 120)
             issues = fetch_issues(client, repo, issues_since)
             open_pulls = fetch_open_pulls(client, repo)
             runs = None
             registry_raw = None
-        else:
+            upstream_releases = None
+        elif slot == 1:
             issues = None
             open_pulls = None
             runs = fetch_actions_runs(client, repo)
             raw_registry = fetch_registry_pulls(client)
             registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
+            upstream_releases = None
+        else:
+            issues = None
+            open_pulls = None
+            runs = None
+            registry_raw = None
+            upstream_releases = fetch_upstream_releases(client)
         state["round"] = round_index + 1
 
     if issues is not None:
@@ -891,6 +988,9 @@ def run_incremental(client, repo, state):
             )
         process_registry_checks(client, state, list(registry_map.values()), True, events)
 
+    if upstream_releases is not None:
+        process_upstream_releases(state, upstream_releases, True, events)
+
     if issues is not None:
         state["issues_watermark"] = now
     state["last_checked_at"] = now
@@ -900,6 +1000,7 @@ def run_incremental(client, repo, state):
         "events": events,
         "repo": repo,
         "registry": REGISTRY_REPO,
+        "upstream": UPSTREAM_REPO,
         "baseline": False,
         "api": client.api_label,
         "checked_at": now,

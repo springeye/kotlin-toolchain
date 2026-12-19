@@ -10,7 +10,11 @@ document as part of every upgrade.
 
 - **Trigger**: a new stable (or notable dev) release of the Kotlin Toolchain
   CLI appears on `JetBrains/kotlin-toolchain` (GitHub releases, or the Maven
-  metadata that the official plugin's quick-fix consumes).
+  metadata that the official plugin's quick-fix consumes). The patrol event
+  detector (`scripts/agent-patrol-watch.py`) emits an `upstream_release`
+  event for new stable releases: the resulting patrol runs the diff-audit
+  and delivers an adaptation report first; implementation happens only
+  after maintainer confirmation.
 - **Goal**: keep every plugin feature aligned with the new CLI behavior —
   schema surface, built-in catalog aliases, wizard generator artifacts,
   command option tables, diagnostics, run/test parsing, wrapper mechanics —
