@@ -10,6 +10,10 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **Run configurations refresh automatically** — after you add, remove, or
+  change a module (`module.yaml` / `project.yaml`), the IDE's run
+  configuration list updates on its own; a host restart is no longer needed
+  to see the new module's run/test entries.
 - **Find Usages and project-wide navigation** — references now work across
   files: `$catalog.ktor` / `$libs.…` dependency references, `//module` and
   template-file paths, bare module names in `project.yaml`, and `product.type`

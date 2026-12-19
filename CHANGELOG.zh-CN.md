@@ -7,6 +7,9 @@
 
 ### 新增
 
+- **运行配置自动刷新**——新增、删除或修改模块（`module.yaml` /
+  `project.yaml`）后，IDE 的运行配置列表会自动更新，无需再重启宿主才能看到
+  新模块的运行/测试入口。
 - **Find Usages 与跨文件导航**——引用现在跨文件生效：`$catalog.ktor` /
   `$libs.…` 依赖引用、`//模块` 与模板文件路径、`project.yaml` 里的裸模块名、
   `product.type` 枚举值都能跳到声明处（例如 `catalog.yaml` 里键所在行，或
