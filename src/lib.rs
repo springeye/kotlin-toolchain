@@ -1447,8 +1447,72 @@ impl Plugin for Main {
             }
             "kt-do" => kt_do_command(ctx, arg),
             "kt-publish" => publish_command(ctx, arg),
-            "kt-convert" => batch_command(ctx, "kt-convert", &["tool", "convert-project"]),
-            "kt-jaeger" => batch_command(ctx, "kt-jaeger", &["tool", "jaeger"]),
+            "kt-convert" => passthrough_batch(
+                ctx,
+                "kt-convert",
+                &["tool", "convert-project"],
+                arg,
+                &cli::CONVERT_OPTIONS,
+            ),
+            "kt-jaeger" => passthrough_batch(
+                ctx,
+                "kt-jaeger",
+                &["tool", "jaeger"],
+                arg,
+                &cli::JAEGER_OPTIONS,
+            ),
+            "kt-generate-keystore" => passthrough_batch(
+                ctx,
+                "kt-generate-keystore",
+                &["tool", "generate-keystore"],
+                arg,
+                &cli::GENERATE_KEYSTORE_OPTIONS,
+            ),
+            "kt-task" => kt_task_command(ctx, arg),
+            "kt-run" => passthrough_batch(ctx, "kt-run", &["run"], arg, &cli::RUN_OPTIONS),
+            "kt-test" => passthrough_batch(ctx, "kt-test", &["test"], arg, &cli::TEST_OPTIONS),
+            "kt-show-modules" => passthrough_batch(
+                ctx,
+                "kt-show-modules",
+                &["show", "modules"],
+                arg,
+                &cli::SHOW_MODULES_OPTIONS,
+            ),
+            "kt-show-settings" => passthrough_batch(
+                ctx,
+                "kt-show-settings",
+                &["show", "settings"],
+                arg,
+                &cli::SHOW_SETTINGS_OPTIONS,
+            ),
+            "kt-show-dependencies" => passthrough_batch(
+                ctx,
+                "kt-show-dependencies",
+                &["show", "dependencies"],
+                arg,
+                &cli::SHOW_DEPENDENCIES_OPTIONS,
+            ),
+            "kt-show-tasks" => passthrough_batch(
+                ctx,
+                "kt-show-tasks",
+                &["show", "tasks"],
+                arg,
+                &cli::NO_OPTIONS,
+            ),
+            "kt-show-checks" => passthrough_batch(
+                ctx,
+                "kt-show-checks",
+                &["show", "checks"],
+                arg,
+                &cli::SHOW_REPORT_OPTIONS,
+            ),
+            "kt-show-commands" => passthrough_batch(
+                ctx,
+                "kt-show-commands",
+                &["show", "commands"],
+                arg,
+                &cli::SHOW_REPORT_OPTIONS,
+            ),
             "kt-init" => kt_init_command(ctx, arg),
             "kt-new" => kt_new_command(ctx, arg),
             "kt-install-lsp" => lsinstall::install_command(),
@@ -1544,6 +1608,29 @@ fn kt_do_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, 
     args.extend(extra);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     batch_command(ctx, "kt-do", &refs)
+}
+
+/// Batch D：`kt-task <name> [name…]` —— `kotlin task`（TaskCommand，
+/// `hiddenFromHelp = true`）薄封装。task names 是可重复的必需位置参数：
+/// 每个 token 校验为单 token、不以 `-` 开头（与 `kt-do` 同一口径；任务
+/// 清单见官方 `kotlin show tasks`，存在性由 CLI 自身裁决）。TaskCommand
+/// 没有选项，`NO_OPTIONS` 空表保证拒绝任何 `-` 开头 token。
+fn kt_task_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let arg = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Invalid("kt-task needs at least one <task-name> argument".into()))?;
+    for name in arg.split_whitespace() {
+        if name.starts_with('-') {
+            return Err(Error::Invalid(format!(
+                "kt-task：{name:?} 必须是 task 名（不带 - 前缀；清单见 `kotlin show tasks`）"
+            )));
+        }
+    }
+    let mut args: Vec<String> = vec!["task".into()];
+    args.extend(arg.split_whitespace().map(String::from));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, "kt-task", &refs)
 }
 
 /// P10-W2C/D1-1 + F3：`kt-publish <repository-id> [官方 publish 选项…]` —
@@ -3454,6 +3541,438 @@ mod tests {
         // 缺参拒绝。
         assert!(m.run_command("kt-do", &mock.invocation(), None).is_err());
         assert_eq!(mock.log_tabs().len(), 1, "rejected kt-do opens no tab");
+    }
+
+    // ---- Batch D（2026-12-19 parity audit §3.2 CLI wrappers）：剩余官方命令面 ----
+
+    /// 六个 `kotlin show` 子命令薄封装：base args 与官方选项透传（含
+    /// `--flag=value` 形态）；表外选项拒绝且不开 tab；`show tasks` 用空表。
+    #[test]
+    fn batch_d_show_wrappers_pass_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        // (id, arg, expected base+options)
+        let cases = [
+            (
+                "kt-show-modules",
+                Some("--format plain"),
+                vec!["show", "modules", "--format", "plain"],
+            ),
+            (
+                "kt-show-modules",
+                Some("--format=table --fields name,platforms"),
+                vec![
+                    "show",
+                    "modules",
+                    "--format=table",
+                    "--fields",
+                    "name,platforms",
+                ],
+            ),
+            (
+                "kt-show-settings",
+                Some("-m app -a"),
+                vec!["show", "settings", "-m", "app", "-a"],
+            ),
+            (
+                "kt-show-dependencies",
+                Some("--include-tests --filter io.ktor:ktor-core --scope runtime"),
+                vec![
+                    "show",
+                    "dependencies",
+                    "--include-tests",
+                    "--filter",
+                    "io.ktor:ktor-core",
+                    "--scope",
+                    "runtime",
+                ],
+            ),
+            ("kt-show-tasks", None, vec!["show", "tasks"]),
+            (
+                "kt-show-checks",
+                Some("--plugin compose --format plain"),
+                vec!["show", "checks", "--plugin", "compose", "--format", "plain"],
+            ),
+            (
+                "kt-show-commands",
+                Some("-m app"),
+                vec!["show", "commands", "-m", "app"],
+            ),
+        ];
+        for (id, arg, expected) in &cases {
+            let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            m.run_command(id, &mock.invocation(), *arg)
+                .unwrap_or_else(|e| panic!("{id} should open a tab: {e}"));
+        }
+        // 宿主按 key 复用 tab：kt-show-modules 触发两次只保留最后一次形态。
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 6, "one tab per show command (same id reuses)");
+        let by_key = |key: &str| {
+            tabs.iter()
+                .find(|t| t.key == key)
+                .unwrap_or_else(|| panic!("missing tab {key}"))
+        };
+        let vec_of = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            by_key("kt-show-modules").log.args,
+            vec_of(&[
+                "show",
+                "modules",
+                "--format=table",
+                "--fields",
+                "name,platforms"
+            ]),
+            "last invocation wins"
+        );
+        assert_eq!(
+            by_key("kt-show-settings").log.args,
+            vec_of(&["show", "settings", "-m", "app", "-a"])
+        );
+        assert_eq!(
+            by_key("kt-show-dependencies").log.args,
+            vec_of(&[
+                "show",
+                "dependencies",
+                "--include-tests",
+                "--filter",
+                "io.ktor:ktor-core",
+                "--scope",
+                "runtime"
+            ])
+        );
+        assert_eq!(by_key("kt-show-tasks").log.args, vec_of(&["show", "tasks"]));
+        assert_eq!(
+            by_key("kt-show-checks").log.args,
+            vec_of(&["show", "checks", "--plugin", "compose", "--format", "plain"])
+        );
+        assert_eq!(
+            by_key("kt-show-commands").log.args,
+            vec_of(&["show", "commands", "-m", "app"])
+        );
+        // 表外选项拒绝：show tasks 的空表拒绝一切选项。
+        let err = m
+            .run_command("kt-show-tasks", &mock.invocation(), Some("--format plain"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--format"), "{err}");
+        // 未在 checks 表里的选项拒绝。
+        let err = m
+            .run_command("kt-show-checks", &mock.invocation(), Some("--fields x"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--fields"), "{err}");
+    }
+
+    /// `kt-task`：task 名逐 token 透传（可重复）；`-` 前缀与缺参拒绝。
+    #[test]
+    fn kt_task_passes_task_names_and_rejects_flags() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command("kt-task", &mock.invocation(), Some("buildClasses assemble"))
+            .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].log.args, vec!["task", "buildClasses", "assemble"]);
+        // `-` 前缀不是 task 名（TaskCommand 无选项，一律拒绝）。
+        let err = m
+            .run_command("kt-task", &mock.invocation(), Some("build --dry-run"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--dry-run"), "{err}");
+        // 缺参拒绝。
+        assert!(m.run_command("kt-task", &mock.invocation(), None).is_err());
+        assert_eq!(mock.log_tabs().len(), 1, "rejected kt-task opens no tab");
+    }
+
+    /// `kt-run` / `kt-test`：官方选项透传（`--flag=value`、可重复取值）；
+    /// 表外选项拒绝且不开 tab。
+    #[test]
+    fn batch_d_run_test_wrappers_pass_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command(
+            "kt-run",
+            &mock.invocation(),
+            Some("-m app -p jvm --main-class com.example.Main --jvm-args=-Xmx2g --port=9090"),
+        )
+        .unwrap();
+        m.run_command(
+            "kt-test",
+            &mock.invocation(),
+            Some("-m app --include-classes com.example.*Test --exclude-tag slow --format=pretty"),
+        )
+        .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(
+            tabs[0].log.args,
+            vec![
+                "run",
+                "-m",
+                "app",
+                "-p",
+                "jvm",
+                "--main-class",
+                "com.example.Main",
+                "--jvm-args=-Xmx2g",
+                "--port=9090"
+            ]
+        );
+        assert_eq!(
+            tabs[1].log.args,
+            vec![
+                "test",
+                "-m",
+                "app",
+                "--include-classes",
+                "com.example.*Test",
+                "--exclude-tag",
+                "slow",
+                "--format=pretty"
+            ]
+        );
+        // 表外选项拒绝（run 无 --include-classes；test 无 --port）。
+        for (id, opts, bad) in [
+            ("kt-run", "--include-classes X", "--include-classes"),
+            ("kt-test", "--port 8080", "--port"),
+        ] {
+            let err = m
+                .run_command(id, &mock.invocation(), Some(opts))
+                .unwrap_err();
+            assert!(err.to_string().contains(bad), "{id}: {err}");
+        }
+        assert_eq!(tabs.len(), 2, "rejected options open no tab");
+    }
+
+    /// `kt-generate-keystore` / `kt-convert` / `kt-jaeger` 选项透传；
+    /// 空 arg 保持原有零参数形态。
+    #[test]
+    fn batch_d_tool_wrappers_pass_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command(
+            "kt-generate-keystore",
+            &mock.invocation(),
+            Some("--keystore-file release.keystore --key-alias android"),
+        )
+        .unwrap();
+        m.run_command(
+            "kt-convert",
+            &mock.invocation(),
+            Some("--pom build/pom.xml --overwrite-existing --enable-compatibility-plugins"),
+        )
+        .unwrap();
+        m.run_command(
+            "kt-jaeger",
+            &mock.invocation(),
+            Some("--preload-existing-traces --jaeger-port 16687 --open-browser=false"),
+        )
+        .unwrap();
+        // 空 arg：零参数形态（向后兼容；同 key 复用，最后一次形态保留）。
+        m.run_command("kt-convert", &mock.invocation(), None)
+            .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 3, "kt-convert reuses its tab key");
+        assert_eq!(
+            tabs[0].log.args,
+            vec![
+                "tool",
+                "generate-keystore",
+                "--keystore-file",
+                "release.keystore",
+                "--key-alias",
+                "android"
+            ]
+        );
+        assert_eq!(
+            tabs[1].log.args,
+            vec![
+                "tool",
+                "jaeger",
+                "--preload-existing-traces",
+                "--jaeger-port",
+                "16687",
+                "--open-browser=false"
+            ]
+        );
+        assert_eq!(tabs[2].log.args, vec!["tool", "convert-project"]);
+        // 表外选项拒绝。
+        let err = m
+            .run_command("kt-jaeger", &mock.invocation(), Some("--pom x"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--pom"), "{err}");
+        let err = m
+            .run_command(
+                "kt-generate-keystore",
+                &mock.invocation(),
+                Some("--overwrite"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--overwrite"), "{err}");
+    }
+
+    /// Batch D 选项表内容锁定：与官方源逐一对应（防回归漂移）。
+    #[test]
+    fn batch_d_option_specs_match_official_tables() {
+        // show modules（ShowModulesCommand.kt:41-57）。
+        assert_eq!(cli::SHOW_MODULES_OPTIONS.flags, &["--format", "--fields"]);
+        assert_eq!(
+            cli::SHOW_MODULES_OPTIONS.value_flags,
+            cli::SHOW_MODULES_OPTIONS.flags
+        );
+        // show settings（moduleFilter：-m/--module + -a/--all-modules flag）。
+        assert_eq!(
+            cli::SHOW_SETTINGS_OPTIONS.flags,
+            &["-m", "--module", "-a", "--all-modules"]
+        );
+        assert_eq!(cli::SHOW_SETTINGS_OPTIONS.value_flags, &["-m", "--module"]);
+        // show dependencies（ShowDependenciesCommand.kt:43-91）。
+        assert_eq!(
+            cli::SHOW_DEPENDENCIES_OPTIONS.flags,
+            &[
+                "-m",
+                "--module",
+                "-a",
+                "--all-modules",
+                "-p",
+                "--platform-group",
+                "--include-tests",
+                "--exclude-tests",
+                "--filter",
+                "--scope"
+            ]
+        );
+        assert_eq!(
+            cli::SHOW_DEPENDENCIES_OPTIONS.value_flags,
+            &[
+                "-m",
+                "--module",
+                "-p",
+                "--platform-group",
+                "--filter",
+                "--scope"
+            ]
+        );
+        // show checks/commands（--plugin/--format + moduleOption）。
+        assert_eq!(
+            cli::SHOW_REPORT_OPTIONS.flags,
+            &["-m", "--module", "--plugin", "--format"]
+        );
+        assert_eq!(
+            cli::SHOW_REPORT_OPTIONS.value_flags,
+            cli::SHOW_REPORT_OPTIONS.flags
+        );
+        // generate-keystore（KeystoreToolCommand.kt:20-35，全取值）。
+        assert_eq!(
+            cli::GENERATE_KEYSTORE_OPTIONS.flags,
+            &[
+                "--properties-file",
+                "--keystore-file",
+                "--keystore-password",
+                "--key-alias",
+                "--key-password",
+                "--dn"
+            ]
+        );
+        assert_eq!(
+            cli::GENERATE_KEYSTORE_OPTIONS.value_flags,
+            cli::GENERATE_KEYSTORE_OPTIONS.flags
+        );
+        // jaeger（JaegerToolCommand.kt:58-74；boolean 的 --open-browser 按取值）。
+        assert_eq!(
+            cli::JAEGER_OPTIONS.flags,
+            &[
+                "--open-browser",
+                "--preload-existing-traces",
+                "--no-preload-existing-traces",
+                "--jaeger-port",
+                "--jaeger-version"
+            ]
+        );
+        assert_eq!(
+            cli::JAEGER_OPTIONS.value_flags,
+            &["--open-browser", "--jaeger-port", "--jaeger-version"]
+        );
+        // convert-project（ConvertProjectCommand.kt:29-42）。
+        assert_eq!(
+            cli::CONVERT_OPTIONS.flags,
+            &[
+                "--pom",
+                "--overwrite-existing",
+                "--enable-compatibility-plugins"
+            ]
+        );
+        assert_eq!(cli::CONVERT_OPTIONS.value_flags, &["--pom"]);
+        // run（RunCommand.kt:66-173）。
+        assert_eq!(
+            cli::RUN_OPTIONS.flags,
+            &[
+                "-m",
+                "--module",
+                "-p",
+                "--platform",
+                "-d",
+                "--device-id",
+                "--wait-for-debugger",
+                "-v",
+                "--variant",
+                "--jvm-args",
+                "--main-class",
+                "--working-dir",
+                "--compose-hot-reload",
+                "--no-compose-hot-reload",
+                "--port",
+                "--open-browser",
+                "--no-open-browser"
+            ]
+        );
+        assert_eq!(
+            cli::RUN_OPTIONS.value_flags,
+            &[
+                "-m",
+                "--module",
+                "-p",
+                "--platform",
+                "-d",
+                "--device-id",
+                "-v",
+                "--variant",
+                "--jvm-args",
+                "--main-class",
+                "--working-dir",
+                "--port"
+            ]
+        );
+        // test（TestCommand.kt:30-170；无裸 --module，只有 --include-module）。
+        assert_eq!(
+            cli::TEST_OPTIONS.flags,
+            &[
+                "-p",
+                "--platform",
+                "--include-test",
+                "--include-classes",
+                "--exclude-classes",
+                "--include-tag",
+                "--exclude-tag",
+                "--jvm-args",
+                "-m",
+                "--include-module",
+                "--exclude-module",
+                "--format",
+                "-v",
+                "--variant"
+            ]
+        );
+        assert_eq!(cli::TEST_OPTIONS.value_flags, cli::TEST_OPTIONS.flags);
+        // 空表：拒绝一切 token。
+        let err = cli::parse_options("--anything", &cli::NO_OPTIONS).unwrap_err();
+        assert!(err.contains("--anything"), "{err}");
+        assert!(cli::parse_options("", &cli::NO_OPTIONS).unwrap().is_empty());
     }
 
     /// P10-W4C/D6-2：hover 接线——$catalog.<key> 引用展开为实际 GAV 文档；

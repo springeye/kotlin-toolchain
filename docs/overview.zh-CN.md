@@ -55,7 +55,7 @@
 
 ## CLI 命令
 
-`Build`（含官方 `-m`/`-p`/`-v` 选项表）、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`、`Jaeger`、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
+`Build`（含官方 `-m`/`-p`/`-v` 选项表）、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`（官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项）、`Jaeger`（官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表）、`Generate Keystore`（`kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储）、`Run Task`（隐藏命令 `kotlin task`，task 名可重复）、带完整官方选项表的 `Run`/`Test`（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）以及六个 `kotlin show` 报表（`Show Modules`/`Show Settings`/`Show Dependencies`/`Show Tasks`/`Show Checks`/`Show Custom Commands`，各自按官方选项表打开日志 tab）、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
 
 ## 权限
 

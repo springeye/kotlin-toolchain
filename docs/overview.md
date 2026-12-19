@@ -105,7 +105,20 @@ is `springeye.kotlin-toolchain`.
 `New Project`, `New Module From Template` (a `module.yaml` skeleton copied
 byte-for-byte from one of the seven official New File templates: JVM
 Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom),
-`Convert Project`, `Jaeger`, custom
+`Convert Project` (with the official `--pom` /
+`--overwrite-existing` / `--enable-compatibility-plugins` options), `Jaeger`
+(with the official `--open-browser` / `--preload-existing-traces` /
+`--jaeger-port` / `--jaeger-version` option table), `Generate Keystore`
+(`kotlin tool generate-keystore` with all six official options; passwords are
+passed straight to the CLI process and never stored by the plugin), `Run Task`
+(the hidden `kotlin task` command with repeatable task names), `Run` and
+`Test` with the full official option tables (`-m`/`-p`/`-d`/`-v`,
+`--main-class`, `--jvm-args`, `--port`, `--include-classes`/`--exclude-classes`,
+`--include-tag`/`--exclude-tag`, `--format`, ...), the six
+`kotlin show` reports (`Show Modules` / `Show Settings` /
+`Show Dependencies` / `Show Tasks` / `Show Checks` /
+`Show Custom Commands`, each opening a log tab with its official option
+table), custom
 `kotlin do` commands, semi-automatic JetBrains Kotlin LSP installation
 (`Install Kotlin LSP`), quick run/test from editor and project-view menus,
 and a `Show Problems` diagnostic entry point.

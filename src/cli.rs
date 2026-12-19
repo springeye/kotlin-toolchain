@@ -168,6 +168,202 @@ pub const DO_OPTIONS: OptionSpec = OptionSpec {
     value_flags: &["-m", "--module", "--project-dir", "--build-dir"],
 };
 
+// ---- Batch D（2026-12-19 parity audit §3.2 CLI wrappers）：剩余官方命令面。
+// 每张表逐项对照官方 Command.kt 源（_ref_kotlin-toolchain tag v0.15.0）；
+// 插件侧只按表透传，不新增/改写 CLI 语义。
+
+/// 空选项表：`kotlin show tasks`（ShowTasksCommand 无任何选项）与
+/// `kotlin task`（TaskCommand 只有位置参数 task names，无选项）共用。
+pub const NO_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[],
+    value_flags: &[],
+};
+
+/// `kotlin show modules`（官方 `ShowModulesCommand.kt:41-57`）：
+/// `--format`（plain|table）、`--fields`（逗号分隔列名）。
+pub const SHOW_MODULES_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["--format", "--fields"],
+    value_flags: &["--format", "--fields"],
+};
+
+/// `kotlin show settings`（官方 `ShowSettingsCommand.kt:21-30` 经
+/// `moduleFilter`）：`-m/--module`（可重复）、`-a/--all-modules`。
+pub const SHOW_SETTINGS_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "-a", "--all-modules"],
+    value_flags: &["-m", "--module"],
+};
+
+/// `kotlin show dependencies`（官方 `ShowDependenciesCommand.kt:43-91`，
+/// 子命令名按字节级核对该源）：
+/// `moduleFilter` 的 `-m/--module`（可重复）+ `-a/--all-modules`、
+/// `-p/--platform-group`（可重复）、`--include-tests`/`--exclude-tests`
+/// （互斥 flag）、`--filter groupId:artifactId`、`--scope compile|runtime`
+/// （可重复）。
+pub const SHOW_DEPENDENCIES_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "-m",
+        "--module",
+        "-a",
+        "--all-modules",
+        "-p",
+        "--platform-group",
+        "--include-tests",
+        "--exclude-tests",
+        "--filter",
+        "--scope",
+    ],
+    value_flags: &[
+        "-m",
+        "--module",
+        "-p",
+        "--platform-group",
+        "--filter",
+        "--scope",
+    ],
+};
+
+/// `kotlin show checks` / `kotlin show commands`（官方
+/// `ShowChecksCommand.kt:31-52` / `ShowCustomCommandsCommand.kt:30-51`，
+/// 两者选项集相同）：`-m/--module`（可重复）、`--plugin`、`--format`。
+pub const SHOW_REPORT_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "--plugin", "--format"],
+    value_flags: &["-m", "--module", "--plugin", "--format"],
+};
+
+/// `kotlin tool generate-keystore`（官方 `KeystoreToolCommand.kt:20-35`）：
+/// 六个取值选项。`--properties-file` 与其余五个互斥（由 CLI 自身裁决）。
+/// 密码选项（--keystore-password/--key-password）由用户随 arg 提供、原样
+/// 传给 CLI 进程，插件不持久化、不读不设任何环境变量。
+pub const GENERATE_KEYSTORE_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--properties-file",
+        "--keystore-file",
+        "--keystore-password",
+        "--key-alias",
+        "--key-password",
+        "--dn",
+    ],
+    value_flags: &[
+        "--properties-file",
+        "--keystore-file",
+        "--keystore-password",
+        "--key-alias",
+        "--key-password",
+        "--dn",
+    ],
+};
+
+/// `kotlin tool jaeger`（官方 `JaegerToolCommand.kt:58-74`）：
+/// `--open-browser`（clikt boolean：请用 `--open-browser=true/false` 形式，
+/// 本表按取值选项处理）、`--preload-existing-traces` /
+/// `--no-preload-existing-traces`（互斥 flag）、`--jaeger-port`、
+/// `--jaeger-version`。位置参数 jaeger_arguments（`--` 之后）不透传。
+pub const JAEGER_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--open-browser",
+        "--preload-existing-traces",
+        "--no-preload-existing-traces",
+        "--jaeger-port",
+        "--jaeger-version",
+    ],
+    value_flags: &["--open-browser", "--jaeger-port", "--jaeger-version"],
+};
+
+/// `kotlin tool convert-project`（官方 `ConvertProjectCommand.kt:29-42`）：
+/// `--pom`（取值）、`--overwrite-existing`、`--enable-compatibility-plugins`
+/// （flag）。
+pub const CONVERT_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--pom",
+        "--overwrite-existing",
+        "--enable-compatibility-plugins",
+    ],
+    value_flags: &["--pom"],
+};
+
+/// `kotlin run`（官方 `RunCommand.kt:66-173`；`-m/-p/-v` 来自共享 option
+/// 助手 modulesOption/platformOptions/buildTypeOption）：`-m/--module`、
+/// `-p/--platform`、`-d/--device-id`、`--wait-for-debugger`（flag）、
+/// `-v/--variant`、`--jvm-args`（可重复取值）、`--main-class`、
+/// `--working-dir`、`--compose-hot-reload`/`--no-compose-hot-reload`（互斥
+/// flag）、`--port`、`--open-browser`/`--no-open-browser`（互斥 flag）。
+/// 位置参数 app_arguments 不透传。
+pub const RUN_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "-m",
+        "--module",
+        "-p",
+        "--platform",
+        "-d",
+        "--device-id",
+        "--wait-for-debugger",
+        "-v",
+        "--variant",
+        "--jvm-args",
+        "--main-class",
+        "--working-dir",
+        "--compose-hot-reload",
+        "--no-compose-hot-reload",
+        "--port",
+        "--open-browser",
+        "--no-open-browser",
+    ],
+    value_flags: &[
+        "-m",
+        "--module",
+        "-p",
+        "--platform",
+        "-d",
+        "--device-id",
+        "-v",
+        "--variant",
+        "--jvm-args",
+        "--main-class",
+        "--working-dir",
+        "--port",
+    ],
+};
+
+/// `kotlin test`（官方 `TestCommand.kt:30-170`）：`-p/--platform`（可重复）、
+/// `--include-test` / `--include-classes` / `--exclude-classes` /
+/// `--include-tag` / `--exclude-tag`（均可重复取值）、`--jvm-args`、
+/// `-m/--include-module` / `--exclude-module`（可重复取值；注意 test 没有
+/// 裸 `-m/--module`）、`--format`（pretty|teamcity）、`-v/--variant`。
+pub const TEST_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "-p",
+        "--platform",
+        "--include-test",
+        "--include-classes",
+        "--exclude-classes",
+        "--include-tag",
+        "--exclude-tag",
+        "--jvm-args",
+        "-m",
+        "--include-module",
+        "--exclude-module",
+        "--format",
+        "-v",
+        "--variant",
+    ],
+    value_flags: &[
+        "-p",
+        "--platform",
+        "--include-test",
+        "--include-classes",
+        "--exclude-classes",
+        "--include-tag",
+        "--exclude-tag",
+        "--jvm-args",
+        "-m",
+        "--include-module",
+        "--exclude-module",
+        "--format",
+        "-v",
+        "--variant",
+    ],
+};
+
 /// Parses a user-supplied option string against an official [`OptionSpec`].
 /// Tokens are split on whitespace; `--flag=value` is one token, and a
 /// value-taking flag may also carry its value as the next token

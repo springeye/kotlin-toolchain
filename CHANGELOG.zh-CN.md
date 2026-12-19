@@ -29,6 +29,32 @@
   如 `com.example.MainKt`（仅 `jvm/app` 门控）。
 - **`kt-publish` 选项**——repository id 之后支持 `-m`/`--module`（可重复）
   与 `--transitive` / `--non-transitive`。
+- **Batch D 命令面** — 剩余 P2 可做的官方 CLI 命令，均为按官方
+  选项表校验的日志 tab 薄封装（证据：官方 `Command.kt` 源码）：
+  - `kt-show-modules` / `kt-show-settings` / `kt-show-dependencies` /
+    `kt-show-tasks` / `kt-show-checks` / `kt-show-commands` — 六个
+    `kotlin show` 报表，含官方选项（`--format`、`--fields`、
+    `-m`/`--module`、`-a`/`--all-modules`、`-p`/`--platform-group`、
+    `--include-tests`/`--exclude-tests`、`--filter`、`--scope`、`--plugin`）。
+  - `kt-task` — 隐藏命令 `kotlin task`，task 名可重复。
+  - `kt-generate-keystore` — `kotlin tool generate-keystore` 全部六个
+    官方选项；密码直传 CLI 进程，插件不存储。
+  - `kt-convert` / `kt-jaeger` 从裸封装升级为完整官方选项表
+    （`--pom`、`--overwrite-existing`、`--enable-compatibility-plugins`；
+    `--open-browser`、`--preload-existing-traces`、`--jaeger-port`、
+    `--jaeger-version`）。
+  - `kt-run` / `kt-test` — `kotlin run` / `kotlin test` 完整官方选项表
+    （`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--working-dir`、
+    `--compose-hot-reload`、`--port`、`--include-test`、
+    `--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、
+    `--include-module`/`--exclude-module`、`--format`），与既有的每模块
+    run/test 配置互补。
+  - 降级不做（按可行性结论为 P3）：`clean-shared-caches`、
+    `data-collection-consent`、`generate-completion`、`ide-integration`
+    （隐藏内部步骤）、`update`、`tool jdk`、`tool klib`、
+    `tool xcode-integration`（隐藏），以及
+    `compose-hot-reload-mcp-server`（阻塞：SDK 1.24 无外部
+    stdio/HTTP 服务监听 API）。
 - **识别 `plugin.yaml`**——共享 Amper 文件门控识别 `plugin.yaml` 与大小写
   混用的 Amper 文件名；`plugin.yaml` 目前仅提供通用 invalid-yaml 诊断
   （plugin schema 支持留待后续批次）。

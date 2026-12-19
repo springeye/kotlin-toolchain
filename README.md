@@ -36,7 +36,7 @@ plugin itself does no compiler integration (see
 
 - **Kotlin Modules tool window** — the project's module tree at a glance.
 - **Project icons** — platform icons per module directory, toolchain logos on config files.
-- **CLI commands** — Build (with the official `-m`/`-p`/`-v` option table), Check, Clean, Package, Publish (with `-m` and `--transitive`/`--non-transitive`), and the rest of the `kotlin` CLI, callable from the IDE.
+- **CLI commands** — Build (with the official `-m`/`-p`/`-v` option table), Check, Clean, Package, Publish (with `-m` and `--transitive`/`--non-transitive`), Convert Project, Jaeger, Generate Keystore, the hidden `kotlin task`, Run and Test with the full official option tables, the six `kotlin show` reports, and the rest of the `kotlin` CLI, callable from the IDE.
 
 ### Creating a project
 

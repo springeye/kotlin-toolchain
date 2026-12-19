@@ -359,14 +359,87 @@ id = "kt-publish"
 title = "Kotlin Toolchain: Publish"
 category = "Kotlin Toolchain"
 
+# Batch D：`kotlin tool convert-project` 官方选项透传（--pom /
+# --overwrite-existing / --enable-compatibility-plugins，官方
+# ConvertProjectCommand.kt:29-42）；arg 为空保持零参数形态。
 [[contributes.commands]]
 id = "kt-convert"
 title = "Kotlin Toolchain: Convert Project"
 category = "Kotlin Toolchain"
 
+# Batch D：`kotlin tool jaeger` 官方选项透传（--open-browser(=bool) /
+# --preload-existing-traces / --no-preload-existing-traces / --jaeger-port /
+# --jaeger-version，官方 JaegerToolCommand.kt:58-74）。
 [[contributes.commands]]
 id = "kt-jaeger"
 title = "Kotlin Toolchain: Jaeger"
+category = "Kotlin Toolchain"
+
+# Batch D：`kotlin tool generate-keystore` 薄封装（--properties-file /
+# --keystore-file / --keystore-password / --key-alias / --key-password / --dn，
+# 官方 KeystoreToolCommand.kt:20-35）。密码由用户随 arg 提供、原样传 CLI
+# 进程，插件不持久化、不读不设环境变量。
+[[contributes.commands]]
+id = "kt-generate-keystore"
+title = "Kotlin Toolchain: Generate Keystore"
+category = "Kotlin Toolchain"
+
+# Batch D：`kotlin task <name…>` 薄封装（官方 TaskCommand hiddenFromHelp；
+# 位置参数 task names 逐 token 校验后透传）。
+[[contributes.commands]]
+id = "kt-task"
+title = "Kotlin Toolchain: Run Task"
+category = "Kotlin Toolchain"
+
+# Batch D：`kotlin run` / `kotlin test` 官方选项透传（run：-m/-p/-d/
+# --wait-for-debugger/-v/--jvm-args/--main-class/--working-dir/--compose-hot-
+# reload/--port/--open-browser，官方 RunCommand.kt:66-173；test：-p/
+# --include-test/--include-classes/--exclude-classes/--include-tag/
+# --exclude-tag/--jvm-args/-m=--include-module/--exclude-module/--format/-v，
+# 官方 TestCommand.kt:30-170）。与 run-kotlin/test-kotlin（动态配置快速
+# 启动）互补：这两个走 CLI 批 + 日志 tab，支持完整官方选项。
+[[contributes.commands]]
+id = "kt-run"
+title = "Kotlin Toolchain: Run (full CLI options)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-test"
+title = "Kotlin Toolchain: Test (full CLI options)"
+category = "Kotlin Toolchain"
+
+# Batch D：六个 `kotlin show` 报表薄封装（官方 ShowCommand 子命令：
+# modules/settings/dependencies/tasks/checks/commands，源
+# show/ShowModulesCommand.kt 等；子命令名经字节级核对）。show 的 IDE 视图
+# 面板（P10）不在本批范围，这里只是 CLI 级报表 + 日志 tab。
+[[contributes.commands]]
+id = "kt-show-modules"
+title = "Kotlin Toolchain: Show Modules"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-settings"
+title = "Kotlin Toolchain: Show Settings"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-dependencies"
+title = "Kotlin Toolchain: Show Dependencies"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-tasks"
+title = "Kotlin Toolchain: Show Tasks"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-checks"
+title = "Kotlin Toolchain: Show Checks"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-commands"
+title = "Kotlin Toolchain: Show Custom Commands"
 category = "Kotlin Toolchain"
 
 # kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
