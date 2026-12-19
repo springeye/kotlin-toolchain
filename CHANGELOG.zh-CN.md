@@ -21,6 +21,12 @@
   保留 `cli-forward`）。
 - **模块目录补全**——`project.yaml` `modules` 列表补全尚未登记的 `//dir`
   模块目录。
+- **修饰符变体补全**——顶层 `dependencies` / `settings` 键补全同时给出
+  官方 `@ModifierAware` 变体：`test-<key>`、`<key>@<platform>` 与
+  `test-<key>@<platform>`（平台取自模块 platforms 与已知平台列表）。
+- **Kotlin mainClass 补全**——`settings.jvm.mainClass` 通过缓存的启发式
+  扫描（模块 `src` / `src@jvm` Kotlin 源码）补全 `fun main` 文件门面类名
+  如 `com.example.MainKt`（仅 `jvm/app` 门控）。
 - **`kt-publish` 选项**——repository id 之后支持 `-m`/`--module`（可重复）
   与 `--transitive` / `--non-transitive`。
 - **识别 `plugin.yaml`**——共享 Amper 文件门控识别 `plugin.yaml` 与大小写
@@ -35,8 +41,10 @@
 - **`kt-init` / `kt-new` 选项表**——拆分为 `INIT_OPTIONS` / `NEW_OPTIONS`：
   `kt-init` 不再重复传 `--target-dir` 并尊重用户给出的值；`kt-new` 拒绝
   init 专属的 `--target-dir`。
-- **测试配置**——移除无人消费的 `--format=teamcity` 参数与
-  `framework = "plugin"` 字段，待后续批次恢复 test-results 解析器时再加回。
+- **测试结果树恢复**——测试配置重新传入 `--format=teamcity` 与
+  `framework = "plugin"`，插件恢复导出 `test_results` provider
+  （`parse` + `select_tests`）：测试运行重新发布测试树，选中测试映射为
+  `--include-classes=<FQN>` 过滤（pretty 输出仍作解析回退）。
 
 ## [0.1.4] - 2026-12-19
 

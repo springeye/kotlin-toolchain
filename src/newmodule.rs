@@ -288,7 +288,7 @@ mod tests {
         // 第一个答案给 pick（模板 key），第二个给 pick_directory（目标目录）。
         mock.answer_next_prompt(Some(&["kotlin-desktop"]));
         mock.answer_next_prompt(Some(&["/proj/feature"]));
-        let mut main = crate::Main;
+        let mut main = crate::Main::default();
         let out = main
             .run_command(COMMAND_ID, &mock.invocation(), None)
             .unwrap()
@@ -310,7 +310,7 @@ mod tests {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.answer_next_prompt(None);
-        let mut main = crate::Main;
+        let mut main = crate::Main::default();
         let out = main
             .run_command(COMMAND_ID, &mock.invocation(), None)
             .unwrap();

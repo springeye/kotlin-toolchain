@@ -125,6 +125,13 @@ fn config_with(
     extra: &[String],
 ) -> PluginExecutionConfiguration {
     let mut args = vec![subcommand.into(), "-m".into(), m.id.clone()];
+    // Test configurations stream machine-readable TeamCity events to the
+    // plugin's `test_results` export (`TestResults::parse`, restored from
+    // P10); `framework = "plugin"` opts into that provider. Pretty output
+    // remains the parser fallback when the flag is absent.
+    if test {
+        args.push("--format=teamcity".into());
+    }
     args.extend(extra.iter().cloned());
     PluginExecutionConfiguration {
         launch: PluginLaunchConfiguration {
@@ -135,11 +142,7 @@ fn config_with(
                 args,
                 cwd: Some(cwd_for(root, m)),
                 test,
-                // P10 removed the test_results provider; until a later batch
-                // restores the teamcity test-tree parser, test output is
-                // plain text and no `--format=teamcity` / `framework="plugin"`
-                // consumer exists (reverted-by-later-batch).
-                framework: None,
+                framework: if test { Some("plugin".into()) } else { None },
             },
             env: Vec::new(),
             debugger: None,
@@ -677,12 +680,16 @@ mod tests {
         assert_eq!(test_app.program, "kotlin");
         assert_eq!(
             test_app.args,
-            vec!["test".to_string(), "-m".to_string(), "app".to_string()]
+            vec![
+                "test".to_string(),
+                "-m".to_string(),
+                "app".to_string(),
+                "--format=teamcity".to_string()
+            ]
         );
         assert!(test_app.test, "test configuration must set test: true");
-        // No test_results provider is registered this batch, so the dead
-        // teamcity flag and framework field were removed.
-        assert_eq!(test_app.framework, None);
+        // The restored `test_results` export consumes teamcity output.
+        assert_eq!(test_app.framework.as_deref(), Some("plugin"));
         assert_eq!(test_app.cwd.as_deref(), Some("proj/app"));
 
         let run_app = &configs[1].launch.config;

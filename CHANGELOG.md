@@ -25,6 +25,14 @@ The Chinese version of this file lives in
   messages keep `cli-forward`).
 - **Module directory completion** — `project.yaml` `modules` lists complete
   `//dir` module directories not already listed.
+- **Modifier-variant completion** — top-level `dependencies` / `settings`
+  key completion also offers the official `@ModifierAware` variants
+  `test-<key>`, `<key>@<platform>` and `test-<key>@<platform>` for the
+  module's platforms plus the known platform list.
+- **Kotlin main-class completion** — `settings.jvm.mainClass` completes
+  `fun main` file-facade names such as `com.example.MainKt` from a cached
+  heuristic scan of the module's `src` / `src@jvm` Kotlin sources (gated to
+  `jvm/app`).
 - **`kt-publish` options** — `-m`/`--module` (repeatable) and
   `--transitive` / `--non-transitive` after the repository id.
 - **`plugin.yaml` recognition** — `plugin.yaml` and mixed-case Amper file
@@ -40,9 +48,12 @@ The Chinese version of this file lives in
 - **`kt-init` / `kt-new` option tables** — split into `INIT_OPTIONS` /
   `NEW_OPTIONS`: `kt-init` no longer passes `--target-dir` twice and honors a
   user-supplied value; `kt-new` rejects the init-only `--target-dir`.
-- **Test configurations** — removed the dead `--format=teamcity` flag and
-  `framework = "plugin"` field until the test-results parser is restored in
-  a later batch.
+- **Test results tree restored** — test configurations request
+  `--format=teamcity` with `framework = "plugin"` again and the plugin
+  exports the `test_results` provider (`parse` + `select_tests`), so test
+  runs publish the test tree and selected tests map to
+  `--include-classes=<FQN>` filtering (pretty output remains the parser
+  fallback).
 
 ## [0.1.4] - 2026-12-19
 
