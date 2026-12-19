@@ -144,6 +144,22 @@ pub const NEW_OPTIONS: OptionSpec = OptionSpec {
     ],
 };
 
+/// `kotlin build`（官方 `BuildCommand.kt:17-32`）：`-m/--module`（可重复，
+/// `moduleOption`）、`-p/--platform`（可重复，`leafPlatformOption`）、
+/// `-v/--variant`（可重复，`buildTypeOption`）。
+pub const BUILD_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "-p", "--platform", "-v", "--variant"],
+    value_flags: &["-m", "--module", "-p", "--platform", "-v", "--variant"],
+};
+
+/// `kotlin publish`（官方 `PublishCommand.kt:58-78`）：`-m/--module`（可重复，
+/// repository-id 是与命令同级的参数，单独解析，不进本表）与
+/// `--transitive` / `--non-transitive`（nullableFlag 互斥由 CLI 自身裁决）。
+pub const PUBLISH_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["-m", "--module", "--transitive", "--non-transitive"],
+    value_flags: &["-m", "--module"],
+};
+
 /// `kotlin do <command>`（P10-W4C，官方 `kotlin do --help` 实测
 /// 2026-12-17）：`-m/--module`（可重复）、`--project-dir`、`--build-dir`。
 /// 自定义命令名本身由调用方校验后透传，不进本表。

@@ -1187,6 +1187,7 @@ impl Plugin for Main {
             "test-kotlin" => run_kotlin(ctx, true),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
             "kt-clean" => clean_command(ctx, arg),
+            "kt-build" => passthrough_batch(ctx, "kt-build", &["build"], arg, &cli::BUILD_OPTIONS),
             "kt-check" => passthrough_batch(ctx, "kt-check", &["check"], arg, &cli::CHECK_OPTIONS),
             "kt-package" => {
                 passthrough_batch(ctx, "kt-package", &["package"], arg, &cli::PACKAGE_OPTIONS)
@@ -1292,13 +1293,16 @@ fn kt_do_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, 
     batch_command(ctx, "kt-do", &refs)
 }
 
-/// P10-W2C/D1-1：`kt-publish <repository-id>` —— 官方 publish 薄封装。
-/// repository-id 直接透传（内置 `mavenCentral` / `mavenGoogle`、iOS 特殊
-/// id `testflight`、以及模块 `repositories` 自定义 id 一律由 CLI 接受）。
-/// App Store Connect 凭据（ASC 三环境变量 / 交互向导）完全不进插件：本命令
-/// 不读不设任何环境变量，凭据留宿主进程环境与 CLI 交互。
+/// P10-W2C/D1-1 + F3：`kt-publish <repository-id> [官方 publish 选项…]` —
+/// 官方 publish 薄封装。repository-id 取首个 token 直接透传（内置
+/// `mavenCentral` / `mavenGoogle`、iOS 特殊 id `testflight`、以及模块
+/// `repositories` 自定义 id 一律由 CLI 接受）；其后的选项按官方
+/// [`cli::PUBLISH_OPTIONS`]（`-m/--module` 可重复、`--transitive` /
+/// `--non-transitive`）校验透传。App Store Connect 凭据（ASC 三环境变量 /
+/// 交互向导）完全不进插件：本命令不读不设任何环境变量，凭据留宿主进程环境
+/// 与 CLI 交互。
 fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let repo = arg
+    let arg = arg
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1308,12 +1312,19 @@ fn publish_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
                     .into(),
             )
         })?;
-    if repo.split_whitespace().count() != 1 {
-        return Err(Error::Invalid(format!(
-            "kt-publish：repository-id 必须是单个参数，收到 {repo:?}"
-        )));
+    let (repo, opts) = match arg.split_once(char::is_whitespace) {
+        Some((r, rest)) => (r, Some(rest.trim())),
+        None => (arg, None),
+    };
+    let mut args: Vec<String> = vec!["publish".into(), repo.into()];
+    if let Some(opts) = opts.filter(|o| !o.is_empty()) {
+        args.extend(
+            cli::parse_options(opts, &cli::PUBLISH_OPTIONS)
+                .map_err(|e| Error::Invalid(format!("kt-publish：{e}")))?,
+        );
     }
-    batch_command(ctx, "kt-publish", &["publish", repo])
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, "kt-publish", &refs)
 }
 
 /// Task 4（P5）+ P10-W2C/D1-3：`kt-init` —— `kotlin init` 薄封装。arg
@@ -2620,11 +2631,73 @@ mod tests {
             .run_command("kt-publish", &mock.invocation(), None)
             .unwrap_err();
         assert!(err.to_string().contains("repository-id"), "{err}");
-        // 多 token 拒绝。
+        // F3: 官方 publish 选项在 repository-id 之后透传（-m 可重复，
+        // --transitive/--non-transitive 互斥语义交 CLI 裁决）。
+        m.run_command(
+            "kt-publish",
+            &mock.invocation(),
+            Some("mavenCentral -m shared -m core --transitive"),
+        )
+        .unwrap()
+        .expect("publish with official options");
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec!["publish", "mavenCentral", "-m", "shared", "-m", "core", "--transitive"]
+        );
+        m.run_command(
+            "kt-publish",
+            &mock.invocation(),
+            Some("mavenCentral --module shared --non-transitive"),
+        )
+        .unwrap()
+        .expect("publish with long module + non-transitive");
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec!["publish", "mavenCentral", "--module", "shared", "--non-transitive"]
+        );
+        // 表外选项拒绝（不再把多余 token 当作多 repository 参数）。
         let err = m
             .run_command("kt-publish", &mock.invocation(), Some("a b"))
             .unwrap_err();
-        assert!(err.to_string().contains("repository-id"), "{err}");
+        assert!(err.to_string().contains("unsupported option"), "{err}");
+    }
+
+    /// §3.1 #1 `kt-build`：复用 batch_command 开 ProcessLog 日志页签，按官方
+    /// BuildCommand 选项表（-m/--module、-p/--platform、-v/--variant）透传；
+    /// 表外选项拒绝且不开新 tab。诊断仍由 show-problems 负责。
+    #[test]
+    fn kt_build_opens_log_tab_with_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main;
+        m.run_command(
+            "kt-build",
+            &mock.invocation(),
+            Some("-m app -p jvm -p android -v debug"),
+        )
+        .unwrap()
+        .expect("kt-build opens a log tab");
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].key, "kt-build");
+        assert_eq!(tabs[0].log.program, "kotlin");
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["build", "-m", "app", "-p", "jvm", "-p", "android", "-v", "debug"]
+        );
+        // No-arg form is plain `kotlin build`.
+        m.run_command("kt-build", &mock.invocation(), None).unwrap();
+        assert_eq!(
+            mock.log_tabs().last().unwrap().log.args,
+            vec!["build".to_string()]
+        );
+        // Unknown option rejected without replacing the tab.
+        let err = m
+            .run_command("kt-build", &mock.invocation(), Some("--nope"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--nope"), "{err}");
+        assert_eq!(mock.log_tabs().len(), 1);
     }
 
     /// P10-W2C/D1-2：clean 的 `old` 快捷形态与官方选项表透传；check/package
