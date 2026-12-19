@@ -26,6 +26,7 @@
 - 对此类 PR 的巡检处理：只做 CI 核查、执行验证门禁并汇报状态。绝不按外部贡献处理：不走贡献者回复流程、不加 `awaiting-*` 标签、不向"作者"自动回复（作者即维护者账号 `springeye` 本身）。
 - 合并 `internal-agent` PR 仍须维护者明确授权，此规则不变。
 - **常设授权（2026-12-19）**：作为上述规则的例外，维护者已常设授权巡检/主实现会话按编号顺序自动合并满足以下条件的 `internal-agent` PR：(a) 精确当前 head SHA 的 CI 检查全部通过；(b) 评审无阻塞性发现。CI 运行后 head 漂移、CI 失败、或任何非 docs/scripts 改动，仍回退为须维护者明确确认。每次合并需将 head SHA 与 merge commit 记入 `prs.json`。
+- `internal-agent` PR（或任何 PR）合并后，巡检删除其在 origin 仓库的 head 分支（该 PR 在 `prs.json` 的记录增加 `branch_deleted` 字段）。跨 fork 托管的 head 跳过；open PR 的分支与 `main` 绝不动；删除失败须记录。若已合并 PR 的分支本就不存在（如合并时已自动删除），记为已删除并核实。
 
 ## 合并确认与标签流转
 
