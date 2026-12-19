@@ -1111,10 +1111,14 @@ pub fn path_value_draft(prefix: &str) -> Option<String> {
 /// Completions for a `//…` value being typed (official
 /// `AmperTemplateCompletionProvider` / `AmperModuleDirectoryCompletionProvider`):
 /// in an `apply` section the project's `*.module-template.yaml` files, in a
-/// dependency section the directories holding a `module.yaml` — both as
-/// `//<root-relative>` full candidates (front-end contract: full candidate
-/// table, prefix filtering left to the front end; the typed section here only
-/// narrows the leading `//` prefix, mirroring `catalog_completions`).
+/// dependency section the directories holding a `module.yaml`, and in
+/// `project.yaml`'s `modules` list the module directories not already listed
+/// (`AmperModuleDirectoryCompletionProvider` serves `isAmperProjectFile` +
+/// tree path `modules.[]`, excluding files already in the project). All
+/// candidates are `//<root-relative>` full candidates (front-end contract:
+/// full candidate table, prefix filtering left to the front end; the typed
+/// section here only narrows the leading `//` prefix, mirroring
+/// `catalog_completions`).
 /// `find` wraps `Project::find_files` (the project.read-granted file glob —
 /// `host::fs::read_dir` needs `fs.read` grants and is unavailable inside the
 /// project).
@@ -1123,6 +1127,7 @@ pub fn path_value_completions(
     draft: &str,
     root: &str,
     doc_path: &str,
+    doc_text: &str,
     find: &dyn Fn(&str, u32) -> Vec<String>,
 ) -> Vec<CompletionItem> {
     let last = parent_path.last().map(String::as_str).unwrap_or("");
@@ -1131,13 +1136,20 @@ pub fn path_value_completions(
     enum Mode {
         Template,
         Module,
+        ProjectModule,
     }
+    let is_project_file = doc_path
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|f| f.eq_ignore_ascii_case("project.yaml"));
     let mode = if base == "apply" {
         Some((
             Mode::Template,
             "**/*.module-template.yaml",
             "module template",
         ))
+    } else if base == "modules" && is_project_file {
+        Some((Mode::ProjectModule, "**/module.yaml", "module directory"))
     } else if DEP_LIST_KEYS.contains(&base) {
         Some((Mode::Module, "**/module.yaml", "module directory"))
     } else {
@@ -1145,6 +1157,52 @@ pub fn path_value_completions(
     };
     let Some((mode, glob, detail)) = mode else {
         return Vec::new();
+    };
+    // `project.yaml modules`: exclude module directories already listed
+    // (official `projectContext.amperModuleFiles.contains(file)` check).
+    let existing_modules: Vec<String> = if matches!(mode, Mode::ProjectModule) {
+        let mut out = Vec::new();
+        let mut in_modules = false;
+        let mut mod_indent = 0usize;
+        for raw in doc_text.lines() {
+            let t = raw.trim_start();
+            let indent = raw.len() - t.len();
+            if !in_modules {
+                if let Some(rest) = t.strip_prefix("modules:") {
+                    in_modules = true;
+                    mod_indent = indent;
+                    let rest = rest.trim();
+                    if rest.starts_with('[') {
+                        let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                        for s in inner.split(',') {
+                            let s = s.split('#').next().unwrap_or(s).trim();
+                            let s = s.trim_matches('"').trim_matches('\'');
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                        in_modules = false;
+                    }
+                }
+                continue;
+            }
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if indent <= mod_indent {
+                break;
+            }
+            if let Some(item) = t.strip_prefix('-') {
+                let item = item.split('#').next().unwrap_or(item).trim();
+                let item = item.trim_matches('"').trim_matches('\'');
+                if !item.is_empty() {
+                    out.push(item.to_string());
+                }
+            }
+        }
+        out
+    } else {
+        Vec::new()
     };
     let root = root.trim_end_matches('/');
     let typed = draft.trim_start_matches('/');
@@ -1156,7 +1214,9 @@ pub fn path_value_completions(
             let rel = match mode {
                 // The directory holding the module.yaml, not the file itself;
                 // a module.yaml at the project root has no `//` reference.
-                Mode::Module => rel.strip_suffix("/module.yaml")?.to_string(),
+                Mode::Module | Mode::ProjectModule => {
+                    rel.strip_suffix("/module.yaml")?.to_string()
+                }
                 Mode::Template => {
                     // Defensive: the glob backend must have honored the
                     // pattern — skip anything that is not a template file
@@ -1170,6 +1230,15 @@ pub fn path_value_completions(
                 }
             };
             if rel.is_empty() {
+                return None;
+            }
+            if matches!(mode, Mode::ProjectModule)
+                && existing_modules.iter().any(|m| {
+                    let m = m.strip_prefix("//").unwrap_or(m);
+                    let m = m.strip_prefix("./").unwrap_or(m);
+                    m.trim_end_matches('/') == rel
+                })
+            {
                 return None;
             }
             Some(rel)
@@ -2604,19 +2673,34 @@ mod tests {
             "//",
             "/proj",
             "/proj/templates/shared.module-template.yaml",
+            "",
             &find,
         );
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["//common.module-template.yaml"]);
         // 依赖站点：只列模块目录（module.yaml 所在目录），项目根本身无 `//` 引用。
         let dep = DEP_LIST_KEYS[0].to_string();
-        let items2 = path_value_completions(&[dep], "//", "/proj", "/proj/app/module.yaml", &find);
+        let items2 = path_value_completions(
+            &[dep],
+            "//",
+            "/proj",
+            "/proj/app/module.yaml",
+            "",
+            &find,
+        );
         let labels2: Vec<&str> = items2.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels2, ["//androidApp", "//shared"]);
         // 其他站点：不触发。
         assert!(
-            path_value_completions(&["product".to_string()], "//", "/proj", "/proj/x", &find)
-                .is_empty()
+            path_value_completions(
+                &["product".to_string()],
+                "//",
+                "/proj",
+                "/proj/x",
+                "",
+                &find
+            )
+            .is_empty()
         );
         // typed 前缀（`//templates`）收窄到对应候选。
         let items3 = path_value_completions(
@@ -2624,10 +2708,23 @@ mod tests {
             "//templates",
             "/proj",
             "/proj/x",
+            "",
             &find,
         );
         assert_eq!(items3.len(), 1);
         assert_eq!(items3[0].label, "//templates/shared.module-template.yaml");
+        // project.yaml modules list: module directories not already listed,
+        // root module excluded (official AmperModuleDirectoryCompletionProvider).
+        let items4 = path_value_completions(
+            &["modules".to_string()],
+            "//",
+            "/proj",
+            "/proj/project.yaml",
+            "modules:\n  - //androidApp\n",
+            &find,
+        );
+        let labels4: Vec<&str> = items4.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels4, ["//shared"]);
     }
 
     #[test]

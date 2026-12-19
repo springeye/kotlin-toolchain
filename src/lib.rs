@@ -436,6 +436,7 @@ impl Providers for Main {
                 &draft,
                 &root,
                 doc.path.as_str(),
+                doc.text.as_str(),
                 &find,
             );
         }
@@ -858,11 +859,63 @@ impl DiagnosticsProvider for Main {
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
             let (feature_state, compose_version) =
-                completion::chain_alias_gates(&doc.text, root.clone(), dir, &read);
-            let mut out = diagnostics_check::check_module_yaml_with_gates(
+                completion::chain_alias_gates(&doc.text, root.clone(), dir.clone(), &read);
+            // Host context for the three offline P1 inspections: catalog
+            // entries, project.yaml modules list, and source-folder presence.
+            let project_text = read(&format!("{}/project.yaml", root.trim_end_matches('/')));
+            let project_modules = project_text
+                .as_ref()
+                .map(|t| diagnostics_check::parse_project_modules(t));
+            let module_dir_rel = if project_text.is_some() {
+                let d = dir.trim_end_matches('/');
+                let r = root.trim_end_matches('/');
+                if d == r {
+                    Some(String::new())
+                } else {
+                    d.strip_prefix(&format!("{r}/")).map(str::to_string)
+                }
+            } else {
+                None
+            };
+            let mut catalog_entries: Vec<(String, String)> = Vec::new();
+            for (name, extract) in [
+                (
+                    "catalog.yaml",
+                    &quickfix::catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+                ),
+                ("libs.versions.toml", &quickfix::catalog_gav_toml),
+            ] {
+                let p = format!("{}/{}", root.trim_end_matches('/'), name);
+                if let Some(text) = read(&p) {
+                    for (k, g) in extract(&text) {
+                        if !catalog_entries.iter().any(|(ek, _)| *ek == k) {
+                            catalog_entries.push((k, g));
+                        }
+                    }
+                }
+            }
+            let source_dir = dir.trim_end_matches('/').to_string();
+            let check_source = |names: &[String]| -> bool {
+                let Some(pj) = handle.as_ref() else {
+                    // No project handle: cannot verify -> do not false-report.
+                    return true;
+                };
+                names.iter().any(|n| {
+                    pj.exists(&format!("{source_dir}/{n}"))
+                        .unwrap_or(false)
+                })
+            };
+            let ctx = diagnostics_check::ModuleContext {
+                catalog_entries: &catalog_entries,
+                project_modules: project_modules.as_deref(),
+                module_dir_rel: module_dir_rel.as_deref(),
+                has_source_folder: Some(&check_source),
+            };
+            let mut out = diagnostics_check::check_module_yaml_with_context(
                 &doc.text,
                 &feature_state,
                 &compose_version,
+                Some(&ctx),
             );
             // Surface YAML parse failures (Task 2 `parse_module_yaml`) as one
             // whole-document error instead of dropping them silently.
@@ -2315,6 +2368,26 @@ mod tests {
         let items3 = m.completion(&doc, Position::new(dep_line as u32 + 1, 6), None);
         let ls3: Vec<String> = items3.iter().map(|i| i.label.clone()).collect();
         assert!(ls3.iter().any(|l| l == "//shared"), "module dirs: {ls3:?}");
+
+        // 4. project.yaml modules list: `//dir` candidates for module
+        // directories not yet listed (AmperModuleDirectoryCompletionProvider).
+        let proj_text = "modules:\n  - //shared\n  - //\n";
+        let proj_doc = Document {
+            path: format!("{root_path}/project.yaml"),
+            language: "yaml".into(),
+            version: 1,
+            text: proj_text.to_string(),
+        };
+        let items4 = m.completion(&proj_doc, Position::new(2, 5), None);
+        let ls4: Vec<String> = items4.iter().map(|i| i.label.clone()).collect();
+        assert!(
+            !ls4.contains(&"//shared".to_string()),
+            "already listed module excluded: {ls4:?}"
+        );
+        assert!(
+            !ls4.contains(&"//".to_string()),
+            "root module not suggested: {ls4:?}"
+        );
     }
 
     #[test]
@@ -2462,6 +2535,50 @@ mod tests {
         mock.refresh_diagnostics(&mut Main);
         let diags = mock.provider_diagnostics()["/proj/app/Module.YAML"].clone();
         assert!(diags.iter().any(|d| d.code.as_deref() == Some("missing-product")));
+    }
+
+    #[test]
+    fn diagnostics_provider_runs_p1_offline_inspections() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - app\n");
+        mock.add_file(
+            "/proj/catalog.yaml",
+            "versions:\n  ktor: io.ktor:ktor-client-core:3.2.0\n",
+        );
+        mock.open_editor(
+            "/proj/shared/module.yaml",
+            "yaml",
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n",
+            &[],
+        );
+        mock.refresh_diagnostics(&mut Main);
+        let codes: Vec<String> = mock.provider_diagnostics()["/proj/shared/module.yaml"]
+            .iter()
+            .map(|d| d.code.clone().unwrap_or_default())
+            .collect();
+        assert!(codes.contains(&"can-convert-to-catalog-version".to_string()), "{codes:?}");
+        assert!(codes.contains(&"empty-module".to_string()), "{codes:?}");
+        assert!(codes.contains(&"module-not-in-project".to_string()), "{codes:?}");
+        // Registered module with a source folder and a catalog ref: clean.
+        let mock2 = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock2.set_project_root(Some("/proj"));
+        mock2.add_file("/proj/project.yaml", "modules:\n  - shared\n");
+        mock2.add_dir("/proj/shared/src");
+        mock2.open_editor(
+            "/proj/shared/module.yaml",
+            "yaml",
+            "product: jvm/app\ndependencies:\n  - $catalog.ktor\n",
+            &[],
+        );
+        mock2.refresh_diagnostics(&mut Main);
+        let codes2: Vec<String> = mock2.provider_diagnostics()["/proj/shared/module.yaml"]
+            .iter()
+            .map(|d| d.code.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(codes2, vec!["missing-wrapper".to_string()]);
     }
 
     #[test]
