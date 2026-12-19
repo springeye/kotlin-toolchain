@@ -132,8 +132,9 @@ jobs:
         run: openidea-plugin check "springeye.kotlin-toolchain-${VERSION}.oiplugin"
 
       - name: Extract release notes from CHANGELOG
-        # Release notes come from the English CHANGELOG.md section matching
-        # the tag version (the Chinese version lives in CHANGELOG.zh-CN.md).
+        # Release notes combine the English CHANGELOG.md and Chinese
+        # CHANGELOG.zh-CN.md sections matching the tag version, under
+        # "## English" and "## 中文" separated by a horizontal rule.
         # No auto-generated "Full Changelog: vA...vB" footer.
         env:
           VERSION: ${{ steps.tag.outputs.version }}
@@ -142,17 +143,34 @@ jobs:
           python3 - "$VERSION" <<'EOF'
           import re, sys
           version = sys.argv[1]
-          text = open("CHANGELOG.md", encoding="utf-8").read()
-          m = re.search(
-              r"(?ms)^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
-              text,
-          )
-          if m and m.group(1).strip():
-              body = m.group(1).strip() + "\n"
+          def section(path):
+              try:
+                  text = open(path, encoding="utf-8").read()
+              except FileNotFoundError:
+                  return None
+              m = re.search(
+                  r"(?ms)^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  text,
+              )
+              return m.group(1).strip() if m and m.group(1).strip() else None
+          en = section("CHANGELOG.md")
+          zh = section("CHANGELOG.zh-CN.md")
+          parts = []
+          if en:
+              parts.append("## English\n\n" + en)
           else:
               print(f"::warning::no CHANGELOG section for {version}, using a placeholder")
-              body = f"Kotlin Toolchain {version}\n\nSee [CHANGELOG.md](https://github.com/springeye/kotlin-toolchain/blob/main/CHANGELOG.md) for details.\n"
-          open("release-notes.md", "w", encoding="utf-8").write(body)
+              parts.append(
+                  "## English\n\n"
+                  + f"Kotlin Toolchain {version}\n\n"
+                  + "See [CHANGELOG.md](https://github.com/springeye/kotlin-toolchain/blob/main/CHANGELOG.md) for details."
+              )
+          if zh:
+              parts.append("## 中文\n\n" + zh)
+          else:
+              print(f"::warning::no CHANGELOG.zh-CN.md section for {version}, publishing only the English notes")
+          body = "\n\n---\n\n".join(parts) + "\n"
+          open("release-notes.md", "w", encoding="utf-8", newline="\n").write(body)
           EOF
 
       - name: Create release and upload asset
