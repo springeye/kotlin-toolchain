@@ -3,6 +3,41 @@
 本文件是 [CHANGELOG.md](CHANGELOG.md) 的中文主版。格式沿用
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 新增
+
+- **离线 P1 inspection**——可转换为 catalog 条目的依赖提示
+  （`AmperCanConvertToCatalogVersion`）、空模块提示
+  （`AmperEmptyModuleInspection`）与未登记进 `project.yaml` 的模块提示
+  （`AmperModuleNotInProject`），沿用官方文案与 WARNING 级别。
+- **快速修复**——Enable Compose support / Enable Compose in module、Add
+  platforms to library、Add platforms [..] to a module dependency、Set
+  empty object as value（空对象值补成 `{ }`）。
+- **`kt-build` 命令**——在日志页签运行 `kotlin build`，透传官方
+  `-m`/`--module`、`-p`/`--platform`、`-v`/`--variant` 选项表。
+- **保存防抖 CLI 诊断**——保存配置文件后 2 秒防抖调度 `kotlin build`；
+  盒式 CLI 诊断携带官方规则 ID 与片段的键值 span 发布（无法映射的消息
+  保留 `cli-forward`）。
+- **模块目录补全**——`project.yaml` `modules` 列表补全尚未登记的 `//dir`
+  模块目录。
+- **`kt-publish` 选项**——repository id 之后支持 `-m`/`--module`（可重复）
+  与 `--transitive` / `--non-transitive`。
+- **识别 `plugin.yaml`**——共享 Amper 文件门控识别 `plugin.yaml` 与大小写
+  混用的 Amper 文件名；`plugin.yaml` 目前仅提供通用 invalid-yaml 诊断
+  （plugin schema 支持留待后续批次）。
+
+### 修复
+
+- **`missing-product` 官方 ID**——改为映射
+  `FrontendDiagnosticId.ProductNotDefined`，不再使用不存在的
+  `MissingProperties` ID。
+- **`kt-init` / `kt-new` 选项表**——拆分为 `INIT_OPTIONS` / `NEW_OPTIONS`：
+  `kt-init` 不再重复传 `--target-dir` 并尊重用户给出的值；`kt-new` 拒绝
+  init 专属的 `--target-dir`。
+- **测试配置**——移除无人消费的 `--format=teamcity` 参数与
+  `framework = "plugin"` 字段，待后续批次恢复 test-results 解析器时再加回。
+
 ## [0.1.4] - 2026-12-19
 
 ### 修复
