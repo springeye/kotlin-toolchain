@@ -79,6 +79,19 @@ conventions) and the [Issue patrol runbook](agent-issue-patrol.md).
   links and evidence. Do not push fixes to the registry branch or merge the
   PR.
 
+## Internal agent PRs
+
+- PRs opened by the lead implementation session carry the `internal-agent`
+  label and an `[agent]` title prefix (future internal branches use the
+  `agent/` prefix). These PRs are internal implementations, not external
+  contributions.
+- Patrol handling for such PRs: verify CI, run the verification gates, and
+  report status ONLY. Never treat them as external contributions: no
+  contributor-reply flow, no `awaiting-*` labels, and no auto-response to the
+  "author" (the author is the maintainer account `springeye` itself).
+- Merging an `internal-agent` PR still requires explicit maintainer
+  authorization, unchanged.
+
 ## Merge confirmation and label lifecycle
 
 - A PR is ready for merge confirmation when review items are resolved,
