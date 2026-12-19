@@ -3,6 +3,18 @@
 本文件是 [CHANGELOG.md](CHANGELOG.md) 的中文主版。格式沿用
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.4] - 2026-12-19
+
+### 修复
+
+- **自动 run/test 配置重新可见**——宿主 run 检测器要求动态配置的
+  `program` 与已 pin 的 `process:` 能力字符串精确匹配；0.1.3 导出了工程
+  wrapper 的绝对路径，永远匹配不到 `process:kotlin`，导致所有导出的配置
+  被宿主静默丢弃。现在配置重新导出已授权的 `kotlin` 程序（匹配
+  `process:kotlin`），带 wrapper 脚本的工程恢复按模块生成 run/test 配置。
+  wrapper 检测仍用于补全的 CLI 版本门控、wrapper 缺失/过旧诊断以及补齐
+  wrapper 脚本的快速修复。
+
 ## [0.1.3] - 2026-12-18
 
 ### 新增

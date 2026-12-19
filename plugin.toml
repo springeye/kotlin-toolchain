@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.3"
+version = "0.1.4"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, automatic run/test configurations, and test output parsing."
@@ -9,6 +9,24 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.4
+
+### English
+Restores the automatically generated run/test configurations for projects
+with Kotlin Toolchain wrapper scripts: the host only lists dynamic
+configurations whose program exactly matches an approved `process:` pin, so
+the run/test entries now use the approved `kotlin` program again instead of
+the project wrapper's absolute path. Wrapper detection stays for version
+hints, missing/outdated wrapper diagnostics and the quick fix that adds
+wrapper scripts. Requires OpenIDEA 0.1.61 or newer.
+
+### 中文
+恢复带 Kotlin Toolchain wrapper 脚本工程的自动 run/test 配置：宿主只列出
+program 与已授权 `process:` pin 精确匹配的动态配置，因此 run/test 条目
+重新使用已授权的 `kotlin` 程序，而不再使用工程 wrapper 的绝对路径。
+wrapper 检测继续用于版本提示、wrapper 缺失/过旧诊断与补齐 wrapper 脚本
+的快速修复。需要 OpenIDEA 0.1.61 或更高版本。
+
 ## 0.1.3
 
 ### English

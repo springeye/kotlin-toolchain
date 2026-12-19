@@ -6,6 +6,20 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The Chinese version of this file lives in
 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## [0.1.4] - 2026-12-19
+
+### Fixed
+
+- **Automatic run/test configurations are visible again** — the host's
+  run detector requires a dynamic configuration's `program` to exactly match
+  a pinned `process:` capability; 0.1.3 exported the project wrapper's
+  absolute path, which never matched `process:kotlin`, so every exported
+  configuration was silently dropped. Configurations now export the
+  approved `kotlin` program again (matching `process:kotlin`), restoring the
+  per-module run/test entries for projects with wrapper scripts. Wrapper
+  detection remains for the completion version gates, missing/outdated
+  wrapper diagnostics and the add-wrapper quick fix.
+
 ## [0.1.3] - 2026-12-18
 
 ### Added
