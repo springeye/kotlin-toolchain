@@ -27,6 +27,7 @@
 //! same generation do no file IO (500 ms host budget).
 
 use crate::completion::variant_tag_items;
+use crate::schema_data::{Kind, find as schema_find};
 use openidea_plugin::host;
 use openidea_plugin::providers::{CompletionItem, CompletionKind};
 
@@ -607,6 +608,25 @@ fn package_of_qn(qn: &str) -> Option<&str> {
 fn plugin_top_keys(cursor_indent: usize) -> Vec<CompletionItem> {
     let pad = " ".repeat(cursor_indent + 2);
     let mut out = Vec::new();
+    // product / description / pluginInfo: MinimalPluginModule declaration
+    // properties (DeclarationOfMinimalPluginModule.kt), mirrored by the
+    // module schema entries in schema_data (pluginInfo gated jvm/amper-plugin).
+    let mut product = CompletionItem::new("product", CompletionKind::Property);
+    product.detail = Some("Defines what should be produced out of the module. Plugin modules must use the `jvm/amper-plugin` product type.".to_string());
+    product.insert_text = format!("product:\n{pad}type: jvm/amper-plugin$0");
+    product.snippet = true;
+    out.push(product);
+    let mut description = CompletionItem::new("description", CompletionKind::Property);
+    description.detail = Some(
+        "The plugin description, shown by tooling on plugin references in configuration files."
+            .to_string(),
+    );
+    out.push(description);
+    let mut plugin_info = CompletionItem::new("pluginInfo", CompletionKind::Property);
+    plugin_info.detail = Some("Current plugin manifest information".to_string());
+    plugin_info.insert_text = format!("pluginInfo:\n{pad}$0");
+    plugin_info.snippet = true;
+    out.push(plugin_info);
     let mut tasks = CompletionItem::new("tasks", CompletionKind::Property);
     tasks.detail = Some(
         "The tasks registered by this plugin. A map from task name to task registration data."
@@ -686,6 +706,146 @@ fn task_name_items(names: &[String]) -> Vec<CompletionItem> {
         .collect()
 }
 
+/// `pluginInfo:` nested keys from the schema fact source
+/// (`N_PluginDeclarationSchema`: id / deprecated description / settingsClass).
+fn plugininfo_keys() -> Vec<CompletionItem> {
+    let mut out = Vec::new();
+    for key in ["id", "description", "settingsClass"] {
+        let entry = schema_find(&["pluginInfo"], key);
+        let mut it = CompletionItem::new(key, CompletionKind::Property);
+        it.detail = entry.map(|e| e.doc.to_string());
+        if key == "description" {
+            // Officially deprecated in favor of the top-level description
+            // (PluginDeclarationSchema @DeprecatedSchema, warning only).
+            it.detail = Some(
+                "Deprecated: use the top-level `description` instead. This field will be removed in a future version."
+                    .to_string(),
+            );
+        }
+        out.push(it);
+    }
+    out
+}
+
+/// `product:` block keys (MinimalPluginModule declares only the product node;
+/// `type` carries the product-type enum).
+fn product_block_keys() -> Vec<CompletionItem> {
+    let mut it = CompletionItem::new("type", CompletionKind::Property);
+    it.detail = Some(
+        "Defines what should be produced out of the module. Plugin modules must use the `jvm/amper-plugin` product type.".to_string(),
+    );
+    vec![it]
+}
+
+/// `product.type` enum values from the schema (`Kind::Enum`); plugin modules
+/// must use `jvm/amper-plugin` (UnexpectedPluginProductType otherwise).
+fn product_type_values() -> Vec<CompletionItem> {
+    match schema_find(&["product"], "type") {
+        Some(e) => match e.kind {
+            Kind::Enum(values) => values
+                .iter()
+                .map(|v| {
+                    let mut it = CompletionItem::new(v, CompletionKind::Value);
+                    it.detail = Some("product type".to_string());
+                    it
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// `generated:` block keys (DeclarationOfGenerated properties).
+fn generated_keys() -> Vec<CompletionItem> {
+    ["cinteropDefinitions", "resources", "sources"]
+        .into_iter()
+        .map(|k| {
+            let mut it = CompletionItem::new(k, CompletionKind::Property);
+            it.detail = Some(
+                "Specifies generated entities to be contributed to the module's build.".to_string(),
+            );
+            it
+        })
+        .collect()
+}
+
+/// `checks:` / `commands:` list-item mapping keys (DeclarationOfCustomCheck /
+/// DeclarationOfCustomCommand): `name` defaults to the `performedBy` task.
+fn check_command_item_keys() -> Vec<CompletionItem> {
+    let mut name = CompletionItem::new("name", CompletionKind::Property);
+    name.detail = Some(
+        "The name of this check/command. Defaults to the task name specified in 'performedBy'."
+            .to_string(),
+    );
+    let mut performed = CompletionItem::new("performedBy", CompletionKind::Property);
+    performed.detail = Some("The name of the task that performs this check/command.".to_string());
+    vec![name, performed]
+}
+
+/// Action-parameter keys for the chosen task action: the qualified name comes
+/// from the task's `action: !<qn>` line; parameters were scanned from the
+/// `@TaskAction` function signature (batch C). Unknown actions yield nothing
+/// (their parameter keys are defined by the action class).
+fn action_param_items(
+    doc_text: &str,
+    line_idx: usize,
+    actions: &[TaskAction],
+) -> Vec<CompletionItem> {
+    // Last `action: !<qn>` line above the caret belonging to this task block.
+    let mut qn: Option<String> = None;
+    for line in doc_text.lines().take(line_idx) {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("action:") {
+            let v = rest.trim();
+            if let Some(tag) = v.strip_prefix('!') {
+                let name: String = tag
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
+                    .collect();
+                if !name.is_empty() {
+                    qn = Some(name);
+                }
+            }
+        }
+    }
+    let Some(qn) = qn else {
+        return Vec::new();
+    };
+    actions
+        .iter()
+        .find(|a| a.qualified_name == qn)
+        .map(|a| {
+            a.params
+                .iter()
+                .map(|p| {
+                    let mut it = CompletionItem::new(p, CompletionKind::Property);
+                    it.detail = Some(format!("{qn} parameter"));
+                    it
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Qualified name of the task action tagged on `line` (`action: !<qn>`),
+/// if any.
+fn is_task_name_reference_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = t.strip_prefix("- ").unwrap_or(t).trim_start();
+    if let Some(after) = t.strip_prefix("performedBy:") {
+        let _ = after;
+        return true;
+    }
+    if let Some(after) = t.strip_prefix("name:") {
+        // `name` defaults to the performedBy task name, so the value is a
+        // task-name reference too.
+        let _ = after;
+        return true;
+    }
+    false
+}
+
 /// Section (top-level unindented key) owning line `line_idx`.
 fn top_level_section(doc_text: &str, line_idx: usize) -> Option<String> {
     let mut section = None;
@@ -739,16 +899,6 @@ fn plugin_parent_path(doc_text: &str, line_idx: usize, cursor_indent: usize) -> 
     }
     stack.retain(|(ind, _)| *ind < cursor_indent);
     stack.into_iter().map(|(_, k)| k).collect()
-}
-
-fn is_task_name_reference_line(line: &str) -> bool {
-    let t = line.trim_start();
-    let t = t.strip_prefix("- ").unwrap_or(t).trim_start();
-    if let Some(after) = t.strip_prefix("performedBy:") {
-        let _ = after;
-        return true;
-    }
-    false
 }
 
 /// `plugin.yaml` completion entry point (all provider behaviours in this
@@ -816,6 +966,25 @@ pub fn completions(
         if parent.len() == 2 && parent[0] == "tasks" {
             return task_subkeys(cursor_indent);
         }
+        // Batch F: schema-model nested keys.
+        if parent.len() == 1 && parent[0] == "pluginInfo" {
+            return plugininfo_keys();
+        }
+        if parent.len() == 1 && parent[0] == "product" {
+            return product_block_keys();
+        }
+        if parent.len() == 1 && parent[0] == "generated" {
+            return generated_keys();
+        }
+        // Action parameters (chosen `!<action>` defines the keys).
+        if parent.len() >= 3 && parent[0] == "tasks" && parent.last() == Some(&"action".to_string())
+        {
+            return action_param_items(doc_text, line_idx, &actions);
+        }
+        // checks/commands item mapping keys (continuation lines under `- `).
+        if parent.len() == 2 && matches!(parent[0].as_str(), "checks" | "commands") {
+            return check_command_item_keys();
+        }
         if parent.len() == 1 && matches!(parent[0].as_str(), "checks" | "commands") {
             if trimmed.starts_with('-') {
                 return task_name_items(&declared_task_names(doc_text));
@@ -825,6 +994,16 @@ pub fn completions(
         if parent.is_empty() {
             return plugin_top_keys(cursor_indent);
         }
+    }
+
+    // 3b. `product.type` value completion (schema enum; plugin modules must
+    // use jvm/amper-plugin).
+    if let Some((key, rest)) = trimmed.split_once(':')
+        && key.trim() == "type"
+        && section.as_deref() == Some("product")
+    {
+        let _ = rest;
+        return product_type_values();
     }
 
     // 4. `action:` value on a typed line whose parent path may not include
@@ -1043,7 +1222,77 @@ mod tests {
             &read,
         );
         let top_labels: Vec<String> = top.iter().map(|i| i.label.clone()).collect();
-        assert_eq!(top_labels, vec!["tasks", "checks", "commands", "generated"]);
+        assert_eq!(
+            top_labels,
+            vec![
+                "product",
+                "description",
+                "pluginInfo",
+                "tasks",
+                "checks",
+                "commands",
+                "generated"
+            ]
+        );
+        // pluginInfo nested keys come from the schema fact source.
+        let pi = completions(
+            &doc_path,
+            "pluginInfo:\n  ",
+            1,
+            "  ",
+            root,
+            (0, 15, 0),
+            generation,
+            &find,
+            &read,
+        );
+        let pi_labels: Vec<String> = pi.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(pi_labels, vec!["id", "description", "settingsClass"]);
+        assert!(pi[1].detail.as_deref().unwrap_or("").contains("Deprecated"));
+        // product.type value completion offers the schema enum values.
+        let pt = completions(
+            &doc_path,
+            "product:\n  type: ",
+            1,
+            "  type: ",
+            root,
+            (0, 15, 0),
+            generation,
+            &find,
+            &read,
+        );
+        assert!(pt.iter().any(|i| i.label == "jvm/amper-plugin"));
+        // generated block keys.
+        let gen_items = completions(
+            &doc_path,
+            "generated:\n  ",
+            1,
+            "  ",
+            root,
+            (0, 15, 0),
+            generation,
+            &find,
+            &read,
+        );
+        let gen_labels: Vec<String> = gen_items.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(
+            gen_labels,
+            vec!["cinteropDefinitions", "resources", "sources"]
+        );
+        // checks item mapping keys (continuation under `- performedBy:`).
+        let cc = completions(
+            &doc_path,
+            "tasks:\n  say:\n    action: !org.example.sayHello {}\nchecks:\n  - performedBy: say\n    ",
+            5,
+            "    ",
+            root,
+            (0, 15, 0),
+            generation,
+            &find,
+            &read,
+        );
+        let cc_labels: Vec<String> = cc.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(cc_labels, vec!["name", "performedBy"]);
         let sub = completions(
             &doc_path,
             "tasks:\n  say:\n    ",

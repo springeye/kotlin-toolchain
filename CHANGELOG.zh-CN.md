@@ -37,8 +37,22 @@
   与既有的每模块 run/test 配置互补。隐藏的内部命令按可行性结论不提供
   （如 `clean-shared-caches`、`data-collection-consent`、`tool jdk`）。
 - **识别 `plugin.yaml`**——编辑器现在把 `plugin.yaml`（以及大小写混用的 Amper
-  文件名）当作 Amper 文件。完整 schema 支持留待后续；当前先提供通用 YAML
-  错误检查。
+  文件名）当作 Amper 文件，提供通用 YAML 错误检查以及下述插件面支持。
+- **`plugin.yaml` 离线检查**——插件清单随手输入即被检查：产品类型必须是
+  `jvm/amper-plugin`；没有 tasks 的插件会被提示（启用后不会有任何效果）；
+  `checks` / `commands` 中的任务名引用必须指向已声明的任务；重复的
+  check/command 名称会被报告；未知键会被标记；已废弃的 `markOutputsAs`
+  任务属性会建议改用顶层 `generated:` 块。消息采用官方措辞与规则 ID
+  （`UnexpectedPluginProductType`、`PluginDoesntRegisterAnyTasks`、
+  `InvalidCheckerTaskName`、`ConflictingCheckNames`、
+  `ConflictingCommandNames`）。
+- **`plugin.yaml` schema 补全**——插件清单键现在可补全：顶层
+  `product` / `description` / `pluginInfo` 键、`pluginInfo` 子键（`id`、
+  已废弃的 `description`、`settingsClass`）、`product.type` 的取值、
+  `generated` 分类、`checks` / `commands` 条目键（`name` /
+  `performedBy`），以及所选任务 action 的参数键。
+- **任务 action 标签折叠**——`plugin.yaml` 中过长的
+  `action: !<qualifiedName>` 标签折叠为 `!<lastSegment>`，与官方插件一致。
 - **插件任务编写支持**——`plugin.yaml` 现在补全顶层插件键、`tasks:` 下的任务
   模板（来自插件模块的 `@TaskAction` 声明）、任务子键，以及 `checks` /
   `commands` 列表与 `performedBy:` 值中的任务名引用。

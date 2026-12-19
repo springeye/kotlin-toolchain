@@ -49,8 +49,26 @@ The Chinese version of this file lives in
   scope per the feasibility verdict (e.g. `clean-shared-caches`,
   `data-collection-consent`, `tool jdk`).
 - **`plugin.yaml` is recognized** — the editor now treats `plugin.yaml` (and
-  mixed-case Amper file names) as Amper files. Full schema support comes later;
-  for now the file gets generic YAML error checking.
+  mixed-case Amper file names) as Amper files, with generic YAML error
+  checking plus the plugin surface below.
+- **Offline `plugin.yaml` checks** — plugin manifests are checked as you
+  type: the product type must be `jvm/amper-plugin`, a plugin without
+  tasks is flagged (it would have no effect), task-name references in
+  `checks` / `commands` must point at declared tasks, duplicate
+  check/command names are reported, unknown keys are marked, and the
+  deprecated `markOutputsAs` task property suggests the top-level
+  `generated:` block instead. Messages use the official wording and
+  rule IDs (`UnexpectedPluginProductType`, `PluginDoesntRegisterAnyTasks`,
+  `InvalidCheckerTaskName`, `ConflictingCheckNames`,
+  `ConflictingCommandNames`).
+- **`plugin.yaml` schema completion** — plugin manifest keys now complete:
+  `product` / `description` / `pluginInfo` top-level keys, the
+  `pluginInfo` sub-keys (`id`, deprecated `description`, `settingsClass`),
+  the `product.type` values, the `generated` categories, `checks` /
+  `commands` item keys (`name` / `performedBy`), and the parameter keys
+  of the chosen task action.
+- **Task action tag folding** — long `action: !<qualifiedName>` tags in
+  `plugin.yaml` fold to `!<lastSegment>`, like the official plugin.
 - **Plugin task authoring support** — `plugin.yaml` now completes the top-level
   plugin keys, task templates under `tasks:` (collected from the plugin module's
   `@TaskAction` declarations), task sub-keys, and task-name references in

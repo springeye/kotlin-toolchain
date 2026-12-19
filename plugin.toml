@@ -284,6 +284,11 @@ languages = ["yaml"]
 kinds = ["diagnostics"]
 languages = ["yaml"]
 
+# plugin.yaml task-action tag folding (AmperTaskActionTypeFoldingBuilder).
+[[contributes.providers]]
+kinds = ["folding"]
+languages = ["yaml"]
+
 [[contributes.providers]]
 # Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
 kinds = ["definition"]
