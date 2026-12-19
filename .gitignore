@@ -13,3 +13,4 @@
 __pycache__/
 *.oiplugin
 *.key
+scripts/watch-prs-issues.snapshot.json
