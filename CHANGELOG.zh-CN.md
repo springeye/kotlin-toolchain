@@ -10,6 +10,14 @@
 - **运行配置自动刷新**——新增、删除或修改模块（`module.yaml` /
   `project.yaml`）后，IDE 的运行配置列表会自动更新，无需再重启宿主才能看到
   新模块的运行/测试入口。
+- **wrapper 脚本保持最新**——「Add Kotlin wrapper scripts」快速修复现在可以
+  直接从 JetBrains 发行镜像（与官方插件同一渠道）钉住渠道上最新的稳定版
+  Kotlin Toolchain CLI，而不是插件自带的版本。这需要一项可选权限
+  （`net:cache-redirector.jetbrains.com`）；未授权或离线时，快速修复照旧
+  写入内置脚本——它永远可用。
+- **更聪明的版本提示**——当工程 CLI 版本比插件建模的版本旧时，提示文案现在
+  会一并告诉你渠道上最新的稳定版是多少（来自同一可选获取的缓存；编辑器
+  自身绝不主动联网）。
 - **Find Usages 与跨文件导航**——引用现在跨文件生效：`$catalog.ktor` /
   `$libs.…` 依赖引用、`//模块` 与模板文件路径、`project.yaml` 里的裸模块名、
   `product.type` 枚举值都能跳到声明处（例如 `catalog.yaml` 里键所在行，或

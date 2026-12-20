@@ -30,7 +30,7 @@ plugin itself does no compiler integration (see
 
 - **Run / test configurations** — one per module, generated from your YAML. Test runs stream TeamCity events into the IDE test tree, with selected-test filtering mapped to `--include-classes`.
 - **Build diagnostics** — `kotlin build` errors land in the editor, per file: on demand via `Show Problems` and automatically after a 2-second debounced save of config files, carrying official rule IDs and the boxed snippet's value span (unmapped messages keep `cli-forward`).
-- **Wrapper support** — wrapper scripts (`kotlin` / `kotlin.bat`) are recognized for pinned-CLI version hints, missing/outdated wrapper diagnostics, and a quick fix. Run/test configurations execute the approved `kotlin` program (you can optionally override `process:kotlin` to the project wrapper in Settings → Plugins).
+- **Wrapper support** — wrapper scripts (`kotlin` / `kotlin.bat`) are recognized for pinned-CLI version hints, missing/outdated wrapper diagnostics, and a quick fix; when the optional network grant is given, the quick fix fetches the newest stable CLI release from the JetBrains distribution mirror and stamps the scripts with that version (embedded templates as fallback). Run/test configurations execute the approved `kotlin` program (you can optionally override `process:kotlin` to the project wrapper in Settings → Plugins).
 
 ### Managing the project
 
@@ -149,9 +149,11 @@ Declared in `plugin.toml`, requested at install time:
 | `storage` (required) | Persisting published-diagnostics state between runs |
 | `code.semantics` (optional) | LSP-first definition/hover for `.kt` files via the host language server; silently degrades to a built-in single-file fallback when absent |
 | `process:powershell` (optional) | Semi-automatic install of the JetBrains Kotlin LSP (`Kotlin Toolchain: Install Kotlin LSP` command): the host's PowerShell downloads the official Apache-2.0 distribution from download.jetbrains.com, verifies its SHA-256 and extracts it into the plugin's private directory — the wasm sandbox cannot spawn processes or unzip 368MB-class archives itself. Without the grant the command prints manual install instructions and nothing else is affected |
+| `net:cache-redirector.jetbrains.com` (optional) | Runtime wrapper version fetch (the official plugin's `ConfigureAmperFix` chain): reads `maven-metadata.xml` and the dist `.sha256` sidecar for `org.jetbrains.kotlin:kotlin-cli` from the JetBrains distribution mirror, so "Add Kotlin wrapper scripts" can pin the newest stable CLI release instead of the version this plugin shipped with. GETs are read-only, bounded (2 s each), memoized, and run only when you pick the quick fix — never in the background. Without the grant the quick fix falls back to the embedded byte-identical templates and nothing else changes |
 
-No network access from the plugin itself (the optional download above is
-performed by the host's PowerShell on the user's behalf). No telemetry.
+No telemetry. The only plugin-side network traffic is the two read-only
+GETs above, and only when you trigger the wrapper quick fix with the
+capability granted.
 
 The New Project wizard generator derives no capabilities: creating the
 skeleton only writes project files (under the IDE's own New Project flow) and
