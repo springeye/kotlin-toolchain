@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.4"
+version = "0.1.5"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,46 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.5
+
+### English
+- Wrapper scripts stay current: the "Add Kotlin wrapper scripts" quick fix can
+  pin the newest stable Kotlin Toolchain CLI release from the official
+  distribution mirror (one narrow optional permission,
+  `net:cache-redirector.jetbrains.com`; without it, or offline, it writes the
+  built-in scripts as before). The outdated-version hint also names the newest
+  channel release.
+- Run/test configurations refresh automatically when modules or `project.yaml`
+  change — no host restart needed.
+- Full `plugin.yaml` support: completion, offline checks and folding for
+  plugin manifests.
+- Find Usages and Rename now work across files (`$catalog`/`$libs` references,
+  `//path` references, bare module names, `product.type` values) via a
+  project-wide document index.
+- Sixteen new quick fixes and three new offline inspections, with the
+  official wording.
+- The full official CLI command set is available as log-tab commands:
+  six `kotlin show` reports, task runs, keystore generation, project
+  conversion, Jaeger tracing, and `kotlin run`/`kotlin test` with the
+  complete official options.
+- Deeper completion: module paths, test/target key variants, and JVM
+  `mainClass` suggestions.
+
+### 中文
+- wrapper 脚本保持最新：「Add Kotlin wrapper scripts」快速修复可从官方发行
+  镜像钉住最新稳定版 Kotlin Toolchain CLI（需一项最窄可选权限
+  `net:cache-redirector.jetbrains.com`；未授权或离线时照旧写内置脚本）。
+  版本过旧提示同时显示渠道上的最新稳定版。
+- run/test 配置随模块或 `project.yaml` 变更自动刷新，无需重启宿主。
+- 完整支持 `plugin.yaml`：插件清单的补全、离线检查与折叠。
+- Find Usages 与 Rename 跨文件生效（`$catalog`/`$libs` 引用、`//path` 引用、
+  裸模块名、`product.type` 枚举值），底层为全项目文档索引。
+- 新增 16 个快速修复与 3 项离线检查，沿用官方文案。
+- 官方 CLI 命令集全部可用（日志页签命令）：六个 `kotlin show` 报表、
+  task 运行、keystore 生成、工程转换、Jaeger 追踪，以及选项齐全的
+  `kotlin run`/`kotlin test`。
+- 补全更深：模块路径、test/target 键变体、JVM `mainClass` 建议。
+
 ## 0.1.4
 
 ### English
