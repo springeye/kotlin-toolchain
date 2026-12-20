@@ -7,6 +7,25 @@
 
 ### 新增
 
+- **抽取顶层段为新模板**——光标放在 `module.yaml` 的顶层段上，新增的
+  "Create a new template" 文件动作会在项目根创建
+  `template.module-template.yaml`（已存在则依次尝试 `template1…`，取首个
+  空闲名字），把该段移入模板，并按正确的相对路径补上 `apply` 引用。
+- **补齐 Compose 依赖**——光标放在 `$compose.*` 依赖项上时，插件现在会
+  提供按官方清单补齐的动作（`$compose.foundation`、`$compose.material3`，
+  JVM/KMP 模块再加 `$compose.desktop.currentOs`），只补缺失的条目。
+- **修正错误的主类**——当 `settings.jvm.mainClass` 与扫描到的入口类
+  不一致但足够接近（拼写距离 ≤ 2）时，提供 "Set main class to …" 快速
+  修复，改写为最近候选。
+- **主类补全支持 Java 入口**——`settings.jvm.mainClass` 补全现在也会
+  扫描 `.java` 源码中的 `public static void main`，Java 类与 Kotlin
+  `MainKt` 候选一起给出。
+- **生成 keystore.properties 脚手架**——光标在 Android `signing:` 配置
+  内时，"Generate keystore.properties" 文件动作会按官方四键（`storeFile`、
+  `storePassword`、`keyAlias`、`keyPassword`，不含任何真实密码）创建
+  脚手架，并附注释指向 `kotlin tool generate-keystore` 用于生成真正的
+  keystore。
+
 - **Run Anything（`Ctrl Ctrl`）支持**——在 Run Anything 对话框输入
   `kotlin run -m <模块>`（或选择 `kotlin test -m app` 之类的候选项），
   即可列出并启动本工程的 Toolchain run/test 配置。对齐官方 Amper 插件

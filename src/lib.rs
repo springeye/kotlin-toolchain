@@ -3014,6 +3014,12 @@ mod tests {
             &format!("{root}/app/src@jvm/Entry.kt"),
             "package com.example.jvm\nsuspend fun main() {}\n",
         );
+        // Java candidates (AmperJavaMainClassCompletionProvider heuristic)
+        // merge into the same list.
+        mock.add_file(
+            &format!("{root}/app/src/JavaApp.java"),
+            "package com.example;\n\npublic class JavaApp {\n    public static void main(String[] args) {\n    }\n}\n",
+        );
         let text = "product: jvm/app\nsettings:\n  jvm:\n    mainClass: ";
         let doc = Document {
             path: format!("{root}/app/module.yaml"),
@@ -3031,6 +3037,10 @@ mod tests {
         assert!(
             ls.contains(&"com.example.jvm.EntryKt".to_string()),
             "src@jvm main class must be offered: {ls:?}"
+        );
+        assert!(
+            ls.contains(&"com.example.JavaApp".to_string()),
+            "Java main class must be offered: {ls:?}"
         );
         // Non-jvm/app modules are gated out (settings.jvm.mainClass hidden).
         let lib_doc = Document {

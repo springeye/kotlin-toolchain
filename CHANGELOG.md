@@ -10,6 +10,27 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **Extract a section into a new template** — with the cursor on a top-level
+  section of `module.yaml`, the new "Create a new template" file action
+  creates `template.module-template.yaml` (or `template1…`, picking the
+  first free name) at the project root, moves the section into it, and adds
+  the `apply` reference with the correct relative path.
+- **Add Compose dependencies** — with the cursor on a `$compose.*` dependency,
+  the plugin now offers to append the official Compose dependency set
+  (`$compose.foundation`, `$compose.material3` and, for JVM/KMP modules,
+  `$compose.desktop.currentOs`), only the entries that are still missing.
+- **Fix an invalid main class** — when `settings.jvm.mainClass` does not
+  match a scanned entry point but is close to one (typo distance ≤ 2), a
+  "Set main class to …" quick fix replaces it with the nearest candidate.
+- **Java entry points in main-class completion** — `settings.jvm.mainClass`
+  completion now also scans `.java` sources for `public static void main`
+  and offers the Java class alongside the Kotlin `MainKt` candidates.
+- **Generate a keystore properties scaffold** — with the cursor in the
+  Android `signing:` settings, a "Generate keystore.properties" file action
+  creates the official four-key scaffold (`storeFile`, `storePassword`,
+  `keyAlias`, `keyPassword`, no real passwords) with a comment pointing to
+  `kotlin tool generate-keystore` for creating the actual keystore.
+
 - **Run Anything support (`Ctrl Ctrl`)** — typing `kotlin run -m <module>`
   (or picking a suggestion like `kotlin test -m app`) in the Run Anything
   dialog now lists and starts the project's Toolchain run/test
