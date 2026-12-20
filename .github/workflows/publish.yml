@@ -216,6 +216,14 @@ jobs:
           echo "SHA256=$(cut -d' ' -f1 pkg.sha256)" >> "$GITHUB_ENV"
 
       - name: Append version to registry fork
+        id: append
+        # The registry (l0ng-ai/openidea-plugins) may receive concurrent
+        # publisher PRs; branching off a stale fork clone made PR #912 conflict
+        # with #892. Each attempt therefore:
+        #   1. fetches upstream main fresh and bases the branch on it,
+        #   2. skips entirely if the version is already registered (idempotent
+        #      re-dispatch), else re-appends the entry,
+        #   3. pushes; on rejection, retries from a fresh fetch (up to 3).
         env:
           TAG: ${{ needs.release.outputs.tag }}
           VERSION: ${{ needs.release.outputs.version }}
@@ -228,10 +236,18 @@ jobs:
           gh auth setup-git
           git config user.name "springeye-publish-bot"
           git config user.email "actions@users.noreply.github.com"
-          git checkout -b "publish/${VERSION}" 2>/dev/null || git checkout "publish/${VERSION}"
-
+          git remote add upstream https://github.com/l0ng-ai/openidea-plugins.git
+          branch="publish/${VERSION}"
           entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
-          python3 - "$VERSION" "$entry_url" "$SHA256" <<'EOF'
+
+          attempt=1
+          while true; do
+            # Never append against a stale main: fetch upstream at the moment
+            # of the append, not from the initial clone.
+            git fetch upstream main
+            git checkout -B "$branch" upstream/main
+
+            out="$(python3 - "$VERSION" "$entry_url" "$SHA256" <<'EOF'
           import sys
           version, url, sha256 = sys.argv[1], sys.argv[2], sys.argv[3]
           path = "plugins/springeye.kotlin-toolchain.toml"
@@ -240,17 +256,36 @@ jobs:
           except FileNotFoundError:
               raise SystemExit(f"{path} missing: run the first-time publisher registration by hand first")
           if f'version = "{version}"' in text:
-              raise SystemExit(f"version {version} is already registered")
-          entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\nsha256 = "{sha256}"\n'
-          open(path, "a", encoding="utf-8", newline="\n").write(entry)
-          print(f"appended {version}")
+              print("SKIP")
+          else:
+              entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\nsha256 = "{sha256}"\n'
+              open(path, "a", encoding="utf-8", newline="\n").write(entry)
+              print("APPEND")
           EOF
+          )"
+            if [ "$out" = "SKIP" ]; then
+              echo "::notice::version ${VERSION} is already registered in the registry; skipping branch push and PR"
+              echo "result=skipped" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
 
-          git add plugins/springeye.kotlin-toolchain.toml
-          git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
-          git push --force origin "publish/${VERSION}"
+            git add plugins/springeye.kotlin-toolchain.toml
+            git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
+            if git push --force-with-lease origin "$branch"; then
+              echo "result=appended" >> "$GITHUB_OUTPUT"
+              break
+            fi
+
+            if [ "$attempt" -ge 3 ]; then
+              echo "::error::registry append failed after ${attempt} attempts (upstream main kept advancing)"
+              exit 1
+            fi
+            echo "::notice::push of ${branch} rejected; retrying against a fresh upstream fetch (attempt ${attempt})"
+            attempt=$((attempt + 1))
+          done
 
       - name: Create registry PR
+        if: steps.append.outputs.result != 'skipped'
         env:
           TAG: ${{ needs.release.outputs.tag }}
           VERSION: ${{ needs.release.outputs.version }}
