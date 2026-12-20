@@ -8,6 +8,19 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Run Anything support (`Ctrl Ctrl`)** — typing `kotlin run -m <module>`
+  (or picking a suggestion like `kotlin test -m app`) in the Run Anything
+  dialog now lists and starts the project's Toolchain run/test
+  configurations. This mirrors the official Amper plugin's Run Anything
+  provider (help command `kotlin`).
+- **Gutter run markers in `module.yaml`** — the `product:` line (and its
+  `type:` element), plus `test-settings:` lines, now show a run marker in
+  the editor gutter; clicking it runs or tests that module without leaving
+  the file.
+
+
 ## [0.1.5] - 2026-12-20
 
 ### Added

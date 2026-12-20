@@ -3,7 +3,18 @@
 本文件是 [CHANGELOG.md](CHANGELOG.md) 的中文主版。格式沿用
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [未发布]
+
+### 新增
+
+- **Run Anything（`Ctrl Ctrl`）支持**——在 Run Anything 对话框输入
+  `kotlin run -m <模块>`（或选择 `kotlin test -m app` 之类的候选项），
+  即可列出并启动本工程的 Toolchain run/test 配置。对齐官方 Amper 插件
+  的 Run Anything provider（help 命令 `kotlin`）。
+- **`module.yaml` 行号槽运行图标**——`product:` 行（及其 `type:` 子项）
+  与 `test-settings:` 行现在会在编辑器行号槽显示运行图标；点击即可运行
+  或测试该模块，无需离开当前文件。
+
 
 ## [0.1.5] - 2026-12-20
 
