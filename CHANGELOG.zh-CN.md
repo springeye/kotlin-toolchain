@@ -7,6 +7,17 @@
 
 ### 新增
 
+- **`module.yaml` 与 `project.yaml` 新增数十项实时诊断**——无需执行构建，
+  插件在编辑时即可标记问题：非法枚举值、布尔值写成 `true`/`false` 以外的
+  内容、非整数数字、需要值的位置写了 `null`、值形态不匹配、未知的
+  `@限定符`、别名问题（非叶子/未声明平台、别名展开为空）、已弃用声明
+  （产品类型 `lib`、布局 `amper`、JVM 模块外使用 `maven-like`）、Maven
+  坐标含空格/斜杠/段数错误/以点结尾/非法字符/不支持的 classifier、
+  `${…}` 引用语法错误、模板缺失或循环应用、模块依赖自身、Compose 或
+  kotlinx.serialization 配置版本但功能未启用、Android 应用缺少
+  `android.applicationId`、Android 设置显式 `null`，以及 `project.yaml`
+  的 `modules` 列表未排序或含 `**` 通配符、`.`/`..`/反斜杠路径、目录中
+  无 `module.yaml` 等问题。
 - **运行配置自动刷新**——新增、删除或修改模块（`module.yaml` /
   `project.yaml`）后，IDE 的运行配置列表会自动更新，无需再重启宿主才能看到
   新模块的运行/测试入口。

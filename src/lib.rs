@@ -1019,6 +1019,9 @@ impl DiagnosticsProvider for Main {
                 project_modules: project_modules.as_deref(),
                 module_dir_rel: module_dir_rel.as_deref(),
                 has_source_folder: Some(&check_source),
+                project_root: Some(root.as_str()),
+                module_dir: Some(dir.as_str()),
+                read_file: Some(&read),
             };
             let mut out = diagnostics_check::check_module_yaml_with_context(
                 &doc.text,
@@ -1046,7 +1049,28 @@ impl DiagnosticsProvider for Main {
             ));
             out
         } else if file == "project.yaml" {
-            let mut out = diagnostics_check::check_project_yaml(&doc.text);
+            // Batch B2 project rules: fs-backed module-path resolution via
+            // Project::stat (skipped when the host project is unavailable).
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            let root_dir = std::path::Path::new(&doc.path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            type StatBox<'a> = Box<dyn Fn(&str) -> Option<openidea_plugin::FileKind> + 'a>;
+            let stat: Option<StatBox<'_>> = handle.as_ref().map(|pj| {
+                let f = move |p: &str| pj.stat(p).ok().map(|s| s.kind);
+                Box::new(f) as StatBox<'_>
+            });
+            let stat_ref = stat
+                .as_deref()
+                .map(|f| f as &dyn Fn(&str) -> Option<openidea_plugin::FileKind>);
+            let mut out = diagnostics_check::check_project_yaml_with_context(
+                &doc.text,
+                Some(root_dir.as_str()),
+                stat_ref,
+            );
             if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
                 out.insert(
                     0,
@@ -1058,9 +1082,6 @@ impl DiagnosticsProvider for Main {
                     .code("invalid-yaml"),
                 );
             }
-            let handle = host::project_of(&doc.path);
-            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-            let root = project_yaml_root_of(&doc.path, &read);
             out.extend(wrapper_diagnostics(
                 &root,
                 &read,

@@ -10,6 +10,20 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **Dozens of new live diagnostics in `module.yaml` and `project.yaml`** —
+  the plugin now flags problems while you type, without running a build:
+  invalid enum values, booleans other than `true`/`false`, non-integer
+  numbers, `null` where a value is required, values of the wrong shape,
+  unknown `@qualifier` names, alias problems (non-leaf or undeclared
+  platforms, aliases that expand to nothing), deprecated declarations
+  (product type `lib`, layout `amper`, `maven-like` layout outside JVM
+  modules), Maven coordinates with spaces/slashes/wrong part count/trailing
+  dots/invalid characters/unsupported classifiers, broken `${…}` references,
+  missing or looping templates, a module depending on itself, Compose or
+  kotlinx.serialization versions set while the feature is disabled, Android
+  apps without `android.applicationId`, Android settings explicitly `null`,
+  and `project.yaml` module lists that are unsorted or contain `**` globs,
+  `.`/`..`/backslash paths, or directories without a `module.yaml`.
 - **Run configurations refresh automatically** — after you add, remove, or
   change a module (`module.yaml` / `project.yaml`), the IDE's run
   configuration list updates on its own; a host restart is no longer needed

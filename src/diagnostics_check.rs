@@ -1,10 +1,23 @@
-//! Structural checks for `module.yaml` / `project.yaml` (Task 4, revised P10-D4).
+//! Structural checks for `module.yaml` / `project.yaml` (Task 4, revised P10-D4;
+//! batch B2 offline diagnostics family, 2026-12-20).
 //!
-//! These are OFFLINE FALLBACK checks only (P10-D4 red line): every rule is
-//! aligned with the official JetBrains plugin / CLI `FrontendDiagnosticId`
-//! semantics recorded in `.superpowers/sdd/2026-12-17-p9-audit/`, but the full
-//! 56-item official model is NOT re-implemented here — semantic checking is
-//! planned to arrive through CLI forwarding in a later batch.
+//! These are OFFLINE rules aligned with the official JetBrains plugin / CLI
+//! diagnostics. Every rule's trigger condition and message wording is
+//! evidence-backed: CLI sources (frontend/schema + frontend-api tree readers)
+//! and the decompiled official plugin (`SchemaBundle.properties`), per-rule
+//! comments name the source. Rules whose official trigger is not verifiable
+//! offline are NOT implemented — see the DESCOPE notes block.
+//!
+//! Batch B2 families: schema-driven scalar validation (UnknownEnumValue /
+//! UnexpectedValue / TypeMismatch / UnexpectedNull), UnknownQualifiers,
+//! reference `${}` syntax, deprecated/obsolete declarations
+//! (ObsoleteLibProductType, DeprecatedEnumValue for layout), UnsupportedLayout,
+//! Compose/Serialization version-without-feature, Android applicationId
+//! checks, the official Maven coordinate classification, template apply-chain
+//! rules (UnresolvedTemplate / TemplateApplicationLoop), module self-dependency,
+//! the alias family, and the project.yaml module-list family
+//! (ModuleListShouldBeSorted / glob + path syntax / fs-backed module-dir
+//! checks).
 //!
 //! Rules and official counterparts (see `official_id`):
 //! - unknown top-level key → Warning (offline; official is model-level
@@ -24,9 +37,22 @@
 //! (0-based line + UTF-16 columns as required by LSP consumers).
 
 use crate::completion::normalize_schema_path;
-use crate::schema_data::{self, SchemaFile};
+use crate::schema_data::{self, Kind, SchemaFile};
 use crate::schema_keys::product_types;
 use openidea_plugin::{Diagnostic, Position, Range, Severity};
+
+/// Host file reader used by the chain-aware rules (absolute `/` paths).
+pub type ReadFileFn<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Host path-kind probe (`Project::stat`), `None` = unavailable.
+pub type StatFn<'a> = &'a dyn Fn(&str) -> Option<openidea_plugin::FileKind>;
+
+/// Source-folder presence probe for AmperEmptyModuleInspection.
+pub type SourceFolderFn<'a> = &'a dyn Fn(&[String]) -> bool;
+
+/// Official coordinate validation result: fatal problems + the non-fatal
+/// classifier warning.
+pub type CoordinateProblems = (Vec<(&'static str, String)>, Option<(&'static str, String)>);
 
 /// Official three-tier diagnostic severity (D4-2).
 ///
@@ -79,10 +105,158 @@ pub fn official_id(code: &str) -> Option<&'static str> {
         "can-convert-to-catalog-version" => Some("AmperCanConvertToCatalogVersion"),
         "empty-module" => Some("AmperEmptyModuleInspection"),
         "module-not-in-project" => Some("AmperModuleNotInProject"),
+        // Batch B2 offline diagnostics family.
+        code if b2_official_id(code).is_some() => b2_official_id(code),
         // Batch F plugin.yaml rules (pluginschema::official_id): shared so a
         // future CLI-forwarded plugin diagnostic keeps its official ID.
         _ => crate::pluginschema::official_id(code),
     }
+}
+
+// ---- Batch B2: official ID mappings for the offline diagnostics family ----
+//
+// Every code below is aligned 1:1 with an official DiagnosticId enum entry,
+// with trigger semantics verified against the CLI sources
+// (C:/Users/develop/Desktop/workspaces/amper/sources — frontend/schema +
+// frontend-api) and the decompiled official plugin
+// (`_ref_official-plugin/decompiled/amper/...`, SchemaBundle.properties
+// wording). Rules whose official trigger is NOT verifiable offline are NOT
+// implemented (see the per-rule comments below and the PR description).
+
+/// Official DiagnosticId aligned batch-B2 codes.
+///
+/// Legend: the evidence note names the source that pins both the trigger
+/// and the message wording (messages are rendered from the bundle strings,
+/// not free-handed).
+const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
+    // TreeDiagnosticId: schema-driven scalar validation
+    // (parseScalars.kt parseEnum/parseScalar, parseNode.kt null handling).
+    ("unknown-enum-value", "UnknownEnumValue"),
+    ("unexpected-value", "UnexpectedValue"),
+    ("type-mismatch", "TypeMismatch"),
+    ("unexpected-null", "UnexpectedNull"),
+    // FrontendDiagnosticId.UnknownQualifiers: UnknownQualifiers.kt —
+    // qualifier must be a Platform schemaValue or a declared alias.
+    ("unknown-qualifier", "UnknownQualifiers"),
+    // FrontendDiagnosticId: ObsoleteLibProductTypeDiagnosticsFactory —
+    // fires on product.type == "lib" (decompiled productType.kt marks LIB
+    // @Deprecated("Renamed to KMP_LIB (kmp/lib)"), Warning level).
+    ("obsolete-lib-product-type", "ObsoleteLibProductType"),
+    // TreeDiagnosticId.DeprecatedEnumValue: DeprecatedEnumValueProblem —
+    // @DeprecatedSchema enum entries (AmperLayout.AMPER, isError=true).
+    ("deprecated-enum-value", "DeprecatedEnumValue"),
+    // FrontendDiagnosticId.UnsupportedLayout: UnsupportedLayoutDiagnosticFactory
+    // — settings.layout == maven-like with product.type not in {jvm/app,
+    // jvm/lib}, Error level.
+    ("unsupported-layout", "UnsupportedLayout"),
+    // ComposeVersionWithDisabledCompose factory: settings.compose.version
+    // explicitly set while compose is disabled (Warning).
+    (
+        "compose-version-without-compose",
+        "ComposeVersionWithoutCompose",
+    ),
+    // SerializationVersionWithDisabledSerialization factory (Warning).
+    (
+        "serialization-version-without-serialization",
+        "SerializationVersionWithoutSerialization",
+    ),
+    // AndroidApplicationIdMissingFactory: android/app without
+    // settings.android.applicationId (Error).
+    (
+        "android-application-id-missing",
+        "AndroidApplicationIdMissing",
+    ),
+    // AndroidSettingsCannotBeNullFactory: android.namespace/applicationId
+    // explicitly null (Error).
+    (
+        "android-setting-cannot-be-null",
+        "AndroidSettingCannotBeNull",
+    ),
+    // TreeDiagnosticId: validateMavenCoordinates.kt official order
+    // space → slash → part count → valid path → trailing dot (+ classifier
+    // warning, Warning level, non-fatal).
+    ("maven-coordinates-space", "MavenCoordinatesHaveSpace"),
+    ("maven-coordinates-slash", "MavenCoordinatesHaveSlash"),
+    (
+        "maven-coordinates-too-few-parts",
+        "MavenCoordinatesHaveTooFewParts",
+    ),
+    (
+        "maven-coordinates-too-many-parts",
+        "MavenCoordinatesHaveTooManyParts",
+    ),
+    (
+        "maven-coordinates-valid-path",
+        "MavenCoordinatesShouldBuildValidPath",
+    ),
+    (
+        "maven-coordinates-part-dot",
+        "MavenCoordinatesHavePartEndingWithDot",
+    ),
+    (
+        "maven-classifiers-not-supported",
+        "MavenClassifiersAreNotSupported",
+    ),
+    // TreeDiagnosticId: parseReference.kt `${...}` syntax checks.
+    ("reference-empty", "ReferenceIsEmpty"),
+    (
+        "reference-missing-closing-brace",
+        "ReferenceMissesClosingBrace",
+    ),
+    ("reference-nested", "NestedReferencesAreNotSupported"),
+    ("reference-segment-empty", "ReferenceSegmentIsEmpty"),
+    // FrontendDiagnosticId: UnresolvedTemplate (buildContext.kt template
+    // resolution, Error) / TemplateApplicationLoop (apply-graph cycle, Error).
+    ("unresolved-template", "UnresolvedTemplate"),
+    ("template-application-loop", "TemplateApplicationLoop"),
+    // FrontendDiagnosticId.ModuleDependencySelfProblem: ModuleDependencyLoopFactory
+    // — a local module dependency referring to the module itself (Error).
+    ("module-dependency-self", "ModuleDependencySelfProblem"),
+    // FrontendDiagnosticId alias family: AliasesKt.mapAliasesToLeaves
+    // (all Error).
+    ("alias-is-empty", "AliasIsEmpty"),
+    ("alias-uses-non-leaf-platform", "AliasUsesNonLeafPlatform"),
+    (
+        "alias-uses-undeclared-platform",
+        "AliasUsesUndeclaredPlatform",
+    ),
+    // ProjectDiagnosticId: StandaloneAmperProjectContext.kt module-path /
+    // glob / sortedness checks (levels per official reportBundleError calls).
+    ("module-list-should-be-sorted", "ModuleListShouldBeSorted"),
+    ("double-star-in-globs", "DoubleStarNotSupportedInGlobs"),
+    (
+        "module-root-included-by-default",
+        "ModuleRootIsIncludedByDefault",
+    ),
+    (
+        "invalid-project-root-relative-path",
+        "InvalidProjectRootRelativePath",
+    ),
+    ("invalid-path-backslash", "InvalidPathBackslash"),
+    (
+        "module-reference-not-directory",
+        "ModuleReferenceIsNotDirectory",
+    ),
+    (
+        "module-directory-no-module-file",
+        "ModuleDirectoryHasNoModuleFile",
+    ),
+    (
+        "module-directory-not-under-root",
+        "ModuleDirectoryIsNotUnderRoot",
+    ),
+    (
+        "unresolved-module-declaration",
+        "UnresolvedModuleDeclaration",
+    ),
+    ("project-has-no-modules", "ProjectHasNoModules"),
+];
+
+pub fn b2_official_id(code: &str) -> Option<&'static str> {
+    B2_OFFICIAL_IDS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, id)| *id)
 }
 
 /// Legal `product.type` values, derived from the schema fact source
@@ -266,6 +440,10 @@ fn is_mapping_form_item(item: &str) -> bool {
 
 /// A `dependencies` list item: `$catalog.` ref, `module:` ref, built-in
 /// catalogue alias, or Maven coordinate / official shorthand.
+///
+/// Returns the legacy generic `bad-dependency` message for reference-form
+/// problems (unknown/gated aliases); coordinate-shaped items are classified
+/// by [`dependency_item_problems`] with official TreeDiagnosticId codes.
 fn dependencie_problem(
     item: &str,
     feature_state: &dyn Fn(&str) -> Option<bool>,
@@ -324,6 +502,180 @@ fn dependencie_problem(
     Some(format!(
         "dependencies item '{item}' is not a $catalog. reference, a module: reference or a Maven coordinate/shorthand"
     ))
+}
+
+/// Official coordinate validation, transcribed from
+/// `validateMavenCoordinates.kt` (frontend/schema/.../tree/reading/maven):
+/// space → line break → slash → part count → `Path(part)` validity per part →
+/// part ending with dot → classifier warning. Order matters (official
+/// short-circuits on the first failure).
+///
+/// Line-break and the OS-specific `Path` exception text cannot be reproduced
+/// offline (a scalar value never spans lines in our model; the exception text
+/// is JVM-locale dependent) — the valid-path check uses a fixed character
+/// blacklist instead and says so. Gradle-scope (`implementation("...")`) items
+/// fall through to the valid-path rule exactly like the official flow (the
+/// quote makes the first part an invalid FS path); the dedicated
+/// CoordinatesInGradleFormat message is NOT emitted because its official
+/// wording carries a version-specific documentation URL we cannot pin
+/// (descoped).
+///
+/// Returns `(fatal problems, classifier warning)`; a non-empty classifier
+/// warning accompanies LEGAL coordinates (official `reportMessage` + return
+/// true — MavenClassifiersAreNotSupported, Warning level).
+fn coordinate_problems(item: &str) -> CoordinateProblems {
+    let mut fatal = Vec::new();
+    if item.contains(' ') {
+        // maven.coordinates.have.space
+        fatal.push((
+            "maven-coordinates-space",
+            "Maven coordinates should not contain spaces".to_string(),
+        ));
+        return (fatal, None);
+    }
+    if item.contains('/') || item.contains('\\') {
+        // maven.coordinates.have.slash
+        fatal.push((
+            "maven-coordinates-slash",
+            "Maven coordinates should not contain slashes".to_string(),
+        ));
+        return (fatal, None);
+    }
+    let parts: Vec<&str> = item.trim().split(':').collect();
+    if parts.len() < 2 {
+        // maven.coordinates.have.too.few.parts
+        fatal.push((
+            "maven-coordinates-too-few-parts",
+            format!(
+                "Maven coordinates `{item}` should contain at least two parts separated by `:`, but got {}",
+                parts.len()
+            ),
+        ));
+        return (fatal, None);
+    }
+    if parts.len() > 4 {
+        // maven.coordinates.have.too.many.parts
+        fatal.push((
+            "maven-coordinates-too-many-parts",
+            format!(
+                "Maven coordinates `{item}` should contain at most four parts separated by `:`, but got {}",
+                parts.len()
+            ),
+        ));
+        return (fatal, None);
+    }
+    for part in &parts {
+        if part.is_empty() {
+            // Empty segments (`a::b`) fall through to the legacy generic rule
+            // (officially they parse as legal Path("") parts and only fail at
+            // dependency resolution — not modelable offline).
+            return (fatal, None);
+        }
+        // maven.coordinates.should.build.valid.path: java Path rejects
+        // `<>:"|?*` and control characters on Windows. `:` never reaches this
+        // point (already split), `\` is caught by the slash rule above.
+        if let Some(ch) = part
+            .chars()
+            .find(|c| (*c as u32) < 32 || "<>|?*\"".contains(*c))
+        {
+            fatal.push((
+                "maven-coordinates-valid-path",
+                format!(
+                    "Maven coordinates parts should be valid FS paths, but `{item}` has bad part `{part}`. Error message: invalid character `{ch}`"
+                ),
+            ));
+            return (fatal, None);
+        }
+    }
+    if parts.iter().any(|p| p.ends_with('.')) {
+        // maven.coordinates.have.part.ending.with.dot
+        fatal.push((
+            "maven-coordinates-part-dot",
+            "Maven coordinates should not contain parts ending with dots".to_string(),
+        ));
+        return (fatal, None);
+    }
+    let classifier = if parts.len() > 3 { parts[3].trim() } else { "" };
+    if !classifier.is_empty() {
+        // MavenClassifiersAreNotSupported (Warning, non-fatal: official
+        // validateAndReportMavenCoordinates reports and still returns true).
+        return (
+            fatal,
+            Some((
+                "maven-classifiers-not-supported",
+                format!(
+                    "Maven classifiers are currently not supported. Dependency `{item}` has classifier `{classifier}`, which will be ignored."
+                ),
+            )),
+        );
+    }
+    (fatal, None)
+}
+
+/// Full problem classification for one `dependencies` list item: official
+/// coordinate codes for coordinate-shaped items (empty = legal), the legacy
+/// generic `bad-dependency` for reference-form problems. Also yields the
+/// non-fatal classifier warning for 4-part GAVs.
+pub(crate) fn dependency_item_problems(
+    item: &str,
+    feature_state: &dyn Fn(&str) -> Option<bool>,
+    compose_version: &dyn Fn() -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let trimmed = strip_comment(item.trim()).trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Vec::new();
+    }
+    // Built-in aliases (`$name`) keep the legacy gate check.
+    if trimmed.starts_with('$')
+        && !trimmed.starts_with("$catalog.")
+        && !trimmed.starts_with("$libs.")
+    {
+        if let Some(msg) = dependencie_problem(trimmed, feature_state, compose_version) {
+            return vec![("bad-dependency", msg)];
+        }
+        return Vec::new();
+    }
+    // Mapping-form items and refs are not coordinates.
+    if trimmed.starts_with("$catalog.")
+        || trimmed.starts_with("$libs.")
+        || trimmed.starts_with("module:")
+        || trimmed.starts_with("//")
+        || is_mapping_form_item(trimmed)
+    {
+        if let Some(msg) = dependencie_problem(trimmed, feature_state, compose_version) {
+            return vec![("bad-dependency", msg)];
+        }
+        return Vec::new();
+    }
+    // Nested-options forms validate the coordinate head.
+    let coordinate = if let Some(base) = trimmed.strip_suffix(':') {
+        Some(base.trim_end())
+    } else if let Some((head, _)) = trimmed.strip_suffix('}').and_then(|b| b.split_once(": {")) {
+        Some(head.trim())
+    } else {
+        Some(trimmed)
+    };
+    let Some(coordinate) = coordinate else {
+        return Vec::new();
+    };
+    // Coordinate-shaped item with empty segments (`a::b`) — the official
+    // parse accepts empty Path("") parts and only fails at dependency
+    // resolution; keep the legacy generic rule for these (CLI-verified
+    // 2026-12-17 probe behavior, lib.rs mock test).
+    if coordinate.split(':').any(|s| s.is_empty()) {
+        if let Some(msg) = dependencie_problem(trimmed, feature_state, compose_version) {
+            return vec![("bad-dependency", msg)];
+        }
+        return Vec::new();
+    }
+    let (mut fatal, classifier) = coordinate_problems(coordinate);
+    if !fatal.is_empty() {
+        return fatal;
+    }
+    if let Some(w) = classifier {
+        fatal.push(w);
+    }
+    fatal
 }
 
 /// Built-in catalogue alias legality, shared with the quick-fix mirror
@@ -445,8 +797,13 @@ fn flow_product_problem(
             byte_start,
             value,
             Severity3::Error,
-            "invalid-product-type",
-            format!("invalid product type '{t}'"),
+            // Official parseEnum wording (SchemaBundle
+            // validation.types.unknown.enum.value; parseScalars.kt:78-84).
+            "unknown-enum-value",
+            format!(
+                "Unknown value `{t}`. Expected one of: {}",
+                product_types().join(", ")
+            ),
         )),
     }
 }
@@ -597,6 +954,7 @@ fn check(
     require_product: bool,
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
+    module_dir_rel: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -657,8 +1015,13 @@ fn check(
                             byte_start,
                             value,
                             Severity3::Error,
-                            "invalid-product-type",
-                            format!("invalid product type '{value}'"),
+                            // Official parseEnum wording (SchemaBundle
+                            // validation.types.unknown.enum.value).
+                            "unknown-enum-value",
+                            format!(
+                                "Unknown value `{value}`. Expected one of: {}",
+                                product_types().join(", ")
+                            ),
                         ));
                     }
                 } else {
@@ -675,16 +1038,10 @@ fn check(
                 let value = value_after_colon(line).1.trim();
                 if value.starts_with('[') && value.ends_with(']') {
                     for item in value[1..value.len() - 1].split(',') {
-                        if let Some(problem) =
-                            dependencie_problem(item.trim(), feature_state, compose_version)
+                        for (code, problem) in
+                            dependency_item_problems(item.trim(), feature_state, compose_version)
                         {
-                            out.push(line_diagnostic(
-                                i,
-                                line,
-                                Severity3::Warning,
-                                "bad-dependency",
-                                problem,
-                            ));
+                            out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
                         }
                     }
                     continue;
@@ -733,8 +1090,13 @@ fn check(
                             byte_start,
                             v,
                             Severity3::Error,
-                            "invalid-product-type",
-                            format!("invalid product type '{v}'"),
+                            // Official parseEnum wording (SchemaBundle
+                            // validation.types.unknown.enum.value).
+                            "unknown-enum-value",
+                            format!(
+                                "Unknown value `{v}`. Expected one of: {}",
+                                product_types().join(", ")
+                            ),
                         ));
                     } else {
                         map_type = Some((i, byte_start, v.to_string()));
@@ -748,17 +1110,28 @@ fn check(
             }
         }
 
-        if in_dependencies
-            && let Some(item) = trimmed.strip_prefix("- ")
-            && let Some(problem) = dependencie_problem(item, feature_state, compose_version)
-        {
-            out.push(line_diagnostic(
-                i,
-                line,
-                Severity3::Warning,
-                "bad-dependency",
-                problem,
-            ));
+        if in_dependencies && let Some(item) = trimmed.strip_prefix("- ") {
+            for (code, problem) in dependency_item_problems(item, feature_state, compose_version) {
+                out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
+            }
+            // Self-dependency: official ModuleDependencyLoopFactory
+            // (ModuleDependencySelfProblem, Error): a `//<rel>` item
+            // referring to the module's own directory.
+            if let Some(rel) = module_dir_rel
+                && let Some(dep) = trimmed.strip_prefix("- //")
+            {
+                let dep = dep.trim();
+                let dep = dep.strip_suffix(':').unwrap_or(dep);
+                if dep == rel && !rel.is_empty() {
+                    out.push(line_diagnostic(
+                        i,
+                        line,
+                        Severity3::Error,
+                        "module-dependency-self",
+                        format!("Module `{rel}` cannot depend on itself"),
+                    ));
+                }
+            }
         }
     }
 
@@ -820,7 +1193,16 @@ pub struct ModuleContext<'a> {
     /// True when the module directory has a source folder (official
     /// AmperEmptyModuleInspection checks `src`, `test`, `src@<platform>`,
     /// `test@<platform>`).
-    pub has_source_folder: Option<&'a dyn Fn(&[String]) -> bool>,
+    pub has_source_folder: Option<SourceFolderFn<'a>>,
+    /// Project root directory (absolute, `/` separators) — enables the
+    /// apply-chain rules (unresolved templates, loop detection, chain-aware
+    /// alias qualifiers). `None` skips those rules.
+    pub project_root: Option<&'a str>,
+    /// Module directory (absolute, `/` separators) — the base for
+    /// module-relative apply entries.
+    pub module_dir: Option<&'a str>,
+    /// Host file reader relative to the project root (memoized by the caller).
+    pub read_file: Option<ReadFileFn<'a>>,
 }
 
 /// Structural diagnostics for one `module.yaml` text.
@@ -865,6 +1247,7 @@ fn module_yaml_diagnostics(
         .into_iter()
         .map(|e| e.name.to_string())
         .collect();
+    let module_dir_rel = ctx.and_then(|c| c.module_dir_rel);
     let mut out = check(
         text,
         SchemaFile::Module,
@@ -872,7 +1255,44 @@ fn module_yaml_diagnostics(
         true,
         feature_state,
         compose_version,
+        module_dir_rel,
     );
+    // Batch B2 rules (schema-driven + settings + product), all offline.
+    let known_qual = |q: &str| -> bool {
+        PLATFORM_NAMES.contains(&q)
+            || chain_alias_names(
+                text,
+                ctx.and_then(|c| c.project_root),
+                ctx.and_then(|c| c.module_dir),
+                ctx.and_then(|c| c.read_file),
+            )
+            .iter()
+            .any(|a| a == q)
+    };
+    out.extend(schema_scalar_diagnostics(
+        text,
+        SchemaFile::Module,
+        &known_qual,
+    ));
+    let (root, dir, read) = match ctx {
+        Some(c) => (c.project_root, c.module_dir, c.read_file),
+        None => (None, None, None),
+    };
+    out.extend(feature_version_without_feature_diagnostics(
+        text, "compose", root, dir, read,
+    ));
+    out.extend(feature_version_without_feature_diagnostics(
+        text,
+        "kotlin.serialization",
+        root,
+        dir,
+        read,
+    ));
+    out.extend(layout_diagnostics(text));
+    out.extend(obsolete_lib_product_type(text));
+    out.extend(android_diagnostics(text, root, dir, read));
+    out.extend(alias_diagnostics(text));
+    out.extend(apply_chain_diagnostics(text, root, dir, read));
     if let Some(ctx) = ctx {
         out.extend(can_convert_to_catalog_version_diagnostics(text, ctx));
         out.extend(empty_module_diagnostics(text, ctx));
@@ -880,6 +1300,1446 @@ fn module_yaml_diagnostics(
     }
     out
 }
+
+// ---- Batch B2: offline diagnostics family ----
+//
+// Trigger semantics for every rule below were verified against the CLI
+// sources (`C:/Users/develop/Desktop/workspaces/amper/sources`:
+// `frontend/schema/src/org/jetbrains/amper/frontend/tree/reading/*`,
+// `frontend-api/src/org/jetbrains/amper/frontend/{types,schema}/*`) and the
+// decompiled official plugin (`_ref_official-plugin/decompiled/amper/...`).
+// Message wording is the official bundle text
+// (`SchemaBundle.properties`), quoted verbatim. Rules whose official trigger
+// is NOT verifiable offline are deliberately NOT implemented — see the
+// DESCOPE notes at the bottom of this section.
+
+/// Official `Platform` schema values (= pretty names, `Platform.kt` of
+/// frontend-api: `schemaValue = pretty`). Includes `common` (COMMON is a
+/// Platform value and therefore passes the official UnknownQualifiers filter).
+const PLATFORM_NAMES: &[&str] = &[
+    "common",
+    "jvm",
+    "android",
+    "web",
+    "js",
+    "wasmJs",
+    "wasmWasi",
+    "native",
+    "linux",
+    "linuxX64",
+    "linuxArm64",
+    "apple",
+    "tvos",
+    "tvosArm64",
+    "tvosX64",
+    "tvosSimulatorArm64",
+    "macos",
+    "macosX64",
+    "macosArm64",
+    "ios",
+    "iosArm64",
+    "iosSimulatorArm64",
+    "iosX64",
+    "watchos",
+    "watchosArm64",
+    "watchosArm32",
+    "watchosDeviceArm64",
+    "watchosSimulatorArm64",
+    "mingw",
+    "mingwX64",
+    "androidNative",
+    "androidNativeArm32",
+    "androidNativeArm64",
+    "androidNativeX64",
+    "androidNativeX86",
+];
+
+/// Official leaf platforms (`Platform.isLeaf = true`, Platform.kt:26-70).
+const PLATFORM_LEAVES: &[&str] = &[
+    "jvm",
+    "android",
+    "js",
+    "wasmJs",
+    "wasmWasi",
+    "linuxX64",
+    "linuxArm64",
+    "tvosArm64",
+    "tvosX64",
+    "tvosSimulatorArm64",
+    "macosX64",
+    "macosArm64",
+    "iosArm64",
+    "iosSimulatorArm64",
+    "iosX64",
+    "watchosArm64",
+    "watchosArm32",
+    "watchosDeviceArm64",
+    "watchosSimulatorArm64",
+    "mingwX64",
+    "androidNativeArm32",
+    "androidNativeArm64",
+    "androidNativeX64",
+    "androidNativeX86",
+];
+
+/// Official `leaves` of a platform: itself when leaf, otherwise every
+/// leaf whose ancestor chain (platform_ancestors) contains it.
+fn platform_leaves_of(p: &str) -> Vec<&'static str> {
+    if PLATFORM_LEAVES.contains(&p) {
+        return vec![];
+    }
+    PLATFORM_LEAVES
+        .iter()
+        .copied()
+        .filter(|l| platform_ancestors(l).contains(&p))
+        .collect()
+}
+
+/// Schema-driven scalar diagnostics (module.yaml / project.yaml): enum
+/// membership, boolean/integer parse, null literals, value-shape mismatches,
+/// `${}`-reference syntax and unknown qualifiers.
+///
+/// Evidence:
+/// - UnknownEnumValue: parseScalars.kt parseEnum — value not in the enum
+///   declaration (`isIncludedIntoJsonSchema && !isOutdated` only affects the
+///   suggestion list, membership decides), Error.
+/// - UnexpectedValue: parseScalars.kt BooleanType/IntType
+///   `toBooleanStrictOrNull`/`toIntOrNull` failure → `Expected: {render}`,
+///   Error. render(): boolean gets the ` ( "true" | "false" )` syntax suffix,
+///   integer renders plain ("integer").
+/// - TypeMismatch: parseNode.kt reportUnexpectedValue when the value shape
+///   does not match the schema type → `Expected \`{render}\`, but got
+///   \`{mapping {}|sequence []|scalar}\``; implemented for Bool/Int targets
+///   only (their render is stable; string/enum renders depend on semantics
+///   metadata this generated schema model does not carry).
+/// - UnexpectedNull: parseNode.kt — unquoted `null` scalar on a non-nullable
+///   property; stringlike (String/Enum/Path) targets get the "Use quotes…"
+///   variant, Error.
+/// - Reference syntax: parseReference.kt — `${` without `}` →
+///   ReferenceMissesClosingBrace; blank reference → ReferenceIsEmpty;
+///   `$`/`{` inside → NestedReferencesAreNotSupported; empty path element →
+///   ReferenceSegmentIsEmpty (all Error).
+/// - UnknownQualifiers: UnknownQualifiers.kt — a `@qualifier` on any key must
+///   be a Platform schemaValue or a declared alias (chain-aware), Error.
+///
+/// `product.type` is skipped here (already covered by the dedicated
+/// product checks with the same official wording above).
+fn schema_scalar_diagnostics(
+    text: &str,
+    file: SchemaFile,
+    known_qualifiers: &dyn Fn(&str) -> bool,
+) -> Vec<Diagnostic> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, line) in lines.iter().copied().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        // Skip lines that look like coordinates (`key` containing ':').
+        if trimmed[colon + 1..].trim_start().starts_with(':') {
+            continue;
+        }
+        let raw_key = trimmed[..colon].trim();
+        let key = unquote(raw_key);
+        let (byte_start, value) = value_after_colon(line);
+        // Qualifier check runs on the RAW key (official PlatformCtx traces
+        // the qualifier on the key element).
+        if let Some((bare, qual)) = raw_key.split_once('@')
+            && !qual.contains('+')
+            && plain_ident_key(unquote(bare))
+            && !known_qualifiers(qual)
+        {
+            // product.unknown.qualifier = "Unknown qualifier: `{0}`"
+            let qual_start = line.find('@').unwrap_or(0);
+            let qual_end = qual_start + 1 + qual.len();
+            let s = utf16_col(line, qual_start);
+            out.push(
+                Diagnostic::new(
+                    Range {
+                        start: Position::new(i as u32, s),
+                        end: Position::new(
+                            i as u32,
+                            s + line[qual_start..qual_end].encode_utf16().count() as u32,
+                        ),
+                    },
+                    Severity3::Error.to_sdk(),
+                    format!("Unknown qualifier: `{qual}`"),
+                )
+                .code("unknown-qualifier"),
+            );
+        }
+        let norm = normalize_schema_path(&[key.to_string()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| key.to_string());
+        let parent: Vec<String> = stack.last().map(|(_, p)| p.clone()).unwrap_or_default();
+        let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+        // product.type / product scalar handled by the dedicated rules.
+        if !(parent.is_empty() && norm == "product")
+            && !(parent.len() == 1 && parent[0] == "product" && norm == "type")
+            && schema_data::known_in(file, &refs, &norm)
+            && let Some(entry) = schema_data::find(&refs, &norm)
+        {
+            let v = value.trim();
+            if !v.is_empty() {
+                // The first deeper content line decides the block-child
+                // shape (official parseNode.kt value-shape mismatch).
+                let next = lines[i + 1..].iter().copied().find(|l| {
+                    let t = l.trim_start();
+                    !t.is_empty() && !t.starts_with('#')
+                });
+                check_scalar_entry(i, line, byte_start, v, &entry.kind, next, &mut out);
+            }
+            // `key:` with nothing after it — the official model treats the
+            // value as missing; MissingValue's official message needs the
+            // schema type short name which this generated model does not
+            // carry → not implemented here (DESCOPE note).
+        }
+        if schema_data::branch_in(file, &refs, &norm) {
+            let mut path = parent;
+            path.push(norm);
+            stack.push((indent, path));
+        }
+    }
+    out
+}
+
+fn plain_ident_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Shape of the first deeper content line after a key: 1 = mapping child,
+/// 2 = sequence child, 0 = none.
+fn block_child_shape(line_indent: usize, next: Option<&str>) -> u8 {
+    let Some(next) = next else {
+        return 0;
+    };
+    let t = next.trim_start();
+    let indent = next.len() - t.len();
+    if indent <= line_indent {
+        return 0;
+    }
+    if t.starts_with('-') {
+        2
+    } else if t.contains(':') {
+        1
+    } else {
+        0
+    }
+}
+
+fn check_scalar_entry(
+    i: usize,
+    line: &str,
+    byte_start: usize,
+    value: &str,
+    kind: &Kind,
+    next: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
+    // `${}` reference syntax is checked before type parsing (official
+    // parseNode.kt parses references first for every scalar).
+    if value.contains("${") {
+        for (code, msg) in reference_syntax_problems(value) {
+            out.push(value_diagnostic(
+                i,
+                line,
+                byte_start,
+                value,
+                Severity3::Error,
+                code,
+                msg,
+            ));
+        }
+        return;
+    }
+    // YAML null literal (parseNode.kt: unquoted `null`/`~`).
+    let unquoted = value.trim_matches('"').trim_matches('\'');
+    let quoted = value != unquoted;
+    if !quoted && (value == "null" || value == "~") {
+        let stringlike = matches!(kind, Kind::Str | Kind::Enum(_));
+        let msg = if stringlike {
+            "`null` value is unexpected here. Use quotes to treat it like a regular literal"
+        } else {
+            "`null` value is unexpected here"
+        };
+        out.push(value_diagnostic(
+            i,
+            line,
+            byte_start,
+            value,
+            Severity3::Error,
+            "unexpected-null",
+            msg.to_string(),
+        ));
+        return;
+    }
+    let shape = block_child_shape(line.len() - line.trim_start().len(), next);
+    match kind {
+        Kind::Bool => {
+            if value.starts_with('{') || value.starts_with('[') || shape != 0 {
+                out.push(type_mismatch(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    "boolean ( \"true\" | \"false\" )",
+                    shape,
+                ));
+                return;
+            }
+            let v = unquoted;
+            if v != "true" && v != "false" {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    Severity3::Error,
+                    "unexpected-value",
+                    "Expected: boolean ( \"true\" | \"false\" )".to_string(),
+                ));
+            }
+        }
+        Kind::Int => {
+            if value.starts_with('{') || value.starts_with('[') || shape != 0 {
+                out.push(type_mismatch(i, line, byte_start, value, "integer", shape));
+                return;
+            }
+            // Official IntType uses Kotlin Int (32-bit) via toIntOrNull.
+            if unquoted.parse::<i32>().is_err() {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    Severity3::Error,
+                    "unexpected-value",
+                    "Expected: integer".to_string(),
+                ));
+            }
+        }
+        Kind::Str | Kind::Enum(_) | Kind::Variant => {
+            if value.starts_with('{')
+                || value.starts_with('[')
+                || (matches!(kind, Kind::Str) && shape != 0)
+            {
+                out.push(type_mismatch(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    if matches!(kind, Kind::Str) {
+                        "string"
+                    } else {
+                        "enum"
+                    },
+                    shape,
+                ));
+                return;
+            }
+            // UnknownEnumValue (parseScalars.kt parseEnum): membership in the
+            // enum declaration decides; the official suggestion list filters
+            // `isIncludedIntoJsonSchema && !isOutdated` entries, which this
+            // generated model cannot distinguish (full list rendered).
+            if let Kind::Enum(values) = kind
+                && !values.contains(&unquoted)
+            {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    Severity3::Error,
+                    "unknown-enum-value",
+                    format!(
+                        "Unknown value `{unquoted}`. Expected one of: {}",
+                        values.join(", ")
+                    ),
+                ));
+            }
+        }
+        Kind::Object | Kind::List(_) => {
+            // A plain scalar where an object/list is expected — official
+            // render needs the nested element type; descoped (see DESCOPE
+            // notes).
+        }
+    }
+}
+
+fn type_mismatch(
+    i: usize,
+    line: &str,
+    byte_start: usize,
+    value: &str,
+    expected: &str,
+    shape: u8,
+) -> Diagnostic {
+    let got = if value.starts_with('{') || shape == 1 {
+        "mapping {}"
+    } else if value.starts_with('[') || shape == 2 {
+        "sequence []"
+    } else {
+        "scalar"
+    };
+    value_diagnostic(
+        i,
+        line,
+        byte_start,
+        value,
+        Severity3::Error,
+        "type-mismatch",
+        format!("Expected `{expected}`, but got `{got}`"),
+    )
+}
+
+/// Reference syntax problems (parseReference.kt ReferenceSyntax regex
+/// `\$\{(?<reference>[^}\n]*)(?<closingBrace>})?`), reported in the official
+/// order per match.
+fn reference_syntax_problems(value: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(close) = after.find('}') else {
+            out.push((
+                "reference-missing-closing-brace",
+                "Missing closing brace `}` for the reference.".to_string(),
+            ));
+            break;
+        };
+        let reference = &after[..close];
+        if reference.trim().is_empty() {
+            // validation.reference.empty
+            out.push(("reference-empty", "Empty reference".to_string()));
+        } else if reference.contains('$') || reference.contains('{') {
+            // validation.reference.nested
+            out.push((
+                "reference-nested",
+                "Nesting references is not supported".to_string(),
+            ));
+        } else if reference.split('.').any(|s| s.is_empty()) {
+            // validation.reference.empty.element
+            out.push((
+                "reference-segment-empty",
+                "Empty reference path element".to_string(),
+            ));
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+// ---- settings fragment scanning (compose / serialization rules) ----
+
+/// One `key: value` line inside a `settings` / `test-settings` block, with
+/// its indented path (keys kept raw — qualifiers like `settings@jvm` stay
+/// part of the path so fragments stay distinguishable).
+struct UeKv {
+    indent: usize,
+    path: Vec<String>,
+    value: String,
+    line_idx: usize,
+}
+
+/// Scan the `settings`/`test-settings` top-level blocks of `text`.
+/// Mirrors completion::settings_kv_lines but keeps both block kinds and
+/// records line indices.
+fn settings_kvs(text: &str) -> Vec<UeKv> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut active: bool = false; // inside a settings block
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - t.len();
+        let Some((key, value)) = t.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (unquote(key.trim()), strip_comment(value).trim());
+        if indent == 0 {
+            let bare = normalize_top_key(key).unwrap_or(key);
+            if (bare == "settings") && value.is_empty() {
+                active = true;
+                // The block header is part of the path: [settings(@frag), ...]
+                stack = vec![(0, key.to_string())];
+            } else {
+                active = false;
+                stack.clear();
+            }
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        let mut path: Vec<String> = stack.iter().map(|(_, k)| k.clone()).collect();
+        path.push(key.to_string());
+        out.push(UeKv {
+            indent,
+            path,
+            value: value.to_string(),
+            line_idx: i,
+        });
+        if value.is_empty() {
+            stack.push((indent, key.to_string()));
+        }
+    }
+    out
+}
+
+/// The fragment selector of a settings path: `settings@jvm.compose.version`
+/// → `@jvm`; plain `settings.compose.version` → `""`. `test-settings` blocks
+/// fold onto test fragments (`test-settings.compose.version` → `@test`).
+fn fragment_of(path: &[String]) -> String {
+    let first = path.first().map(String::as_str).unwrap_or("");
+    if first == "test-settings" {
+        return "@test".to_string();
+    }
+    match first.split_once('@') {
+        Some(("settings", q)) => format!("@{q}"),
+        _ => String::new(),
+    }
+}
+
+/// Whether a `<feature>` (`compose`, `kotlin.serialization`) is enabled for
+/// fragment `frag`, resolved in ONE document (chain continuation is done by
+/// the caller mirroring completion::feature_state_via_chain). Returns
+/// Some(true/false) on an explicit `enabled` line or `feature: enabled|true`
+/// / `feature: false` shorthand, None when absent.
+fn feature_enabled_in_doc(kvs: &[UeKv], frag: &str, feature: &str) -> Option<bool> {
+    for kv in kvs {
+        if fragment_of(&kv.path) != frag {
+            continue;
+        }
+        let joined = kv.path[1..].join(".");
+        if joined == feature {
+            match kv.value.as_str() {
+                "enabled" | "true" => return Some(true),
+                "false" => return Some(false),
+                _ => continue,
+            }
+        }
+        if joined == format!("{feature}.enabled") {
+            return match kv.value.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => continue,
+            };
+        }
+    }
+    None
+}
+
+/// The `<feature>.version` value + location for fragment `frag`.
+fn feature_version_in_doc(kvs: &[UeKv], frag: &str, feature: &str) -> Option<(usize, String)> {
+    kvs.iter()
+        .find(|kv| {
+            fragment_of(&kv.path) == frag
+                && kv.path[1..].join(".") == format!("{feature}.version")
+                && !kv.value.is_empty()
+        })
+        .map(|kv| (kv.line_idx, kv.value.clone()))
+}
+
+/// ComposeVersionWithoutCompose / SerializationVersionWithoutSerialization
+/// (compose.kt ComposeVersionWithDisabledCompose +
+/// SerializationVersionWithDisabledSerialization factories, both Warning):
+/// the feature's `version` is explicitly set while the feature's `enabled`
+/// is not true FOR THE SAME fragment (both features default to
+/// `enabled = false`, so an absent `enabled` means disabled).
+///
+/// Chain-aware: an `enabled` value on the apply chain counts (dsm_mobile
+/// deep-merge semantics, same as the alias gates). A `version` set only in a
+/// template does NOT trigger (official `isExplicitlySet && !isSetInTemplate`
+/// — the version must be explicitly set in the module file itself).
+fn feature_version_without_feature_diagnostics(
+    text: &str,
+    feature: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    let kvs = settings_kvs(text);
+    let lines: Vec<&str> = text.lines().collect();
+    // Fragments mentioned in this document.
+    let mut frags: Vec<String> = Vec::new();
+    for kv in &kvs {
+        let f = fragment_of(&kv.path);
+        if !f.is_empty() || kv.path.len() > 1 {
+            let f = if f.is_empty() {
+                // plain settings block
+                String::new()
+            } else {
+                f
+            };
+            if !frags.contains(&f) {
+                frags.push(f);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for frag in &frags {
+        let Some((line_idx, _version)) = feature_version_in_doc(&kvs, frag, feature) else {
+            continue;
+        };
+        match feature_enabled_in_doc(&kvs, frag, feature) {
+            Some(true) => continue,
+            Some(false) => {}
+            None => {
+                // Absent in this doc: check the apply chain.
+                if chain_feature_enabled(root, dir, text, frag, feature, read) == Some(true) {
+                    continue;
+                }
+            }
+        }
+        let (code, message) = if feature == "compose" {
+            // compose.version.without.compose
+            (
+                "compose-version-without-compose",
+                "Compose version is specified, but Compose is disabled",
+            )
+        } else {
+            // kotlin.serialization.is.disabled is a different message (catalog
+            // dependency unavailability); the version diagnostic is
+            // serialization.version.without.serialization.
+            (
+                "serialization-version-without-serialization",
+                "A custom kotlinx.serialization version is specified, but the serialization plugin is disabled",
+            )
+        };
+        out.push(line_diagnostic(
+            line_idx,
+            lines.get(line_idx).copied().unwrap_or(""),
+            Severity3::Warning,
+            code,
+            message.to_string(),
+        ));
+    }
+    out
+}
+
+/// Chain-aware feature-enabled resolution for one fragment: mirrors
+/// completion::feature_state_via_chain (own doc first, then apply templates,
+/// cycle-guarded by a visited set).
+fn chain_feature_enabled(
+    root: &str,
+    dir: &str,
+    text: &str,
+    frag: &str,
+    feature: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<bool> {
+    let kvs = settings_kvs(text);
+    if let Some(v) = feature_enabled_in_doc(&kvs, frag, feature) {
+        return Some(v);
+    }
+    let mut visited = std::collections::HashSet::new();
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            let tdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(v) = chain_feature_enabled(root, &tdir, &t, frag, feature, read) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+// ---- product / layout / android checks ----
+
+/// ObsoleteLibProductType (Warning): `product.type` `lib` is officially
+/// deprecated (`obsolete.product.type.lib`); dedicated factory verified on
+/// the decompiled ProductType.kt / ObsoleteLibProductTypeDiagnosticsFactory.
+fn obsolete_lib_product_type(text: &str) -> Vec<Diagnostic> {
+    let Some(info) = product_type_info(text) else {
+        return Vec::new();
+    };
+    if info.value == "lib" {
+        vec![value_diagnostic(
+            info.line_idx,
+            info.line,
+            info.byte_start,
+            info.value,
+            Severity3::Warning,
+            "obsolete-lib-product-type",
+            "Product type `lib` was renamed to `kmp/lib`".to_string(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// UnsupportedLayout (Error): top-level `layout: maven-like` with
+/// product.type not in {jvm/app, jvm/lib}
+/// (UnsupportedLayoutDiagnosticFactory). `layout: amper` is officially
+/// deprecated via @DeprecatedSchema(isError = true) on AmperLayout.AMPER →
+/// DeprecatedEnumValue (message from `obsolete.module.layout.amper`).
+/// Layout is a top-level module property (root.kt:51-52), default `amper`.
+fn layout_diagnostics(text: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let ptype = product_type_info(text).map(|i| i.value.to_string());
+    for (i, raw) in text.lines().enumerate() {
+        if top_key(raw) != Some("layout") {
+            continue;
+        }
+        let value = raw
+            .split_once(':')
+            .map(|(_, v)| strip_comment(v).trim().trim_matches('"').trim_matches('\''))
+            .unwrap_or("");
+        if value == "amper" {
+            out.push(line_diagnostic(
+                i,
+                raw,
+                Severity3::Error,
+                "deprecated-enum-value",
+                "Module layout `amper` was renamed to `default`".to_string(),
+            ));
+        } else if value == "maven-like" {
+            let supported = ptype
+                .as_deref()
+                .map(|t| t == "jvm/app" || t == "jvm/lib")
+                .unwrap_or(false);
+            if !supported {
+                out.push(line_diagnostic(
+                    i,
+                    raw,
+                    Severity3::Error,
+                    "unsupported-layout",
+                    "Module layout `maven-like` is only supported in JVM modules (`jvm/app` or `jvm/lib`)".to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Android settings checks (module.yaml):
+/// - AndroidApplicationIdMissing (Error): android/app product without
+///   settings.android.applicationId anywhere in the apply chain
+///   (AndroidApplicationIdMissingFactory: `applicationId == null` after
+///   chain merge).
+/// - AndroidSettingCannotBeNull (Error): explicit `null` for
+///   applicationId/namespace (AndroidSettingsCannotBeNullFactory).
+fn android_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new(); // Explicit null settings (current document only: an explicit null here
+    // overrides any chain value by official deep-merge semantics).
+    let kvs = settings_kvs(text);
+    let lines: Vec<&str> = text.lines().collect();
+    for kv in &kvs {
+        let joined = kv.path[1..].join(".");
+        let name = if let Some(rest) = joined.strip_prefix("android.") {
+            rest
+        } else {
+            continue;
+        };
+        if name != "applicationId" && name != "namespace" {
+            continue;
+        }
+        if kv.value == "null" || kv.value == "~" {
+            let line = lines.get(kv.line_idx).copied().unwrap_or("");
+            out.push(line_diagnostic(
+                kv.line_idx,
+                line,
+                Severity3::Error,
+                "android-setting-cannot-be-null",
+                format!("Android setting `{name}` cannot be set to null"),
+            ));
+        }
+    }
+    // Missing applicationId for android/app (chain-aware; skipped without
+    // host context — without the apply chain the official rule cannot be
+    // evaluated and a plain text check would false-positive on
+    // template-provided applicationId).
+    if root.is_none() || dir.is_none() || read.is_none() {
+        return out;
+    }
+    let Some(info) = product_type_info(text) else {
+        return out;
+    };
+    if info.value != "android/app" {
+        return out;
+    }
+    let has_app_id = |doc: &str| -> bool {
+        settings_kvs(doc)
+            .iter()
+            .any(|kv| kv.path[1..].join(".") == "android.applicationId" && !kv.value.is_empty())
+    };
+    let mut found = has_app_id(text);
+    if !found && let (Some(root), Some(dir), Some(read)) = (root, dir, read) {
+        let mut visited = std::collections::HashSet::new();
+        for entry in crate::runconfigs::apply_entries(text) {
+            let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+            if path.is_empty() || !visited.insert(path.clone()) {
+                continue;
+            }
+            if let Some(t) = read(&path)
+                && has_app_id(&t)
+            {
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        out.push(value_diagnostic(
+            info.line_idx,
+            info.line,
+            info.byte_start,
+            info.value,
+            Severity3::Error,
+            "android-application-id-missing",
+            "Android applications require setting `android.applicationId`".to_string(),
+        ));
+    }
+    out
+}
+
+// ---- alias checks (settings.aliases) ----
+
+/// Alias names declared in one document (top-level `aliases:` map keys,
+/// root.kt: `val aliases by nullableValue<Map<TraceableString,
+/// List<TraceableEnum<Platform>>>>`), used chain-aware as known qualifiers
+/// for UnknownQualifiers.
+fn alias_names_in_doc(text: &str) -> Vec<String> {
+    parse_aliases_block(text)
+        .iter()
+        .map(|a| a.name.clone())
+        .collect()
+}
+
+/// One parsed `aliases:` entry: name line + platform items with lines.
+struct AliasEntry {
+    name: String,
+    name_line: usize,
+    items: Vec<(String, usize)>,
+}
+
+/// Parse the top-level `aliases:` block (name → [platform, ...],
+/// block or inline list; comments stripped).
+fn parse_aliases_block(text: &str) -> Vec<AliasEntry> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<AliasEntry> = Vec::new();
+    let mut in_aliases = false;
+    let mut aliases_indent = 0usize;
+    let mut current: Option<AliasEntry> = None;
+    for (i, raw) in lines.iter().copied().enumerate() {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - t.len();
+        if indent == 0 {
+            if let Some(a) = current.take() {
+                out.push(a);
+            }
+            in_aliases = top_key(raw) == Some("aliases");
+            if in_aliases {
+                aliases_indent = 0;
+            }
+            continue;
+        }
+        if !in_aliases {
+            continue;
+        }
+        if indent <= aliases_indent {
+            if let Some(a) = current.take() {
+                out.push(a);
+            }
+            in_aliases = false;
+            continue;
+        }
+        if let Some(item) = t.strip_prefix("- ") {
+            let item = strip_comment(item.trim()).trim();
+            let item = item.trim_matches('"').trim_matches('\'');
+            if !item.is_empty()
+                && let Some(a) = current.as_mut()
+            {
+                a.items.push((item.to_string(), i));
+            }
+            continue;
+        }
+        let Some((key, value)) = t.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (unquote(key.trim()), strip_comment(value).trim());
+        if let Some(a) = current.take() {
+            out.push(a);
+        }
+        current = Some(AliasEntry {
+            name: key.to_string(),
+            name_line: i,
+            items: Vec::new(),
+        });
+        let v = value.trim();
+        if v.starts_with('[') && v.ends_with(']') {
+            for item in v[1..v.len() - 1].split(',') {
+                let item = item.trim().trim_matches('"').trim_matches('\'');
+                if !item.is_empty()
+                    && let Some(a) = current.as_mut()
+                {
+                    a.items.push((item.to_string(), i));
+                }
+            }
+        }
+    }
+    if let Some(a) = current.take() {
+        out.push(a);
+    }
+    out
+}
+
+/// Chain-aware alias-name set: this document plus every template on the
+/// apply chain (cycle-guarded). Empty (no read/root) → local names only.
+fn chain_alias_names(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<String> {
+    let mut out = alias_names_in_doc(text);
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return out;
+    };
+    let mut visited = std::collections::HashSet::new();
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            for n in alias_names_in_doc(&t) {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Alias family diagnostics (AliasesKt.mapAliasesToLeaves, all Error):
+/// AliasUsesNonLeafPlatform, AliasUsesUndeclaredPlatform, AliasIsEmpty —
+/// evaluated against the product's declared leaf platforms.
+fn alias_diagnostics(text: &str) -> Vec<Diagnostic> {
+    let lines: Vec<&str> = text.lines().collect();
+    let aliases = parse_aliases_block(text);
+    if aliases.is_empty() {
+        return Vec::new();
+    }
+    // Product leaf set (official productLeafPlatforms = leaves of every
+    // declared product platform, AliasesKt).
+    let Some(info) = product_type_info(text) else {
+        return Vec::new();
+    };
+    let product_platforms: Vec<String> = info.platforms.clone();
+    let mut product_leaves: Vec<&'static str> = Vec::new();
+    for p in &product_platforms {
+        let p = p.as_str();
+        if let Some(l) = PLATFORM_LEAVES.iter().find(|l| **l == p) {
+            if !product_leaves.contains(l) {
+                product_leaves.push(l);
+            }
+        } else {
+            for l in platform_leaves_of(p) {
+                if !product_leaves.contains(&l) {
+                    product_leaves.push(l);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for a in aliases {
+        // Non-leaf platforms in the alias list.
+        for (p, li) in &a.items {
+            let p = p.as_str();
+            if !PLATFORM_LEAVES.contains(&p) && PLATFORM_NAMES.contains(&p) {
+                out.push(line_diagnostic(
+                    *li,
+                    lines.get(*li).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "alias-uses-non-leaf-platform",
+                    format!(
+                        "Alias `{}` uses non-leaf platform `{p}`, which is not supported at the moment",
+                        a.name
+                    ),
+                ));
+            }
+        }
+        // Leaf platforms not declared in the product.
+        for (p, li) in &a.items {
+            let p = p.as_str();
+            if PLATFORM_LEAVES.contains(&p) && !product_leaves.contains(&p) {
+                out.push(line_diagnostic(
+                    *li,
+                    lines.get(*li).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "alias-uses-undeclared-platform",
+                    format!(
+                        "Alias `{}` uses platform `{p}`, that is undeclared in the current product",
+                        a.name
+                    ),
+                ));
+            }
+        }
+        // Expansion ∩ product leaves empty.
+        let mut expanded: Vec<&'static str> = Vec::new();
+        for (p, _) in &a.items {
+            let p = p.as_str();
+            if PLATFORM_LEAVES.contains(&p) {
+                if let Some(l) = PLATFORM_LEAVES.iter().find(|l| **l == p)
+                    && !expanded.contains(l)
+                {
+                    expanded.push(l);
+                }
+            } else {
+                for l in platform_leaves_of(p) {
+                    if !expanded.contains(&l) {
+                        expanded.push(l);
+                    }
+                }
+            }
+        }
+        if !expanded.iter().any(|l| product_leaves.contains(l)) {
+            out.push(line_diagnostic(
+                a.name_line,
+                lines.get(a.name_line).copied().unwrap_or(""),
+                Severity3::Error,
+                "alias-is-empty",
+                format!(
+                    "Alias `{}` should have at least one platform present in the current product",
+                    a.name
+                ),
+            ));
+        }
+    }
+    out
+}
+
+// ---- apply-chain: unresolved templates / template application loops ----
+
+/// UnresolvedTemplate (Error, buildContext.kt) and TemplateApplicationLoop
+/// (Error): walk the apply chain from this module; an entry whose file cannot
+/// be read is an unresolved template, an entry that re-enters a visited
+/// template is a loop.
+fn apply_chain_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    fn walk(
+        root: &str,
+        dir: &str,
+        doc: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+        visited: &mut Vec<String>,
+        lines: &[&str],
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for entry in crate::runconfigs::apply_entries(doc) {
+            let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+            if path.is_empty() {
+                continue;
+            }
+            // Loop: this template was already applied on the chain.
+            if visited.contains(&path) {
+                let mut chain = visited.clone();
+                chain.push(path.clone());
+                let line_idx = apply_entry_line(doc, &entry);
+                out.push(line_diagnostic(
+                    line_idx,
+                    lines.get(line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "template-application-loop",
+                    format!("Template application loop detected: {}", chain.join(" -> ")),
+                ));
+                continue;
+            }
+            let Some(t) = read(&path) else {
+                // unresolved.template = "Cannot find template file `{0}`"
+                let line_idx = apply_entry_line(doc, &entry);
+                out.push(line_diagnostic(
+                    line_idx,
+                    lines.get(line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "unresolved-template",
+                    format!("Cannot find template file `{entry}`"),
+                ));
+                continue;
+            };
+            let tdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            visited.push(path);
+            walk(root, &tdir, &t, read, visited, lines, out);
+            visited.pop();
+        }
+    }
+    let mut visited: Vec<String> = Vec::new();
+    walk(root, dir, text, read, &mut visited, &lines, &mut out);
+    out
+}
+
+/// Line index of an apply entry within `doc` (first `apply:`-section line
+/// containing the entry text).
+fn apply_entry_line(doc: &str, entry: &str) -> usize {
+    let mut in_apply = false;
+    for (i, raw) in doc.lines().enumerate() {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("apply:") {
+            in_apply = rest.trim().is_empty() || rest.trim().starts_with('[');
+            if rest.contains(entry) {
+                return i;
+            }
+            continue;
+        }
+        if in_apply && t.contains(entry) {
+            return i;
+        }
+        if in_apply && raw.len() - t.len() == 0 && !t.starts_with('-') {
+            in_apply = false;
+        }
+    }
+    0
+}
+
+// ---- project.yaml modules checks ----
+
+/// One parsed `modules:` entry with its line.
+struct ModuleEntry {
+    text: String,
+    line_idx: usize,
+}
+
+fn project_module_entries(text: &str) -> Vec<ModuleEntry> {
+    let mut out = Vec::new();
+    let mut in_modules = false;
+    let mut modules_indent = 0usize;
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim_start();
+        let indent = raw.len() - t.len();
+        if !in_modules {
+            if top_key(raw) == Some("modules") {
+                let value = raw
+                    .split_once(':')
+                    .map(|(_, v)| strip_comment(v).trim())
+                    .unwrap_or("");
+                if value.starts_with('[') && value.ends_with(']') {
+                    for item in value[1..value.len() - 1].split(',') {
+                        let item = strip_comment(item.trim())
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if !item.is_empty() {
+                            out.push(ModuleEntry {
+                                text: item.to_string(),
+                                line_idx: i,
+                            });
+                        }
+                    }
+                    break;
+                }
+                in_modules = true;
+                modules_indent = indent;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if indent <= modules_indent {
+            break;
+        }
+        if let Some(item) = t.strip_prefix('-') {
+            let item = strip_comment(item.trim()).trim();
+            let item = item.trim_matches('"').trim_matches('\'');
+            if !item.is_empty() {
+                out.push(ModuleEntry {
+                    text: item.to_string(),
+                    line_idx: i,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// ProjectDiagnosticId family over `project.yaml` `modules:` entries
+/// (StandaloneAmperProjectContext.kt, levels per official calls):
+/// - ModuleListShouldBeSorted (WeakWarning): entries not sorted by their
+///   trimmed text (the official SortProjectModuleListFix sorts by
+///   `extractSortKey` = trimmed item text, natural string order).
+/// - DoubleStarNotSupportedInGlobs (Error): `**` in an entry.
+/// - InvalidPathBackslash (Error) / InvalidProjectRootRelativePath (Error):
+///   the entries are path-typed values (DiagnosePathsKt.diagnoseRawPath /
+///   diagnoseProjectRootRelativePath in the decompiled ParseScalars).
+/// - ModuleRootIsIncludedByDefault (WeakWarning): an entry resolving to the
+///   project root itself.
+/// - ModuleDirectoryIsNotUnderRoot (Error): a path escaping the project root.
+/// - ModuleReferenceIsNotDirectory (Error) /
+///   ModuleDirectoryHasNoModuleFile (Error) /
+///   UnresolvedModuleDeclaration (Error): fs-backed, skipped when `stat` is
+///   unavailable.
+/// - ProjectHasNoModules (Warning): no root module file and no resolvable
+///   module entries.
+///
+/// `stat` is `Some(|path| -> Option<FileKind>)`; `None` skips the fs-backed
+/// rules instead of guessing.
+pub fn project_modules_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    stat: Option<StatFn<'_>>,
+) -> Vec<Diagnostic> {
+    let entries = project_module_entries(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    // ModuleListShouldBeSorted — compare consecutive trimmed texts.
+    for w in entries.windows(2) {
+        if w[0].text.as_str() > w[1].text.as_str() {
+            out.push(line_diagnostic(
+                w[0].line_idx,
+                lines.get(w[0].line_idx).copied().unwrap_or(""),
+                Severity3::WeakWarning,
+                "module-list-should-be-sorted",
+                "It is recommended to sort the `modules` list alphabetically. This reduces the chance of Git conflicts and makes it easier to visually locate a module in the list."
+                    .to_string(),
+            ));
+            break;
+        }
+    }
+    let mut resolved_any = false;
+    for e in &entries {
+        let entry = e.text.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // DoubleStarNotSupportedInGlobs.
+        if entry.contains("**") {
+            out.push(line_diagnostic(
+                e.line_idx,
+                lines.get(e.line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "double-star-in-globs",
+                format!(
+                    "Unsupported `**` in module glob pattern `{entry}`. Use multiple single-level `*` segments instead to specify the depth exactly."
+                ),
+            ));
+            continue;
+        }
+        // Glob entries need a fs walk for GlobMatchesNothing (descoped —
+        // SDK find_files glob dialect differs from java.nio Glob).
+        let is_glob = entry.contains('*') || entry.contains('?');
+        if is_glob {
+            continue;
+        }
+        // InvalidPathBackslash / InvalidProjectRootRelativePath
+        // (DiagnosePathsKt: every `\` occurrence; every `.`/`..` segment).
+        if entry.contains('\\') {
+            out.push(line_diagnostic(
+                e.line_idx,
+                lines.get(e.line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "invalid-path-backslash",
+                "Backslash `\\` is not permitted in the path value, use forward slashes `/` instead"
+                    .to_string(),
+            ));
+            continue;
+        }
+        let segs: Vec<&str> = entry.split('/').filter(|s| !s.is_empty()).collect();
+        // InvalidProjectRootRelativePath does not stop the resolution pass
+        // (officially parse-time and resolution-time checks both report).
+        if segs.iter().any(|s| *s == "." || *s == "..") {
+            out.push(line_diagnostic(
+                e.line_idx,
+                lines.get(e.line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "invalid-project-root-relative-path",
+                "`'.'` and `'..'` are not permitted in `//`-paths".to_string(),
+            ));
+        }
+        // ModuleRootIsIncludedByDefault: entry resolves to the project root.
+        if segs.is_empty() || entry == "." || entry == "./" {
+            out.push(line_diagnostic(
+                e.line_idx,
+                lines.get(e.line_idx).copied().unwrap_or(""),
+                Severity3::WeakWarning,
+                "module-root-included-by-default",
+                "The root module is included by default".to_string(),
+            ));
+            continue;
+        }
+        // Escaping the root: too many `..` segments.
+        let mut depth = 0i32;
+        let mut escapes = false;
+        for s in &segs {
+            if *s == ".." {
+                depth -= 1;
+                if depth < 0 {
+                    escapes = true;
+                    break;
+                }
+            } else {
+                depth += 1;
+            }
+        }
+        if escapes {
+            out.push(line_diagnostic(
+                e.line_idx,
+                lines.get(e.line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "module-directory-not-under-root",
+                format!("Directory `{entry}` is not under the project root"),
+            ));
+            continue;
+        }
+        // fs-backed resolution (official resolveModuleFileOrNull order).
+        let Some(stat) = stat else {
+            continue;
+        };
+        let Some(root) = root else {
+            continue;
+        };
+        let dir_path = format!("{root}/{}", segs.join("/"));
+        match stat(&dir_path) {
+            Some(openidea_plugin::FileKind::Directory) => {
+                let has_module_file = ["module.yaml", "module.amper"]
+                    .iter()
+                    .any(|f| stat(&format!("{dir_path}/{f}")).is_some());
+                if has_module_file {
+                    resolved_any = true;
+                } else {
+                    out.push(line_diagnostic(
+                        e.line_idx,
+                        lines.get(e.line_idx).copied().unwrap_or(""),
+                        Severity3::Error,
+                        "module-directory-no-module-file",
+                        format!("Directory `{entry}` doesn't contain a Kotlin module file"),
+                    ));
+                }
+            }
+            Some(openidea_plugin::FileKind::File) => {
+                out.push(line_diagnostic(
+                    e.line_idx,
+                    lines.get(e.line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "module-reference-not-directory",
+                    format!("`{entry}` is not a directory"),
+                ));
+            }
+            // Symlinks/others: the host kind is ambiguous (a symlink to a
+            // module directory is legal) — conservative skip.
+            Some(_) => {
+                resolved_any = true;
+            }
+            None => {
+                out.push(line_diagnostic(
+                    e.line_idx,
+                    lines.get(e.line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "unresolved-module-declaration",
+                    format!("Cannot find module file in `{entry}`"),
+                ));
+            }
+        }
+    }
+    // ProjectHasNoModules: no resolvable entries (an empty/absent modules
+    // list resolves to none) AND no root module file.
+    if !resolved_any
+        && let Some(stat) = stat
+        && let Some(root) = root
+        && !["module.yaml", "module.amper"]
+            .iter()
+            .any(|f| stat(&format!("{root}/{f}")).is_some())
+    {
+        let line_idx = lines.len().saturating_sub(1);
+        out.push(line_diagnostic(
+            line_idx,
+            lines.last().copied().unwrap_or(""),
+            Severity3::Warning,
+            "project-has-no-modules",
+            "Project has no modules: no root module file and no modules listed in the project file"
+                .to_string(),
+        ));
+    }
+    out
+}
+
+// ---- B2 DESCOPE notes (rules intentionally NOT implemented offline) ----
+//
+// - MavenCoordinatesHaveLineBreak: a scalar value never spans lines in the
+//   line-level model; unreachable (official checks '\n'/'\r' in the value).
+// - CoordinatesInGradleFormat: official message carries a version-specific
+//   documentation URL; the items stay covered by the valid-path rule.
+// - MissingValue / NoValueForRequiredProperty (generic): the official
+//   messages need the schema type short name / required-without-default
+//   metadata, which the generated schema_data model does not carry; the
+//   `product`/`type` cases keep their dedicated rules.
+// - ReferenceResolutionLoop / UnresolvedReference /
+//   ReferenceResolutionRootNotFound / ReferenceHasUnexpectedType /
+//   ReferenceMemberAccessOnNullable: need reference-tree resolution.
+// - InvalidPath (java Path InvalidPathException) and
+//   MavenCoordinatesShouldBuildValidPath exception text: OS/JVM-dependent;
+//   a conservative char blacklist is used instead.
+// - GlobMatchesNothing / InvalidGlobPattern: need a project-wide fs walk
+//   with java.nio Glob semantics (SDK find_files dialect differs).
+// - DependencyVersionIsOverridden: needs resolved module-dependency versions
+//   (catalog substitution across files), not a single-document check.
+// - JavaIncrementalCompilationRequiresJava16: needs the JDK/jvm-target
+//   resolution chain (defaults vs explicit jvm.release).
+// - ModuleDependencyLoopProblem / ModuleDependencyDoesntHaveNeededPlatforms /
+//   PublishingSettingsMissingInDependencies / UnresolvedModuleDependency:
+//   need the resolved module dependency graph.
+// - CredentialsFileDoesNotExist / CredentialsFileDoesNotHaveKey /
+//   KeystoreFileDoesNotExist / KeystorePropertiesDoesNotContainKey /
+//   SigningEnabledWithoutPropertiesFile / MavenCentral* /
+//   SigningIsRequiredForMavenCentralPublication: Properties-file readers +
+//   publishing settings model (P3 subset, no Properties provider yet).
+// - DeprecatedProperty: no deprecated-property metadata in the generated
+//   schema model; the only schema-deprecated enum values (layout `amper`,
+//   product.type `lib`) are covered by their dedicated rules.
 
 // ---- Offline P1 inspections (AmperCanConvertToCatalogVersion,
 //      AmperEmptyModuleInspection, AmperModuleNotInProject) ----
@@ -1384,7 +3244,27 @@ pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
         false,
         &|_| Some(true),
         &|| Some("0.0.0".to_string()),
+        None,
     )
+}
+
+/// Full entry used by the diagnostics provider for `project.yaml`: the
+/// structural checks above plus the Batch B2 module-list family.
+///
+/// `stat` is a host-backed path-kind probe (`None` = unavailable: fs-backed
+/// rules are skipped, text-only rules still run). `root` is the project root
+/// directory (absolute, `/` separators).
+pub fn check_project_yaml_with_context(
+    text: &str,
+    root: Option<&str>,
+    stat: Option<StatFn<'_>>,
+) -> Vec<Diagnostic> {
+    let mut out = check_project_yaml(text);
+    out.extend(schema_scalar_diagnostics(text, SchemaFile::Project, &|q| {
+        PLATFORM_NAMES.contains(&q)
+    }));
+    out.extend(project_modules_diagnostics(text, root, stat));
+    out
 }
 
 #[cfg(test)]
@@ -1417,8 +3297,20 @@ mod tests {
         );
         // D4-6: unknown-key now maps to the official model-level id.
         assert_eq!(official_id("unknown-key"), Some("UnknownProperty"));
+        // Batch B2 family mappings (spot checks).
+        assert_eq!(official_id("unknown-enum-value"), Some("UnknownEnumValue"));
+        assert_eq!(
+            official_id("compose-version-without-compose"),
+            Some("ComposeVersionWithoutCompose")
+        );
+        assert_eq!(
+            official_id("module-list-should-be-sorted"),
+            Some("ModuleListShouldBeSorted")
+        );
+        assert_eq!(official_id("alias-is-empty"), Some("AliasIsEmpty"));
+        // bad-dependency stays the generic offline rule without a direct
+        // official counterpart (refs/gated aliases).
         assert_eq!(official_id("bad-dependency"), None);
-        assert_eq!(official_id("invalid-product-type"), None);
     }
 
     // ---- base structural checks ----
@@ -1455,7 +3347,7 @@ mod tests {
     fn illegal_scalar_product_type_error_covers_value_columns_only() {
         let text = "product: web/app\n";
         let out = check_module_yaml(text);
-        assert_eq!(codes(&out), ["invalid-product-type"]);
+        assert_eq!(codes(&out), ["unknown-enum-value"]);
         assert_eq!(out[0].severity, Severity::Error);
         assert_eq!(out[0].range.start.line, 0);
         assert!(out[0].message.contains("web/app"));
@@ -1475,7 +3367,7 @@ mod tests {
     fn illegal_map_product_type_error_covers_value_columns_only() {
         let text = "product:\n  type: web/lib\n  platforms: [jvm]\n";
         let out = check_module_yaml(text);
-        assert_eq!(codes(&out), ["invalid-product-type"]);
+        assert_eq!(codes(&out), ["unknown-enum-value"]);
         assert_eq!(out[0].range.start.line, 1);
         let prefix = "  type: ";
         assert_eq!(
@@ -1517,7 +3409,7 @@ mod tests {
         // accepted here as shorthand (false negative).
         let text = "product: jvm/app\ndependencies:\n  - kotlin-stdlib\n";
         let out = check_module_yaml(text);
-        assert_eq!(codes(&out), ["bad-dependency"]);
+        assert_eq!(codes(&out), ["maven-coordinates-too-few-parts"]);
         assert!(out[0].message.contains("kotlin-stdlib"));
     }
 
@@ -1708,8 +3600,14 @@ mod tests {
     fn deprecated_lib_alias_without_platforms_warns() {
         let text = "product:\n  type: lib\n";
         let out = check_module_yaml(text);
-        assert_eq!(codes(&out), ["product-platforms-missing"]);
-        assert_eq!(out[0].range.start.line, 1);
+        // lib also carries the official ObsoleteLibProductType warning.
+        assert!(codes(&out).contains(&"product-platforms-missing"));
+        assert!(codes(&out).contains(&"obsolete-lib-product-type"));
+        let platforms = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("product-platforms-missing"))
+            .unwrap();
+        assert_eq!(platforms.range.start.line, 1);
     }
 
     #[test]
@@ -1772,13 +3670,10 @@ mod tests {
     fn illegal_product_type_outside_schema_still_errors() {
         let text = "product: foo/bar\n";
         let out = check_module_yaml(text);
-        assert_eq!(codes(&out), ["invalid-product-type"]);
+        assert_eq!(codes(&out), ["unknown-enum-value"]);
         assert_eq!(out[0].severity, Severity::Error);
         let text_map = "product:\n  type: foo/bar\n";
-        assert_eq!(
-            codes(&check_module_yaml(text_map)),
-            ["invalid-product-type"]
-        );
+        assert_eq!(codes(&check_module_yaml(text_map)), ["unknown-enum-value"]);
     }
 
     // ---- D4-6: nested unknown-key (model-level path dereferencing) ----
@@ -1954,7 +3849,10 @@ mod tests {
     fn comment_after_deps_key_still_checks_items() {
         // p26: `dependencies: # deps` parses as a deps block — items are checked.
         let text = "product: jvm/app\ndependencies: # deps\n  - kotlin-stdlib\n";
-        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+        assert_eq!(
+            codes(&check_module_yaml(text)),
+            ["maven-coordinates-too-few-parts"]
+        );
     }
 
     #[test]
@@ -2007,15 +3905,23 @@ mod tests {
     fn coordinate_five_parts_is_flagged() {
         // p28: "should contain at most four parts …, but got `5`".
         let text = "product: jvm/app\ndependencies:\n  - a:b:c:d:e\n";
-        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+        assert_eq!(
+            codes(&check_module_yaml(text)),
+            ["maven-coordinates-too-many-parts"]
+        );
     }
 
     #[test]
-    fn coordinate_four_parts_are_accepted() {
-        // p29: the four-part form builds.
+    fn coordinate_four_parts_are_accepted_with_classifier_warning() {
+        // p29: the four-part form builds (officially legal), but the
+        // classifier part is reported (MavenClassifiersAreNotSupported,
+        // Warning, non-fatal).
         let text =
             "product: jvm/app\ndependencies:\n  - ch.qos.logback:logback-classic:1.5.38:tests\n";
-        assert!(check_module_yaml(text).is_empty());
+        assert_eq!(
+            codes(&check_module_yaml(text)),
+            ["maven-classifiers-not-supported"]
+        );
     }
 
     #[test]
@@ -2025,7 +3931,7 @@ mod tests {
         assert!(check_module_yaml("product: {type: jvm/app}\n").is_empty());
         assert_eq!(
             codes(&check_module_yaml("product: {type: jvm/appp}\n")),
-            ["invalid-product-type"]
+            ["unknown-enum-value"]
         );
         assert_eq!(
             codes(&check_module_yaml("product: {type: kmp/lib}\n")),
@@ -2052,7 +3958,7 @@ mod tests {
             codes(&check_module_yaml(
                 "product: jvm/app\ndependencies: [kotlin-stdlib]\n"
             )),
-            ["bad-dependency"]
+            ["maven-coordinates-too-few-parts"]
         );
     }
 
@@ -2060,7 +3966,10 @@ mod tests {
     fn test_dependencies_fragment_items_are_checked() {
         // p32: `test-dependencies:` items are validated as dependencies.
         let text = "product: jvm/app\ntest-dependencies:\n  - kotlin-stdlib\n";
-        assert_eq!(codes(&check_module_yaml(text)), ["bad-dependency"]);
+        assert_eq!(
+            codes(&check_module_yaml(text)),
+            ["maven-coordinates-too-few-parts"]
+        );
         let legal =
             "product: jvm/app\ntest-dependencies:\n  - ch.qos.logback:logback-classic:1.5.38\n";
         assert!(check_module_yaml(legal).is_empty());
@@ -2075,6 +3984,333 @@ mod tests {
             out[0].message,
             "Product type definition is missing. Define a product using a `product:` declaration"
         );
+    }
+
+    // ---- Batch B2: offline diagnostics family ----
+
+    #[test]
+    fn b2_unknown_enum_value_names_the_suggestions() {
+        // parseScalars.kt parseEnum: membership in the enum declaration; the
+        // message lists the schema values (validation.types.unknown.enum.value).
+        let text = "product: jvm/app\nsettings:\n  junit: bogus-runner\n";
+        let out = check_module_yaml(text);
+        assert_eq!(codes(&out), ["unknown-enum-value"]);
+        assert_eq!(out[0].severity, Severity::Error);
+        assert_eq!(
+            out[0].message,
+            "Unknown value `bogus-runner`. Expected one of: junit-4, junit-5, none"
+        );
+        // Known values stay legal.
+        assert!(check_module_yaml("product: jvm/app\nsettings:\n  junit: junit-5\n").is_empty());
+    }
+
+    #[test]
+    fn b2_bool_and_int_parse_failures_are_unexpected_value() {
+        // parseScalars.kt: BooleanType/IntType parse failures report
+        // `Expected: {render}` (UnexpectedValue), Error.
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  compose:\n    enabled: yes\n");
+        assert_eq!(codes(&out), ["unexpected-value"]);
+        assert_eq!(out[0].message, "Expected: boolean ( \"true\" | \"false\" )");
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    release: abc\n");
+        assert_eq!(codes(&out), ["unexpected-value"]);
+        assert_eq!(out[0].message, "Expected: integer");
+        assert!(
+            check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    release: 17\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn b2_shape_mismatch_is_type_mismatch() {
+        // parseNode.kt reportUnexpectedValue: a mapping where a boolean is
+        // expected → `Expected \`…\`, but got \`mapping {}\`` (TypeMismatch).
+        let out =
+            check_module_yaml("product: jvm/app\nsettings:\n  compose:\n    enabled: {bogus: 1}\n");
+        assert_eq!(codes(&out), ["type-mismatch"]);
+        assert_eq!(
+            out[0].message,
+            "Expected `boolean ( \"true\" | \"false\" )`, but got `mapping {}`"
+        );
+        // `key:` with nothing after it and a mapping child is the official
+        // MissingValue case — needs the schema type short name (descoped,
+        // see the DESCOPE notes); only the bogus child key is flagged here.
+        let out = check_module_yaml(
+            "product: jvm/app\nsettings:\n  compose:\n    enabled:\n      bogus: 1\n",
+        );
+        assert_eq!(codes(&out), ["unknown-key"]);
+    }
+
+    #[test]
+    fn b2_null_literal_is_unexpected_null() {
+        // parseNode.kt: unquoted `null` on a non-nullable property
+        // (UnexpectedNull, Error; stringlike variant for String/Enum).
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  compose:\n    enabled: null\n");
+        assert_eq!(codes(&out), ["unexpected-null"]);
+        assert_eq!(out[0].message, "`null` value is unexpected here");
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  junit: null\n");
+        assert_eq!(codes(&out), ["unexpected-null"]);
+        assert!(
+            out[0]
+                .message
+                .contains("Use quotes to treat it like a regular literal")
+        );
+    }
+
+    #[test]
+    fn b2_unknown_qualifier_is_flagged_and_known_ones_pass() {
+        // UnknownQualifiers.kt: qualifier must be a Platform schemaValue or a
+        // declared alias (Error).
+        let out = check_module_yaml("product: jvm/app\ndependencies@bogus:\n  - a:b:1\n");
+        assert_eq!(codes(&out), ["unknown-qualifier"]);
+        assert_eq!(out[0].message, "Unknown qualifier: `bogus`");
+        assert!(check_module_yaml("product: jvm/app\ndependencies@jvm:\n  - a:b:1\n").is_empty());
+        // Declared aliases (top-level `aliases:` block, root.kt) are known
+        // qualifiers.
+        let text = "product:\n  type: kmp/lib\n  platforms: [jvm]\naliases:\n  mine: [jvm]\ndependencies@mine:\n  - a:b:1\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn b2_obsolete_lib_product_type_warns() {
+        // ObsoleteLibProductTypeDiagnosticsFactory: product.type `lib` →
+        // Warning "Product type `lib` was renamed to `kmp/lib`".
+        let text = "product:\n  type: lib\n  platforms: [jvm]\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).contains(&"obsolete-lib-product-type"));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("obsolete-lib-product-type"))
+            .unwrap();
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(d.message, "Product type `lib` was renamed to `kmp/lib`");
+    }
+
+    #[test]
+    fn b2_layout_rules() {
+        // @DeprecatedSchema(isError = true) on AmperLayout.AMPER →
+        // DeprecatedEnumValue, Error.
+        let out = check_module_yaml("product: jvm/app\nlayout: amper\n");
+        assert_eq!(codes(&out), ["deprecated-enum-value"]);
+        assert_eq!(out[0].severity, Severity::Error);
+        // UnsupportedLayoutDiagnosticFactory: maven-like outside JVM modules
+        // → Error.
+        let out = check_module_yaml("product: android/app\nlayout: maven-like\n");
+        assert!(codes(&out).contains(&"unsupported-layout"));
+        // JVM modules accept maven-like.
+        assert!(
+            check_module_yaml("product: jvm/app\nlayout: maven-like\n")
+                .iter()
+                .all(|d| d.code.as_deref() != Some("unsupported-layout"))
+        );
+    }
+
+    #[test]
+    fn b2_compose_version_without_compose() {
+        // ComposeVersionWithDisabledCompose: version set + enabled not true
+        // for the same fragment (compose defaults to disabled) → Warning.
+        let read = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\nsettings:\n  compose:\n    version: 1.7.0\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert_eq!(codes(&out), ["compose-version-without-compose"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        // Explicitly enabled → no diagnostic.
+        let text =
+            "product: jvm/app\nsettings:\n  compose:\n    enabled: true\n    version: 1.7.0\n";
+        assert!(
+            check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx))
+                .iter()
+                .all(|d| d.code.as_deref() != Some("compose-version-without-compose"))
+        );
+    }
+
+    #[test]
+    fn b2_serialization_version_without_serialization() {
+        // SerializationVersionWithDisabledSerialization: custom
+        // kotlinx.serialization version while the plugin is disabled.
+        let read = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text =
+            "product: jvm/app\nsettings:\n  kotlin:\n    serialization:\n      version: 1.7.3\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).contains(&"serialization-version-without-serialization"));
+    }
+
+    #[test]
+    fn b2_maven_coordinate_rules() {
+        // validateMavenCoordinates.kt order: space → slash → count → path → dot.
+        let cases = [
+            ("com.example:fake lib:1.0", "maven-coordinates-space"),
+            ("com.example/fake:1.0", "maven-coordinates-slash"),
+            ("kotlin-stdlib", "maven-coordinates-too-few-parts"),
+            ("a:b:c:d:e", "maven-coordinates-too-many-parts"),
+            ("com.example.:fake:1.0", "maven-coordinates-part-dot"),
+        ];
+        for (item, code) in cases {
+            let text = format!("product: jvm/app\ndependencies:\n  - {item}\n");
+            let out = check_module_yaml(&text);
+            assert_eq!(codes(&out), [code], "item {item}");
+        }
+        // Invalid FS-path character in a part.
+        let out = check_module_yaml("product: jvm/app\ndependencies:\n  - com.exam*ple:fake:1.0\n");
+        assert_eq!(codes(&out), ["maven-coordinates-valid-path"]);
+    }
+
+    #[test]
+    fn b2_reference_syntax_checks() {
+        // parseReference.kt ReferenceSyntax checks on typed scalar values.
+        let cases = [
+            ("description: ${config", "reference-missing-closing-brace"),
+            ("description: ${}", "reference-empty"),
+            ("description: ${a$b}", "reference-nested"),
+            ("description: ${a..b}", "reference-segment-empty"),
+        ];
+        for (line, code) in cases {
+            let text = format!("product: jvm/app\n{line}\n");
+            let out = check_module_yaml(&text);
+            assert_eq!(codes(&out), [code], "line {line}");
+        }
+        assert!(check_module_yaml("product: jvm/app\ndescription: plain\n").is_empty());
+    }
+
+    #[test]
+    fn b2_apply_chain_template_rules() {
+        // UnresolvedTemplate: apply entry whose file cannot be read.
+        let text = "product: jvm/app\napply:\n  - //templates/missing.module-template.yaml\n";
+        let read = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).contains(&"unresolved-template"));
+        // TemplateApplicationLoop: a template applying itself.
+        let read = |p: &str| -> Option<String> {
+            if p == "/p/t.yaml" {
+                Some("apply:\n  - //t.yaml\n".to_string())
+            } else {
+                None
+            }
+        };
+        let text = "product: jvm/app\napply:\n  - //t.yaml\n";
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).contains(&"template-application-loop"));
+    }
+
+    #[test]
+    fn b2_module_self_dependency_is_an_error() {
+        // ModuleDependencyLoopFactory: a `//<self>` dependency →
+        // ModuleDependencySelfProblem, Error.
+        let text = "product: jvm/app\ndependencies:\n  - //app\n";
+        let ctx = ModuleContext {
+            module_dir_rel: Some("app"),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).contains(&"module-dependency-self"));
+        // A different module is fine.
+        let ctx = ModuleContext {
+            module_dir_rel: Some("app"),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\ndependencies:\n  - //lib\n";
+        assert!(
+            check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx))
+                .iter()
+                .all(|d| d.code.as_deref() != Some("module-dependency-self"))
+        );
+    }
+
+    #[test]
+    fn b2_android_application_id_missing() {
+        // AndroidApplicationIdMissingFactory: android/app without
+        // settings.android.applicationId (chain-aware; Error).
+        let text = "product: android/app\n";
+        let read = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).contains(&"android-application-id-missing"));
+        // With applicationId set → no diagnostic.
+        let text = "product: android/app\nsettings:\n  android:\n    applicationId: com.example\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).is_empty());
+    }
+
+    #[test]
+    fn b2_android_setting_cannot_be_null() {
+        // AndroidSettingsCannotBeNullFactory: explicit null (Error).
+        let text = "product: android/app\nsettings:\n  android:\n    namespace: null\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).contains(&"android-setting-cannot-be-null"));
+        assert!(
+            out.iter()
+                .find(|d| d.code.as_deref() == Some("android-setting-cannot-be-null"))
+                .unwrap()
+                .message
+                .contains("Android setting `namespace` cannot be set to null")
+        );
+    }
+
+    #[test]
+    fn b2_alias_family_checks() {
+        // AliasesKt.mapAliasesToLeaves: non-leaf / undeclared / empty alias
+        // expansions (all Error).
+        let text = "product:\n  type: kmp/lib\n  platforms: [jvm, ios]\naliases:\n  watchOnly:\n    - watchos\n    - tvos\n";
+        let out = check_module_yaml(text);
+        assert!(codes(&out).contains(&"alias-uses-non-leaf-platform"));
+        assert!(codes(&out).contains(&"alias-is-empty"));
+        // Alias with declared leaves is fine.
+        let text =
+            "product:\n  type: kmp/lib\n  platforms: [jvm, ios]\naliases:\n  jvmOnly: [jvm]\n";
+        assert!(check_module_yaml(text).is_empty());
+    }
+
+    #[test]
+    fn b2_project_module_list_rules() {
+        // The module-list family runs through the context entry.
+        let bare = |t: &str| check_project_yaml_with_context(t, None, None);
+        // ModuleListShouldBeSorted (WeakWarning).
+        let out = bare("modules:\n  - //zoo\n  - //app\n");
+        assert!(codes(&out).contains(&"module-list-should-be-sorted"));
+        assert!(
+            bare("modules:\n  - //app\n  - //zoo\n")
+                .iter()
+                .all(|d| d.code.as_deref() != Some("module-list-should-be-sorted"))
+        );
+        // DoubleStarNotSupportedInGlobs (Error).
+        let out = bare("modules:\n  - //**/apps\n");
+        assert!(codes(&out).contains(&"double-star-in-globs"));
+        // ModuleRootIsIncludedByDefault (WeakWarning).
+        let out = bare("modules:\n  - .\n");
+        assert!(codes(&out).contains(&"module-root-included-by-default"));
+        // InvalidProjectRootRelativePath (Error): `..` segment.
+        let out = bare("modules:\n  - //../lib\n");
+        assert!(codes(&out).contains(&"invalid-project-root-relative-path"));
+        // InvalidPathBackslash (Error).
+        let out = bare("modules:\n  - //app\\sub\n");
+        assert!(codes(&out).contains(&"invalid-path-backslash"));
     }
 
     // ---- Offline P1 inspections: catalog conversion, empty module,
