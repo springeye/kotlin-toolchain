@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-20
+
 ### Added
 
 - **Run configurations refresh automatically** — after you add, remove, or
