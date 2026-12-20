@@ -14,6 +14,17 @@ The Chinese version of this file lives in
   change a module (`module.yaml` / `project.yaml`), the IDE's run
   configuration list updates on its own; a host restart is no longer needed
   to see the new module's run/test entries.
+- **Up-to-date wrapper scripts** — the "Add Kotlin wrapper scripts" quick fix
+  can now pin the newest stable Kotlin Toolchain CLI release straight from
+  the JetBrains distribution mirror (the same channel the official plugin
+  uses), instead of the version the plugin shipped with. This needs one
+  optional permission (`net:cache-redirector.jetbrains.com`); without it,
+  or when offline, the quick fix writes the built-in scripts as before, so
+  it always works.
+- **A smarter version hint** — when the project's CLI version is older than
+  the one this plugin models, the hint now also tells you the newest stable
+  release available on the distribution channel (from the same optional
+  fetch, kept in a cache; the editor never talks to the network on its own).
 - **Find Usages and project-wide navigation** — references now work across
   files: `$catalog.ktor` / `$libs.…` dependency references, `//module` and
   template-file paths, bare module names in `project.yaml`, and `product.type`

@@ -21,7 +21,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **运行/测试配置**——按模块生成，源自你的 YAML；测试运行把 TeamCity 事件流解析进 IDE 测试树，选中测试过滤映射为 `--include-classes`。
 - **构建诊断**——`kotlin build` 的错误按文件落进编辑器：可经 `Show Problems` 按需触发，也会在配置文件保存后经 2 秒防抖自动重跑；诊断携带官方规则 ID 与盒式片段的键值 span（无法映射的消息保留 `cli-forward`）。
-- **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
+- **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；授予可选网络权限后，快速修复会从 JetBrains 发行镜像获取渠道上最新的稳定 CLI 版本并写入脚本 pin（回退到内嵌模板）。run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
 
 ### 管理工程
 
@@ -123,8 +123,10 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `storage`（必需） | 跨运行持久化已发布诊断的状态 |
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
+| `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本）。仅两个只读 GET，单次 2 秒超时、结果记忆化，且只在你点击该快速修复时执行，绝无后台请求。未授权时快速修复回退到内嵌逐字节一致的模板，其余功能不受影响 |
 
-插件自身无网络访问（上述可选下载由宿主 PowerShell 代用户执行），无遥测。
+无遥测。插件侧唯一的网络流量就是上表的两个只读 GET，且仅在授权后由你
+手动触发 wrapper 快速修复时发生。
 
 新建项目向导生成器不派生任何能力：创建骨架只在 IDE 自身的 New Project 流程内写工程文件，不运行程序、不声明远程字段、无 `after` 步骤。
 

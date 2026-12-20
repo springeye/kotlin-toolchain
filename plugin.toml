@@ -127,7 +127,17 @@ required = ["project.read", "project.write", "process:kotlin", "events", "storag
 # PowerShell 代下载/SHA-256 校验/解压官方 Apache-2.0 发行包到插件私有目录
 # （368MB 级 zip 超 wasm fs 16MiB 写上限，必须宿主进程代执行；插件不内嵌
 # 二进制，NOTICE 已披露）。未授权时命令输出手动安装指引，不影响其他功能。
-optional = ["code.semantics", "process:powershell"]
+# net:cache-redirector.jetbrains.com（batch H，官方 ConfigureAmperFix 链路）：
+# 运行时 wrapper 版本获取——从官方发行镜像只读 GET 两段（kotlin-cli 的
+# maven-metadata.xml 与 dist .sha256 旁车，各 2s 超时），让「Add Kotlin
+# wrapper scripts」钉住渠道最新稳定版；按 SDK 的宿主粒度授权取最窄形态
+# （net:<host>，非 net:ask/net:*）。仅在快速修复 resolve 路径（5s command
+# budget）内按需执行，结果记忆化（会话 + storage TTL 24h），绝不在
+# completion/diagnostics 等热提供方里发起。未授权时回退内嵌逐字节一致的
+# 稳定模板（官方 latestKnownVersion 回退语义），其余功能不受影响。沙箱无
+# 宿主环境读取能力，官方的 KOTLIN_CLI_DOWNLOAD_ROOT 覆盖对插件取数不生效
+# （该变量仍由生成的 wrapper 脚本本体在 CLI 自举时读取，行为不变）。
+optional = ["code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com"]
 
 # New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
 # the host's built-in generators/*.toml schema and mirrors the official

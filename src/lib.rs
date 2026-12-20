@@ -74,6 +74,9 @@ mod quickfix;
 // 裸 `kotlin` 以匹配声明的 `process:kotlin` pin。
 mod wrapper;
 
+/// Batch H：runtime wrapper version fetch（官方 ConfigureAmperFix 链路）。
+mod wrappernet;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -1036,7 +1039,11 @@ impl DiagnosticsProvider for Main {
                     .code("invalid-yaml"),
                 );
             }
-            out.extend(wrapper_diagnostics(&root, &read));
+            out.extend(wrapper_diagnostics(
+                &root,
+                &read,
+                wrappernet::cached_latest_version().as_deref(),
+            ));
             out
         } else if file == "project.yaml" {
             let mut out = diagnostics_check::check_project_yaml(&doc.text);
@@ -1054,7 +1061,11 @@ impl DiagnosticsProvider for Main {
             let handle = host::project_of(&doc.path);
             let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             let root = project_yaml_root_of(&doc.path, &read);
-            out.extend(wrapper_diagnostics(&root, &read));
+            out.extend(wrapper_diagnostics(
+                &root,
+                &read,
+                wrappernet::cached_latest_version().as_deref(),
+            ));
             out
         } else if file == "plugin.yaml" {
             // plugin.yaml is recognized as an Amper file (official
@@ -1096,6 +1107,7 @@ impl DiagnosticsProvider for Main {
 fn wrapper_diagnostics(
     root: &str,
     read: &dyn Fn(&str) -> Option<String>,
+    latest_cached: Option<&str>,
 ) -> Vec<openidea_plugin::Diagnostic> {
     let det = wrapper::detect(root, read);
     let mut out = Vec::new();
@@ -1119,6 +1131,13 @@ fn wrapper_diagnostics(
         return out;
     };
     const SCHEMA: (u32, u32) = (0, 15);
+    // Batch H：storage 缓存里若有在线取到的最新稳定版（带 TTL），把"渠道
+    // 上最新的稳定版是多少"附进提示文案。缓存只读——诊断提供方绝不发
+    // 起 fetch（50/500ms 预算红线）；host 存取在提供方边界完成（见调用
+    // 点），保持本函数可离线单测。
+    let latest_note = latest_cached
+        .map(|v| format!(" The latest stable release on the distribution channel is {v}."))
+        .unwrap_or_default();
     let (sev, code, message) = match (major, minor) {
         SCHEMA => return out,
         (m, n) if (m, n) < SCHEMA => (
@@ -1127,7 +1146,7 @@ fn wrapper_diagnostics(
             format!(
                 "This project's Kotlin Toolchain is {m}.{n}, but this plugin models the 0.15 \
                  schema: completion may offer keys your CLI rejects. Update the wrapper \
-                 scripts (or the global CLI) to 0.15.x."
+                 scripts (or the global CLI) to 0.15.x.{latest_note}"
             ),
         ),
         (m, n) => (
@@ -1187,8 +1206,13 @@ impl openidea_plugin::file_actions::FileActions for Main {
         let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         let root = project_yaml_root_of(&doc.path, &read);
         let det = wrapper::detect(&root, &read);
+        let missing = det.scripts_to_create();
+        // Batch H：先尝试在线取最新稳定版并盖章模板（官方 ConfigureAmperFix
+        // 链路），任一环节失败即回退内嵌稳定模板——绝不给用户空结果。两段
+        // GET 各 2s 超时，处于 resolve 的 5s command budget 内；结果经会话
+        // + storage 缓存记忆化。
         Ok(openidea_plugin::file_actions::FileAction {
-            operations: wrapper::add_wrapper_operations(&det.scripts_to_create()),
+            operations: wrappernet::wrapper_operations(&missing, &wrappernet::net_fetch),
             ..action
         })
     }
@@ -1980,7 +2004,7 @@ mod tests {
     #[test]
     fn diagnostics_report_missing_wrapper_scripts() {
         let read = |_p: &str| -> Option<String> { None };
-        let ds = wrapper_diagnostics("/proj", &read);
+        let ds = wrapper_diagnostics("/proj", &read, None);
         assert_eq!(diag_codes(&ds), vec!["missing-wrapper"]);
         assert_eq!(ds[0].severity, openidea_plugin::Severity::Warning);
     }
@@ -1996,7 +2020,7 @@ mod tests {
                 None
             }
         };
-        assert!(wrapper_diagnostics("/proj", &read).is_empty());
+        assert!(wrapper_diagnostics("/proj", &read, None).is_empty());
         // Older pin (0.14) → Warning (completion may offer keys the CLI rejects).
         let read = |p: &str| {
             let n = p.replace('\\', "/");
@@ -2006,7 +2030,7 @@ mod tests {
                 None
             }
         };
-        let ds = wrapper_diagnostics("/proj", &read);
+        let ds = wrapper_diagnostics("/proj", &read, None);
         assert_eq!(diag_codes(&ds), vec!["cli-version-older"]);
         // Newer pin (0.16) → Info (newest keys may be missing from completion).
         let read = |p: &str| {
@@ -2017,9 +2041,131 @@ mod tests {
                 None
             }
         };
-        let ds = wrapper_diagnostics("/proj", &read);
+        let ds = wrapper_diagnostics("/proj", &read, None);
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].severity, openidea_plugin::Severity::Info);
+    }
+
+    #[test]
+    fn wrapper_diagnostics_append_cached_latest_version_note() {
+        // Batch H: the storage-cached (never fetched here) latest stable
+        // version enriches the older-version hint text.
+        let read = |p: &str| {
+            let n = p.replace('\\', "/");
+            if n.ends_with("/kotlin") {
+                Some(OLD_WRAPPER_SH.into())
+            } else {
+                None
+            }
+        };
+        let ds = wrapper_diagnostics("/proj", &read, Some("0.16.0"));
+        assert_eq!(diag_codes(&ds), vec!["cli-version-older"]);
+        assert!(
+            ds[0].message.contains("0.16.0"),
+            "the note must carry the cached version: {}",
+            ds[0].message
+        );
+        // No cache → no note, message unchanged.
+        let ds = wrapper_diagnostics("/proj", &read, None);
+        assert!(!ds[0].message.contains("latest stable"));
+    }
+
+    // ---- Batch H：runtime wrapper fetch（官方 ConfigureAmperFix 链路）----
+
+    const H_META: &str = r#"<metadata><versioning><versions>
+      <version>0.15.0</version><version>0.16.0-dev-4721</version>
+    </versions></versioning></metadata>"#;
+    const H_SHA: &str = "b1bbd3fa495771d4c0f1f35ad45d2457efbde68b0b4dadaa98cf8790db45e3f0\n";
+    const H_META_URL: &str = "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml";
+    const H_SHA_URL: &str = "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/0.15.0/kotlin-cli-0.15.0-dist.tgz.sha256";
+
+    fn h_document(path: &str) -> openidea_plugin::providers::Document {
+        openidea_plugin::providers::Document {
+            path: path.into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: {}\n".into(),
+        }
+    }
+
+    fn h_resolve_with(
+        mock: &openidea_plugin::mock::MockHost,
+    ) -> Vec<openidea_plugin::file_actions::FileOperation> {
+        let _ = mock;
+        let mut m = Main::default();
+        let doc = h_document("/proj/module.yaml");
+        use openidea_plugin::file_actions::FileActions as _;
+        let resolved = m
+            .resolve_file_action(&doc, wrapper::add_wrapper_action())
+            .expect("resolves");
+        resolved.operations
+    }
+
+    #[test]
+    fn add_wrapper_resolve_fetches_and_stamps_the_latest_stable_version() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:cache-redirector.jetbrains.com",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product:\n  type: lib\n");
+        mock.on_fetch(move |req: &openidea_plugin::HttpRequest| {
+            if req.url == H_META_URL {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: H_META.as_bytes().to_vec(),
+                })
+            } else if req.url == H_SHA_URL {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: H_SHA.as_bytes().to_vec(),
+                })
+            } else {
+                Err(openidea_plugin::Error::Denied("net".into()))
+            }
+        });
+        wrappernet::reset_session_cache();
+        let ops = h_resolve_with(&mock);
+        assert_eq!(ops.len(), 2, "both scripts for a wrapper-less project");
+        for op in &ops {
+            if let openidea_plugin::file_actions::FileOperation::Create { text, .. } = op {
+                assert!(
+                    text.contains("kotlin_cli_version=0.15.0"),
+                    "stamped with the fetched stable version"
+                );
+            }
+        }
+        wrappernet::reset_session_cache();
+    }
+
+    #[test]
+    fn add_wrapper_resolve_falls_back_to_the_embedded_templates() {
+        // Net capability absent (user did not grant it) → the fetch is
+        // denied and the embedded byte-identical stable templates ship —
+        // the quick fix never leaves the user without an action.
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product:\n  type: lib\n");
+        wrappernet::reset_session_cache();
+        let ops = h_resolve_with(&mock);
+        assert_eq!(ops.len(), 2);
+        for op in &ops {
+            if let openidea_plugin::file_actions::FileOperation::Create { text, .. } = op {
+                assert!(
+                    text.contains(
+                        "b1bbd3fa495771d4c0f1f35ad45d2457efbde68b0b4dadaa98cf8790db45e3f0"
+                    ),
+                    "embedded stable pin kept"
+                );
+            }
+        }
+        wrappernet::reset_session_cache();
     }
 
     #[test]

@@ -169,16 +169,27 @@ pub fn add_wrapper_action() -> FileAction {
 /// `missing` — never touching an existing file (`FileOperation::Create`
 /// fails instead, and one failed step rolls back the whole action).
 pub fn add_wrapper_operations(missing: &[&str]) -> Vec<FileOperation> {
+    add_wrapper_operations_with(missing, &|rel| {
+        if rel == WRAPPER_BAT_PATH {
+            WRAPPER_BAT_TEXT
+        } else {
+            WRAPPER_SH_TEXT
+        }
+        .to_string()
+    })
+}
+
+/// [`add_wrapper_operations`] with a per-script text supplier (batch H:
+/// runtime-fetched stamped scripts fall back to the embedded templates).
+pub fn add_wrapper_operations_with(
+    missing: &[&str],
+    text_of: &dyn Fn(&str) -> String,
+) -> Vec<FileOperation> {
     missing
         .iter()
         .map(|rel| FileOperation::Create {
             path: (*rel).into(),
-            text: if *rel == WRAPPER_BAT_PATH {
-                WRAPPER_BAT_TEXT
-            } else {
-                WRAPPER_SH_TEXT
-            }
-            .into(),
+            text: text_of(rel),
             overwrite: false,
         })
         .collect()

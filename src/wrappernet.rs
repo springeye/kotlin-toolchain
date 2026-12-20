@@ -1,0 +1,654 @@
+//! Runtime wrapper version fetch (official `ConfigureAmperFix` chain, batch H).
+//!
+//! The official JetBrains plugin's "Configure Kotlin Toolchain" fix does two
+//! network steps ([`AmperDistribution.kt`], decompiled at
+//! `_ref_official-plugin/decompiled/intellij.amper`, read-only reference —
+//! never committed):
+//!
+//! 1. `fetchLatestVersion()` — GET `maven-metadata.xml` for the
+//!    `org.jetbrains.kotlin:kotlin-cli` artifact from the distribution repo
+//!    (default `https://cache-redirector.jetbrains.com/maven/ultimate-public`,
+//!    honored by the official code via a non-empty `KOTLIN_CLI_DOWNLOAD_ROOT`
+//!    env override), regex-extract `<version>` elements, drop `-dev-` builds
+//!    and keep the max `ComparableVersion`; on any failure fall back to the
+//!    embedded `latestKnownVersion` stable pin.
+//! 2. `downloadKotlinWrappersTo(targetDir, version)` — fetch that version's
+//!    wrapper scripts and write `kotlin` / `kotlin.bat` to the project root.
+//!
+//! This module mirrors step 1 exactly (the metadata URL was verified live
+//! against the distribution channel: `…/org/jetbrains/kotlin/kotlin-cli/
+//! maven-metadata.xml` returns the real version list) and re-implements step
+//! 2 with the same semantics as the CLI's own wrapper generation
+//! (`sources/amper-wrapper`, JetBrains/kotlin-toolchain): the wrapper scripts
+//! are the byte-identical CLI templates with the version pin and the dist
+//! sha256 substituted. The official plugin downloads the scripts from the
+//! same distribution repo, but its exact wrapper URL is lost in the
+//! decompiled bytecode and the channel publishes no plain `kotlin` /
+//! `kotlin.bat` files at the artifact path (verified live: HTTP 404) — the
+//! published artifacts are the `kotlin-cli-<ver>-dist.tgz` blob plus its
+//! `.sha256` sidecar. Substituting the fetched `<version>` + the fetched
+//! `.sha256` sidecar into the official templates produces byte-for-byte the
+//! scripts the CLI itself would write for that version, which is the same
+//! end state the official fix reaches.
+//!
+//! Deviations (documented, safe):
+//! - `KOTLIN_CLI_DOWNLOAD_ROOT` is read by the official JVM plugin from the
+//!   IDE process environment. Plugins run in the wasm sandbox and have no
+//!   host environment access, so this plugin always fetches from the default
+//!   distribution repo. The env var still reaches the **generated scripts**:
+//!   the wrapper bodies read `KOTLIN_CLI_DOWNLOAD_ROOT` at CLI-bootstrap
+//!   time (that is upstream CLI behavior, kept byte-identical).
+//! - Every fetch is bounded (`net.fetch` timeout) and memoized. Fetches run
+//!   only inside the add-wrapper file-action resolve path (5 s command
+//!   budget; two GETs at 2 s each stay inside it) — never in completion,
+//!   diagnostics or other 50/500 ms providers. The diagnostics' version
+//!   hints read the storage cache only, never fetch.
+//! - On any network/parse/validation failure the embedded stable templates
+//!   are used, so the quick fix never leaves the user without an action.
+//!
+//! [`AmperDistribution.kt`]: https://github.com/JetBrains (intellij.amper module)
+
+use crate::wrapper::{WRAPPER_BAT_TEXT, WRAPPER_SH_TEXT};
+use openidea_plugin::host;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Official default distribution repo (`AmperDistribution.distributionRepoUrl`).
+pub const DEFAULT_DIST_REPO_URL: &str =
+    "https://cache-redirector.jetbrains.com/maven/ultimate-public";
+
+/// Maven coordinates of the CLI distribution channel (live-verified).
+pub const ARTIFACT_PATH: &str = "org/jetbrains/kotlin/kotlin-cli";
+
+/// Per-request `net.fetch` timeout. Two sequential GETs (metadata + sha) at
+/// this bound stay inside the 5-second command budget of the resolve path.
+const FETCH_TIMEOUT_MS: u32 = 2000;
+
+/// Sanity cap for the metadata body (the real file is ~10 KiB today; the wit
+/// transport itself caps at 8 MiB).
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+
+/// The `.sha256` sidecar is exactly 64 hex chars (optionally + trailing
+/// newline / whitespace).
+const MAX_SHA_BODY_BYTES: usize = 4096;
+
+/// How long a storage-cached latest version is considered fresh (diagnostics
+/// read this cache; it never triggers a fetch). 24 h, mirroring the update
+/// cadence the official channel has.
+const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Storage key for the memoized latest stable version: a plain semver-ish
+/// version string with a `@<unix-ms>` fetch timestamp suffix.
+const STORAGE_KEY: &str = "wrappernet/latest-stable";
+
+// ---------------------------------------------------------------- urls ----
+
+/// The distribution repo base URL. The wasm sandbox cannot read the host
+/// environment, so the official `KOTLIN_CLI_DOWNLOAD_ROOT` override is not
+/// observable here (see the module docs for the deviation note).
+pub fn distribution_repo_url() -> &'static str {
+    DEFAULT_DIST_REPO_URL
+}
+
+/// `maven-metadata.xml` URL for the CLI artifact (live-verified path).
+pub fn metadata_url(repo: &str) -> String {
+    format!(
+        "{}/{}/maven-metadata.xml",
+        repo.trim_end_matches('/'),
+        ARTIFACT_PATH
+    )
+}
+
+/// `.sha256` sidecar URL for a version's dist tarball (the wrapper pin
+/// source, same channel the CLI bootstrap itself downloads from).
+pub fn sha_url(repo: &str, version: &str) -> String {
+    format!(
+        "{}/{}/{}/kotlin-cli-{}-dist.tgz.sha256",
+        repo.trim_end_matches('/'),
+        ARTIFACT_PATH,
+        version,
+        version
+    )
+}
+
+// ----------------------------------------------------------- metadata -----
+
+/// Extracts the `<version>…</version>` element values, in document order
+/// (official `versionRegex`: `<version>(.+?)</version>`).
+pub fn version_elements(metadata: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = metadata;
+    while let Some(start) = rest.find("<version>") {
+        let after = &rest[start + "<version>".len()..];
+        if let Some(end) = after.find("</version>") {
+            let value = &after[..end];
+            if !value.is_empty() {
+                out.push(value);
+            }
+            rest = &after[end + "</version>".len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Maven-style ordering for version strings (a focused `ComparableVersion`):
+/// dot-separated numeric segments compare numerically; on equal numbers a
+/// plain release sorts above any suffixed qualifier (`0.16.0` >
+/// `0.16.0-rc1`), matching Maven qualifier semantics for the empty release.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let mut ai = a.split('.').peekable();
+    let mut bi = b.split('.').peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return Ordering::Equal,
+            _ => {
+                let an = ai.next().unwrap_or("0");
+                let bn = bi.next().unwrap_or("0");
+                let (anum, bnum) = (seg_num(an), seg_num(bn));
+                if anum != bnum {
+                    return anum.cmp(&bnum);
+                }
+                match (qual(an).is_empty(), qual(bn).is_empty()) {
+                    // A plain release sorts above any suffixed qualifier.
+                    (true, false) => return Ordering::Greater,
+                    (false, true) => return Ordering::Less,
+                    // Both qualified: shorter qualifier first, then text.
+                    (false, false) => {
+                        let (q1, q2) = (qual(an), qual(bn));
+                        if q1 != q2 {
+                            return q1.len().cmp(&q2.len()).then(q1.cmp(q2));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn seg_num(seg: &str) -> u64 {
+    let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// The non-numeric qualifier of a segment (`"0"` → `""`, `"0-dev-1"` →
+/// `"dev-1"`).
+fn qual(seg: &str) -> &str {
+    let digits: usize = seg.chars().take_while(|c| c.is_ascii_digit()).count();
+    &seg[digits..]
+}
+
+/// The latest stable (non `-dev-`) version from a metadata document — the
+/// official `fetchLatestVersionFromMetadata` reduction (filter + max). None
+/// when the document has no stable version at all.
+pub fn latest_stable_version(metadata: &str) -> Option<&str> {
+    version_elements(metadata)
+        .into_iter()
+        .filter(|v| !v.contains("-dev-"))
+        .max_by(|a, b| compare_versions(a, b))
+}
+
+// --------------------------------------------------------------- sha ------
+
+/// A fetched sha256 sidecar is valid when it carries exactly 64 hex chars.
+pub fn parse_sha256(body: &str) -> Option<&str> {
+    let trimmed = body.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+// ------------------------------------------------------------- stamping ---
+
+/// Replaces the pin assignment (`kotlin_cli_version=` / `set
+/// kotlin_cli_version=`) values in a wrapper script text, keeping everything
+/// else byte-identical. Returns None when the text is not a wrapper or the
+/// result would not carry the new pin (marker validation, per the security
+/// gate: the stamped text must mention the new version and keep the other
+/// pin line intact).
+pub fn stamp_pin(text: &str, version: &str, sha256: &str) -> Option<String> {
+    if !crate::wrapper::is_wrapper_text(text) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut version_done = false;
+    let mut sha_done = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[trimmed.len()..];
+        let set_prefix = if trimmed.starts_with("set ") {
+            "set "
+        } else {
+            ""
+        };
+        let body = &trimmed[set_prefix.len()..];
+        let newline = if body.starts_with("kotlin_cli_version=") {
+            version_done = true;
+            format!("{set_prefix}kotlin_cli_version={version}")
+        } else if body.starts_with("kotlin_cli_sha256=") {
+            sha_done = true;
+            format!("{set_prefix}kotlin_cli_sha256={sha256}")
+        } else {
+            trimmed.to_string()
+        };
+        out.push_str(&newline);
+        out.push_str(eol);
+    }
+    if !version_done || !sha_done {
+        return None;
+    }
+    // Size cap (each shipped template is ~10–25 KiB).
+    if out.len() > 256 * 1024 {
+        return None;
+    }
+    // Marker validation: both pins present with the requested values.
+    let has = |needle: &str| out.contains(needle);
+    if !has(&format!("kotlin_cli_version={version}"))
+        || !has(&format!("kotlin_cli_sha256={sha256}"))
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// The pair of stamped wrapper scripts for `version` from the embedded
+/// byte-identical CLI templates. Never fails (the embedded pins are on the
+/// expected lines), but returns Option for symmetry with the fetched path.
+pub fn stamped_scripts(version: &str, sha256: &str) -> (String, String) {
+    (
+        stamp_pin(WRAPPER_BAT_TEXT, version, sha256).unwrap_or_else(|| WRAPPER_BAT_TEXT.into()),
+        stamp_pin(WRAPPER_SH_TEXT, version, sha256).unwrap_or_else(|| WRAPPER_SH_TEXT.into()),
+    )
+}
+
+// --------------------------------------------------------------- fetch ----
+
+/// One bounded GET returning the UTF-8 body when the response is HTTP 200
+/// and within the size cap. `None` on any failure (capability denied,
+/// timeout, non-200, over-size).
+pub fn fetch_text(
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+    url: &str,
+    cap: usize,
+) -> Option<String> {
+    let body = fetch(url)?;
+    if body.is_empty() || body.len() > cap {
+        return None;
+    }
+    String::from_utf8(body).ok()
+}
+
+/// The default `net.fetch` transport (2 s bound). Requires the
+/// `net:cache-redirector.jetbrains.com` capability; a denial is just a
+/// fallback trigger.
+pub fn net_fetch(url: &str) -> Option<Vec<u8>> {
+    let mut req = openidea_plugin::HttpRequest::get(url);
+    req.timeout_ms = Some(FETCH_TIMEOUT_MS);
+    let resp = host::fetch(&req).ok()?;
+    (resp.status == 200).then_some(resp.body)
+}
+
+/// `fetchLatestVersion` equivalent: GET + parse + reduce. Injectable fetch
+/// keeps this testable without any network.
+pub fn fetch_latest_version(fetch: &dyn Fn(&str) -> Option<Vec<u8>>, repo: &str) -> Option<String> {
+    let metadata = fetch_text(fetch, &metadata_url(repo), MAX_METADATA_BYTES)?;
+    latest_stable_version(&metadata).map(str::to_string)
+}
+
+/// Both fetches: latest stable version + its dist sha256. All-or-nothing —
+/// a version without a verifiable sha would produce a wrapper the CLI
+/// bootstrap would refuse to run, so the pair must succeed together.
+pub fn fetch_version_and_sha(
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+    repo: &str,
+) -> Option<(String, String)> {
+    let version = fetch_latest_version(fetch, repo)?;
+    let sha = fetch_text(fetch, &sha_url(repo, &version), MAX_SHA_BODY_BYTES)?;
+    let sha = parse_sha256(&sha)?.to_string();
+    Some((version, sha))
+}
+
+// -------------------------------------------------------------- storage ---
+
+fn unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+/// Pure TTL check (testable): a cache entry `version@ts_ms` is fresh when
+/// its timestamp parses and `now - ts <= ttl_ms`. A future timestamp (clock
+/// skew) is treated as fresh.
+pub fn cache_entry_fresh(entry: &str, now_ms: u64, ttl_ms: u64) -> bool {
+    let Some((_, ts)) = entry.rsplit_once('@') else {
+        return false;
+    };
+    let Ok(ts) = ts.parse::<u64>() else {
+        return false;
+    };
+    now_ms.saturating_sub(ts) <= ttl_ms
+}
+
+/// Reads the storage-cached latest version when fresh. Cache-only: never
+/// fetches, so this is safe inside diagnostics providers.
+pub fn cached_latest_version() -> Option<String> {
+    let entry = host::storage::get(STORAGE_KEY).ok()??;
+    let now = unix_ms()?;
+    if !cache_entry_fresh(&entry, now, CACHE_TTL_MS) {
+        return None;
+    }
+    entry.rsplit_once('@').map(|(v, _)| v.to_string())
+}
+
+/// Session-level memoization: one successful fetch serves the whole plugin
+/// process lifetime (the plugin process is reclaimed when idle, which acts
+/// as the session TTL).
+type SessionCache = RefCell<Option<Option<(String, String)>>>;
+thread_local! {
+    static SESSION_CACHE: SessionCache = const { RefCell::new(None) };
+}
+
+/// Clears the session memoization (test hook).
+#[cfg(test)]
+pub fn reset_session_cache() {
+    SESSION_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+/// Fetch + memoize (session cache first, then storage TTL, then network).
+/// Writes the storage entry only on a fully validated fetch. `fetch` is
+/// injectable; pass [`net_fetch`] in production paths.
+pub fn latest_version_and_sha(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<(String, String)> {
+    SESSION_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().clone() {
+            return hit;
+        }
+        // Storage cache carries the version only; the sha is fetched fresh
+        // (64 bytes) whenever the cached version is reused. On a cache miss
+        // (or a stale sha), the full official chain runs and repopulates
+        // the storage entry.
+        let cached = cached_latest_version().and_then(|version| {
+            let url = sha_url(distribution_repo_url(), &version);
+            fetch_text(fetch, &url, MAX_SHA_BODY_BYTES)
+                .and_then(|b| parse_sha256(&b).map(str::to_string))
+                .map(|sha| (version, sha))
+        });
+        let result = match cached {
+            Some(pair) => Some(pair),
+            None => fetch_version_and_sha(fetch, distribution_repo_url()).map(|(version, sha)| {
+                if let Some(now) = unix_ms() {
+                    let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
+                }
+                (version, sha)
+            }),
+        };
+        *cache.borrow_mut() = Some(result.clone());
+        result
+    })
+}
+
+// ------------------------------------------------- resolve-path wiring ----
+
+/// The add-wrapper resolve payload: the fetched version's stamped scripts
+/// when the fetch chain succeeds, else the embedded stable templates —
+/// never nothing (the official fix's `latestKnownVersion` fallback rule).
+/// `missing` selects which of the two scripts to create.
+pub fn wrapper_operations(
+    missing: &[&str],
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Vec<openidea_plugin::file_actions::FileOperation> {
+    let (bat, sh) = match latest_version_and_sha(fetch) {
+        Some((version, sha)) => stamped_scripts(&version, &sha),
+        None => (WRAPPER_BAT_TEXT.to_string(), WRAPPER_SH_TEXT.to_string()),
+    };
+    crate::wrapper::add_wrapper_operations_with(missing, &|rel| script_text(rel, &bat, &sh))
+}
+
+/// Per-script body selector for the resolve operations.
+fn script_text(rel: &str, bat: &str, sh: &str) -> String {
+    if rel == crate::wrapper::WRAPPER_BAT_PATH {
+        bat.to_string()
+    } else {
+        sh.to_string()
+    }
+}
+
+// --------------------------------------------------------------- tests ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const META: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>org.jetbrains.kotlin</groupId>
+  <artifactId>kotlin-cli</artifactId>
+  <versioning>
+    <latest>0.16.0-dev-4721</latest>
+    <release>0.16.0-dev-4721</release>
+    <versions>
+      <version>0.11.0</version>
+      <version>0.15.0-dev-4679</version>
+      <version>0.15.0</version>
+      <version>0.16.0-dev-4721</version>
+    </versions>
+  </versioning>
+</metadata>"#;
+
+    const SHA_OK: &str = "b1bbd3fa495771d4c0f1f35ad45d2457efbde68b0b4dadaa98cf8790db45e3f0\n";
+
+    fn fetch_map<'a>(map: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<Vec<u8>> + 'a {
+        move |url: &str| {
+            map.iter()
+                .find(|(u, _)| *u == url)
+                .map(|(_, body)| body.as_bytes().to_vec())
+        }
+    }
+
+    #[test]
+    fn urls_match_the_verified_distribution_channel() {
+        let repo = DEFAULT_DIST_REPO_URL;
+        assert_eq!(
+            metadata_url(repo),
+            "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml"
+        );
+        assert_eq!(
+            sha_url(repo, "0.15.0"),
+            "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/0.15.0/kotlin-cli-0.15.0-dist.tgz.sha256"
+        );
+    }
+
+    #[test]
+    fn version_elements_extracts_all_values_in_order() {
+        let v = version_elements(META);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0], "0.11.0");
+        assert_eq!(v[3], "0.16.0-dev-4721");
+        // Broken document: no closing tag → no elements, no panic.
+        assert!(version_elements("<versions><version>0.1.0").is_empty());
+        assert!(version_elements("").is_empty());
+    }
+
+    #[test]
+    fn latest_stable_filters_dev_builds_and_takes_the_max() {
+        // Official semantics: drop -dev-, max ComparableVersion.
+        assert_eq!(latest_stable_version(META), Some("0.15.0"));
+        assert_eq!(
+            latest_stable_version("<version>0.14.0</version>"),
+            Some("0.14.0")
+        );
+        // Only dev builds → None → caller falls back to the embedded pin.
+        assert_eq!(
+            latest_stable_version("<version>0.16.0-dev-1</version><version>0.16.0-dev-2</version>"),
+            None
+        );
+        assert_eq!(latest_stable_version(""), None);
+    }
+
+    #[test]
+    fn compare_versions_is_maven_ordered() {
+        use Ordering::*;
+        assert_eq!(compare_versions("0.15.0", "0.14.0"), Greater);
+        assert_eq!(compare_versions("0.15.0", "0.15.0"), Equal);
+        assert_eq!(
+            compare_versions("0.9.0", "0.10.0"),
+            Less,
+            "numeric, not text"
+        );
+        assert_eq!(
+            compare_versions("0.16.0", "0.16"),
+            Equal,
+            "Maven zero-padding"
+        );
+        assert_eq!(
+            compare_versions("0.16.0", "0.16.0-rc1"),
+            Greater,
+            "release > qualifier"
+        );
+        assert_eq!(compare_versions("0.16.0-rc2", "0.16.0-rc10"), Less);
+        assert_eq!(compare_versions("1.0.0", "1.0.0"), Equal);
+    }
+
+    #[test]
+    fn parse_sha256_accepts_only_64_hex() {
+        assert_eq!(parse_sha256(SHA_OK), Some(SHA_OK.trim()));
+        assert_eq!(parse_sha256(SHA_OK.trim()), Some(SHA_OK.trim()));
+        assert_eq!(parse_sha256("short"), None);
+        assert_eq!(
+            parse_sha256("zzbbd3fa495771d4c0f1f35ad45d2457efbde68b0b4dadaa98cf8790db45e3f0"),
+            None
+        );
+        assert_eq!(parse_sha256(""), None);
+    }
+
+    #[test]
+    fn stamp_pin_replaces_both_values_and_keeps_line_endings() {
+        let bat = "@echo off\r\nset kotlin_cli_version=0.15.0\r\nset kotlin_cli_sha256=b1bbd3fa495771d4c0f1f35ad45d2457efbde68b0b4dadaa98cf8790db45e3f0\r\n";
+        let stamped = stamp_pin(bat, "0.16.0", &"a".repeat(64)).expect("stamps");
+        assert!(stamped.contains("set kotlin_cli_version=0.16.0\r\n"));
+        assert!(stamped.contains(&format!("set kotlin_cli_sha256={}\r\n", "a".repeat(64))));
+        assert!(stamped.ends_with("\r\n"), "CRLF preserved");
+        let sh = "#!/bin/bash\nkotlin_cli_version=0.15.0\nkotlin_cli_sha256=b1bb\n";
+        let stamped = stamp_pin(sh, "0.17.0", &"b".repeat(64)).expect("stamps");
+        assert!(stamped.contains("kotlin_cli_version=0.17.0\n"));
+        assert!(
+            stamped.ends_with('\n') && !stamped.contains('\r'),
+            "LF preserved"
+        );
+    }
+
+    #[test]
+    fn stamp_pin_rejects_non_wrappers_and_partial_templates() {
+        assert!(stamp_pin("user script", "0.16.0", &"a".repeat(64)).is_none());
+        // Pin lines missing → no stamp.
+        assert!(
+            stamp_pin(
+                "kotlin_cli_version=0.15.0\nunrelated\n",
+                "0.16.0",
+                &"a".repeat(64)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn shipped_templates_stamp_cleanly() {
+        // The real embedded templates must stamp to valid scripts for a
+        // hypothetical newer version (this is exactly the resolve path).
+        let (bat, sh) = stamped_scripts("0.99.0", &"c".repeat(64));
+        assert!(bat.contains("set kotlin_cli_version=0.99.0"));
+        assert!(sh.contains("kotlin_cli_version=0.99.0"));
+        assert!(bat.contains(&format!("set kotlin_cli_sha256={}", "c".repeat(64))));
+        assert!(sh.contains(&format!("kotlin_cli_sha256={}", "c".repeat(64))));
+        assert!(
+            bat.contains("KOTLIN_CLI_DOWNLOAD_ROOT"),
+            "bootstrap body intact"
+        );
+        assert!(
+            sh.contains("KOTLIN_CLI_DOWNLOAD_ROOT"),
+            "bootstrap body intact"
+        );
+        assert!(bat.contains("\r\n") && !sh.contains('\r'));
+    }
+
+    #[test]
+    fn fetch_latest_version_parses_mocked_metadata() {
+        let fetch = fetch_map(&[(
+            "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
+            META,
+        )]);
+        assert_eq!(
+            fetch_latest_version(&fetch, distribution_repo_url()),
+            Some("0.15.0".to_string())
+        );
+    }
+
+    #[test]
+    fn fetch_version_and_sha_is_all_or_nothing() {
+        let both = fetch_map(&[
+            (
+                "https://r.example/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
+                META,
+            ),
+            (
+                "https://r.example/org/jetbrains/kotlin/kotlin-cli/0.15.0/kotlin-cli-0.15.0-dist.tgz.sha256",
+                SHA_OK,
+            ),
+        ]);
+        assert_eq!(
+            fetch_version_and_sha(&both, "https://r.example"),
+            Some(("0.15.0".to_string(), SHA_OK.trim().to_string()))
+        );
+        // Metadata ok, sha missing → None (a version without its dist sha
+        // would produce a wrapper the CLI bootstrap refuses to run).
+        let no_sha = fetch_map(&[(
+            "https://r.example/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
+            META,
+        )]);
+        assert_eq!(fetch_version_and_sha(&no_sha, "https://r.example"), None);
+        // Non-200 / empty / oversized are all failures (fetch returns None).
+        let empty = fetch_map(&[(
+            "https://r.example/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
+            "",
+        )]);
+        assert_eq!(fetch_latest_version(&empty, "https://r.example"), None);
+    }
+
+    #[test]
+    fn fetch_text_caps_the_body_size() {
+        let huge = "x".repeat(MAX_METADATA_BYTES + 1);
+        let entries = [("https://r.example/meta", huge.as_str())];
+        let fetch = fetch_map(&entries);
+        assert_eq!(
+            fetch_text(&fetch, "https://r.example/meta", MAX_METADATA_BYTES),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_ttl_math() {
+        assert!(cache_entry_fresh("0.16.0@1000", 1000, 1000));
+        assert!(cache_entry_fresh("0.16.0@1000", 2000, 1000));
+        assert!(!cache_entry_fresh("0.16.0@1000", 2001, 1000));
+        assert!(!cache_entry_fresh("0.16.0", 1000, 1000), "no @ts → stale");
+        assert!(
+            !cache_entry_fresh("0.16.0@abc", 1000, 1000),
+            "broken ts → stale"
+        );
+        // Future timestamp (clock skew) counts as fresh.
+        assert!(cache_entry_fresh("0.16.0@9000", 1000, 1000));
+    }
+
+    #[test]
+    fn embedded_stable_pin_matches_the_template() {
+        // The embedded fallback IS the official latestKnownVersion analogue:
+        // the shipped stable pin the templates carry.
+        assert!(WRAPPER_BAT_TEXT.contains("set kotlin_cli_version=0.15.0"));
+        assert!(WRAPPER_SH_TEXT.contains("\nkotlin_cli_version=0.15.0"));
+    }
+}
