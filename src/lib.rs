@@ -337,6 +337,18 @@ fn is_plugin_yaml(doc: &Document) -> bool {
             .is_some_and(|f| f.eq_ignore_ascii_case("plugin.yaml"))
 }
 
+/// Exactly `module.yaml` (case-insensitive): the gutter run/test markers only
+/// apply to real module files, not to `*.module-template.yaml` templates
+/// (a template has no concrete module to run).
+fn is_module_yaml(doc: &Document) -> bool {
+    doc.language == "yaml"
+        && doc
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("module.yaml"))
+}
+
 /// Walks up from the document's directory to the nearest directory that
 /// holds a project.yaml / module.yaml / catalog.yaml (the project root);
 /// falls back to the document's own directory.
@@ -946,6 +958,44 @@ impl openidea_plugin::language_features::LanguageFeatures for Main {
             )
             .collect()
     }
+
+    /// P2 run entry points: gutter run/test markers on `module.yaml` (official
+    /// AmperJvmMain/Test line-marker producer parity, module-level: a marker
+    /// on the `product:` / `product.type` / `test-settings` lines starts the
+    /// module's exported run/test configuration via the declared
+    /// `run-kotlin` / `test-kotlin` commands, which resolve the config from
+    /// the marker's file path). Per-class producers need Kotlin PSI and are
+    /// descoped (feasibility-verdict run-entry rows). Declared under
+    /// `contributes.providers kinds += ["gutter-actions"]`. The icon is the
+    /// line-marker `run` alias — the API has no separate test alias (wit
+    /// providers.wit: navigate/implemented/implementing/run only); the
+    /// tooltip and command disambiguate.
+    fn gutter_actions(
+        &mut self,
+        doc: &Document,
+    ) -> Vec<openidea_plugin::language_features::GutterAction> {
+        use openidea_plugin::language_features::GutterAction;
+        if doc.language != "yaml" || !is_module_yaml(doc) {
+            return Vec::new();
+        }
+        let Ok(m) = model::parse_module_yaml(&doc.text, &doc.path) else {
+            return Vec::new();
+        };
+        runconfigs::gutter_markers(&m, &doc.text)
+            .into_iter()
+            .map(|g| GutterAction {
+                line: g.line,
+                icon: Some("run".into()),
+                tooltip: format!(
+                    "{} Kotlin Toolchain module '{}'",
+                    if g.test { "Test" } else { "Run" },
+                    m.id
+                ),
+                command: if g.test { "test-kotlin" } else { "run-kotlin" }.into(),
+                argument: Some(doc.path.clone()),
+            })
+            .collect()
+    }
 }
 
 impl DiagnosticsProvider for Main {
@@ -1399,9 +1449,12 @@ register_plugin!(
     hover,
     inlay_hints,
     rename,
-    // plugin.yaml task-action tag folding (batch F; declared under
-    // contributes.providers kinds = ["folding"]).
+    // plugin.yaml task-action tag folding + module.yaml gutter run markers
+    // (declared under contributes.providers kinds = ["folding", "gutter-actions"]).
     language_features,
+    // P2 run entry points: Run Anything `kotlin ...` lines (official
+    // AmperRunAnythingProvider parity, help command `kotlin`).
+    run_anything,
     // Batch G：跨文件关联图（Find Usages / Rename 由图谱驱动，无需
     // references export——feasibility-verdict §2 #15/#23 裁定）。
     indexing,
@@ -1410,19 +1463,20 @@ register_plugin!(
 
 // ---- Task 14: Run/Test Kotlin (current module) ----
 
-/// 「Run/Test Kotlin (current module)」：从命令目标文件（projectView 选中
-/// 的路径优先，退化为当前编辑器文件）向上找最近 `module.yaml` 定模块，
-/// 再用 `host::start_run` 启动本插件导出的对应 run/test 配置。找不到模块
-/// 或配置不存在时 notify Info，不报错打断。
-fn run_kotlin(ctx: &Invocation, test: bool) -> Result<Option<String>, Error> {
+/// 「Run/Test Kotlin (current module)」：从命令目标文件（gutter 参数优先，
+/// projectView 选中的路径次之，退化为当前编辑器文件）向上找最近
+/// `module.yaml` 定模块，再用 `host::start_run` 启动本插件导出的对应
+/// run/test 配置。找不到模块或配置不存在时 notify Info，不报错打断。
+fn run_kotlin(ctx: &Invocation, test: bool, arg: Option<&str>) -> Result<Option<String>, Error> {
     let project = ctx
         .project()
         .ok_or("run/test needs an open project window")?;
     let root = project.root().ok().unwrap_or_default();
-    let path = ctx
-        .selected_paths()
-        .first()
-        .cloned()
+    // Gutter markers pass the marker's own module.yaml path as the argument;
+    // it pins the module independently of the current selection.
+    let path = arg
+        .map(str::to_string)
+        .or_else(|| ctx.selected_paths().first().cloned())
         .or_else(|| ctx.editor().map(|e| e.path()))
         .unwrap_or_default();
     let read = |p: &str| project.read_file(p).ok();
@@ -1448,6 +1502,99 @@ fn run_kotlin(ctx: &Invocation, test: bool) -> Result<Option<String>, Error> {
                 "No Kotlin Toolchain module found (no module.yaml upward from the selection)",
             );
             Ok(None)
+        }
+    }
+}
+
+/// Project read access for the Run Anything export: the host passes the
+/// project root (same string as `Project::root()`); resolve it to a project
+/// handle and memoize every `read_file` — `configurations_for` re-reads each
+/// module.yaml (compose chain) and the Run Anything budget is 300 ms.
+fn run_anything_read(project: &str) -> Option<(String, impl Fn(&str) -> Option<String>)> {
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+    let want = norm(project);
+    let handle = host::project_of(project).or_else(|| {
+        host::projects()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| norm(&p.root().unwrap_or_default()) == want)
+    })?;
+    let cache: std::cell::RefCell<HashMap<String, Option<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+    Some((want.clone(), move |p: &str| {
+        cache
+            .borrow_mut()
+            .entry(p.to_string())
+            .or_insert_with(|| handle.read_file(p).ok())
+            .clone()
+    }))
+}
+
+/// Normalized (IPC-form, no trailing separator) project root.
+fn root_normalized(project: &str) -> String {
+    project.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// P2 run entry points: Run Anything (Ctrl Ctrl) provider for the declared
+/// `kotlin` prefix (plugin.toml `[[contributes.runAnything]]`). Suggestions
+/// are the project's exported run/test configurations as `kotlin <args>`
+/// command lines ([`runconfigs::run_anything_items`]); running parses the
+/// line back ([`runconfigs::parse_run_anything_line`]) and starts the
+/// matching configuration via `host::start_run` — the same path as the
+/// Run/Test Kotlin commands. Official parity: `AmperRunAnythingProvider`
+/// (help command `kotlin`, aliases `./kotlin` / `kotlin.bat` — the host
+/// takes a single prefix, so plain `kotlin`).
+impl openidea_plugin::RunAnything for Main {
+    fn suggest(
+        &mut self,
+        project: &str,
+        _prefix: &str,
+        text: &str,
+    ) -> Vec<openidea_plugin::RunAnythingItem> {
+        let Some((_root, read)) = run_anything_read(project) else {
+            return Vec::new();
+        };
+        runconfigs::run_anything_items(&root_normalized(project), &read, text)
+            .into_iter()
+            .map(|e| openidea_plugin::RunAnythingItem {
+                label: e.label,
+                detail: e.detail,
+                line: Some(e.line),
+            })
+            .collect()
+    }
+
+    fn run(&mut self, project: &str, _prefix: &str, line: &str) -> bool {
+        let Some((module, kind)) = runconfigs::parse_run_anything_line(line) else {
+            // Not a line this plugin understands: leave it to the IDE's other
+            // entries and finally the shell.
+            return false;
+        };
+        let Some((root, read)) = run_anything_read(project) else {
+            return false;
+        };
+        let project = crate::model::read_project(&root, &read);
+        let Some(m) = project.modules.iter().find(|m| m.id == module) else {
+            host::notify(
+                NotificationLevel::Info,
+                "Kotlin Toolchain",
+                &format!("No Kotlin Toolchain module '{module}' in this project"),
+            );
+            return false;
+        };
+        let config_id = runconfigs::config_id_for(m, kind);
+        match host::start_run(&config_id, &[], false) {
+            Ok(_) => true,
+            // A failed call still claims the line so it never falls through to
+            // the shell (wit run-anything-provider contract).
+            Err(e) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!("Failed to start {config_id}: {e}"),
+                );
+                true
+            }
         }
     }
 }
@@ -1557,8 +1704,8 @@ impl Plugin for Main {
     ) -> Result<Option<String>, Error> {
         match id {
             "show-problems" => show_problems(ctx),
-            "run-kotlin" => run_kotlin(ctx, false),
-            "test-kotlin" => run_kotlin(ctx, true),
+            "run-kotlin" => run_kotlin(ctx, false, arg),
+            "test-kotlin" => run_kotlin(ctx, true, arg),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),
             "kt-clean" => clean_command(ctx, arg),
             "kt-build" => passthrough_batch(ctx, "kt-build", &["build"], arg, &cli::BUILD_OPTIONS),
@@ -4564,6 +4711,197 @@ mod tests {
                 .any(|n| n.body.contains("No Kotlin Toolchain module found"))
         );
         assert!(mock.configuration_runs().is_empty());
+    }
+
+    // ---- P2 run entry points: gutter markers + Run Anything ----
+
+    fn module_yaml_doc(path: &str, text: &str) -> Document {
+        Document {
+            path: path.into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn gutter_actions_on_product_line_start_the_run_config() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        let doc = module_yaml_doc("/proj/app/module.yaml", "product: jvm/app\n");
+        let actions =
+            openidea_plugin::language_features::LanguageFeatures::gutter_actions(&mut m, &doc);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].line, 0);
+        assert_eq!(actions[0].command, "run-kotlin");
+        assert_eq!(
+            actions[0].argument.as_deref(),
+            Some("/proj/app/module.yaml")
+        );
+        // Clicking the marker runs the module's run configuration (argument
+        // pins the module file, selection-independent).
+        let out = m
+            .run_command(
+                "run-kotlin",
+                &mock.invocation(),
+                actions[0].argument.as_deref(),
+            )
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.run (mock-run-0)"));
+    }
+
+    #[test]
+    fn gutter_actions_on_test_settings_line_start_the_test_config() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        let text = "product: jvm/app\ntest-settings:\n  jvm: {}\n";
+        let doc = module_yaml_doc("/proj/app/module.yaml", text);
+        let actions =
+            openidea_plugin::language_features::LanguageFeatures::gutter_actions(&mut m, &doc);
+        let test_marker = actions.iter().find(|a| a.command == "test-kotlin").unwrap();
+        assert_eq!(test_marker.line, 1);
+        let out = m
+            .run_command(
+                "test-kotlin",
+                &mock.invocation(),
+                test_marker.argument.as_deref(),
+            )
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.test (mock-run-0)"));
+    }
+
+    #[test]
+    fn gutter_actions_are_module_yaml_only() {
+        let mut m = Main::default();
+        // Templates and other YAML files get no markers (no concrete module).
+        assert!(
+            openidea_plugin::language_features::LanguageFeatures::gutter_actions(
+                &mut m,
+                &module_yaml_doc("/proj/app/app.module-template.yaml", "product: jvm/app\n")
+            )
+            .is_empty()
+        );
+        assert!(
+            openidea_plugin::language_features::LanguageFeatures::gutter_actions(
+                &mut m,
+                &module_yaml_doc("/proj/project.yaml", "product: jvm/app\n")
+            )
+            .is_empty()
+        );
+        // Invalid YAML: empty, never a panic.
+        assert!(
+            openidea_plugin::language_features::LanguageFeatures::gutter_actions(
+                &mut m,
+                &module_yaml_doc("/proj/app/module.yaml", "product: [unclosed\n")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn run_anything_suggests_and_runs_project_configs() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        // Suggestions: the project's exported configurations as kotlin lines.
+        let items = openidea_plugin::RunAnything::suggest(&mut m, "/proj", "kotlin", "kotlin");
+        assert_eq!(
+            items.len(),
+            4,
+            "{:?}",
+            items.iter().map(|i| &i.line).collect::<Vec<_>>()
+        );
+        assert_eq!(items[0].line.as_deref(), Some("kotlin test -m app"));
+        // Filter while typing.
+        let runs = openidea_plugin::RunAnything::suggest(&mut m, "/proj", "kotlin", "kotlin run");
+        // Both runnable modules match (app + the jvm/library module, which the
+        // config table also serves a plain run entry — `jvm/library` is not a
+        // `/lib` product).
+        assert_eq!(
+            runs.len(),
+            2,
+            "{:?}",
+            runs.iter().map(|i| &i.line).collect::<Vec<_>>()
+        );
+        assert_eq!(runs[0].line.as_deref(), Some("kotlin run -m app"));
+        // Unknown project root: no suggestions, no host calls.
+        assert!(
+            openidea_plugin::RunAnything::suggest(&mut m, "/other", "kotlin", "kotlin").is_empty()
+        );
+        // Running a suggested line claims it and starts the configuration.
+        assert!(openidea_plugin::RunAnything::run(
+            &mut m,
+            "/proj",
+            "kotlin",
+            "kotlin run -m app"
+        ));
+        assert_eq!(mock.configuration_runs()[0].1, "kt-jvm.app.run");
+        // start_run failure still claims the line (wit contract) — the fixture
+        // app module.yaml has no compose flag, so the hot-reload configuration
+        // is not exported and the start fails with a real-error notification.
+        assert!(openidea_plugin::RunAnything::run(
+            &mut m,
+            "/proj",
+            "kotlin",
+            "kotlin run -m app --compose-hot-reload"
+        ));
+        assert!(
+            mock.notifications()
+                .iter()
+                .any(|n| n.body.contains("Failed to start kt-jvm.app.hot-reload"))
+        );
+    }
+
+    #[test]
+    fn run_anything_foreign_lines_are_refused() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        // Not our subcommands / not our program: the line falls through to the
+        // shell (wit contract: `false` leaves it to the IDE's other entries).
+        assert!(!openidea_plugin::RunAnything::run(
+            &mut m,
+            "/proj",
+            "kotlin",
+            "kotlin build"
+        ));
+        assert!(!openidea_plugin::RunAnything::run(
+            &mut m,
+            "/proj",
+            "kotlin",
+            "make run -m app"
+        ));
+        assert!(mock.configuration_runs().is_empty());
+        // Unknown module: refused with an info notification.
+        assert!(!openidea_plugin::RunAnything::run(
+            &mut m,
+            "/proj",
+            "kotlin",
+            "kotlin run -m ghost"
+        ));
+        assert!(
+            mock.notifications()
+                .iter()
+                .any(|n| n.body.contains("No Kotlin Toolchain module 'ghost'"))
+        );
+    }
+
+    #[test]
+    fn run_kotlin_argument_pins_the_module_file() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        // No selection / editor: the gutter argument alone resolves the module.
+        let out = m
+            .run_command(
+                "run-kotlin",
+                &mock.invocation(),
+                Some("/proj/lib/module.yaml"),
+            )
+            .unwrap();
+        assert!(out.is_none(), "lib module: no run config, notify instead");
+        assert!(
+            mock.notifications()
+                .iter()
+                .any(|n| n.body.contains("Failed to start kt-kotlin.lib.run"))
+        );
     }
 
     // ---- 计划二 Task 4：LSP-first 语义（definition/hover provider 走新包装） ----

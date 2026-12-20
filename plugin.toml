@@ -334,10 +334,20 @@ languages = ["yaml"]
 kinds = ["diagnostics"]
 languages = ["yaml"]
 
-# plugin.yaml task-action tag folding (AmperTaskActionTypeFoldingBuilder).
+# plugin.yaml task-action tag folding (AmperTaskActionTypeFoldingBuilder)
+# + module.yaml gutter run/test markers (P2 run entry points: product /
+# product.type / test-settings lines start the module's exported configs
+# via the run-kotlin / test-kotlin commands).
 [[contributes.providers]]
-kinds = ["folding"]
+kinds = ["folding", "gutter-actions"]
 languages = ["yaml"]
+
+# Run Anything (Ctrl Ctrl) lines: `kotlin run -m app` style entries for the
+# project's exported run/test configurations (official AmperRunAnythingProvider
+# parity, help command `kotlin`).
+[[contributes.runAnything]]
+prefix = "kotlin"
+title = "Kotlin Toolchain"
 
 [[contributes.providers]]
 # Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。

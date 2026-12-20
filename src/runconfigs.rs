@@ -72,7 +72,7 @@ pub fn config_type(m: &ToolchainModule) -> &'static str {
 /// （[`ProductKind::Kmp`]）、`jvm/lib`（[`ProductKind::JvmLib`]）与任意
 /// `<x>/lib`（[`ProductKind::Other`]）。`jvm/app`、平台 app 与无 product
 /// 的模块不算库（可运行性由 CLI 判定，配置仍提供）。
-fn is_library_product(m: &ToolchainModule) -> bool {
+pub(crate) fn is_library_product(m: &ToolchainModule) -> bool {
     match m.product.as_ref() {
         Some(ProductKind::JvmLib) | Some(ProductKind::Kmp) => true,
         Some(ProductKind::Other(t)) => t.ends_with("/lib"),
@@ -445,6 +445,170 @@ pub fn config_id_for_file(
             .to_string_lossy()
             .replace('\\', "/");
     }
+}
+
+// ---- P2 run entry points: Run Anything + module.yaml gutter markers ----
+
+/// One Run Anything entry (P2 run entry points). `label`/`detail`/`line`
+/// mirror [`openidea_plugin::RunAnythingItem`]; the plain triple keeps this
+/// function pure and directly testable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunAnythingEntry {
+    pub label: String,
+    pub detail: Option<String>,
+    pub line: String,
+}
+
+/// The Run Anything line prefix (official `AmperRunAnythingProvider`
+/// help command `kotlin`, aliases `./kotlin` / `./kotlin.bat` /
+/// `kotlin.bat` — the OpenIDEA host takes a single prefix, so `kotlin`
+/// it is; declared in plugin.toml `[[contributes.runAnything]]`).
+pub const RUN_ANYTHING_PREFIX: &str = "kotlin";
+
+/// Host cap: Run Anything keeps the first 100 entries.
+const RUN_ANYTHING_MAX: usize = 100;
+
+/// Run Anything suggestions for a project: every exported run/test
+/// configuration as a `kotlin <args>` command line (`--format=teamcity`
+/// hidden — a provider detail, not user intent). `text` is the field text,
+/// which starts with [`RUN_ANYTHING_PREFIX`] or is the start of it; entries
+/// whose line or label does not extend the typed text are filtered out.
+/// Pure over the injected `read` so tests run on in-memory files.
+pub fn run_anything_items(
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    text: &str,
+) -> Vec<RunAnythingEntry> {
+    let typed = text.trim();
+    // The host sends `text` starting with the prefix — or the start of it
+    // (mid-word typing, e.g. `kot`): everything matches until the typed text
+    // extends past the full prefix.
+    let extends_prefix =
+        typed.len() >= RUN_ANYTHING_PREFIX.len() && typed.starts_with(RUN_ANYTHING_PREFIX);
+    let rest = if extends_prefix {
+        typed[RUN_ANYTHING_PREFIX.len()..].trim()
+    } else {
+        ""
+    };
+    configurations_for(root, read)
+        .into_iter()
+        .filter_map(|c| {
+            let cfg = &c.launch.config;
+            let args: Vec<&str> = cfg
+                .args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| *a != "--format=teamcity")
+                .collect();
+            if args.is_empty() {
+                return None;
+            }
+            let label = args.join(" ");
+            let line = format!("{RUN_ANYTHING_PREFIX} {label}");
+            (rest.is_empty() || typed.starts_with(&line) || label.starts_with(rest)).then(|| {
+                RunAnythingEntry {
+                    label,
+                    detail: Some(cfg.name.clone()),
+                    line,
+                }
+            })
+        })
+        .take(RUN_ANYTHING_MAX)
+        .collect()
+}
+
+/// Parses a Run Anything line (`kotlin run -m app`) into
+/// `(module id, config kind)`. Only lines this plugin can claim: the first
+/// word is [`RUN_ANYTHING_PREFIX`] and the subcommand maps to an exported
+/// configuration kind (`test`, `run`, `run --compose-hot-reload` →
+/// `hot-reload`). Anything else → `None` (the caller leaves the line to the
+/// IDE's other entries and finally the shell).
+pub fn parse_run_anything_line(line: &str) -> Option<(String, &'static str)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.first() != Some(&RUN_ANYTHING_PREFIX) {
+        return None;
+    }
+    let kind = match tokens.get(1).copied() {
+        Some("test") => "test",
+        Some("run") if tokens.contains(&"--compose-hot-reload") => "hot-reload",
+        Some("run") => "run",
+        _ => return None,
+    };
+    let i = tokens.iter().position(|t| *t == "-m")?;
+    let module = tokens.get(i + 1)?;
+    Some((module.to_string(), kind))
+}
+
+/// One gutter run entry: the 0-based line and whether it starts the module's
+/// test configuration (as opposed to its run configuration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GutterMarker {
+    pub line: u32,
+    pub test: bool,
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Gutter run/test entry lines of a parsed `module.yaml`:
+/// - the `product:` key line and (mapping form) its nested `type:` line get
+///   the module's **run** entry — only when the module is runnable
+///   ([`is_library_product`] is false; 2026-12-17 ruling, libraries are not
+///   runnable);
+/// - every top-level `test-settings:` line, including per-target forms
+///   like `test-settings@jvm:`, gets the module's **test** entry.
+///
+/// Computed from the already-in-memory document text: zero host reads, so
+/// the language-features 500 ms budget is spent on parsing only.
+pub fn gutter_markers(m: &ToolchainModule, text: &str) -> Vec<GutterMarker> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<GutterMarker> = Vec::new();
+    if let Some(span) = m.product_span {
+        let pl = span.line as usize;
+        if !is_library_product(m) {
+            out.push(GutterMarker {
+                line: pl as u32,
+                test: false,
+            });
+        }
+        // Mapping form: the `type:` element line inside the product block
+        // (deeper indent, before the block closes).
+        let prod_indent = indent_of(lines.get(pl).copied().unwrap_or(""));
+        for (i, l) in lines.iter().enumerate().skip(pl + 1) {
+            if l.trim().is_empty() || l.trim_start().starts_with('#') {
+                continue;
+            }
+            let ind = indent_of(l);
+            if ind <= prod_indent {
+                break;
+            }
+            if l.trim_start().starts_with("type:") {
+                out.push(GutterMarker {
+                    line: i as u32,
+                    test: false,
+                });
+                break;
+            }
+        }
+    }
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        let Some(rest) = t.strip_prefix("test-settings") else {
+            continue;
+        };
+        // `test-settings:` or `test-settings@jvm:`; not a longer key
+        // that merely starts with the same letters.
+        if rest.starts_with(':') || (rest.starts_with('@') && rest.contains(':')) {
+            out.push(GutterMarker {
+                line: i as u32,
+                test: true,
+            });
+        }
+    }
+    out.sort_by_key(|g| g.line);
+    out.dedup_by_key(|g| g.line);
+    out
 }
 
 #[cfg(test)]
@@ -1172,5 +1336,172 @@ mod tests {
                 "decl id {id} violates validate_item_id"
             );
         }
+    }
+
+    // ---- P2 run entry points: Run Anything + gutter markers ----
+
+    #[test]
+    fn run_anything_lists_all_configs_as_kotlin_lines() {
+        let read = mem_two_modules();
+        let items = run_anything_items("proj", &read, "kotlin");
+        // app: test + run; lib + noprod: test only → 4 entries.
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].label, "test -m app");
+        assert_eq!(items[0].line, "kotlin test -m app");
+        assert_eq!(items[0].detail.as_deref(), Some("app (Toolchain test)"));
+        assert_eq!(items[1].label, "run -m app");
+        // `--format=teamcity` is a provider detail and stays out of the line.
+        assert!(!items.iter().any(|i| i.line.contains("teamcity")));
+        assert_eq!(items[2].label, "test -m lib");
+        assert_eq!(items[3].label, "test -m noprod");
+    }
+
+    #[test]
+    fn run_anything_filters_by_typed_text() {
+        let read = mem_two_modules();
+        // Mid-word typing ("kot"): host guarantees the text starts with (or is
+        // the start of) the prefix — everything still matches.
+        assert_eq!(run_anything_items("proj", &read, "kot").len(), 4);
+        // Extending past the prefix narrows to matching lines.
+        let items = run_anything_items("proj", &read, "kotlin run");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].line, "kotlin run -m app");
+        // No match → empty (never invent entries).
+        assert!(run_anything_items("proj", &read, "kotlin build").is_empty());
+    }
+
+    #[test]
+    fn run_anything_entries_are_capped_at_100() {
+        let host = MockHost::install();
+        let mut project = "modules:\n".to_string();
+        let mut files: Vec<(String, String)> = Vec::new();
+        for i in 0..80 {
+            project.push_str(&format!("  - m{i}\n"));
+            files.push((
+                format!("big/m{i}/module.yaml"),
+                "product: jvm/app\n".to_string(),
+            ));
+        }
+        let files = std::rc::Rc::new(files);
+        let read = move |path: &str| {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("big/project.yaml") {
+                return Some(project.clone());
+            }
+            files
+                .iter()
+                .find(|(p, _)| norm.ends_with(p))
+                .map(|(_, v)| v.clone())
+        };
+        // 80 modules × (test + run) = 160 > 100: the host keeps the first 100.
+        let _ = host;
+        assert_eq!(run_anything_items("big", &read, "kotlin").len(), 100);
+    }
+
+    #[test]
+    fn run_anything_lines_parse_back_to_config_kinds() {
+        assert_eq!(
+            parse_run_anything_line("kotlin run -m app"),
+            Some(("app".into(), "run"))
+        );
+        assert_eq!(
+            parse_run_anything_line("kotlin test -m lib"),
+            Some(("lib".into(), "test"))
+        );
+        assert_eq!(
+            parse_run_anything_line("kotlin run -m app --compose-hot-reload"),
+            Some(("app".into(), "hot-reload"))
+        );
+        // Not ours: other subcommands, missing -m, wrong program.
+        assert!(parse_run_anything_line("kotlin build").is_none());
+        assert!(parse_run_anything_line("kotlin run").is_none());
+        assert!(parse_run_anything_line("make run -m app").is_none());
+    }
+
+    #[test]
+    fn gutter_markers_cover_product_and_type_lines() {
+        let text = "product:\n  type: jvm/app\n";
+        let m = crate::model::parse_module_yaml(text, "app/module.yaml").unwrap();
+        assert_eq!(
+            gutter_markers(&m, text),
+            vec![
+                GutterMarker {
+                    line: 0,
+                    test: false
+                },
+                GutterMarker {
+                    line: 1,
+                    test: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gutter_markers_scalar_product_line_only() {
+        let text = "product: jvm/app\ndependencies:\n  - $catalog.ktor\n";
+        let m = crate::model::parse_module_yaml(text, "app/module.yaml").unwrap();
+        assert_eq!(
+            gutter_markers(&m, text),
+            vec![GutterMarker {
+                line: 0,
+                test: false
+            }]
+        );
+    }
+
+    #[test]
+    fn gutter_markers_test_settings_lines_are_test_entries() {
+        let text = "product: jvm/app\ntest-settings:\n  jvm: {}\ntest-settings@android:\n";
+        let m = crate::model::parse_module_yaml(text, "app/module.yaml").unwrap();
+        assert_eq!(
+            gutter_markers(&m, text),
+            vec![
+                GutterMarker {
+                    line: 0,
+                    test: false
+                },
+                GutterMarker {
+                    line: 1,
+                    test: true
+                },
+                GutterMarker {
+                    line: 3,
+                    test: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gutter_markers_libraries_get_test_entries_only() {
+        // 2026-12-17 ruling: libraries are not runnable → no run marker on the
+        // product line; the test-settings entry stays.
+        let text = "product: jvm/lib\ntest-settings:\n  jvm: {}\n";
+        let m = crate::model::parse_module_yaml(text, "lib/module.yaml").unwrap();
+        assert_eq!(
+            gutter_markers(&m, text),
+            vec![GutterMarker {
+                line: 1,
+                test: true
+            }]
+        );
+    }
+
+    #[test]
+    fn gutter_markers_without_product_are_empty() {
+        let text = "dependencies:\n  - //lib\n";
+        let m = crate::model::parse_module_yaml(text, "m/module.yaml").unwrap();
+        assert_eq!(gutter_markers(&m, text), vec![]);
+    }
+
+    #[test]
+    fn plugin_toml_run_anything_prefix_matches_runconfigs() {
+        let toml = include_str!("../plugin.toml");
+        assert!(
+            toml.contains("prefix = \"kotlin\""),
+            "plugin.toml must declare the Run Anything prefix `kotlin`"
+        );
+        assert_eq!(RUN_ANYTHING_PREFIX, "kotlin");
     }
 }

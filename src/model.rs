@@ -111,8 +111,9 @@ fn platforms_from(raw: &RawProduct) -> Option<Vec<String>> {
 /// Locate the `product` key in the module.yaml text: returns the span of its
 /// first character (0-based line, 0-based UTF-16 column). Matches the line
 /// whose first non-blank token is exactly `product`, whatever the YAML shape
-/// (scalar or mapping).
-fn product_span(text: &str) -> Option<Span> {
+/// (scalar or mapping). Also used by the run gutter markers (P2 run entry
+/// points).
+pub(crate) fn product_span(text: &str) -> Option<Span> {
     for (line_idx, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
         let Some(rest) = trimmed.strip_prefix("product") else {
