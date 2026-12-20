@@ -7,12 +7,21 @@
 //! Kotlin PSI/index available, so this is a documented heuristic:
 //!
 //! - Scan the module's JVM source folders (`src/**` and `src@jvm/**`) for
-//!   `.kt` files via `Project::find_files` / `Project::read_file`.
-//! - Detect a top-level `fun main(` declaration with a small line scanner
-//!   (comments stripped; `suspend fun main(...)` / `fun main() =` match too).
-//! - Derive the JVM file-facade FQ name from the file name plus the file's
-//!   `package` declaration: `main.kt` in package `com.example` ->
+//!   `.kt` and `.java` files via `Project::find_files` / `Project::read_file`.
+//! - Kotlin: detect a top-level `fun main(` declaration with a small line
+//!   scanner (comments stripped; `suspend fun main(...)` / `fun main() =`
+//!   match too); derive the JVM file-facade FQ name from the file name plus
+//!   the file's `package` declaration: `main.kt` in package `com.example` ->
 //!   `com.example.MainKt`; no package -> `MainKt`.
+//! - Java (`AmperJavaMainClassCompletionProvider`, decompiled
+//!   AmperJavaMainClassCompletionProvider.kt: PSI `PsiMethodUtil.isMainMethod`
+//!   over `JavaMethodNameIndex.getMethods("main")`, FQ name =
+//!   `PsiClass.getQualifiedName()`): no Java PSI available, so the documented
+//!   heuristic detects `public static void main(` (modifier order and
+//!   whitespace flexible; comments stripped) and derives the FQ name from the
+//!   file's `package` declaration plus the file stem (the public class of a
+//!   Java source file matches its file name). Kotlin and Java candidates are
+//!   merged and de-duplicated.
 //!
 //! Results are cached in `host::storage` as
 //! `{source_files, fingerprint, classes}` keyed by the normalized module
@@ -66,6 +75,92 @@ pub fn value_position(
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Java public class name from a `.java` path: the file stem (a public Java
+/// class must live in a same-named file; the heuristic keeps that pairing).
+fn java_class_name(path: &str) -> Option<String> {
+    let file = path.rsplit(['/', '\\']).next()?;
+    let stem = file.strip_suffix(".java")?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+/// True when `code` declares a `public static void main(` method (modifier
+/// order and inner whitespace flexible: `public` and `static` must both
+/// appear before `void main(`). Mirrors the official `PsiMethodUtil
+/// .isMainMethod` gate (`public static void main`) without Java PSI.
+fn contains_java_main(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = code[from..].find("main") {
+        let pos = from + rel;
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let end = pos + "main".len();
+        let after_main_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        let mut j = end;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if before_ok && after_main_ok && code[j..].starts_with('(') {
+            // Prefix tokens of the same declaration line must contain
+            // `public`, `static` and `void` (any order, word-bounded).
+            let prefix = &code[..pos];
+            let has = |word: &str| {
+                prefix.match_indices(word).any(|(p, _)| {
+                    let b = p == 0 || !is_ident_byte(bytes[p - 1]);
+                    let e = p + word.len();
+                    let e_ok = e >= prefix.len() || !is_ident_byte(bytes[e]);
+                    b && e_ok
+                })
+            };
+            if has("public") && has("static") && has("void") {
+                return true;
+            }
+        }
+        from = pos + "main".len();
+    }
+    false
+}
+
+/// Heuristic `public static void main(` detection with the same comment
+/// stripping as [`has_kotlin_main`].
+pub fn has_java_main(text: &str) -> bool {
+    let mut in_block_comment = false;
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        loop {
+            if in_block_comment {
+                if let Some(pos) = line.find("*/") {
+                    in_block_comment = false;
+                    line = line[pos + 2..].trim();
+                    continue;
+                }
+                line = "";
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("/*") {
+                if let Some(pos) = rest.find("*/") {
+                    line = rest[pos + 2..].trim();
+                    continue;
+                }
+                in_block_comment = true;
+                line = "";
+                break;
+            }
+            break;
+        }
+        if line.is_empty() || line.starts_with("//") || line.starts_with('*') {
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or(line);
+        if contains_java_main(code) {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `code` contains `fun main(...)` (whitespace allowed between the
@@ -209,25 +304,62 @@ fn facade_class_name(path: &str) -> Option<String> {
 }
 
 /// Derives sorted unique main-class FQ names from `(path, content)` pairs.
+/// `.kt` files yield JVM file-facade names (`MainKt`), `.java` files the
+/// package + file-stem class name; both are merged and de-duplicated.
 pub fn candidates_from_sources(sources: &[(String, String)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (path, text) in sources {
-        if !has_kotlin_main(text) {
-            continue;
-        }
-        let Some(class) = facade_class_name(path) else {
-            continue;
-        };
-        let fq = match package_of(text) {
-            Some(pkg) => format!("{pkg}.{class}"),
-            None => class,
-        };
-        if !out.contains(&fq) {
-            out.push(fq);
+        if path.ends_with(".kt") {
+            if !has_kotlin_main(text) {
+                continue;
+            }
+            let Some(class) = facade_class_name(path) else {
+                continue;
+            };
+            let fq = match package_of(text) {
+                Some(pkg) => format!("{pkg}.{class}"),
+                None => class,
+            };
+            if !out.contains(&fq) {
+                out.push(fq);
+            }
+        } else if path.ends_with(".java") {
+            if !has_java_main(text) {
+                continue;
+            }
+            let Some(class) = java_class_name(path) else {
+                continue;
+            };
+            let fq = match package_of(text) {
+                Some(pkg) => format!("{pkg}.{class}"),
+                None => class,
+            };
+            if !out.contains(&fq) {
+                out.push(fq);
+            }
         }
     }
     out.sort();
     out
+}
+
+/// Nearest candidate within the official rename tolerance (edit distance
+/// `<= 2`; `FixMainClassName` heuristic, same threshold as the unknown-key
+/// rename fix). Ties pick the lexicographically smaller candidate. Empty
+/// candidate list or no hit -> `None` (no action, no guess).
+pub fn nearest_candidate(candidates: &[String], value: &str, max: usize) -> Option<String> {
+    let mut best: Option<(usize, &String)> = None;
+    for c in candidates {
+        let d = crate::quickfix::edit_distance(value, c);
+        if d > max {
+            continue;
+        }
+        best = Some(match best {
+            Some((bd, bc)) if (bd < d || (bd == d && bc <= c)) => (bd, bc),
+            _ => (d, c),
+        });
+    }
+    best.map(|(_, c)| c.clone())
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -282,14 +414,6 @@ fn module_rel(root: &str, module_dir: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn source_glob(rel: &str, folder: &str) -> String {
-    if rel.is_empty() {
-        format!("{folder}/**/*.kt")
-    } else {
-        format!("{rel}/{folder}/**/*.kt")
-    }
-}
-
 /// Source files under the module's JVM source folders (`src` and `src@jvm`),
 /// filtered defensively to that prefix regardless of the glob backend.
 fn find_source_files(
@@ -303,28 +427,35 @@ fn find_source_files(
     };
     let mut out: Vec<String> = Vec::new();
     for folder in ["src", "src@jvm"] {
-        let glob = source_glob(&rel, folder);
-        for path in find(&glob, FIND_LIMIT) {
-            let path = normalize_path(&path);
-            if !path.ends_with(".kt") {
-                continue;
-            }
-            let in_module = path
-                .strip_prefix(&format!("{module_dir}/"))
-                .map(str::to_string)
-                .or_else(|| {
-                    if module_dir == "/" {
-                        Some(path.trim_start_matches('/').to_string())
-                    } else {
-                        None
-                    }
-                });
-            let Some(sub) = in_module else { continue };
-            if !(sub.starts_with("src/") || sub.starts_with("src@jvm/")) {
-                continue;
-            }
-            if !out.contains(&path) {
-                out.push(path);
+        let rel_folder = if rel.is_empty() {
+            folder.to_string()
+        } else {
+            format!("{rel}/{folder}")
+        };
+        for ext in ["kt", "java"] {
+            let glob = format!("{rel_folder}/**/*.{ext}");
+            for path in find(&glob, FIND_LIMIT) {
+                let path = normalize_path(&path);
+                if !(path.ends_with(".kt") || path.ends_with(".java")) {
+                    continue;
+                }
+                let in_module = path
+                    .strip_prefix(&format!("{module_dir}/"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if module_dir == "/" {
+                            Some(path.trim_start_matches('/').to_string())
+                        } else {
+                            None
+                        }
+                    });
+                let Some(sub) = in_module else { continue };
+                if !(sub.starts_with("src/") || sub.starts_with("src@jvm/")) {
+                    continue;
+                }
+                if !out.contains(&path) {
+                    out.push(path);
+                }
             }
         }
     }
@@ -403,6 +534,68 @@ pub fn completions(
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn detects_java_public_static_void_main_and_merges() {
+        assert!(has_java_main(
+            "package com.example;\n\npublic class App {\n    public static void main(String[] args) {\n    }\n}\n"
+        ));
+        assert!(has_java_main("public static void main(String[] a) {}\n"));
+        assert!(has_java_main("static public void main(String[] a) {}\n"));
+        // `main(` without the public/static/void prefix tokens: no match.
+        assert!(!has_java_main("void main(String[] a) {}\n"));
+        assert!(!has_java_main("public static int main2(String[] a) { }\n"));
+        assert!(!has_java_main(
+            "// public static void main(String[] a) {}\n"
+        ));
+        assert!(!has_java_main(
+            "/*\npublic static void main(String[] a) {}\n*/\n"
+        ));
+        // Kotlin and Java candidates merge and de-duplicate; Java FQ name =
+        // package + file stem.
+        let sources = vec![
+            (
+                "/p/app/src/main.kt".to_string(),
+                "package com.example\nfun main() {}\n".to_string(),
+            ),
+            (
+                "/p/app/src/App.java".to_string(),
+                "package com.example;\npublic class App {\n  public static void main(String[] args) {}\n}\n"
+                    .to_string(),
+            ),
+            (
+                "/p/app/src/Other.java".to_string(),
+                "package com.example;\nclass Other {}\n".to_string(),
+            ),
+        ];
+        assert_eq!(
+            candidates_from_sources(&sources),
+            vec![
+                "com.example.App".to_string(),
+                "com.example.MainKt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn nearest_candidate_respects_distance_cap() {
+        let cands = vec![
+            "com.example.MainKt".to_string(),
+            "com.example.App".to_string(),
+        ];
+        assert_eq!(
+            nearest_candidate(&cands, "com.example.MainKTt", 2),
+            Some("com.example.MainKt".to_string())
+        );
+        assert_eq!(nearest_candidate(&cands, "com.example.Zzz", 2), None);
+        assert_eq!(nearest_candidate(&[], "com.example.MainKt", 2), None);
+        // Ties pick the lexicographically smaller candidate.
+        let tie = vec!["a.MainX".to_string(), "a.MainY".to_string()];
+        assert_eq!(
+            nearest_candidate(&tie, "a.MainZ", 1),
+            Some("a.MainX".to_string())
+        );
+    }
 
     #[test]
     fn detects_top_level_main_forms() {

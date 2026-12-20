@@ -55,6 +55,15 @@
 //! 路径语义）、新建模板/目录文件（SDK 07f28f1 CodeAction 无文件创建
 //! 通道，edits 只能指向已存在文件）。
 
+//! P2 sweep (2026-12-20, official sources byte-verified, see family notes):
+//! ExtractToNewTemplateAction (file-actions creates the root template +
+//! relative apply ref; the existing-template branch is covered by ⑫),
+//! AddComposeDependenciesFix (appends missing $compose.* entries, cursor-
+//! triggered intention form), FixMainClassName (nearest-candidate rewrite
+//! for settings.jvm.mainClass), GenerateKeystorePropertiesFileFixModCommand
+//! feasible slice (official four-key scaffold), and the mainclass.rs Java
+//! `public static void main` scan merged into main-class completion.
+//!
 /// Catalog file names (real bytes, single source of truth; keep literals here only).
 pub(crate) const CATALOG_TOML_NAME: &str = "libs.versions.toml";
 pub(crate) const CATALOG_YAML_NAME: &str = "catalog.yaml";
@@ -65,6 +74,11 @@ use crate::schema_data::{self, SchemaFile};
 use crate::schema_keys::product_types;
 use openidea_plugin::providers::CodeAction;
 use openidea_plugin::{Position, Range, TextEdit};
+
+/// 官方 AddComposeDependenciesFix 依赖清单（类常量池字节级核实，见族注）：
+/// common 两条、desktop（`@jvm`）一条。
+const COMPOSE_COMMON_DEPS: [&str; 2] = ["$compose.foundation", "$compose.material3"];
+const COMPOSE_DESKTOP_DEPS: [&str; 1] = ["$compose.desktop.currentOs"];
 
 /// 编辑距离阈值：>2 的拼写差异不猜。
 const MAX_EDIT_DISTANCE: usize = 2;
@@ -93,7 +107,7 @@ fn is_template_path(path: &str) -> bool {
 }
 
 /// Levenshtein 编辑距离（小键表、短键名，O(mn) 足够）。
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -425,6 +439,10 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(publishing_actions(path, text, selection));
     out.extend(register_module_actions(path, text));
     out.extend(inline_all_usages_actions(path, text));
+    // P2 sweep: AddComposeDependenciesFix（$compose.* 缺失项补齐）与
+    // FixMainClassName（mainClass 最近候选改写）。
+    out.extend(add_compose_dependencies_actions(path, text, selection));
+    out.extend(fix_main_class_actions(path, text, selection));
 
     out
 }
@@ -3586,6 +3604,457 @@ fn inline_all_usages_actions(doc_path: &str, doc_text: &str) -> Vec<CodeAction> 
     }]
 }
 
+// ---- P2 sweep ①/③/⑥/⑦：ExtractToNewTemplate / AddComposeDependencies /
+//      FixMainClassName / GenerateKeystoreProperties ----
+//
+// 官方证据（_ref_official-plugin/decompiled，本仓库不入库）：
+// - ExtractToNewTemplateAction（AmperMoveToTemplateAction 内嵌类）：新建模板
+//   命名 `template.module-template.yaml`、`template1.module-template.yaml`…
+//   （generateTemplateName：attempt==-1 无数字，>100 放弃），落在项目根；
+//   段内容并入模板、源模块删除段、addTemplateToFile 以**模块目录相对路径**
+//   追加 apply 项（CommonTemplateUtilsKt.addTemplateToFile：relativize）。
+//   标题字面量（AmperBundle.properties:188）"Create a new template"。已有模板
+//   分支（ExtractToExistingTemplateAction）由 ⑫ move_to_template_actions 覆盖
+//   （同 apply 词表来源 + 同键冲突拒绝语义）。
+// - AddComposeDependenciesFix：依赖清单字节级核实自类常量池
+//   （AddComposeDependenciesFix.class：`$compose.foundation`、
+//   `$compose.material3`、`$compose.desktop.currentOs`）；body 分支：
+//   kmp/lib 且含 jvm → common 入主列表 + desktop 入 `@jvm`；
+//   非 kmp/lib 且含 jvm → common+desktop 全入主列表；否则仅 common。
+//   标题字面量（AmperBundle.properties:176）"Add Compose dependencies"。
+//   偏差：官方类在本构建未挂接到任何 contributor（AmperFrontendQuickFix
+//   Contributor.kt 全表核实无此键），触发上下文无证据 → 以光标在
+//   `$compose.*` 依赖项上的 intention 形态提供，只补缺失项。
+// - FixMainClassName：官方为 `inspections.unresolved.main.class.fix.name`
+//   = "Set main class to {0}"（AmperBundle.properties:165），把错误值改写
+//   为解析候选；候选来自 mainclass.rs 启发式扫描（无 PSI，偏差同前），
+//   编辑距离 ≤2 取最近，零候选不给动作（不猜）。
+// - GenerateKeystorePropertiesFileFixModCommand：属性键字节级核实
+//   （KeystoreProperty 枚举：storeFile/storePassword/keyAlias/keyPassword）；
+//   官方内容 `storeFile=<user.home>/.keystores/release.keystore`、
+//   storePassword 空、keyAlias=keyAlias、keyPassword 空，文件落在 module.yaml
+//   所在目录下的 propertiesFile 路径（相对），标题 "Generate {0}"
+//   （AmperBundle.properties:471），官方注册于 SigningEnabledWithoutPropertiesFile
+//   （AmperFrontendQuickFixContributor.kt:35）。偏差：本插件无法解析
+//   user.home（SDK 无环境读取），storeFile 留空占位并加一行注释指向
+//   `kotlin tool generate-keystore`（绝不生成/内嵌真实密码）。
+
+/// 光标行是否位于 `$compose.*` 依赖项上下文（依赖列表键 + 项形状判定）。
+fn compose_dep_context(text: &str, selection: Range) -> bool {
+    let mut current_top: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        if (i as u32) < selection.start.line || (i as u32) > selection.end.line {
+            continue;
+        }
+        let in_dep_list = current_top.is_some_and(|k| {
+            crate::completion::DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        });
+        if !in_dep_list {
+            continue;
+        }
+        let item = crate::diagnostics_check::strip_comment(line.trim_start())
+            .trim()
+            .trim_start_matches('-')
+            .trim();
+        if item.starts_with("$compose.") {
+            return true;
+        }
+    }
+    false
+}
+
+/// AddComposeDependenciesFix：光标在 `$compose.*` 依赖项上时补齐缺失的
+/// 官方 compose 依赖（清单字节级核实，见族注）。已存在的项不重复追加。
+fn add_compose_dependencies_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    if !compose_dep_context(text, selection) {
+        return Vec::new();
+    }
+    let Some(doc) = parse_product_doc(text) else {
+        return Vec::new();
+    };
+    let ty = doc.type_value.as_deref().unwrap_or("");
+    let kmp_lib = is_kmp_lib_type(ty);
+    let has_jvm = ty == "jvm/app" || ty == "jvm/lib" || doc.platforms.iter().any(|p| p == "jvm");
+    // 官方 body 分支（AddComposeDependenciesFix.kt perform）。
+    let (common, desktop): (Vec<String>, Vec<String>) = if kmp_lib && has_jvm {
+        (
+            COMPOSE_COMMON_DEPS.iter().map(|s| s.to_string()).collect(),
+            COMPOSE_DESKTOP_DEPS.iter().map(|s| s.to_string()).collect(),
+        )
+    } else if !kmp_lib && has_jvm {
+        (
+            COMPOSE_COMMON_DEPS
+                .iter()
+                .chain(COMPOSE_DESKTOP_DEPS.iter())
+                .map(|s| s.to_string())
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        (
+            COMPOSE_COMMON_DEPS.iter().map(|s| s.to_string()).collect(),
+            Vec::new(),
+        )
+    };
+    // 已存在项集合：全文档依赖列表项（strip comment 后）。
+    let existing: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let t = crate::diagnostics_check::strip_comment(l.trim_start()).trim();
+            t.strip_prefix("- ").map(|s| s.trim().to_string())
+        })
+        .collect();
+    let missing_common: Vec<String> = common
+        .into_iter()
+        .filter(|d| !existing.iter().any(|e| e == d))
+        .collect();
+    let missing_desktop: Vec<String> = desktop
+        .into_iter()
+        .filter(|d| !existing.iter().any(|e| e == d))
+        .collect();
+    if missing_common.is_empty() && missing_desktop.is_empty() {
+        return Vec::new();
+    }
+    let items =
+        |deps: &[String]| -> Vec<String> { deps.iter().map(|d| format!("  - {d}")).collect() };
+    let mut edits: Vec<TextEdit> = Vec::new();
+    if !missing_common.is_empty() {
+        let list = items(&missing_common);
+        let edit = append_items_to_section(text, "dependencies", &list)
+            .unwrap_or_else(|| append_section_to_eof(text, "dependencies", &list));
+        edits.push(edit);
+    }
+    if !missing_desktop.is_empty() {
+        let list = items(&missing_desktop);
+        let edit = append_items_to_section(text, "dependencies@jvm", &list)
+            .unwrap_or_else(|| append_section_to_eof(text, "dependencies@jvm", &list));
+        edits.push(edit);
+    }
+    vec![CodeAction {
+        title: "Add Compose dependencies".into(),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(path.to_string(), edits)],
+        data: None,
+    }]
+}
+
+/// mainClass 值位置（`settings.jvm.mainClass` 路径，jvm/app 门控）：
+/// `(行, 值起列 UTF-16, 值终列, 值)`。
+fn main_class_value_at(text: &str, selection: Range) -> Option<(usize, u32, u32, String)> {
+    let ty = parse_product_doc(text)
+        .and_then(|d| d.type_value)
+        .unwrap_or_default();
+    if ty != "jvm/app" {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let lo = selection.start.line as usize;
+    let hi = (selection.end.line as usize).min(lines.len().saturating_sub(1));
+    for (i, line) in lines
+        .iter()
+        .enumerate()
+        .skip(lo)
+        .take(hi.saturating_sub(lo) + 1)
+    {
+        let line = *line;
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let Some((k, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if k.trim() != "mainClass" {
+            continue;
+        }
+        let path = crate::completion::key_path_at_indent(text, i, indent);
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        if refs != ["settings", "jvm"] {
+            continue;
+        }
+        let value = crate::diagnostics_check::strip_comment(rest)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        if value.is_empty() {
+            continue;
+        }
+        let lead = rest.len() - rest.trim_start().len();
+        let start = line[..indent + k.len() + 1 + lead]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum::<u32>();
+        let end = start + value.encode_utf16().count() as u32;
+        return Some((i, start, end, value.to_string()));
+    }
+    None
+}
+
+/// FixMainClassName：mainClass 值不在候选中且存在编辑距离 ≤2 的最近候选 →
+/// "Set main class to '<cand>'" 改写；零候选不给动作（不猜）。
+fn fix_main_class_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let find = |glob: &str, limit: u32| {
+        openidea_plugin::host::project_of(path)
+            .and_then(|pj| pj.find_files(glob, limit).ok())
+            .unwrap_or_default()
+    };
+    let read =
+        |p: &str| openidea_plugin::host::project_of(path).and_then(|pj| pj.read_file(p).ok());
+    let candidates =
+        crate::mainclass::cached_candidates(&find_project_root(path), path, &find, &read);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Some((line, start, end, value)) = main_class_value_at(text, selection) else {
+        return Vec::new();
+    };
+    if candidates.iter().any(|c| c == &value) {
+        return Vec::new();
+    }
+    let Some(target) = crate::mainclass::nearest_candidate(&candidates, &value, MAX_EDIT_DISTANCE)
+    else {
+        return Vec::new();
+    };
+    vec![CodeAction {
+        title: format!("Set main class to '{target}'"),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(
+            path.to_string(),
+            vec![TextEdit {
+                range: Range {
+                    start: Position::new(line as u32, start),
+                    end: Position::new(line as u32, end),
+                },
+                text: target,
+            }],
+        )],
+        data: None,
+    }]
+}
+
+/// 模块目录 → 项目根模板的 apply 项相对路径（官方 addTemplateToFile 的
+/// relativize 语义）：模板落在项目根，模块在根下 `a/b` → `../../<name>`。
+fn apply_entry_for_root_template(doc_dir: &str, root: &str, name: &str) -> String {
+    let d = doc_dir.replace('\\', "/");
+    let d = d.trim_end_matches('/');
+    let r = root.replace('\\', "/");
+    let r = r.trim_end_matches('/');
+    if d == r {
+        return name.to_string();
+    }
+    let sub = d.strip_prefix(&format!("{r}/")).unwrap_or(d);
+    let depth = if sub.is_empty() {
+        0
+    } else {
+        sub.matches('/').count() + 1
+    };
+    format!("{}{}", "../".repeat(depth), name)
+}
+
+/// ExtractToNewTemplateAction：光标顶层段（product/apply 除外，与 ⑫ 同门）
+/// 抽到项目根新建 `template[N].module-template.yaml`，源模块删段并追加
+/// apply 项（官方命名/落点/相对路径语义，见族注）。
+fn fa_extract_to_new_template(path: &str, text: &str, selection: Range) -> Vec<FileAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let root = find_project_root(path);
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let last_line = lines.len().saturating_sub(1) as u32;
+    let mut section: Option<(usize, usize, String)> = None;
+    for i in selection.start.line..=selection.end.line.min(last_line) {
+        let idx_us = i as usize;
+        let Some((si, ei)) = section_containing(&lines, idx_us) else {
+            continue;
+        };
+        let Some(key) = top_key(lines[si]) else {
+            continue;
+        };
+        if key == "product" || key == "apply" {
+            continue;
+        }
+        let body = lines[si + 1..ei].iter().any(|l| !l.trim().is_empty());
+        if !body {
+            continue;
+        }
+        let section_text = lines[si..ei].join("\n");
+        section = Some((si, ei, section_text));
+        break;
+    }
+    let Some((si, ei, section_text)) = section else {
+        return Vec::new();
+    };
+    // 官方 generateTemplateName：`template`、`template1`、`template2`…（首个
+    // 不存在的名字；>100 放弃不给动作）。
+    let mut tname: Option<String> = None;
+    for attempt in -1..=100i32 {
+        let candidate = if attempt == -1 {
+            "template.module-template.yaml".to_string()
+        } else {
+            format!("template{}.module-template.yaml", attempt + 1)
+        };
+        if read_doc_text(&format!("{root}/{candidate}")).is_none() {
+            tname = Some(candidate);
+            break;
+        }
+    }
+    let Some(tname) = tname else {
+        return Vec::new();
+    };
+    let rel = apply_entry_for_root_template(&dir, &root, &tname);
+    let entry = format!("  - {rel}");
+    let apply_edit = append_items_to_section(text, "apply", &[entry.clone()])
+        .unwrap_or_else(|| append_section_to_eof(text, "apply", &[entry]));
+    let del_end = if ei < lines.len() {
+        Position::new(ei as u32, 0)
+    } else {
+        Position::new(lines.len() as u32, 0)
+    };
+    vec![file_action(
+        "Create a new template".into(),
+        vec![FileOperation::Create {
+            path: tname.clone(),
+            text: format!("{section_text}\n"),
+            overwrite: false,
+        }],
+        vec![(
+            path.to_string(),
+            vec![
+                apply_edit,
+                TextEdit {
+                    range: Range {
+                        start: Position::new(si as u32, 0),
+                        end: del_end,
+                    },
+                    text: String::new(),
+                },
+            ],
+        )],
+        Some(tname),
+    )]
+}
+
+/// `settings.android.signing` 块定位：`(signing 行, 块尾行 exclusive)`。
+fn signing_block_span(text: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let Some((k, _)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if k.trim() != "signing" {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let path = crate::completion::key_path_at_indent(text, i, indent);
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        if refs != ["settings", "android"] {
+            continue;
+        }
+        let mut end = i + 1;
+        while end < lines.len() {
+            let t = lines[end].trim_start();
+            if t.is_empty() {
+                end += 1;
+                continue;
+            }
+            let ind = lines[end].len() - t.len();
+            if ind <= indent {
+                break;
+            }
+            end += 1;
+        }
+        return Some((i, end));
+    }
+    None
+}
+
+/// GenerateKeystorePropertiesFileFixModCommand（可行切片）：signing 块内
+/// 光标触发，目标 properties 文件不存在 → 以官方四键脚手架创建（键名与
+/// keyAlias 默认值字节级核实，storeFile/storePassword/keyPassword 留空占位，
+/// 顶部注释指向 `kotlin tool generate-keystore`；绝不生成真实密码）。
+fn fa_generate_keystore_properties(path: &str, text: &str, selection: Range) -> Vec<FileAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let Some((si, ei)) = signing_block_span(text) else {
+        return Vec::new();
+    };
+    if selection.end.line < si as u32 || selection.start.line > ei as u32 {
+        return Vec::new();
+    }
+    // 官方 getFamilyName 兜底字面量：配置不可得时文件名固定
+    // "keystore.properties"（AmperBundle.properties 路径核实）。
+    let mut filename = "keystore.properties".to_string();
+    for line in text.lines().skip(si).take(ei - si) {
+        let trimmed = line.trim_start();
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if k.trim() == "propertiesFile" {
+            let val = crate::diagnostics_check::strip_comment(v)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if !val.is_empty() {
+                filename = val.to_string();
+            }
+            break;
+        }
+    }
+    if filename.contains("..") || filename.starts_with('/') {
+        return Vec::new(); // 非常规路径不在本切片（不做根外/上级写入）。
+    }
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let abs = if dir.is_empty() {
+        format!("/{filename}")
+    } else {
+        format!("{dir}/{filename}")
+    };
+    if read_doc_text(&abs).is_some() {
+        return Vec::new(); // 官方语义：已存在即 nop（不覆盖）。
+    }
+    let root = find_project_root(path);
+    let root = root.trim_end_matches('/');
+    let create_path = abs
+        .strip_prefix(&format!("{root}/"))
+        .map(str::to_string)
+        .unwrap_or_else(|| normalize_rel(&filename));
+    let content = "# Generate the actual keystore with: kotlin tool generate-keystore\n\
+                   storeFile=\nstorePassword=\nkeyAlias=keyAlias\nkeyPassword=\n";
+    vec![file_action(
+        format!("Generate {filename}"),
+        vec![FileOperation::Create {
+            path: create_path,
+            text: content.into(),
+            overwrite: false,
+        }],
+        Vec::new(),
+        Some(filename),
+    )]
+}
+
 // ---- 批次 E file-actions 通道 ----
 // 官方需 create/rename/delete 的修复经 `file_actions` 导出交付（多文件
 // 编辑 + 文件操作一次原子应用、一次撤销；终裁 §1.1 已验证通道）。
@@ -3608,6 +4077,12 @@ pub(crate) fn batch_e_file_actions(
             } else {
                 out.extend(fa_create_project_file(doc_path));
                 out.extend(fa_rename_template(doc_path, doc_text, selection));
+                // P2 sweep：ExtractToNewTemplateAction / GenerateKeystoreProperties
+                // （都走 file-actions Create 通道）。
+                out.extend(fa_extract_to_new_template(doc_path, doc_text, selection));
+                out.extend(fa_generate_keystore_properties(
+                    doc_path, doc_text, selection,
+                ));
             }
         }
     }
@@ -3827,6 +4302,159 @@ mod tests {
         // mock 不命中即 None，不再有 std::fs 兜底读真实磁盘。
         let _mock = mock_host("/none");
         assert_eq!(read_doc_text("/none/app/module.yaml"), None);
+    }
+
+    // ---- P2 sweep 测试 ----
+
+    #[test]
+    fn extract_to_new_template_names_and_apply_ref() {
+        let root = "/p2sweep-ext";
+        let mock = mock_host(root);
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        let path = format!("{root}/app/module.yaml");
+        let text = "product: jvm/app\ndependencies:\n  - com.example:lib:1.0\n";
+        let actions = fa_extract_to_new_template(&path, text, sel(1));
+        assert_eq!(actions.len(), 1);
+        // Create 落点：项目根 `template.module-template.yaml`，段内容为模板体。
+        assert!(matches!(
+            &actions[0].operations[0],
+            FileOperation::Create { path, .. } if path == "template.module-template.yaml"
+        ));
+        if let FileOperation::Create { text: tpl, .. } = &actions[0].operations[0] {
+            assert_eq!(tpl, "dependencies:\n  - com.example:lib:1.0\n");
+        }
+        // open 指向新模板；apply 项为模块目录相对路径 `../…`。
+        assert_eq!(
+            actions[0].open.as_deref(),
+            Some("template.module-template.yaml")
+        );
+        let edits = &actions[0].edits[0].1;
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.text.contains("- ../template.module-template.yaml")),
+            "apply entry must use the module-dir-relative path: {edits:?}"
+        );
+        // product/apply 段与模板文件本身不给该动作。
+        assert!(fa_extract_to_new_template(&path, text, sel(0)).is_empty());
+        let tpath = format!("{root}/tpl.module-template.yaml");
+        mock.add_file(&tpath, "settings:\n  compose:\n    enabled: true\n");
+        assert!(fa_extract_to_new_template(&tpath, text, sel(1)).is_empty());
+    }
+
+    #[test]
+    fn extract_to_new_template_picks_first_free_name() {
+        let root = "/p2sweep-ext2";
+        let mock = mock_host(root);
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        mock.add_file(
+            &format!("{root}/template.module-template.yaml"),
+            "settings: {}\n",
+        );
+        let path = format!("{root}/app/module.yaml");
+        let text = "product: jvm/app\nsettings:\n  compose:\n    enabled: true\n";
+        let actions = fa_extract_to_new_template(&path, text, sel(1));
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0].operations[0],
+            FileOperation::Create { path, .. } if path == "template1.module-template.yaml"
+        ));
+    }
+
+    #[test]
+    fn add_compose_dependencies_branches_official_lists() {
+        let root = "/p2sweep-compose";
+        let mock = mock_host(root);
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        let path = format!("{root}/app/module.yaml");
+        // kmp/lib + jvm：common 入主列表、desktop 入 @jvm。
+        let kmp = "product:\n  type: kmp/lib\n  platforms:\n    - jvm\ndependencies:\n  - $compose.runtime\n";
+        let actions = add_compose_dependencies_actions(&path, kmp, sel(5));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Add Compose dependencies");
+        let joined = actions[0]
+            .edits
+            .iter()
+            .flat_map(|(_, es)| es.iter().map(|e| e.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("- $compose.foundation"));
+        assert!(joined.contains("- $compose.material3"));
+        assert!(joined.contains("dependencies@jvm:\n  - $compose.desktop.currentOs"));
+        // 非 kmp/lib 且含 jvm：三条全入主列表。
+        let jvm_app = "product: jvm/app\ndependencies:\n  - $compose.runtime\n";
+        let actions = add_compose_dependencies_actions(&path, jvm_app, sel(2));
+        let joined = actions[0]
+            .edits
+            .iter()
+            .flat_map(|(_, es)| es.iter().map(|e| e.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("- $compose.desktop.currentOs"));
+        assert!(!joined.contains("@jvm"));
+        // 全部已存在 → 无动作；光标不在 $compose 项上 → 无动作。
+        let full = "product: jvm/app\ndependencies:\n  - $compose.runtime\n  - $compose.foundation\n  - $compose.material3\n  - $compose.desktop.currentOs\n";
+        assert!(add_compose_dependencies_actions(&path, full, sel(3)).is_empty());
+        assert!(add_compose_dependencies_actions(&path, jvm_app, sel(0)).is_empty());
+    }
+
+    #[test]
+    fn fix_main_class_suggests_nearest_candidate() {
+        let root = "/p2sweep-main";
+        let mock = mock_host(root);
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        mock.add_file(
+            &format!("{root}/app/src/main.kt"),
+            "package com.example\nfun main() {}\n",
+        );
+        let path = format!("{root}/app/module.yaml");
+        let text = "product: jvm/app\nsettings:\n  jvm:\n    mainClass: com.example.MainKTt\n";
+        let actions = fix_main_class_actions(&path, text, sel(3));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Set main class to 'com.example.MainKt'");
+        assert_eq!(actions[0].edits[0].1[0].text, "com.example.MainKt");
+        // 精确候选 → 无动作；非 jvm/app → 无动作。
+        let exact = "product: jvm/app\nsettings:\n  jvm:\n    mainClass: com.example.MainKt\n";
+        assert!(fix_main_class_actions(&path, exact, sel(3)).is_empty());
+        let lib = "product: kmp/lib\nsettings:\n  jvm:\n    mainClass: com.example.MainKTt\n";
+        assert!(fix_main_class_actions(&path, lib, sel(3)).is_empty());
+        // 零候选（无源文件）→ 无动作。
+        let empty_root = "/p2sweep-main-empty";
+        let _mock2 = mock_host(empty_root);
+        let empty_path = format!("{empty_root}/app/module.yaml");
+        let empty_text =
+            "product: jvm/app\nsettings:\n  jvm:\n    mainClass: com.example.MainKTt\n";
+        assert!(fix_main_class_actions(&empty_path, empty_text, sel(3)).is_empty());
+    }
+    #[test]
+    fn generate_keystore_properties_scaffold() {
+        let root = "/p2sweep-ks";
+        let mock = mock_host(root);
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - //app\n");
+        let path = format!("{root}/app/module.yaml");
+        let text = "product: jvm/app\nsettings:\n  android:\n    signing:\n      enabled: true\n      propertiesFile: keystore.properties\n";
+        let actions = fa_generate_keystore_properties(&path, text, sel(3));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Generate keystore.properties");
+        assert!(matches!(
+            &actions[0].operations[0],
+            FileOperation::Create { path, .. } if path == "app/keystore.properties"
+        ));
+        if let FileOperation::Create { text: content, .. } = &actions[0].operations[0] {
+            assert!(content.contains("storeFile="));
+            assert!(content.contains("storePassword="));
+            assert!(content.contains("keyAlias=keyAlias"));
+            assert!(content.contains("keyPassword="));
+            assert!(content.contains("kotlin tool generate-keystore"));
+            // 绝不内嵌任何真实密码值。
+            assert!(!content.contains("storePassword=1") && !content.contains("keyPassword=x"));
+        }
+        // 文件已存在 → 无动作（官方 nop 语义）；无 signing 块 → 无动作。
+        mock.add_file(&format!("{root}/app/keystore.properties"), "storeFile=\n");
+        assert!(fa_generate_keystore_properties(&path, text, sel(3)).is_empty());
+        let no_signing =
+            "product: jvm/app\nsettings:\n  android:\n    applicationId: com.example\n";
+        assert!(fa_generate_keystore_properties(&path, no_signing, sel(3)).is_empty());
     }
 
     #[test]
