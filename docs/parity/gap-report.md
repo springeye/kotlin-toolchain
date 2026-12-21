@@ -503,7 +503,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | UnresolvedReference | Not replicated | Reference resolution check | M | P2 |
 | ReferenceMemberAccessOnNullable | Not replicated | Reference type check | M | P2 |
 | CoordinatesInGradleFormat | Not replicated | Coordinate format check | S | P2 |
-| InvalidTaskActionType | Not replicated | plugin.yaml plugin task model | S | P3 |
+| InvalidTaskActionType | Partial | Text-level landed in PR #36 (`src/pluginschema.rs`: official wording + formatAvailableTasks list, gated on non-empty scanned @TaskAction set); PSI-level parameter validation descoped | S | P3 |
 | BomIsNotSupported | Descoped | CLI-verified 2026-12-21: BOM items are accepted in every reachable module.yaml dependency context | S | P3 |
 | LocalDependenciesAreNotSupported | Descoped | CLI-verified 2026-12-21: local-module items parse fine; failures are resolve-time only | S | P3 |
 | MavenClassifiersAreNotSupported | Not replicated | Deprecated classifier check | S | P3 |
@@ -514,7 +514,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | MavenCoordinatesHaveTooFewParts | Not replicated | Coordinate check | S | P2 |
 | MavenCoordinatesHaveTooManyParts | Not replicated | Coordinate check | S | P2 |
 | MavenCoordinatesShouldBuildValidPath | Not replicated | Coordinate check | S | P2 |
-| MissingTaskActionType | Not replicated | plugin.yaml plugin task model | S | P3 |
+| MissingTaskActionType | Partial | Text-level landed in PR #36 (`src/pluginschema.rs`: official wording + formatAvailableTasks list, gated on non-empty scanned @TaskAction set); PSI-level parameter validation descoped | S | P3 |
 | WrongDependencyFormat | Partial | Own `bad-dependency` rule approximates format check; `official_id` returns `None` | S | P2 |
 | SwiftPMDependencyIsNotSupported | Descoped | CLI-verified 2026-12-21: SwiftPM items are accepted in every reachable module.yaml dependency context (only SwiftPM-object shape errors appear) | S | P3 |
 
