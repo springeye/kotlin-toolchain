@@ -426,8 +426,8 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | KotlinCompilerVersionTooLow | Not replicated | Version metadata | M | P3 |
 | KotlinIncrementalCompilationMayBehaveIncorrectly | Not replicated | Version matrix | M | P3 |
 | KotlinVersionDoesNotSupportJvmTarget | Not replicated | Version matrix | S | P3 |
-| LocalSwiftPackageInRemotePublication | Not replicated | SwiftPM/publishing model | M | P3 |
-| LocalSwiftPackageOutsideProject | Not replicated | Offline path check | S | P3 |
+| LocalSwiftPackageInRemotePublication | Descoped | CLI-verified 2026-12-21: never fires in reachable module.yaml contexts; needs the publication-repository model | M | P3 |
+| LocalSwiftPackageOutsideProject | Descoped | CLI-verified 2026-12-21: never fires in reachable module.yaml contexts; needs project-root filesystem resolution | S | P3 |
 | MandatoryFieldInPropertiesFileMustBePresent | Replicated (P3 batch) | offline properties check | S | done |
 | MavenCentralPublishingEnabledButPublishingDisabled | Replicated (P3 batch) | offline publishing check | S | done |
 | ModuleDependencyDoesntHaveNeededPlatforms | Not replicated | Offline module graph + platforms check | M | P2 |
@@ -445,10 +445,10 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | SigningEnabledWithoutPropertiesFile | Not replicated | Offline publishing check | S | P2 |
 | SigningIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
 | SourcesJarIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
-| SwiftPMDependencyInNonApplePlatform | Not replicated | Offline platform check | S | P3 |
+| SwiftPMDependencyInNonApplePlatform | Descoped | CLI-verified 2026-12-21: never fires (SwiftPM items are accepted in module.yaml platform-scoped contexts; only object-shape errors appear) | S | P3 |
 | TemplateApplicationLoop | Not replicated | Apply-chain cycle guard exists in `runconfigs::feature_state_via_chain` but emits no diagnostic | S | P2 |
-| TemplateNameWithoutPostfix | Not replicated | Offline template naming check | S | P3 |
-| TestOnlySwiftPMDependency | Not replicated | Offline SwiftPM check | S | P3 |
+| TemplateNameWithoutPostfix | Replicated (P3 batch) | `template-name-without-postfix` | S | done |
+| TestOnlySwiftPMDependency | Replicated (P3 dependency sweep) | `test-only-swiftpm-dependency` (CLI-verified 2026-12-21) | S | done |
 | UnknownPluginId | Not replicated | Needs plugin registry model | M | P3 |
 | UnknownProperty | Replicated | `unknown-key` top-level and nested (`src/diagnostics_check.rs:680-688,480-577`) | — | — |
 | UnknownPropertyInUserControlledType | Not replicated | Needs plugin settings type model (plugin UAST) | M | P3 |
@@ -464,9 +464,9 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 
 | ID | Status | Feasibility / note | Effort | Priority |
 |---|---|---|---|---|
-| AliasesAreNotSupported | Not replicated | Legacy alias usage check | S | P3 |
+| AliasesAreNotSupported | Replicated (P3 batch) | `alias-not-supported` | S | done |
 | BlankValueNotAllowed | Partial | `blank-value` covers `product`/`type` only (`src/diagnostics_check.rs:703-715,752-767`); generic `@NotBlank` properties missing | M | P2 |
-| CompoundKeysAreNotSupported | Not replicated | YAML tree check | S | P3 |
+| CompoundKeysAreNotSupported | Replicated (P3 batch) | `compound-key-not-supported` | S | done |
 | ConflictingProperties | Not replicated | Model check | M | P3 |
 | ExpectedKeyValue | Not replicated | YAML structure check | M | P3 |
 | ExpectedSingleKeyValuePair | Not replicated | YAML structure check | S | P3 |
@@ -475,12 +475,12 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | InvalidPath | Not replicated | Offline path syntax check | S | P2 |
 | InvalidPathBackslash | Not replicated | Offline path syntax check | S | P2 |
 | InvalidProjectRootRelativePath | Not replicated | Offline path syntax check | S | P2 |
-| MappingKeyIsMissing | Not replicated | YAML mapping check | S | P3 |
+| MappingKeyIsMissing | Replicated (P3 batch) | `mapping-key-missing` | S | done |
 | MappingShouldHaveSingleKeyValue | Not replicated | YAML mapping check | S | P3 |
 | MissingValue | Not replicated | Generic missing value (only product/type blank covered); pairs with `SetEmptyObjectFix` | S | P2 |
-| MultipleQualifiersAreNotSupported | Not replicated | Qualifier syntax check | S | P3 |
-| MultipleYAMLDocumentsAreNotSupported | Not replicated | YAML document check | S | P3 |
-| NestedReferencesAreNotSupported | Not replicated | Reference syntax check | S | P3 |
+| MultipleQualifiersAreNotSupported | Replicated (P3 batch) | `multiple-qualifiers-not-supported` | S | done |
+| MultipleYAMLDocumentsAreNotSupported | Replicated (P3 batch) | `multiple-yaml-documents` | S | done |
+| NestedReferencesAreNotSupported | Replicated (PR #31) | `reference-nested` | S | done |
 | NonReferenceableElement | Not replicated | Reference model check | M | P3 |
 | NoValueForRequiredProperty | Not replicated | Generic required-property check (only `product` covered) | M | P2 |
 | PropertyIsNotSettable | Not replicated | Needs schema model metadata (user-settable) | M | P3 |
@@ -492,11 +492,11 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ReferenceResolutionLoop | Not replicated | Reference cycle check | S | P2 |
 | ReferenceSegmentIsEmpty | Not replicated | Reference syntax check | S | P3 |
 | ReferenceSegmentIsNotMapping | Not replicated | Reference resolution check | S | P3 |
-| ReferencesAreNotSupported | Not replicated | Context check | S | P3 |
-| ReferencesAreNotSupportedInKeys | Not replicated | Context check | S | P3 |
-| TagsAreNotSupported | Not replicated | YAML tag check | S | P3 |
+| ReferencesAreNotSupported | Replicated (P3 batch) | `references-not-supported` | S | done |
+| ReferencesAreNotSupportedInKeys | Replicated (P3 batch) | `references-not-supported-in-keys` | S | done |
+| TagsAreNotSupported | Replicated (P3 batch) | `tag-not-supported` | S | done |
 | TypeMismatch | Not replicated | Schema type check (types exist in `schema_data`) | M | P2 |
-| TypeDoesNotSupportInterpolation | Not replicated | Schema type check | S | P3 |
+| TypeDoesNotSupportInterpolation | Replicated (P3 batch) | `type-does-not-support-interpolation` | S | done |
 | UnexpectedNull | Not replicated | YAML null-vs-schema check | S | P2 |
 | UnexpectedValue | Not replicated | Value check | S | P2 |
 | UnknownEnumValue | Not replicated | Schema enum check (only `product.type` covered) | S | P2 |
@@ -504,8 +504,8 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ReferenceMemberAccessOnNullable | Not replicated | Reference type check | M | P2 |
 | CoordinatesInGradleFormat | Not replicated | Coordinate format check | S | P2 |
 | InvalidTaskActionType | Not replicated | plugin.yaml plugin task model | S | P3 |
-| BomIsNotSupported | Not replicated | Dependency format check | S | P3 |
-| LocalDependenciesAreNotSupported | Not replicated | Dependency format check | S | P3 |
+| BomIsNotSupported | Descoped | CLI-verified 2026-12-21: BOM items are accepted in every reachable module.yaml dependency context | S | P3 |
+| LocalDependenciesAreNotSupported | Descoped | CLI-verified 2026-12-21: local-module items parse fine; failures are resolve-time only | S | P3 |
 | MavenClassifiersAreNotSupported | Not replicated | Deprecated classifier check | S | P3 |
 | MavenCoordinatesHaveLineBreak | Not replicated | Coordinate check | S | P2 |
 | MavenCoordinatesHavePartEndingWithDot | Partial | Quickfix exists ("Remove trailing dots"); no diagnostic | S | P2 |
@@ -516,7 +516,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | MavenCoordinatesShouldBuildValidPath | Not replicated | Coordinate check | S | P2 |
 | MissingTaskActionType | Not replicated | plugin.yaml plugin task model | S | P3 |
 | WrongDependencyFormat | Partial | Own `bad-dependency` rule approximates format check; `official_id` returns `None` | S | P2 |
-| SwiftPMDependencyIsNotSupported | Not replicated | Dependency format check | S | P3 |
+| SwiftPMDependencyIsNotSupported | Descoped | CLI-verified 2026-12-21: SwiftPM items are accepted in every reachable module.yaml dependency context (only SwiftPM-object shape errors appear) | S | P3 |
 
 **PluginDiagnosticId (17)** — source `amper/org/jetbrains/amper/frontend/aomBuilder/plugins/PluginDiagnosticId.kt:6` (all require the plugin.yaml / plugin Kotlin model; none replicated)
 

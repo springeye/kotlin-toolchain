@@ -21,6 +21,17 @@
   `storeFile`/`keyAlias` 会被标记（官方警告文案）。
 - **打开文件所属的 Kotlin 工程** —— 编辑的模块文件所属 Kotlin Toolchain 工程根与当前打开
   目录不同时，提供"Open Kotlin project '…'"动作。
+- **YAML 结构诊断** —— 插件现在会标记旧式锚点与别名（`&name` / `*name`）、
+  YAML 类型标签（`!!str`）、单文件多个 YAML 文档、复合键（`a: b: c`）与缺失的
+  映射键、同一键上的多个 `@` 限定符、映射键中的 `${...}` 引用及其他不支持引用
+  的位置、写入布尔/整数值的插值，以及缺少 `.module-template.yaml` 后缀的模板名
+  —— 均使用官方措辞与错误 ID。
+- **仅测试依赖块不再支持 SwiftPM 包** —— 模块仅测试依赖块中的
+  `swiftPackage:` / `localSwiftPackage:` 条目现在会离线报出官方错误，并提示
+  把它移动到主依赖块（已用 CLI 实测验证）。
+- **特殊依赖写法的误报更少** —— BOM 条目（`bom: group:artifact:version`）
+  不再触发错误的坐标告警，本地模块引用（`./module`、`/module`）被识别为合法，
+  SwiftPM 包的选项（`products`、`repository`、`version`）不再被报为未知键。
 - **Android 资源目录获得独立的项目树图标** —— 声明了 Android
   product/平台的模块，其 `res/` 目录在项目视图中显示资源标记，对齐官方
   Amper 的 Android 项目树装饰。

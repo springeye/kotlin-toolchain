@@ -590,6 +590,9 @@ pub fn official_id_for_message(message: &str) -> Option<&'static str> {
     if starts("References are not yet supported in this file") {
         return Some("ReferencesAreNotSupported");
     }
+    if starts("Test-only SwiftPM ") {
+        return Some("TestOnlySwiftPMDependency");
+    }
     if starts("Empty reference path element") {
         return Some("ReferenceSegmentIsEmpty");
     }
@@ -972,6 +975,10 @@ mod tests {
             (
                 "Value of type \"integer\" doesn't support string interpolation",
                 Some("TypeDoesNotSupportInterpolation"),
+            ),
+            (
+                "Test-only SwiftPM dependencies are not supported yet. Please move SwiftPM dependency to `dependencies`.",
+                Some("TestOnlySwiftPMDependency"),
             ),
             (
                 "Unsupported Kotlin compiler version `1.0`. Should be at least `2.0`.",

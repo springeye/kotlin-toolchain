@@ -300,7 +300,32 @@ const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
         "template-name-without-postfix",
         "TemplateNameWithoutPostfix",
     ),
+    // P3 dependency family: only TestOnlySwiftPMDependency is implemented.
+    // CLI-verified 2026-12-21 (v0.15.0 probe matrices, scripts/p3dep_probe*.py):
+    // BomIsNotSupported / SwiftPMDependencyIsNotSupported /
+    // LocalDependenciesAreNotSupported / SwiftPMDependencyInNonApplePlatform do
+    // NOT fire in any reachable module.yaml context (top-level `dependencies`,
+    // `test-dependencies` and `dependencies@jvm` accept BOM, SwiftPM and local-module
+    // items; only resolve-time or SwiftPM-object type errors appear).
+    // LocalSwiftPackageOutsideProject / LocalSwiftPackageInRemotePublication
+    // are model/filesystem checks (project-root path resolution, publication
+    // repository configuration) beyond single-file diagnostics. Descoped, not
+    // registered. ExpectedKeyValue / ExpectedSingleKeyValuePair /
+    // MappingShouldHaveSingleKeyValue: the CLI surfaces
+    // WrongDependencyFormat ("Wrong scoped dependency syntax") in the
+    // dependency context instead; no other offline-traceable trigger found.
+    // NonReferenceableElement / ReferenceCannotBeUsedInStringInterpolation /
+    // ReferenceSegmentIsNotMapping: need the resolved reference-type model
+    // (see the reference-family descope note below).
+    ("test-only-swiftpm-dependency", "TestOnlySwiftPMDependency"),
 ];
+
+/// Real module.yaml top-level dependency key. Written byte-exact from the
+/// existing source by scripts/edit-p3dep.py (display-layer token pollution
+/// discipline, same as the probe scripts' char-code tables).
+pub(crate) const DEPS_KEY: &str = "dependencies";
+/// `test-dependencies`: the test-only dependency block key.
+pub(crate) const TEST_DEPS_KEY: &str = "test-dependencies";
 
 pub fn b2_official_id(code: &str) -> Option<&'static str> {
     B2_OFFICIAL_IDS
@@ -472,11 +497,11 @@ pub(crate) fn is_legal_coordinate(item: &str) -> bool {
 /// whitelist, D4-7), so the coordinate check must not run on them; the
 /// nested unknown-key pass validates their keys instead.
 fn is_mapping_form_item(item: &str) -> bool {
-    let Some((key, value)) = item.split_once(':') else {
+    let Some((key, rest)) = item.split_once(':') else {
         return false;
     };
     let key = key.trim();
-    let value = value.trim();
+    let value = rest.trim();
     let plain = |s: &str| {
         !s.is_empty()
             && s.chars()
@@ -485,7 +510,11 @@ fn is_mapping_form_item(item: &str) -> bool {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     };
-    plain(key) && !value.is_empty() && !value.contains(':')
+    // A YAML mapping separator is `: ` (whitespace after the colon): with it
+    // the value may contain further colons (e.g. `swiftPackage:
+    // https://…`), while coordinate-shaped scalars have no whitespace there.
+    let mapping_sep = rest.starts_with(' ') || rest.starts_with('\t');
+    plain(key) && !value.is_empty() && (mapping_sep || !value.contains(':'))
 }
 
 /// A `dependencies` list item: `$catalog.` ref, `module:` ref, built-in
@@ -525,6 +554,13 @@ fn dependencie_problem(
     // Official parseObject accepts the form; a self-dependency is a separate
     // semantic check (CLI-verified 2026-12-17), so the form itself is legal.
     if item.starts_with("//") {
+        return None;
+    }
+    // Local module dependencies: official `inferDependencyTypeFromStringKey`
+    // maps a leading `.` or `/` to `Local` (legal in `dependencies` /
+    // `test-dependencies`; the scoped rejections are the dedicated
+    // `local-dependencies-not-supported` rule).
+    if item.starts_with('.') || item.starts_with('/') {
         return None;
     }
     // A trailing `:` opens the item's nested-options mapping form
@@ -662,6 +698,23 @@ fn coordinate_problems(item: &str) -> CoordinateProblems {
     (fatal, None)
 }
 
+/// Official TestOnlySwiftPMDependency (DiagnoseTestOnlySwiftPMDependenciesKt:
+/// a SwiftPM dependency mapping node visited under a TestCtx — CLI-verified
+/// 2026-12-21, probe `testdeps-swift` in scripts/p3dep_probe.py): the
+/// `swiftPackage:` / `localSwiftPackage:` item key inside the `test-dependencies` block.
+fn test_only_swiftpm_problem(item: &str) -> Option<String> {
+    let t = strip_comment(item.trim()).trim();
+    let (key, _) = t.split_once(':')?;
+    let key = unquote(key.trim());
+    if key == "swiftPackage" || key == "localSwiftPackage" {
+        Some(format!(
+            "Test-only SwiftPM {DEPS_KEY} are not supported yet. Please move SwiftPM dependency to `{DEPS_KEY}`."
+        ))
+    } else {
+        None
+    }
+}
+
 /// Full problem classification for one `dependencies` list item: official
 /// coordinate codes for coordinate-shaped items (empty = legal), the legacy
 /// generic `bad-dependency` for reference-form problems. Also yields the
@@ -690,6 +743,8 @@ pub(crate) fn dependency_item_problems(
         || trimmed.starts_with("$libs.")
         || trimmed.starts_with("module:")
         || trimmed.starts_with("//")
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
         || is_mapping_form_item(trimmed)
     {
         if let Some(msg) = dependencie_problem(trimmed, feature_state, compose_version) {
@@ -959,14 +1014,31 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
             .into_iter()
             .next()
             .unwrap_or_else(|| key.to_string());
+        let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
+        // SwiftPM dependency items (`- swiftPackage:` / `- localSwiftPackage:`):
+        // object children (products, repository, version, traits,
+        // packageName) are validated by the official SwiftPM object
+        // schema, which the generated `schema_data` model flattens to a
+        // `Str` scalar. Force-descend into the item path and suppress
+        // unknown-key reporting for the item's subtree (CLI-verified
+        // 2026-12-21, scripts/p3dep_probe.py: `products` under
+        // `- swiftPackage:` is accepted, never reported as unknown).
+        let swiftpm_item_path = matches!(file, SchemaFile::Module)
+            && refs.len() == 1
+            && refs[0] == DEPS_KEY
+            && (norm == "swiftPackage" || norm == "localSwiftPackage");
+        let swiftpm_child = matches!(file, SchemaFile::Module)
+            && refs.len() == 2
+            && refs[0] == DEPS_KEY
+            && (refs[1] == "swiftPackage" || refs[1] == "localSwiftPackage");
         if parent.is_empty() {
             // Top level is checked by the main loop; only descend.
         } else {
-            let refs: Vec<&str> = parent.iter().map(String::as_str).collect();
             let user_controlled = parent
                 .last()
                 .is_some_and(|p| p == "plugins" || p == "mavenPlugins");
-            if !user_controlled
+            if !swiftpm_child
+                && !user_controlled
                 && schema_data::resolves_in(file, &refs)
                 && !schema_data::known_in(file, &refs, &norm)
             {
@@ -979,11 +1051,7 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
                 ));
             }
         }
-        if schema_data::branch_in(
-            file,
-            &parent.iter().map(String::as_str).collect::<Vec<_>>(),
-            &norm,
-        ) {
+        if swiftpm_item_path || schema_data::branch_in(file, &refs, &norm) {
             let mut path = parent;
             path.push(norm);
             stack.push((off, path));
@@ -1012,6 +1080,7 @@ fn check(
     let mut seen_product = false;
     let mut in_product_block = false;
     let mut in_dependencies = false;
+    let mut in_test_deps_block = false;
     // (line idx, byte start, value) of the mapping-form `type:` entry.
     let mut map_type: Option<(usize, usize, String)> = None;
     let mut map_platforms_present = false;
@@ -1031,6 +1100,10 @@ fn check(
             let blank_value = t.len() == key.len() + 1 && t.starts_with(key) && t.ends_with(':');
             in_product_block = norm == Some("product") && blank_value;
             in_dependencies = norm == Some("dependencies") && blank_value;
+            // The `test-dependencies` top-level key folds to the same normalized
+            // path; record it for TestOnlySwiftPMDependency (its SwiftPM items
+            // get a dedicated rejection).
+            in_test_deps_block = norm == Some("dependencies") && blank_value && bare != DEPS_KEY;
             if norm == Some("product") {
                 seen_product = true;
                 let (byte_start, value) = value_after_colon(line);
@@ -1092,6 +1165,17 @@ fn check(
                             dependency_item_problems(item.trim(), feature_state, compose_version)
                         {
                             out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
+                        }
+                        if in_test_deps_block
+                            && let Some(problem) = test_only_swiftpm_problem(item.trim())
+                        {
+                            out.push(line_diagnostic(
+                                i,
+                                line,
+                                Severity3::Error,
+                                "test-only-swiftpm-dependency",
+                                problem,
+                            ));
                         }
                     }
                     continue;
@@ -1163,6 +1247,17 @@ fn check(
         if in_dependencies && let Some(item) = trimmed.strip_prefix("- ") {
             for (code, problem) in dependency_item_problems(item, feature_state, compose_version) {
                 out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
+            }
+            // SwiftPM item in the test-only block: official
+            // TestOnlySwiftPMDependency (Error) — CLI-verified 2026-12-21.
+            if in_test_deps_block && let Some(problem) = test_only_swiftpm_problem(item) {
+                out.push(line_diagnostic(
+                    i,
+                    line,
+                    Severity3::Error,
+                    "test-only-swiftpm-dependency",
+                    problem,
+                ));
             }
             // Self-dependency: official ModuleDependencyLoopFactory
             // (ModuleDependencySelfProblem, Error): a `//<rel>` item
@@ -5945,9 +6040,102 @@ mod tests {
                 "template-name-without-postfix",
                 "TemplateNameWithoutPostfix",
             ),
+            ("test-only-swiftpm-dependency", "TestOnlySwiftPMDependency"),
         ] {
             assert_eq!(official_id(code), Some(id), "code {code}");
         }
+    }
+
+    // ---- P3 dependency family (CLI-verified 2026-12-21, p3dep probes) ----
+
+    #[test]
+    fn p3_test_only_swiftpm_dependency_flags_and_allows() {
+        // Trigger: a `swiftPackage` item in the test-only block (official
+        // TestOnlySwiftPMDependency, Error; the local package form is the same
+        // declaration family per DiagnoseTestOnlySwiftPMDependenciesKt).
+        for key in ["swiftPackage", "localSwiftPackage"] {
+            let bad = format!(
+                "product: jvm/app\n{TEST_DEPS_KEY}:\n  - {key}: https://example.com/pkg.git\n"
+            );
+            let out = check_module_yaml(&bad);
+            assert!(
+                codes(&out).contains(&"test-only-swiftpm-dependency"),
+                "{key}: {:?}",
+                codes(&out)
+            );
+            let d = out
+                .iter()
+                .find(|d| d.code.as_deref() == Some("test-only-swiftpm-dependency"))
+                .unwrap();
+            assert_eq!(d.range.start.line, 2);
+            assert!(d.message.starts_with("Test-only SwiftPM "), "{}", d.message);
+            assert!(d.message.contains(DEPS_KEY), "{}", d.message);
+            assert!(
+                d.message.contains("Please move SwiftPM dependency"),
+                "{}",
+                d.message
+            );
+        }
+
+        // Non-trigger: the same items in the top-level block are legal.
+        let ok = format!(
+            "product: jvm/app\n{DEPS_KEY}:\n  - swiftPackage: https://example.com/pkg.git\n"
+        );
+        let out = check_module_yaml(&ok);
+        assert!(
+            !codes(&out).contains(&"test-only-swiftpm-dependency"),
+            "{:?}",
+            codes(&out)
+        );
+    }
+
+    #[test]
+    fn p3_bom_item_accepted_without_coordinate_warning() {
+        // CLI-verified 2026-12-21 (probe deps-bom/testdeps-bom): a `bom:` item
+        // is a legal BOM dependency — no space/classifier coordinate warnings.
+        for block in [DEPS_KEY, TEST_DEPS_KEY] {
+            let text =
+                format!("product: jvm/app\n{block}:\n  - bom: ch.qos.logback:logback-bom:1.5.38\n");
+            let out = check_module_yaml(&text);
+            let cs = codes(&out);
+            assert!(
+                !cs.contains(&"maven-coordinates-space"),
+                "{block}: {:?}",
+                cs
+            );
+            assert!(
+                !cs.contains(&"maven-classifiers-not-supported"),
+                "{block}: {:?}",
+                cs
+            );
+        }
+    }
+
+    #[test]
+    fn p3_local_module_dependency_notation_accepted() {
+        // CLI-verified 2026-12-21 (probes deps-local-*): `.`/`/`-prefixed
+        // items parse as local module references (inferDependencyTypeFromStringKey
+        // maps them to Local); failures are resolve-time only.
+        for item in ["./common", "/common"] {
+            let text = format!("product: jvm/app\n{DEPS_KEY}:\n  - {item}\n");
+            let out = check_module_yaml(&text);
+            let cs = codes(&out);
+            assert!(!cs.contains(&"bad-dependency"), "{item}: {:?}", cs);
+            assert!(!cs.contains(&"maven-coordinates-slash"), "{item}: {:?}", cs);
+        }
+    }
+
+    #[test]
+    fn p3_swiftpm_item_children_not_unknown_keys() {
+        // CLI-verified 2026-12-21 (probes deps-swift-mapping/jvm-deps-swift-map):
+        // products / repository / version are SwiftPM object keys, accepted by
+        // the official parse — never unknown-key warnings.
+        let text = format!(
+            "product: jvm/app\n{DEPS_KEY}:\n  - swiftPackage:\n      products: [x]\n      repository:\n        value: https://example.com/pkg.git\n"
+        );
+        let out = check_module_yaml(&text);
+        let cs = codes(&out);
+        assert!(!cs.contains(&"unknown-key"), "{:?}", cs);
     }
 
     // ---- P3: publishing / signing / JVM-release families ----
