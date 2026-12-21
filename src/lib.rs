@@ -87,6 +87,12 @@ mod inlays;
 mod lsinstall;
 mod rename;
 
+// Plugin settings inline code lenses（官方 AmperPluginSettingsCodeVisionProvider
+// parity，gap-report §3.7 row 29）：module.yaml / 模板文件顶层 `plugins:` 每个
+// 插件键上的「Go to plugin settings class」透镜，点击经 open-location 跳到
+// pluginInfo.settingsClass 声明行。
+mod codevision;
+
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
 
@@ -990,6 +996,22 @@ impl RenameProvider for Main {
         if !is_amper_file(doc) {
             return None;
         }
+        // plugin.yaml 任务键（官方 AmperTaskNameRenameHandler：`tasks.*`
+        // 树路径 + inplace 改键 + TaskName 引用一并改写）。
+        if is_plugin_yaml(doc) {
+            if let Some((line, start, end, name)) =
+                rename::task_rename_prepare(&doc.text, at.line as usize, at.character)
+            {
+                return Some(PrepareRename {
+                    range: Range::new(
+                        Position::new(line as u32, start),
+                        Position::new(line as u32, end),
+                    ),
+                    placeholder: Some(name),
+                });
+            }
+            return None;
+        }
         let root = host::project_of(&doc.path)
             .and_then(|p| p.root().ok())
             .unwrap_or_default();
@@ -1009,6 +1031,28 @@ impl RenameProvider for Main {
             return Err(Error::Invalid(
                 "rename 只支持 module.yaml / project.yaml".into(),
             ));
+        }
+        // plugin.yaml 任务重命名：任务键 + 同文件 checks/commands 引用
+        // （跨文件引用需 CLI 树模型，明确降配——见 rename.rs 证据注释）。
+        if is_plugin_yaml(doc) {
+            return match rename::task_rename(&doc.text, at.line as usize, at.character, new_name) {
+                Some((_task, edits)) => {
+                    let mapped: Vec<TextEdit> = edits
+                        .into_iter()
+                        .map(|(line, start, end, text)| TextEdit {
+                            range: Range::new(
+                                Position::new(line as u32, start),
+                                Position::new(line as u32, end),
+                            ),
+                            text,
+                        })
+                        .collect();
+                    Ok(vec![(doc.path.clone(), mapped)])
+                }
+                None => Err(Error::Invalid(
+                    "光标不在 plugin.yaml 的 tasks.<name> 任务键上，或新名非法".into(),
+                )),
+            };
         }
         let root = host::project_of(&doc.path)
             .and_then(|p| p.root().ok())
@@ -1092,6 +1136,48 @@ impl openidea_plugin::language_features::LanguageFeatures for Main {
                 argument: Some(doc.path.clone()),
             })
             .collect()
+    }
+
+    /// Plugin settings inline code lenses (`AmperPluginSettingsCodeVisionProvider`
+    /// parity): one "Go to plugin settings class" lens per key of the
+    /// top-level `plugins:` mapping in module.yaml / templates; the click
+    /// runs the declared `kotlin-toolchain.open-location` command with the
+    /// resolved `pluginInfo.settingsClass` declaration as `path:line`
+    /// (SDK `code-lenses` channel has no tooltip and no direct PSI
+    /// navigation — the tooltip deviation is documented in codevision.rs).
+    /// Declared under `contributes.providers kinds += ["code-lenses"]`.
+    fn code_lenses(&mut self, doc: &Document) -> Vec<openidea_plugin::language_features::CodeLens> {
+        use openidea_plugin::language_features::CodeLens;
+        if doc.language != "yaml" || !codevision::is_module_like_file(&doc.path) {
+            return Vec::new();
+        }
+        let handle = host::project_of(&doc.path);
+        let root = handle
+            .as_ref()
+            .and_then(|pj| pj.root().ok())
+            .unwrap_or_default();
+        let find = |glob: &str, limit: u32| {
+            handle
+                .as_ref()
+                .and_then(|pj| pj.find_files(glob, limit).ok())
+                .unwrap_or_default()
+        };
+        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+        codevision::plugin_settings_lenses(
+            &root,
+            doc.path.as_str(),
+            doc.text.as_str(),
+            &find,
+            &read,
+        )
+        .into_iter()
+        .map(|l| CodeLens {
+            range: Range::new(Position::new(l.line, l.start), Position::new(l.line, l.end)),
+            title: "Go to plugin settings class".into(),
+            command: console_view::OPEN_LOCATION_COMMAND.into(),
+            argument: Some(l.target),
+        })
+        .collect()
     }
 }
 
@@ -1254,6 +1340,9 @@ impl DiagnosticsProvider for Main {
             // (pluginschema::check_plugin_yaml) on top of the generic
             // invalid-yaml error.
             let mut out = Vec::new();
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
             let parsed = serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_ok();
             if !parsed {
                 out.push(
@@ -1269,6 +1358,31 @@ impl DiagnosticsProvider for Main {
             // generic invalid-yaml error above covers the broken case.
             if parsed {
                 out.extend(pluginschema::check_plugin_yaml(&doc.text));
+                // Task-action tag validation (MissingTaskActionType /
+                // InvalidTaskActionType text-level residual): the available
+                // set comes from the plugin module's @TaskAction Kotlin
+                // declarations (same scanner as the completion provider,
+                // cached). Gated on a non-empty set — a scan miss must not
+                // produce false errors (see pluginschema deviation note).
+                if let Some(pj) = handle.as_ref() {
+                    let find = |glob: &str, limit: u32| {
+                        pj.find_files(glob, limit).ok().unwrap_or_default()
+                    };
+                    let generation = pj.generation().ok();
+                    let plugin_dir = doc.path.replace('\\', "/");
+                    let plugin_dir = plugin_dir
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_default();
+                    let actions = plugincompletion::cached_actions(
+                        &root,
+                        &plugin_dir,
+                        generation,
+                        &find,
+                        &read,
+                    );
+                    out.extend(pluginschema::check_plugin_yaml_actions(&doc.text, &actions));
+                }
             }
             out
         } else {
@@ -3470,6 +3584,90 @@ mod tests {
         );
     }
 
+    /// Task-action tag validation wiring（MissingTaskActionType /
+    /// InvalidTaskActionType 文本级残留）：可用集来自插件模块的
+    /// `@TaskAction` Kotlin 声明（缓存扫描）；空扫描不出诊断（偏差门）。
+    #[test]
+    fn plugin_yaml_action_tag_diagnostics_use_scanned_task_actions() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-act"));
+        // 插件模块在子目录：mock 的 find_files glob 匹配根相对路径。
+        mock.add_file(
+            "/ktc-act/myplug/src/my.kt",
+            "package com.example\n\n@TaskAction\nfun buildTask() {}\n",
+        );
+        let mut m = Main::default();
+        // 无 action 键：MissingTaskActionType（可用集非空才出诊断）。
+        let no_action = Document {
+            path: "/ktc-act/myplug/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: jvm/amper-plugin\ntasks:\n  build:\n    taskOutputDir: out\n".into(),
+        };
+        let diags = m.diagnostics(&no_action);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("missing-task-action-type")),
+            "{diags:?}"
+        );
+        // 未知的 !tag：InvalidTaskActionType（官方文案 + 可用集）。
+        let bad_tag = Document {
+            path: "/ktc-act/myplug/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: jvm/amper-plugin\ntasks:\n  build:\n    action: !com.example.Nope\n"
+                .into(),
+        };
+        let diags = m.diagnostics(&bad_tag);
+        let d = diags
+            .iter()
+            .find(|d| d.code.as_deref() == Some("invalid-task-action-type"))
+            .expect("invalid tag must be diagnosed");
+        assert_eq!(d.severity, openidea_plugin::Severity::Error);
+        assert!(
+            d.message
+                .contains("The task action function specifier `com.example.Nope`")
+        );
+        assert!(
+            d.message
+                .contains("Available task action functions: `com.example.buildTask`")
+        );
+        // 合法 tag：无诊断。
+        let ok = Document {
+            path: "/ktc-act/myplug/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text:
+                "product: jvm/amper-plugin\ntasks:\n  build:\n    action: !com.example.buildTask\n"
+                    .into(),
+        };
+        let diags = m.diagnostics(&ok);
+        assert!(!diags.iter().any(|d| {
+            matches!(
+                d.code.as_deref(),
+                Some("invalid-task-action-type") | Some("missing-task-action-type")
+            )
+        }));
+        // 无 Kotlin 来源（扫描空）：不出 action 诊断（偏差门）。
+        let mock2 = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock2.set_project_root(Some("/ktc-act2"));
+        let mut m2 = Main::default();
+        let doc2 = Document {
+            path: "/ktc-act2/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: jvm/amper-plugin\ntasks:\n  build:\n    taskOutputDir: out\n".into(),
+        };
+        assert!(!m2.diagnostics(&doc2).iter().any(|d| {
+            d.code
+                .as_deref()
+                .is_some_and(|c| c.contains("task-action-type"))
+        }));
+    }
+
     #[test]
     fn diagnostics_provider_runs_p1_offline_inspections() {
         let mock = openidea_plugin::mock::MockHost::install()
@@ -5244,6 +5442,74 @@ mod tests {
         );
     }
 
+    // ---- Plugin settings code lenses（AmperPluginSettingsCodeVisionProvider）----
+
+    #[test]
+    fn code_lenses_over_plugins_keys_open_the_settings_class() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/app/module.yaml",
+            "product: jvm/app\n\nplugins:\n  demo:\n    enabled: true\n",
+        );
+        mock.add_file(
+            "/proj/demo/plugin.yaml",
+            "product: jvm/amper-plugin\npluginInfo:\n  id: demo\n  settingsClass: com.example.DemoSettings\n",
+        );
+        mock.add_file(
+            "/proj/demo/src/main/kotlin/com/example/Demo.kt",
+            "package com.example\n\ninterface DemoSettings {\n  val verbose: Boolean\n}\n",
+        );
+        let mut m = Main::default();
+        let doc = module_yaml_doc(
+            "/proj/app/module.yaml",
+            "product: jvm/app\n\nplugins:\n  demo:\n    enabled: true\n",
+        );
+        let lenses =
+            openidea_plugin::language_features::LanguageFeatures::code_lenses(&mut m, &doc);
+        assert_eq!(lenses.len(), 1);
+        let l = &lenses[0];
+        assert_eq!(l.range.start, Position::new(3, 2));
+        assert_eq!(l.range.end, Position::new(3, 6));
+        assert_eq!(l.title, "Go to plugin settings class");
+        assert_eq!(l.command, console_view::OPEN_LOCATION_COMMAND);
+        assert_eq!(
+            l.argument.as_deref(),
+            Some("/proj/demo/src/main/kotlin/com/example/Demo.kt:2")
+        );
+    }
+
+    #[test]
+    fn code_lenses_are_module_like_only_and_skip_unresolved_plugins() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/app/module.yaml",
+            "product: jvm/app\n\nplugins:\n  demo:\n",
+        );
+        mock.add_file("/proj/demo/plugin.yaml", "product: jvm/amper-plugin\n");
+        let mut m = Main::default();
+        // project.yaml / plugin.yaml are outside isAmperModuleLikeFile.
+        for path in ["/proj/project.yaml", "/proj/demo/plugin.yaml"] {
+            let doc = module_yaml_doc(path, "product: jvm/app\n\nplugins:\n  demo:\n");
+            assert!(
+                openidea_plugin::language_features::LanguageFeatures::code_lenses(&mut m, &doc)
+                    .is_empty(),
+                "{path} must not produce lenses"
+            );
+        }
+        // plugin name without manifest / without settingsClass / without a
+        // Kotlin declaration: no lens (official `continue`s).
+        let doc = module_yaml_doc(
+            "/proj/app/module.yaml",
+            "product: jvm/app\n\nplugins:\n  demo:\n",
+        );
+        assert!(
+            openidea_plugin::language_features::LanguageFeatures::code_lenses(&mut m, &doc)
+                .is_empty()
+        );
+    }
+
     #[test]
     fn run_anything_suggests_and_runs_project_configs() {
         let mock = mock_toolchain_project();
@@ -5489,6 +5755,54 @@ mod tests {
             Range::new(Position::new(3, 13), Position::new(3, 17))
         );
         assert_eq!(lib.1[0].text, "ktor2");
+    }
+
+    /// plugin.yaml 任务重命名接线：`tasks.*` 任务键 + 同文件 checks/commands
+    /// 引用一并改写（官方 AmperTaskNameRenameHandler parity）。
+    #[test]
+    fn rename_provider_renames_plugin_yaml_task_names_with_references() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-task"));
+        let text = "product: jvm/amper-plugin\ntasks:\n  build:\n    action: !com.example.BuildAction\nchecks:\n  - performedBy: build\n  - build\n";
+        mock.add_file("/ktc-task/plugin.yaml", text);
+        let doc = Document {
+            path: "/ktc-task/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::RenameProvider as _;
+        let prep = m
+            .prepare_rename(&doc, Position::new(2, 4))
+            .expect("任务键上");
+        assert_eq!(prep.placeholder.as_deref(), Some("build"));
+        assert_eq!(
+            prep.range,
+            Range::new(Position::new(2, 2), Position::new(2, 7))
+        );
+        let files = m
+            .rename(&doc, Position::new(2, 4), "package")
+            .expect("rename ok");
+        assert_eq!(files.len(), 1, "同文件引用（不跨文件收集）");
+        let edits = &files[0].1;
+        assert_eq!(edits.len(), 3, "任务键 + performedBy + 列表速记");
+        assert_eq!(
+            edits[0].range,
+            Range::new(Position::new(2, 2), Position::new(2, 7))
+        );
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.range.start == Position::new(5, 17) && e.text == "package")
+        );
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.range.start == Position::new(6, 4) && e.text == "package")
+        );
+        // 非任务键光标（action 行）→ 明确报错。
+        assert!(m.rename(&doc, Position::new(3, 10), "x").is_err());
     }
 
     /// inlay-hints 接线：is_amper_file 门 + GAV / product 平台提示。

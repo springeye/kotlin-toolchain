@@ -1328,10 +1328,22 @@ fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> V
                 alias.to_string(),
             )
         } else {
-            // YAML branch (catalog.yaml, pre-existing): `group.artifact: <GAV>`
-            // + `$catalog.` reference; the `catalog:` section must run to
+            // YAML branch (catalog.yaml, repo extension — the official
+            // create/convert flows are TOML-only via findGradleCatalog).
+            // Alias naming follows the official derivation (byte-verified
+            // AmperCreateCatalogIntention.kt:186-194 +
+            // AmperCanExtractToCatalogVersionInspectionBase.kt:51-58 +
+            // DependencyUtilsKt.addDependencyToCatalog:134-137): the
+            // artifact segment with `-` mapped to `.` — NOT the
+            // `group.artifact` full form (#32 review leftover). The entry
+            // value stays the original GAV and the reference is
+            // `$catalog.<alias>` (repo's `$catalog` vocabulary for the
+            // catalog.yaml surface). The `catalog:` section must run to
             // EOF for a text append (no insertion merge guessing).
-            let key = gav_catalog_candidates(item)[0].clone(); // group.artifact 全形
+            let Some(artifact) = item.split(':').nth(1).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let key = artifact.replace('-', ".");
             let mut seen_catalog = false;
             let mut catalog_section_to_eof = false;
             for cl in catalog_text.lines() {
@@ -5557,11 +5569,14 @@ mod tests {
         let (_mock, path) = catalog_project("catalog:\n  other: y\n");
         let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
         let actions = code_actions_for(&path, text, sel(2));
+        // Official alias derivation (AmperCreateCatalogIntention /
+        // addDependencyToCatalog byte-verified): artifact segment `-`→`.`,
+        // not the `group.artifact` full form (#32 review leftover).
         let fix = actions
             .iter()
             .find(|a| {
                 a.title
-                    == "Create catalog entry 'io.ktor.ktor-client-core' and use '$catalog.io.ktor.ktor-client-core'"
+                    == "Create catalog entry 'ktor.client.core' and use '$catalog.ktor.client.core'"
             })
             .expect("unhit GAV with a catalog file must offer official CreateCatalog");
         // 双文件编辑：catalog.yaml 追加条目 + module.yaml 列表项替换。
@@ -5570,9 +5585,9 @@ mod tests {
         // catalog: 节已存在 → 条目追加进节内，不带 "catalog:" 前缀。
         assert_eq!(
             fix.edits[0].1[0].text,
-            "  io.ktor.ktor-client-core: io.ktor:ktor-client-core:3.2.0\n"
+            "  ktor.client.core: io.ktor:ktor-client-core:3.2.0\n"
         );
-        assert_eq!(fix.edits[1].1[0].text, "$catalog.io.ktor.ktor-client-core");
+        assert_eq!(fix.edits[1].1[0].text, "$catalog.ktor.client.core");
     }
 
     #[test]

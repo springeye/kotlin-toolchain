@@ -7,6 +7,17 @@
 
 ### 新增
 
+- **「Go to plugin settings class」行内透镜** —— 在 `module.yaml` 与模块模板里，
+  顶层 `plugins:` 块的每个插件键上方都会显示一个行内透镜。点击即可直接跳到
+  该插件声明的 settings 接口（`pluginInfo.settingsClass`），不必离开模块文件
+  就能了解插件接受哪些配置。
+- **重命名插件任务** —— 在 `plugin.yaml` 中重命名 `tasks:` 下的任务时，
+  同文件 `checks` / `commands` 段里的任务名引用（`performedBy` 值、`name` 值
+  与列表速记）会一并更新。
+- **plugin.yaml 输入时更多检查** —— 任务缺少 `action:` 指定符，或
+  `action:` 标签与插件 Kotlin 源码中声明的任何 `@TaskAction` 函数都不匹配时，
+  按官方错误文案报出（仅在插件任务动作确实扫描到之后才检查，冷启动不会误报）。
+
 - **更多 CLI 命令进入日志页签** —— 官方 Kotlin CLI 剩余命令现在都有了薄封装命令，
   运行 CLI 并把输出流式显示到命名日志页签：**数据收集同意**（give / revoke / show）、
   **IDE 集成**（Commonize Native Distribution / Generate Klibs / Manage Xcode /
@@ -48,6 +59,12 @@
 - **不再为某些目录建议登记模块** —— "模块未登记进项目文件"警告现在按
   目录提供 "Ignore modules in …" 操作；已忽略的目录不再告警，选择按工程
   记忆保存。
+
+### 修复
+
+- `catalog.yaml` 的「Create catalog entry」快速修复现在只按 artifact 命名
+  新条目（如 `ktor.client.core`），与官方别名派生一致，不再使用完整的
+  `group.artifact` 形式。
 
 ## [0.1.6] - 2026-12-21
 

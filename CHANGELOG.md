@@ -10,6 +10,20 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **"Go to plugin settings class" code lenses** — in `module.yaml` and module
+  templates, every key of the top-level `plugins:` block now shows an inline
+  lens above the plugin name. Clicking it jumps straight to the settings
+  interface declared by that plugin (its `pluginInfo.settingsClass`), so you
+  can see which options a plugin accepts without leaving the module file.
+- **Rename plugin tasks** — in `plugin.yaml`, renaming a task under `tasks:`
+  now also updates the task-name references in the same file's `checks` and
+  `commands` blocks (`performedBy` values, `name` values and list shorthand).
+- **More plugin.yaml checks while you type** — a task without an
+  `action:` specifier, or with an `action:` tag that doesn't match any
+  `@TaskAction` function declared in the plugin's Kotlin sources, is now
+  flagged with the official error wording (only once the plugin's task
+  actions could actually be scanned, so a cold start never produces false
+  errors).
 - **More CLI commands in the log tab** — the remaining official Kotlin CLI
   commands now have thin wrapper commands that run the CLI and stream its
   output into a named log tab: **Data Collection Consent**
@@ -75,6 +89,12 @@ The Chinese version of this file lives in
   registered in the project" warning now offers "Ignore modules in …"
   actions per folder; ignored folders no longer warn, and the choice is
   remembered per project.
+
+### Fixed
+
+- The "Create catalog entry" quick fix for `catalog.yaml` now names the new
+  entry after the artifact only (`ktor.client.core`), matching the official
+  alias derivation, instead of the full `group.artifact` form.
 
 ## [0.1.6] - 2026-12-21
 
