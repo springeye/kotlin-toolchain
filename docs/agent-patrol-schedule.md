@@ -160,4 +160,6 @@ patrol monitoring automatically. The prompt is kept in its Chinese original
 4. 在后台 shell 启动事件侦测常驻进程：`python scripts/agent-patrol-watch.py --watch --interval 300`（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY），并确认进程正常启动。事件侦测范围包含 JetBrains/kotlin-toolchain 的新稳定版发布（upstream_release 事件）、宿主仓库 l0ng-ai/openidea 中与维护者或本插件相关的 Issue/PR 事件（scope=host，见 docs/agent-host-patrol.zh-CN.md）、宿主 SDK 能力更新（host_sdk_change / host_release，见 docs/agent-host-capability-patrol.zh-CN.md），以及官方插件源码目录的新提交（official_plugin_change，见 docs/agent-official-parity-patrol.zh-CN.md）。
 5. 创建每日兜底 automation：cron 表达式 "30 9 * * *"，时区 Asia/Shanghai；prompt 使用本文档的标准薄入口提示词（Issue 巡检 + PR 巡检合并的全量扫描，读取仓库根目录 AGENTS.md、docs/agent-issue-patrol.zh-CN.md 与 docs/agent-pr-review.zh-CN.md 并严格按其中规则与默认授权边界执行），由主会话派发 general 子代理执行；模型按分时段规则选择（09:30 属工作日高峰时段，只用 GLM 系模型，如 magpie/mrj/glm-5.3-flash；周末及法定节假日等空闲时段可用 DeepSeek）。宿主能力巡检（docs/agent-host-capability-patrol.zh-CN.md）与官方插件对齐巡检（docs/agent-official-parity-patrol.zh-CN.md）各建一个每日兜底 automation，同样使用对应的标准薄入口提示词与分时段模型规则。
 6. 全部完成后用中文汇报：每一步的执行结果、实际命令输出，以及未能验证或需要我确认的事项。
+
+若本环境不是全新仓库（已有巡检会话/监控进程/automation），执行前先盘点存量：①列出已存在的 automation 与正在运行的 agent-patrol-watch 监控进程，重复的跳过，只补建缺失的兜底任务；②重启监控进程前必须先按 CommandLine 匹配杀掉全部旧 agent-patrol-watch 实例（Get-CimInstance Win32_Process 过滤），再启动新的 --watch 进程，禁止新旧双开（避免并发写同一 watch-state.json 造成假事件）。
 ```
