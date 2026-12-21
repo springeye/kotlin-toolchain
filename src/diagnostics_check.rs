@@ -250,6 +250,29 @@ const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
         "UnresolvedModuleDeclaration",
     ),
     ("project-has-no-modules", "ProjectHasNoModules"),
+    // P3 batch: offline-detectable families (see the P3 section below for the
+    // per-rule evidence pointers).
+    ("jvm-release-too-low", "JvmReleaseTooLowForDependency"),
+    (
+        "mandatory-keystore-property",
+        "MandatoryFieldInPropertiesFileMustBePresent",
+    ),
+    (
+        "required-maven-central-properties",
+        "RequiredPropertiesMissingForMavenCentralPublication",
+    ),
+    (
+        "sources-jar-required-for-maven-central",
+        "SourcesJarIsRequiredForMavenCentralPublication",
+    ),
+    (
+        "signing-required-for-maven-central",
+        "SigningIsRequiredForMavenCentralPublication",
+    ),
+    (
+        "maven-central-publishing-enabled-but-disabled",
+        "MavenCentralPublishingEnabledButPublishingDisabled",
+    ),
 ];
 
 pub fn b2_official_id(code: &str) -> Option<&'static str> {
@@ -1297,6 +1320,12 @@ fn module_yaml_diagnostics(
         out.extend(can_convert_to_catalog_version_diagnostics(text, ctx));
         out.extend(empty_module_diagnostics(text, ctx));
         out.extend(module_not_in_project_diagnostics(text, ctx));
+        // P3 families: all need the apply chain (template values suppress or
+        // satisfy the official triggers), so they run host-context only.
+        let (root, dir, read) = (ctx.project_root, ctx.module_dir, ctx.read_file);
+        out.extend(publishing_diagnostics(text, root, dir, read));
+        out.extend(android_signing_diagnostics(text, root, dir, read));
+        out.extend(jvm_release_too_low_diagnostics(text, root, dir, read));
     }
     out
 }
@@ -2707,6 +2736,585 @@ pub fn project_modules_diagnostics(
     out
 }
 
+// ---- P3: publishing / signing / JVM-release offline diagnostics ----
+//
+// Trigger semantics verified on the decompiled official sources:
+// - MavenCentralRequirementsCheckingFactory (+ the four problem classes it
+//   reports) — `_ref_official-plugin/decompiled/amper/.../diagnostics/`.
+// - MandatoryFieldInPropertiesFileMustBePresentFactory + SigningConfiguration
+//   Incorrect (android/app, signing.enabled, keys storeFile/keyAlias).
+// - JvmReleaseTooLowForDependency + SchemaBundle
+//   `module.dependency.with.incompatible.jvm.release` wording.
+// All rules are chain-aware: a value provided by an applied template satisfies
+// "is set", mirroring the official isSetInTemplate semantics. Without host
+// context (`root`/`dir`/`read` all `Some` required) nothing is reported — a
+// plain single-document check would false-positive on template-based
+// publishing configurations (the schema docs explicitly recommend configuring
+// the pom metadata in a common template).
+
+/// A setting value resolved along the apply chain: own doc first, then
+/// applied templates (cycle-guarded). Returns the value when found, `None`
+/// when the chain provides nothing.
+fn chain_setting(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+) -> Option<String> {
+    for kv in settings_kvs(text) {
+        let joined = kv.path[1..].join(".");
+        if joined == prop && !kv.value.is_empty() {
+            return Some(kv.value);
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            let tdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(v) = chain_setting(&t, root, &tdir, read, prop) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a list-typed setting (`publishing.pom.licenses` /
+/// `publishing.pom.developers`) has at least one entry along the apply chain:
+/// a `licenses:`/`developers:` block header followed by a deeper `- item`
+/// line before the block ends.
+fn chain_list_has_entries(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    // Scan the settings blocks only (top-level and fragment-qualified).
+    let mut in_settings = false;
+    for (i, raw) in lines.iter().enumerate() {
+        if let Some(k) = top_key(raw) {
+            in_settings = normalize_top_key(k).is_some();
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Walk the indented key stack above line i.
+        let indent = raw.len() - t.len();
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        for prev in lines[..i].iter() {
+            let pt = prev.trim_start();
+            if pt.is_empty() || pt.starts_with('#') || pt.starts_with('-') {
+                continue;
+            }
+            let pindent = prev.len() - pt.len();
+            if pindent >= indent {
+                continue;
+            }
+            while stack.last().is_some_and(|(ind, _)| *ind >= pindent) {
+                stack.pop();
+            }
+            if let Some((k, _)) = pt.split_once(':') {
+                stack.push((pindent, unquote(k.trim()).to_string()));
+            }
+        }
+        // The header line itself is the list key.
+        if let Some((k, v)) = t.split_once(':')
+            && v.trim().is_empty()
+        {
+            stack.push((indent, unquote(k.trim()).to_string()));
+        }
+        let joined: Vec<String> = stack.iter().map(|(_, k)| k.clone()).collect();
+        let joined = joined.join(".");
+        if !joined.ends_with(prop) {
+            continue;
+        }
+        // Block header for the list: entries are deeper `- ` lines.
+        if !t.ends_with(':') {
+            continue;
+        }
+        for next in lines[i + 1..].iter() {
+            let nt = next.trim_start();
+            if nt.is_empty() || nt.starts_with('#') {
+                continue;
+            }
+            let nindent = next.len() - nt.len();
+            if nindent <= indent {
+                break;
+            }
+            if nt.starts_with('-') {
+                return true;
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            let tdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if chain_list_has_entries(&t, root, &tdir, read, prop) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `publishing.enabled`-style state along the chain, distinguishing "absent"
+/// (chain provides nothing) from "explicitly false in this document" (fires)
+/// and "false from a template" (official isSetInTemplate — does not fire).
+fn chain_bool_state(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+) -> Option<bool> {
+    for kv in settings_kvs(text) {
+        if kv.path[1..].join(".") == prop {
+            return match kv.value.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    // Absent here: a template value counts as "set in template".
+    let mut visited = std::collections::HashSet::new();
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(t) = read(&path) {
+            let tdir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            for kv in settings_kvs(&t) {
+                if kv.path[1..].join(".") == prop && !kv.value.is_empty() {
+                    return Some(kv.value == "true");
+                }
+            }
+            if let Some(v) = chain_bool_state(&t, root, &tdir, read, prop) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// The `settings.publishing.mavenCentral.enabled: true` line in the current
+/// document (whole family anchors on the official mavenCentralEnabledTrace).
+fn maven_central_enabled_line(text: &str) -> Option<usize> {
+    settings_kvs(text)
+        .into_iter()
+        .find(|kv| {
+            kv.path[1..].join(".") == "publishing.mavenCentral.enabled" && kv.value == "true"
+        })
+        .map(|kv| kv.line_idx)
+}
+
+/// Maven Central publication family (MavenCentralRequirementsCheckingFactory;
+/// all rules fire only when `settings.publishing.mavenCentral.enabled` is
+/// `true` in the current document):
+/// - MavenCentralPublishingEnabledButPublishingDisabled (Warning):
+///   `publishing.enabled` not true and not set by a template.
+/// - SigningIsRequiredForMavenCentralPublication (Error): `signArtifacts`
+///   not true and not set by a template.
+/// - SourcesJarIsRequiredForMavenCentralPublication (Error): `publishSources`
+///   not true and not set by a template.
+/// - RequiredPropertiesMissingForMavenCentralPublication (Error): the
+///   official missing-property matrix, sorted by the official path labels.
+fn publishing_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    let Some(mc_line) = maven_central_enabled_line(text) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let anchor = lines.get(mc_line).copied().unwrap_or("");
+    let mut out = Vec::new();
+    let firing = |prop: &str| -> bool {
+        // Official: fires when the value is not true AND was not set by a
+        // template (isSetInTemplate). Absent anywhere or explicitly false in
+        // this document both fire.
+        match chain_bool_state(text, root, dir, read, prop) {
+            None => true,
+            Some(false) => settings_kvs(text)
+                .iter()
+                .any(|kv| kv.path[1..].join(".") == prop && kv.value == "false"),
+            Some(true) => false,
+        }
+    };
+    if firing("publishing.enabled") {
+        out.push(line_diagnostic(
+            mc_line,
+            anchor,
+            Severity3::Warning,
+            "maven-central-publishing-enabled-but-disabled",
+            "Maven Central publishing is enabled, but publishing itself is disabled".to_string(),
+        ));
+    }
+    if firing("publishing.signArtifacts") {
+        out.push(line_diagnostic(
+            mc_line,
+            anchor,
+            Severity3::Error,
+            "signing-required-for-maven-central",
+            "Maven Central requires artifact signatures, but signing is disabled. Enable it using `settings.publishing.signArtifacts`."
+                .to_string(),
+        ));
+    }
+    if firing("publishing.publishSources") {
+        out.push(line_diagnostic(
+            mc_line,
+            anchor,
+            Severity3::Error,
+            "sources-jar-required-for-maven-central",
+            "Maven Central requires publishing sources, enable it using `settings.publishing.publishSources`."
+                .to_string(),
+        ));
+    }
+    // Required-property matrix (factory order): description only when both
+    // module.description and pom.description are unset; scm connection pair
+    // only when scm.url is set.
+    let mut missing: Vec<&str> = Vec::new();
+    let module_description_set = text
+        .lines()
+        .any(|l| top_key(l) == Some("description") && !value_after_colon(l).1.is_empty())
+        || chain_setting(text, root, dir, read, "description").is_some();
+    let pom_description = chain_setting(text, root, dir, read, "publishing.pom.description");
+    if !module_description_set && pom_description.is_none() {
+        missing.push("description");
+    }
+    for (prop, label) in [
+        ("publishing.group", "publishing.group"),
+        ("publishing.version", "publishing.version"),
+        ("publishing.pom.url", "publishing.pom.url"),
+    ] {
+        if chain_setting(text, root, dir, read, prop).is_none() {
+            missing.push(label);
+        }
+    }
+    if !chain_list_has_entries(text, root, dir, read, "publishing.pom.licenses") {
+        missing.push("publishing.pom.licenses");
+    }
+    if !chain_list_has_entries(text, root, dir, read, "publishing.pom.developers") {
+        missing.push("publishing.pom.developers");
+    }
+    let scm_url = chain_setting(text, root, dir, read, "publishing.pom.scm.url");
+    if scm_url.is_none() {
+        missing.push("publishing.pom.scm.url");
+    }
+    if scm_url.is_some() {
+        if chain_setting(text, root, dir, read, "publishing.pom.scm.connection").is_none() {
+            missing.push("publishing.pom.scm.connection");
+        }
+        if chain_setting(
+            text,
+            root,
+            dir,
+            read,
+            "publishing.pom.scm.developerConnection",
+        )
+        .is_none()
+        {
+            missing.push("publishing.pom.scm.developerConnection");
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        let list = missing
+            .iter()
+            .map(|p| format!(" - `{p}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push(line_diagnostic(
+            mc_line,
+            anchor,
+            Severity3::Error,
+            "required-maven-central-properties",
+            format!(
+                "The following properties are unset, but required for Maven Central publication:\n{list}"
+            ),
+        ));
+    }
+    out
+}
+
+/// MandatoryFieldInPropertiesFileMustBePresent (Warning;
+/// MandatoryFieldInPropertiesFileMustBePresentFactory via
+/// SigningConfigurationIncorrect): android/app with
+/// `settings.android.signing.enabled: true` and an existing
+/// `android.signing.propertiesFile` (default `keystore.properties`) whose
+/// `storeFile`/`keyAlias` values are missing or blank.
+fn android_signing_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    // Official guard: module.type == android/app only.
+    match product_type_info(text) {
+        Some(info) if info.value == "android/app" => {}
+        _ => return Vec::new(),
+    }
+    // signing.enabled: true anywhere on the chain (non-test android fragment;
+    // chain_bool_state scans this document first, then applied templates).
+    let enabled_line = settings_kvs(text)
+        .iter()
+        .find(|kv| kv.path[1..].join(".") == "android.signing.enabled" && kv.value == "true")
+        .map(|kv| kv.line_idx);
+    if chain_bool_state(text, root, dir, read, "android.signing.enabled") != Some(true) {
+        return Vec::new();
+    }
+    let props_file = chain_setting(text, root, dir, read, "android.signing.propertiesFile")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "keystore.properties".to_string());
+    let props_path = format!("{dir}/{props_file}");
+    let Some(props_text) = read(&props_path) else {
+        // Official: only checked when the file exists.
+        return Vec::new();
+    };
+    let value_of = |key: &str| -> Option<String> {
+        for raw in props_text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == key
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+        None
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    // Official source: the propertiesFile delegate when explicitly set, else
+    // the signing delegate — approximated by the deepest current-document
+    // line mentioning the signing block.
+    let anchor_line = settings_kvs(text)
+        .iter()
+        .rev()
+        .find(|kv| {
+            let j = kv.path[1..].join(".");
+            j == "android.signing.propertiesFile" || j == "android.signing.enabled"
+        })
+        .map(|kv| kv.line_idx)
+        .or(enabled_line)
+        .unwrap_or(0);
+    let anchor = lines.get(anchor_line).copied().unwrap_or("");
+    let mut out = Vec::new();
+    for key in ["storeFile", "keyAlias"] {
+        if value_of(key).is_none_or(|v| v.is_empty()) {
+            out.push(line_diagnostic(
+                anchor_line,
+                anchor,
+                Severity3::Warning,
+                "mandatory-keystore-property",
+                format!(
+                    "Property value is mandatory for `{key}` in properties file `{props_path}`"
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// One local module dependency with a strictly higher explicit JVM release
+/// than this module (JvmReleaseTooLowForDependency trigger material, computed
+/// offline from the local files). Shared with the quick-fix family in
+/// quickfix.rs.
+#[derive(Debug)]
+pub struct JvmReleaseMismatch {
+    /// Line index of the dependency item in the current document.
+    pub dep_line_idx: usize,
+    /// Dependency module name (its directory base name, the official
+    /// userReadableName shape for path-named modules).
+    pub dep_name: String,
+    /// Absolute path of the dependency's module.yaml.
+    pub dep_module_yaml: String,
+    /// This module's explicit `settings.jvm.release`.
+    pub own_release: u32,
+    /// The dependency's explicit `settings.jvm.release`.
+    pub dep_release: u32,
+}
+
+/// Local module dependency items (`- //x` / `- ../x` / inline `[...]`) with
+/// their lines, top-level `dependencies` section only.
+fn local_module_dep_items(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_deps = false;
+    for (i, raw) in text.lines().enumerate() {
+        if let Some(k) = top_key(raw) {
+            in_deps = normalize_top_key(k) == Some("dependencies");
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let item = t
+            .strip_prefix("- ")
+            .map(|s| strip_comment(s).trim().trim_matches('"').to_string());
+        if let Some(item) = item {
+            out.push((i, item));
+        }
+    }
+    // Inline list form: `dependencies: [//a, ../b]`.
+    for (i, raw) in text.lines().enumerate() {
+        if top_key(raw) != Some("dependencies") {
+            continue;
+        }
+        let value = raw
+            .split_once(':')
+            .map(|(_, v)| strip_comment(v).trim())
+            .unwrap_or("");
+        if value.starts_with('[') && value.ends_with(']') {
+            for item in value[1..value.len() - 1].split(',') {
+                let item = strip_comment(item.trim())
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                if !item.is_empty() {
+                    out.push((i, item));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Explicit `settings.jvm.release` integer of one module document.
+fn explicit_jvm_release(text: &str) -> Option<u32> {
+    settings_kvs(text)
+        .into_iter()
+        .find(|kv| kv.path[1..].join(".") == "jvm.release")
+        .and_then(|kv| kv.value.trim().parse::<u32>().ok())
+}
+
+/// `(dotted settings path, line, value)` triples of one module document —
+/// the fix side (quickfix.rs) looks its replacement lines up here.
+pub(crate) fn settings_kv_triples(text: &str) -> Vec<(String, usize, String)> {
+    settings_kvs(text)
+        .into_iter()
+        .map(|kv| (kv.path[1..].join("."), kv.line_idx, kv.value))
+        .collect()
+}
+
+/// JvmReleaseTooLowForDependency material: compares this module's explicit
+/// `settings.jvm.release` with each local module dependency's explicit value.
+/// Defaults are deliberately not compared: the official warning also fires on
+/// default releases, but the default value is not part of the local file
+/// model and guessing it would produce false warnings.
+pub fn jvm_release_mismatches(
+    text: &str,
+    _root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<JvmReleaseMismatch> {
+    let Some(own) = explicit_jvm_release(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (line_idx, item) in local_module_dep_items(text) {
+        let Some(dep_yaml) = crate::quickfix::module_dep_target_path_from(dir, &item) else {
+            continue;
+        };
+        let Some(dep_text) = read(&dep_yaml) else {
+            continue;
+        };
+        let Some(dep_rel) = explicit_jvm_release(&dep_text) else {
+            continue;
+        };
+        if dep_rel > own {
+            let dep_name = std::path::Path::new(&dep_yaml)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.push(JvmReleaseMismatch {
+                dep_line_idx: line_idx,
+                dep_name,
+                dep_module_yaml: dep_yaml,
+                own_release: own,
+                dep_release: dep_rel,
+            });
+        }
+    }
+    out
+}
+
+/// JvmReleaseTooLowForDependency (Warning): exact official wording
+/// (`module.dependency.with.incompatible.jvm.release`), anchored on the
+/// dependency item (the official MultipleLocationsBuildProblemSource lists
+/// the dependency first).
+fn jvm_release_too_low_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    let own_name = std::path::Path::new(dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    jvm_release_mismatches(text, root, dir, read)
+        .into_iter()
+        .map(|m| {
+            line_diagnostic(
+                m.dep_line_idx,
+                lines.get(m.dep_line_idx).copied().unwrap_or(""),
+                Severity3::Warning,
+                "jvm-release-too-low",
+                format!(
+                    "Module `{own_name}` uses JVM release {} but depends on module `{}` with a higher JVM release {}",
+                    m.own_release, m.dep_name, m.dep_release
+                ),
+            )
+        })
+        .collect()
+}
+
 // ---- B2 DESCOPE notes (rules intentionally NOT implemented offline) ----
 //
 // - MavenCoordinatesHaveLineBreak: a scalar value never spans lines in the
@@ -2734,9 +3342,10 @@ pub fn project_modules_diagnostics(
 //   need the resolved module dependency graph.
 // - CredentialsFileDoesNotExist / CredentialsFileDoesNotHaveKey /
 //   KeystoreFileDoesNotExist / KeystorePropertiesDoesNotContainKey /
-//   SigningEnabledWithoutPropertiesFile / MavenCentral* /
-//   SigningIsRequiredForMavenCentralPublication: Properties-file readers +
-//   publishing settings model (P3 subset, no Properties provider yet).
+//   SigningEnabledWithoutPropertiesFile: remaining keystore-family members
+//   (the MavenCentral* / Signing / Mandatory-field members ARE implemented
+//   above, P3 section). These need the keystore-file dereferencing chain
+//   (properties value → file existence → key membership) verified per key.
 // - DeprecatedProperty: no deprecated-property metadata in the generated
 //   schema model; the only schema-deprecated enum values (layout `amper`,
 //   product.type `lib`) are covered by their dedicated rules.
@@ -4485,5 +5094,174 @@ mod tests {
             parse_project_modules("modules:\n  - app\ndescription: x\n"),
             vec!["app"]
         );
+    }
+
+    // ---- P3: publishing / signing / JVM-release families ----
+
+    fn p3_ctx(read: &'static dyn Fn(&str) -> Option<String>) -> ModuleContext<'static> {
+        ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(read),
+            ..Default::default()
+        }
+    }
+
+    fn read_none(_p: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn p3_maven_central_family_flags_defaults() {
+        let ctx = p3_ctx(&read_none);
+        let text =
+            "product: jvm/lib\nsettings:\n  publishing:\n    mavenCentral:\n      enabled: true\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let codes = codes(&out);
+        for expected in [
+            "maven-central-publishing-enabled-but-disabled",
+            "signing-required-for-maven-central",
+            "sources-jar-required-for-maven-central",
+            "required-maven-central-properties",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
+        }
+        let req = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("required-maven-central-properties"))
+            .unwrap();
+        for prop in [
+            "description",
+            "publishing.group",
+            "publishing.version",
+            "publishing.pom.url",
+            "publishing.pom.licenses",
+            "publishing.pom.developers",
+            "publishing.pom.scm.url",
+        ] {
+            assert!(
+                req.message.contains(&format!("`{prop}`")),
+                "{prop} not listed: {}",
+                req.message
+            );
+        }
+        // scm.connection / developerConnection stay unlisted while scm.url
+        // is unset (official conditional pair).
+        assert!(!req.message.contains("scm.connection"));
+        // Everything anchors on the mavenCentral.enabled line (index 4).
+        assert_eq!(req.range.start.line, 4);
+    }
+
+    #[test]
+    fn p3_maven_central_template_values_satisfy() {
+        let template = "settings:\n  publishing:\n    enabled: true\n    signArtifacts: true\n    publishSources: true\n    group: com.example\n    version: 1.0.0\n    pom:\n      description: Demo\n      url: https://example.dev\n      licenses:\n        - name: Apache-2.0\n      developers:\n        - name: A\n      scm:\n        url: https://github.com/x/y\n        connection: scm:git:x\n        developerConnection: scm:git:y\n";
+        let read = move |p: &str| -> Option<String> {
+            if p == "/p/common.module-template.yaml" {
+                Some(template.to_string())
+            } else {
+                None
+            }
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text = "product: jvm/lib\napply:\n  - //common.module-template.yaml\nsettings:\n  publishing:\n    mavenCentral:\n      enabled: true\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(
+            out.is_empty(),
+            "template values must satisfy the family: {:?}",
+            out.iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn p3_maven_central_scm_pair_when_url_set() {
+        let template = "settings:\n  publishing:\n    enabled: true\n    signArtifacts: true\n    publishSources: true\n    group: g\n    version: 1.0.0\n    description: d\n    pom:\n      url: u\n      licenses:\n        - name: MIT\n      developers:\n        - name: A\n      scm:\n        url: https://x\n";
+        let read = move |p: &str| -> Option<String> {
+            (p == "/p/common.module-template.yaml").then(|| template.to_string())
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text = "apply:\n  - //common.module-template.yaml\nsettings:\n  publishing:\n    mavenCentral:\n      enabled: true\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let req = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("required-maven-central-properties"))
+            .expect("scm pair missing");
+        assert!(req.message.contains("`publishing.pom.scm.connection`"));
+        assert!(
+            req.message
+                .contains("`publishing.pom.scm.developerConnection`")
+        );
+    }
+
+    #[test]
+    fn p3_mandatory_keystore_property() {
+        let props = "storeFile=my.jks\nkeyAlias=   \n";
+        let read = move |p: &str| -> Option<String> {
+            (p == "/p/app/keystore.properties").then(|| props.to_string())
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text =
+            "product: android/app\nsettings:\n  android:\n    signing:\n      enabled: true\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let hits: Vec<&Diagnostic> = out
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("mandatory-keystore-property"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", codes(&out));
+        assert!(hits[0].message.contains("`keyAlias`"));
+        assert!(hits[0].message.contains("/p/app/keystore.properties"));
+        // jvm/lib modules are never checked.
+        let text = "product: jvm/app\nsettings:\n  android:\n    signing:\n      enabled: true\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(
+            codes(&out)
+                .iter()
+                .all(|c| *c != "mandatory-keystore-property")
+        );
+    }
+
+    #[test]
+    fn p3_jvm_release_too_low() {
+        let dep = "settings:\n  jvm:\n    release: 21\n";
+        let read = move |p: &str| -> Option<String> {
+            (p == "/p/lib/module.yaml").then(|| dep.to_string())
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text = "dependencies:\n  - ../lib\nsettings:\n  jvm:\n    release: 17\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("jvm-release-too-low"))
+            .expect("jvm-release-too-low");
+        assert_eq!(
+            d.message,
+            "Module `app` uses JVM release 17 but depends on module `lib` with a higher JVM release 21"
+        );
+        assert_eq!(d.range.start.line, 1);
+        // No explicit own release → skipped (defaults are not guessed).
+        let text = "dependencies:\n  - ../lib\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(codes(&out).iter().all(|c| *c != "jvm-release-too-low"));
     }
 }

@@ -5,7 +5,22 @@
 
 ## [未发布]
 
-_暂无。_
+### 新增
+
+- **依赖版本对齐解析结果** —— 当 CLI 报告依赖的声明版本被覆盖（BOM 或传递解析）时，
+  提供"Set dependency version here to match resolved version …"快速修复改写模块依赖；
+  若版本来自版本目录条目，还提供"Set dependency version in catalog …"同步修改目录条目。
+  解析版本取自 CLI 输出，绝不猜测。
+- **修复模块间 JVM release 不匹配** —— 当前模块的 `settings.jvm.release` 低于本地模块依赖时，
+  诊断族现可离线报告，并提供"Raise JVM release here to … (to match '…')"以及作用于依赖文件
+  的"Lower JVM release in '…' to …"成对修复。
+- **Maven Central 发布诊断** —— 当 `settings.publishing.mavenCentral.enabled: true` 时，
+  离线报告：发布/签名/源码 jar 要求未开启，以及 Maven Central 仍缺少的 POM 属性清单
+  （group、version、URL、licenses、developers、SCM），文案与官方一致。
+- **keystore 属性校验** —— 启用签名的 Android app 模块中，签名属性文件里空白的
+  `storeFile`/`keyAlias` 会被标记（官方警告文案）。
+- **打开文件所属的 Kotlin 工程** —— 编辑的模块文件所属 Kotlin Toolchain 工程根与当前打开
+  目录不同时，提供"Open Kotlin project '…'"动作。
 
 ## [0.1.6] - 2026-12-21
 

@@ -204,7 +204,7 @@ fn publish_cli_output(
     let forwarded = diag_forward::forward_diagnostics(text);
     let per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = if !forwarded.is_empty() {
         let mut per_file: Vec<(String, Vec<openidea_plugin::Diagnostic>)> = Vec::new();
-        for d in forwarded {
+        for d in &forwarded {
             let path = match &d.file {
                 Some(p) => p.clone(),
                 // 无文件的全局行（"ERROR: Task ... failed" 汇总行等）不发布：
@@ -219,12 +219,13 @@ fn publish_cli_output(
             } else {
                 format!("{root}/{path}")
             };
-            let range = forwarded_range(&d);
+            let range = forwarded_range(d);
             // F6: official DiagnosticId when the printed wording maps to one;
             // unmapped messages keep the plugin-local `cli-forward` code.
             let code = d.official_id.unwrap_or("cli-forward");
             let item =
-                openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message).code(code);
+                openidea_plugin::Diagnostic::new(range, d.severity.to_sdk(), d.message.clone())
+                    .code(code);
             match per_file.iter_mut().find(|(p, _)| *p == absolute) {
                 Some((_, items)) => items.push(item),
                 None => per_file.push((absolute, vec![item])),
@@ -269,7 +270,47 @@ fn publish_cli_output(
         published_paths_key(),
         &serde_json::to_string(&published).unwrap_or_else(|_| "[]".into()),
     );
+    // P3: keep this round's forwarded diagnostics (path + official id + line
+    // + message) in storage — the UpdateVersionToMatchResolvedLocally quick
+    // fix parses the RESOLVED effective version out of the message there.
+    // Rebuilt wholesale each round, so stale entries never linger.
+    let stored: Vec<StoredForwardedDiag> = forwarded
+        .iter()
+        .filter_map(|d| {
+            let path = d.file.as_ref()?;
+            let absolute = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+                path.clone()
+            } else {
+                format!("{root}/{path}")
+            };
+            Some(StoredForwardedDiag {
+                path: absolute.replace('\\', "/"),
+                code: d.official_id?.to_string(),
+                line: d.line,
+                message: d.message.clone(),
+            })
+        })
+        .collect();
+    let _ = host::storage::set(
+        forwarded_diags_key(),
+        &serde_json::to_string(&stored).unwrap_or_else(|_| "[]".into()),
+    );
     Ok(Some(count))
+}
+
+/// One stored CLI-forwarded diagnostic for the quick-fix channel
+/// (see publish_cli_output).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StoredForwardedDiag {
+    pub path: String,
+    pub code: String,
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+/// Storage key of [`StoredForwardedDiag`].
+pub(crate) fn forwarded_diags_key() -> &'static str {
+    "kt-cli-forwarded-diags"
 }
 
 /// Timer id for the save-debounced CLI diagnostic forwarder (F6).
@@ -1270,6 +1311,18 @@ impl openidea_plugin::file_actions::FileActions for Main {
         doc: &Document,
         action: openidea_plugin::file_actions::FileAction,
     ) -> Result<openidea_plugin::file_actions::FileAction, Error> {
+        // P3: OpenAmperProjectFix — data-carried open-project (the resolve
+        // pass runs under the command budget; `workspace.open-project` needs
+        // no capability per workspace.wit).
+        if let Some(root) = action
+            .data
+            .as_deref()
+            .and_then(|d| d.strip_prefix(quickfix::OPEN_PROJECT_DATA_PREFIX))
+        {
+            let root = root.trim_end_matches('/');
+            host::open_project(root, false)?;
+            return Ok(action);
+        }
         if !wrapper::is_add_wrapper_action(action.data.as_deref()) {
             return Ok(action);
         }
