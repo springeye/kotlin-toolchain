@@ -7,6 +7,13 @@
 
 ### 新增
 
+- **更多 CLI 命令进入日志页签** —— 官方 Kotlin CLI 剩余命令现在都有了薄封装命令，
+  运行 CLI 并把输出流式显示到命名日志页签：**数据收集同意**（give / revoke / show）、
+  **IDE 集成**（Commonize Native Distribution / Generate Klibs / Manage Xcode /
+  Prepare Compose Resources）、**更新 CLI**、四个 **JDK 工具**（jstack / jmap / jps /
+  jcmd —— `--` 之后的参数原样转发）、**klib 工具**（可选 `--kotlin-version`，`--` 后
+  为工具参数）以及 **Xcode 集成**。所有选项先按官方选项表校验，再传给 CLI。
+
 - **依赖版本对齐解析结果** —— 当 CLI 报告依赖的声明版本被覆盖（BOM 或传递解析）时，
   提供"Set dependency version here to match resolved version …"快速修复改写模块依赖；
   若版本来自版本目录条目，还提供"Set dependency version in catalog …"同步修改目录条目。

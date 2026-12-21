@@ -1905,6 +1905,52 @@ impl Plugin for Main {
             ),
             "kt-init" => kt_init_command(ctx, arg),
             "kt-new" => kt_new_command(ctx, arg),
+            // P3 薄封装批（2026-12-21）：剩余官方命令面，全部经
+            // batch_command/passthrough_batch 开 ProcessLog 日志页签。
+            "kt-consent" => kt_consent_command(ctx, arg),
+            "kt-ide-commonize" => passthrough_batch(
+                ctx,
+                "kt-ide-commonize",
+                &["ide-integration", "commonize-native-distribution"],
+                arg,
+                &cli::PROJECT_LAYOUT_OPTIONS,
+            ),
+            "kt-ide-generate-klibs" => passthrough_batch(
+                ctx,
+                "kt-ide-generate-klibs",
+                &["ide-integration", "generate-klibs"],
+                arg,
+                &cli::IDE_GENERATE_KLIBS_OPTIONS,
+            ),
+            "kt-ide-manage-xcode" => passthrough_batch(
+                ctx,
+                "kt-ide-manage-xcode",
+                &["ide-integration", "manage-xcode"],
+                arg,
+                &cli::PROJECT_LAYOUT_OPTIONS,
+            ),
+            "kt-ide-prepare-compose-resources" => passthrough_batch(
+                ctx,
+                "kt-ide-prepare-compose-resources",
+                &["ide-integration", "prepare-compose-resources"],
+                arg,
+                &cli::PROJECT_LAYOUT_OPTIONS,
+            ),
+            "kt-update" => {
+                passthrough_batch(ctx, "kt-update", &["update"], arg, &cli::UPDATE_OPTIONS)
+            }
+            "kt-jdk-jstack" => jdk_tool_command(ctx, "kt-jdk-jstack", "jstack", arg),
+            "kt-jdk-jmap" => jdk_tool_command(ctx, "kt-jdk-jmap", "jmap", arg),
+            "kt-jdk-jps" => jdk_tool_command(ctx, "kt-jdk-jps", "jps", arg),
+            "kt-jdk-jcmd" => jdk_tool_command(ctx, "kt-jdk-jcmd", "jcmd", arg),
+            "kt-klib" => kt_klib_command(ctx, arg),
+            "kt-xcode-integration" => passthrough_batch(
+                ctx,
+                "kt-xcode-integration",
+                &["tool", "xcode-integration"],
+                arg,
+                &cli::PROJECT_LAYOUT_OPTIONS,
+            ),
             "kt-install-lsp" => lsinstall::install_command(),
             "kt-new-module" => newmodule::new_module_command(ctx),
             _ => Err(format!("unknown command {id}").into()),
@@ -2021,6 +2067,74 @@ fn kt_task_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>
     args.extend(arg.split_whitespace().map(String::from));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     batch_command(ctx, "kt-task", &refs)
+}
+
+/// P3 薄封装批：`kt-consent <give|revoke|show>` —— `kotlin
+/// data-collection-consent` 的三个官方子命令（2026-12-21 `--help`
+/// 实测，give/revoke/show 均无选项）。subcommand 必填且逐一枚举校验，
+/// 其余一律拒绝。
+fn kt_consent_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let sub = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid("kt-consent needs an argument: give | revoke | show".into())
+        })?;
+    match sub {
+        "give" | "revoke" | "show" => {
+            batch_command(ctx, "kt-consent", &["data-collection-consent", sub])
+        }
+        other => Err(Error::Invalid(format!(
+            "kt-consent：{other:?} 不是官方子命令（give | revoke | show）"
+        ))),
+    }
+}
+
+/// P3 薄封装批：`kt-jdk-<tool> [tool_arguments…]` —— `kotlin tool jdk
+/// jstack|jmap|jps|jcmd` 薄封装（2026-12-21 `--help` 实测：除 help 外
+/// 无选项，tool_arguments 经 `--` 分隔符透传）。arg 为空保持零参数形态
+/// （CLI 自行打印 usage）。
+fn jdk_tool_command(
+    ctx: &Invocation,
+    id: &str,
+    tool: &str,
+    arg: Option<&str>,
+) -> Result<Option<String>, Error> {
+    let mut args: Vec<String> = vec!["tool".into(), "jdk".into(), tool.into()];
+    if let Some(rest) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".into());
+        args.extend(rest.split_whitespace().map(String::from));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, id, &refs)
+}
+
+/// P3 薄封装批：`kt-klib [--kotlin-version <v>] -- [klib_arguments…]` ——
+/// `kotlin tool klib` 薄封装（2026-12-21 `--help` 实测）。`--` 前的选项
+/// 按 [`cli::KLIB_OPTIONS`] 校验透传，`--` 后的 klib 位置参数原样透传。
+fn kt_klib_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    // token 级切分：第一个裸 `--` token 之前按 KLIB_OPTIONS 校验，
+    // 之后全部是 klib 位置参数（避免 `--target-dir` 内部的 `--` 被误切）。
+    let toks: Vec<&str> = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
+    let sep = toks.iter().position(|t| *t == "--");
+    let (opt_toks, tool_toks) = match sep {
+        Some(i) => (&toks[..i], &toks[i + 1..]),
+        None => (toks.as_slice(), [].as_slice()),
+    };
+    let mut args: Vec<String> = vec!["tool".into(), "klib".into()];
+    if !opt_toks.is_empty() {
+        args.extend(cli::parse_options(&opt_toks.join(" "), &cli::KLIB_OPTIONS)?);
+    }
+    if !tool_toks.is_empty() {
+        args.push("--".into());
+        args.extend(tool_toks.iter().map(|s| s.to_string()));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    batch_command(ctx, "kt-klib", &refs)
 }
 
 /// P10-W2C/D1-1 + F3：`kt-publish <repository-id> [官方 publish 选项…]` —
@@ -4244,6 +4358,206 @@ mod tests {
         // 缺参拒绝。
         assert!(m.run_command("kt-task", &mock.invocation(), None).is_err());
         assert_eq!(mock.log_tabs().len(), 1, "rejected kt-task opens no tab");
+    }
+
+    /// P3 薄封装批：`kt-consent` 三个官方子命令逐枚举透传；缺参与
+    /// 非法子命令拒绝且不开 tab。
+    #[test]
+    fn p3_consent_wraps_official_subcommands_only() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        for sub in ["give", "revoke", "show"] {
+            m.run_command("kt-consent", &mock.invocation(), Some(sub))
+                .unwrap_or_else(|e| panic!("kt-consent {sub} should open a tab: {e}"));
+        }
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1, "same key reuses the tab");
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["data-collection-consent", "show"],
+            "last invocation wins"
+        );
+        assert_eq!(tabs[0].log.program, "kotlin");
+        // 非官方子命令与缺参拒绝。
+        let err = m
+            .run_command("kt-consent", &mock.invocation(), Some("opt-in"))
+            .unwrap_err();
+        assert!(err.to_string().contains("give | revoke | show"), "{err}");
+        assert!(
+            m.run_command("kt-consent", &mock.invocation(), None)
+                .is_err()
+        );
+        assert_eq!(mock.log_tabs().len(), 1, "rejected kt-consent opens no tab");
+    }
+
+    /// P3 薄封装批：`kt-jdk-*` 四个工具的 `--` 透传与零参数形态；
+    /// 同 id 复用 tab。
+    #[test]
+    fn p3_jdk_tools_forward_arguments_after_separator() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command("kt-jdk-jstack", &mock.invocation(), None)
+            .unwrap();
+        m.run_command("kt-jdk-jmap", &mock.invocation(), Some("-histo:live"))
+            .unwrap();
+        m.run_command("kt-jdk-jps", &mock.invocation(), Some("-l -v"))
+            .unwrap();
+        m.run_command("kt-jdk-jcmd", &mock.invocation(), Some("VM.flags"))
+            .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 4, "one tab per jdk tool");
+        let by_key = |key: &str| tabs.iter().find(|t| t.key == key).unwrap();
+        assert_eq!(
+            by_key("kt-jdk-jstack").log.args,
+            vec!["tool", "jdk", "jstack"]
+        );
+        assert_eq!(
+            by_key("kt-jdk-jmap").log.args,
+            vec!["tool", "jdk", "jmap", "--", "-histo:live"]
+        );
+        assert_eq!(
+            by_key("kt-jdk-jps").log.args,
+            vec!["tool", "jdk", "jps", "--", "-l", "-v"]
+        );
+        assert_eq!(
+            by_key("kt-jdk-jcmd").log.args,
+            vec!["tool", "jdk", "jcmd", "--", "VM.flags"]
+        );
+    }
+
+    /// P3 薄封装批：`kt-klib` 的 `--kotlin-version` 校验透传与 `--` 后
+    /// 位置参数原样透传；表外选项拒绝。
+    #[test]
+    fn p3_klib_validates_options_and_forwards_tool_arguments() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command("kt-klib", &mock.invocation(), None).unwrap();
+        m.run_command(
+            "kt-klib",
+            &mock.invocation(),
+            Some("--kotlin-version 2.1.0 -- list org.example:lib"),
+        )
+        .unwrap();
+        m.run_command("kt-klib", &mock.invocation(), Some("-- -version"))
+            .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1, "same key reuses the tab");
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["tool", "klib", "--", "-version"],
+            "last invocation wins"
+        );
+        // 表外选项拒绝（`--` 前的部分走 KLIB_OPTIONS 表）。
+        let err = m
+            .run_command("kt-klib", &mock.invocation(), Some("--target-dir x"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--target-dir"), "{err}");
+    }
+
+    /// P3 薄封装批：`kt-ide-*` / `kt-xcode-integration` 项目布局选项
+    /// 透传；`kt-update` 完整官方选项表透传；表外选项拒绝。
+    #[test]
+    fn p3_ide_update_xcode_wrappers_pass_official_options() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "process:kotlin"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        m.run_command(
+            "kt-ide-commonize",
+            &mock.invocation(),
+            Some("--project-dir /proj --build-dir /proj/build"),
+        )
+        .unwrap();
+        m.run_command(
+            "kt-ide-generate-klibs",
+            &mock.invocation(),
+            Some("--with-plugins"),
+        )
+        .unwrap();
+        m.run_command("kt-ide-manage-xcode", &mock.invocation(), None)
+            .unwrap();
+        m.run_command("kt-ide-prepare-compose-resources", &mock.invocation(), None)
+            .unwrap();
+        m.run_command(
+            "kt-update",
+            &mock.invocation(),
+            Some("--self --target-version 0.15.1 -r https://maven.example --dev -c"),
+        )
+        .unwrap();
+        m.run_command(
+            "kt-xcode-integration",
+            &mock.invocation(),
+            Some("--project-dir=/proj"),
+        )
+        .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 6);
+        let by_key = |key: &str| {
+            tabs.iter()
+                .find(|t| t.key == key)
+                .unwrap_or_else(|| panic!("missing tab {key}"))
+        };
+        let vec_of = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(
+            by_key("kt-ide-commonize").log.args,
+            vec_of(&[
+                "ide-integration",
+                "commonize-native-distribution",
+                "--project-dir",
+                "/proj",
+                "--build-dir",
+                "/proj/build"
+            ])
+        );
+        assert_eq!(
+            by_key("kt-ide-generate-klibs").log.args,
+            vec_of(&["ide-integration", "generate-klibs", "--with-plugins"])
+        );
+        assert_eq!(
+            by_key("kt-ide-manage-xcode").log.args,
+            vec_of(&["ide-integration", "manage-xcode"])
+        );
+        assert_eq!(
+            by_key("kt-ide-prepare-compose-resources").log.args,
+            vec_of(&["ide-integration", "prepare-compose-resources"])
+        );
+        assert_eq!(
+            by_key("kt-update").log.args,
+            vec_of(&[
+                "update",
+                "--self",
+                "--target-version",
+                "0.15.1",
+                "-r",
+                "https://maven.example",
+                "--dev",
+                "-c"
+            ])
+        );
+        assert_eq!(
+            by_key("kt-xcode-integration").log.args,
+            vec_of(&["tool", "xcode-integration", "--project-dir=/proj"])
+        );
+        // 表外选项拒绝：ide 命令不收 --with-plugins 以外的布尔（manage-xcode），
+        // update 不收 --target-dir 表外的取值选项。
+        let err = m
+            .run_command(
+                "kt-ide-manage-xcode",
+                &mock.invocation(),
+                Some("--with-plugins"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("--with-plugins"), "{err}");
+        let err = m
+            .run_command("kt-update", &mock.invocation(), Some("--kotlin-version 2"))
+            .unwrap_err();
+        assert!(err.to_string().contains("--kotlin-version"), "{err}");
     }
 
     /// `kt-run` / `kt-test`：官方选项透传（`--flag=value`、可重复取值）；

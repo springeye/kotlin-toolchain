@@ -79,6 +79,18 @@ One optional capability is also declared:
   `kt-convert` / `kt-jaeger`), all delegating to the host spawn via
   `host::open_log_tab` with output following (`kotlin clean`, `kotlin check`,
   `kotlin package`, `kotlin tool convert-project`, `kotlin tool jaeger`).
+- **Remaining CLI wrapper commands (P3 batch)**: thin log-tab forwarders
+  completing the measured CLI surface — `kt-consent <give|revoke|show>`
+  (`data-collection-consent`), the four `ide-integration` subcommands
+  (`kt-ide-commonize` / `kt-ide-generate-klibs` / `kt-ide-manage-xcode` /
+  `kt-ide-prepare-compose-resources`), `kt-update`, the four JDK tools
+  (`kt-jdk-jstack` / `kt-jdk-jmap` / `kt-jdk-jps` / `kt-jdk-jcmd`, tool
+  arguments forwarded after `--`), `kt-klib` (`--kotlin-version` +
+  arguments after `--`), and `kt-xcode-integration`. Options pass through
+  the official tables in `src/cli.rs` (all measured against local
+  `--help`); descoped: `clean-shared-caches` (deprecated alias of
+  `clean --shared`), `generate-completion` (shell completions, meaningless
+  in an IDE log tab), bare `tool jdk` (runs nothing without a subcommand).
 - **Test output parsing**: test configurations parse output into a test
   tree — main path is the `--format=teamcity` machine-readable event stream
   (`##teamcity[...]`, including `|0x....` Unicode escape decoding for

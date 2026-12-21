@@ -10,6 +10,17 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **More CLI commands in the log tab** — the remaining official Kotlin CLI
+  commands now have thin wrapper commands that run the CLI and stream its
+  output into a named log tab: **Data Collection Consent**
+  (`give` / `revoke` / `show`), **IDE Integration** (Commonize Native
+  Distribution / Generate Klibs / Manage Xcode / Prepare Compose Resources),
+  **Update CLI**, the four **JDK tools** (jstack / jmap / jps / jcmd —
+  arguments after `--` are forwarded), the **klib tool** (optional
+  `--kotlin-version`, tool arguments after `--`), and **Xcode Integration**.
+  Every option is validated against the official option table before it
+  reaches the CLI.
+
 - **Update a dependency version to the resolved one** — when the CLI reports
   that a dependency's declared version is overridden (BOM or transitive
   resolution), the quick fix "Set dependency version here to match resolved
