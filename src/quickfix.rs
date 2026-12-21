@@ -321,6 +321,92 @@ fn catalog_replace_actions(doc_path: &str, doc_text: &str, selection: Range) -> 
 }
 
 /// quick-fix 主入口（与 `Providers::code_actions` 一一对应）。
+// ---- Official IgnoreAllModulesInFix (AmperModuleNotInProject) ----
+//
+// Official evidence (decompiled IgnoreAllModulesInFix / AmperCodeInsightSettings):
+// the "module not in project" warning carries "Don't suggest adding modules
+// in..." whose chooser lists every ancestor directory between the module dir
+// and the project root ("Ignore modules in {path}"); picking one appends the
+// relative path to AmperCodeInsightSettings.ignoredModules (sorted), and
+// isPathIgnored suppresses the warning by plain prefix match.
+// Deviation (documented): the official list lives in the IDE's project-level
+// amper-codeinsight.xml; this plugin persists it in host storage keyed by the
+// project root instead (`ignore-module:<rel>` data actions resolved in
+// lib.rs — the SDK has no UI chooser, so each ancestor becomes one action).
+/// Quick-fix actions offering to ignore the module's ancestor directories.
+/// `ignored` is the current ignore list (already-covered prefixes are
+/// skipped, mirroring official isPathIgnored prefix semantics).
+pub fn ignore_module_actions(path: &str, ignored: &[String]) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let Some((root, _, _py_text)) = project_yaml_doc(path) else {
+        return Vec::new();
+    };
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| normalize_rel(&p.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_default();
+    let root_n = normalize_rel(&root);
+    let Some(rel) = dir
+        .strip_prefix(&root_n)
+        .map(|r| r.trim_matches('/').to_string())
+    else {
+        return Vec::new();
+    };
+    if rel.is_empty() {
+        return Vec::new(); // root module: official skips the project root itself
+    }
+    // Every ancestor between the module dir and the root, deepest first.
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut cur = rel.as_str();
+    while !cur.is_empty() {
+        ancestors.push(cur.to_string());
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+    let mut out = Vec::new();
+    for a in ancestors {
+        if ignored.iter().any(|p| a.starts_with(p.as_str())) {
+            continue; // already covered by an ignored prefix
+        }
+        out.push(CodeAction {
+            title: format!("Ignore modules in {a}"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![],
+            data: Some(format!("ignore-module:{a}")),
+        });
+    }
+    out
+}
+
+/// Official isPathIgnored semantics: a plain `relativePath.startsWith(prefix)`
+/// over the ignore list (decompiled AmperCodeInsightSettings).
+pub fn is_path_ignored(relative_path: &str, ignored: &[String]) -> bool {
+    ignored
+        .iter()
+        .any(|p| relative_path.starts_with(p.as_str()))
+}
+
+/// Parse the persisted ignore list (JSON array); tolerant of drift.
+pub fn parse_ignored_modules(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|t| serde_json::from_str::<Vec<String>>(t).ok())
+        .unwrap_or_default()
+}
+
+/// Official perform step: append one path and sort (ModCommand.updateOption
+/// stores the sorted list). Pure helper over the current list.
+pub fn with_ignored_module(mut list: Vec<String>, rel: &str) -> Vec<String> {
+    if !list.iter().any(|p| p == rel) {
+        list.push(rel.to_string());
+        list.sort();
+    }
+    list
+}
+
 pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
     let Some(file) = file_kind(path) else {
         return Vec::new();
@@ -407,6 +493,9 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     out.extend(catalog_to_gav_actions(path, text, selection));
     // ⑨ 官方 CreateCatalog：GAV → 新建目录条目并引用。
     out.extend(create_catalog_actions(path, text, selection));
+    // 官方 ExtractToOtherVersionDependencyQuickFix：同 group:artifact 版本
+    // 冲突时「Create new catalog entry with different version」。
+    out.extend(extract_other_version_actions(path, text, selection));
     // ⑩ 官方 InlineTemplate：apply 项 → 模板全文内联。
     out.extend(inline_template_actions(path, text, selection));
     // ⑪ 官方 MavenCoordinatesRemove* 清理系列（Remove space/slash/trailing dots）。
@@ -1232,7 +1321,7 @@ fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> V
             } else {
                 format!("\n[libraries]\n{alias} = \"{item}\"\n")
             };
-            let reference = format!("$libs.{}", alias.replace(['-', '_'], "."));
+            let reference = format!("$libs.{}", alias.replace('-', "."));
             (
                 eof_append_edit(&catalog_text, &addition),
                 reference,
@@ -1296,6 +1385,161 @@ fn create_catalog_actions(doc_path: &str, doc_text: &str, selection: Range) -> V
 
 /// `//path` 相对项目根解析；其余条目相对当前文件所在目录解析
 /// （与 runconfigs::resolve_apply_path 同语义的本地副本）。
+// ---- Official ExtractToOtherVersionDependencyQuickFix ----
+//
+// Official evidence (decompiled AmperCanConvertToCatalogVersionInspectionBase):
+// when an inline GAV matches an existing catalog entry by group:artifact but
+// the versions conflict, the inspection additionally offers "Create new
+// catalog entry with different version": alias = artifact segment '-'->'.'
+// plus ".v" + version stripped of '.' and '-' (e.g. kotlinx-coroutines-swing
+// :1.10.2 -> kotlinx.coroutines.swing.v1102); the TOML key then folds '.'->'-'.
+// Entry value = the original GAV, and the dependency is replaced by the
+// reference (repo convention: yaml uses `$catalog.`, toml uses `$libs.`).
+fn extract_other_version_actions(
+    doc_path: &str,
+    doc_text: &str,
+    selection: Range,
+) -> Vec<CodeAction> {
+    let Some((catalog_path, catalog_text, is_toml)) = find_catalog_file(doc_path) else {
+        return Vec::new();
+    };
+    // Only this catalog file's own entries decide the group:artifact conflict.
+    let entries: Vec<(String, String)> = if is_toml {
+        catalog_gav_toml(&catalog_text)
+    } else {
+        catalog_gav_yaml(&catalog_text)
+    };
+    let mut out = Vec::new();
+    let mut current_top: Option<&str> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        if let Some(key) = top_key(line) {
+            current_top = Some(key);
+            continue;
+        }
+        let idx = i as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        if !current_top.is_some_and(|k| {
+            DEP_LIST_KEYS.contains(&k)
+                || k.starts_with("dependencies@")
+                || k.starts_with("test-dependencies@")
+        }) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(item) = trimmed.strip_prefix("- ").map(|s| s.trim()) else {
+            continue;
+        };
+        if !is_maven_coordinate(item) {
+            continue;
+        }
+        // Conflict check: an existing entry with the same group:artifact but
+        // a different version.
+        let Some((group, artifact, Some(version))) = coordinate_parts_quickfix(item) else {
+            continue;
+        };
+        let conflict = entries
+            .iter()
+            .any(|(_, gav)| match coordinate_parts_quickfix(gav) {
+                Some((g, a, v)) => g == group && a == artifact && v.as_deref() != Some(&version),
+                None => false,
+            });
+        if !conflict {
+            continue;
+        }
+        // Official alias scheme (decompiled inspection source).
+        let module = artifact.replace('-', ".");
+        let alias = format!("{module}.v{}", version.replace(['.', '-'], ""));
+        let (catalog_addition, reference, key_label) = if is_toml {
+            let key = alias.replace('.', "-");
+            let mut has_libs = false;
+            let mut libs_to_eof = true;
+            for cl in catalog_text.lines() {
+                let t = cl.trim();
+                if t.starts_with('[') {
+                    let inner = t.trim_start_matches('[').trim_end_matches(']');
+                    if inner == "libraries" {
+                        has_libs = true;
+                    } else if has_libs {
+                        libs_to_eof = false;
+                    }
+                }
+            }
+            let addition = if has_libs {
+                if !libs_to_eof {
+                    continue;
+                }
+                format!("{key} = \"{item}\"\n")
+            } else {
+                format!("\n[libraries]\n{key} = \"{item}\"\n")
+            };
+            (
+                eof_append_edit(&catalog_text, &addition),
+                format!("$libs.{alias}"),
+                key,
+            )
+        } else {
+            let mut seen_catalog = false;
+            let mut catalog_section_to_eof = false;
+            for cl in catalog_text.lines() {
+                if top_key(cl) == Some("catalog") {
+                    seen_catalog = true;
+                    catalog_section_to_eof = true;
+                } else if seen_catalog && top_key(cl).is_some() {
+                    catalog_section_to_eof = false;
+                }
+            }
+            let addition = if seen_catalog {
+                if !catalog_section_to_eof {
+                    continue;
+                }
+                format!("  {alias}: {item}\n")
+            } else {
+                format!("catalog:\n  {alias}: {item}\n")
+            };
+            (
+                eof_append_edit(&catalog_text, &addition),
+                format!("$catalog.{alias}"),
+                alias,
+            )
+        };
+        let start_col = utf16_len(&line[..line.len() - line.trim_start().len() + 2]); // after "- "
+        let end_col = utf16_len(line.trim_end());
+        out.push(CodeAction {
+            title: format!("Create new catalog entry with different version ('{key_label}')"),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![
+                (catalog_path.clone(), vec![catalog_addition]),
+                (
+                    doc_path.to_string(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(idx, start_col),
+                            end: Position::new(idx, end_col),
+                        },
+                        text: reference,
+                    }],
+                ),
+            ],
+            data: None,
+        });
+    }
+    out
+}
+
+/// Local copy of `diagnostics_check::coordinate_parts` for this module's
+/// dependency lookups (group, artifact, optional version).
+fn coordinate_parts_quickfix(s: &str) -> Option<(String, String, Option<String>)> {
+    let segs: Vec<&str> = s.split(':').collect();
+    if segs.len() < 2 || segs.len() > 4 {
+        return None;
+    }
+    let version = segs.get(2).map(|v| (*v).to_string());
+    Some((segs[0].to_string(), segs[1].to_string(), version))
+}
+
 fn resolve_apply_path_local(root: &str, dir: &str, entry: &str) -> String {
     let root = root.trim_end_matches(['/', '\\']);
     if let Some(rest) = entry.strip_prefix("//") {
@@ -5420,6 +5664,110 @@ mod tests {
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.add_file("/proj/catalog.yaml", catalog);
         (mock, "/proj/app/module.yaml".to_string())
+    }
+
+    // ---- Official ExtractToOtherVersionDependencyQuickFix ----
+
+    #[test]
+    fn version_conflict_offers_new_versioned_catalog_entry() {
+        let (_mock, path) =
+            catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.1.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a.title
+                    == "Create new catalog entry with different version ('ktor.client.core.v310')"
+            })
+            .expect("version conflict must offer the official extract fix");
+        assert_eq!(fix.edits.len(), 2);
+        // catalog.yaml appends the versioned alias; the dep becomes $catalog ref.
+        assert_eq!(
+            fix.edits[0].1[0].text,
+            "  ktor.client.core.v310: io.ktor:ktor-client-core:3.1.0\n"
+        );
+        assert_eq!(fix.edits[1].1[0].text, "$catalog.ktor.client.core.v310");
+    }
+
+    #[test]
+    fn no_version_conflict_no_extract_fix() {
+        // Same version as the entry: no conflict (and no extract fix).
+        let (_mock, path) =
+            catalog_project("catalog:\n  ktor.client: io.ktor:ktor-client-core:3.2.0\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(
+            !actions.iter().any(|a| a
+                .title
+                .starts_with("Create new catalog entry with different version")),
+            "matching version must not offer the extract fix"
+        );
+        // Unrelated group:artifact: no conflict either.
+        let (_mock, path) = catalog_project("catalog:\n  other: y\n");
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.1.0\n";
+        let actions = code_actions_for(&path, text, sel(2));
+        assert!(!actions.iter().any(|a| {
+            a.title
+                .starts_with("Create new catalog entry with different version")
+        }));
+    }
+
+    // ---- Official IgnoreAllModulesInFix ----
+
+    #[test]
+    fn ignore_actions_list_module_dir_ancestors() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        let path = "/proj/app/module.yaml";
+        let actions = ignore_module_actions(path, &[]);
+        assert_eq!(
+            actions,
+            vec![CodeAction {
+                title: "Ignore modules in app".into(),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![],
+                data: Some("ignore-module:app".into()),
+            }]
+        );
+        // Nested module: one action per ancestor, deepest first.
+        mock.add_file("/proj/app/sub/module.yaml", "product: jvm/lib\n");
+        let nested = ignore_module_actions("/proj/app/sub/module.yaml", &[]);
+        assert_eq!(
+            nested.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Ignore modules in app/sub", "Ignore modules in app"]
+        );
+    }
+
+    #[test]
+    fn ignore_actions_skip_covered_prefixes_and_root() {
+        let mock = mock_host("/proj");
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/sub/module.yaml", "product: jvm/lib\n");
+        // An ignored parent covers the child (official prefix semantics).
+        let actions = ignore_module_actions("/proj/app/sub/module.yaml", &["app".to_string()]);
+        assert!(actions.is_empty());
+        // Root-level module: official skips the project root itself.
+        mock.add_file("/proj/module.yaml", "product: jvm/lib\n");
+        assert!(ignore_module_actions("/proj/module.yaml", &[]).is_empty());
+    }
+
+    #[test]
+    fn ignore_helpers_follow_official_semantics() {
+        assert!(is_path_ignored("app/sub", &["app".to_string()]));
+        assert!(!is_path_ignored("other", &["app".to_string()]));
+        assert!(is_path_ignored("appx", &["app".to_string()])); // plain startsWith, as decompiled
+        let list = with_ignored_module(with_ignored_module(vec![], "b"), "a");
+        assert_eq!(list, vec!["a".to_string(), "b".to_string()]);
+        let list = with_ignored_module(list, "a");
+        assert_eq!(list, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            parse_ignored_modules(Some(r#"["a"]"#)),
+            vec!["a".to_string()]
+        );
+        assert!(parse_ignored_modules(None).is_empty());
+        assert!(parse_ignored_modules(Some("not json")).is_empty());
     }
 
     #[test]
