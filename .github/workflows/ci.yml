@@ -11,6 +11,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: actionlint (workflow lint)
+        # Pinned to the current upstream release (docs/install.md documents
+        # `bash -s -- <version>` with the released download script).
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash | bash -s -- 1.7.12
+          ./actionlint -version
+          ./actionlint -color
+
+      - name: Workflow plumbing lint
+        run: python scripts/lint_workflow_plumbing.py
+
+      - name: Workflow plumbing lint tests
+        run: python scripts/test_lint_workflow_plumbing.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

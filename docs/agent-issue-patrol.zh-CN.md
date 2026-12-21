@@ -27,7 +27,7 @@
 
 - **改码前登记归属**：修改代码前在 `issues.json` 登记 Issue 编号、基线 `origin/main` SHA、计划分支与文件、锁持有者与阶段，供中断恢复识别。
 - **worktree**：写入 worktree 默认位于 `<git-common-dir>/agent-patrol/worktree`（主检出即 `.git/agent-patrol/worktree`），由状态目录中的 `workspace-write.lock` 独占保护。严禁使用主工作区或 PR 验证 worktree。按需 fetch 后基于 `origin/main` 新建分支（例如 `agent/issue-<number>-<short-slug>`）；不得提交到 `main`。使用前清理遗留的构建/测试产物，完成、阻塞或失败后 reset 并 clean，保持 worktree 干净。若 worktree 有归属不明的改动、拿不到锁，或分支/推送冲突无法干净解决，退回只读诊断并报告原因。
-- **提交与验证**：提交说明用英文 Conventional Commits 前缀（`fix:`、`feat:`、`docs:` 等）。最低验证门禁为 `cargo test`（写作时基线 389 测全绿；报告实际运行结果），并按改动范围补跑相关 CI 等价检查：`cargo fmt --check`、`cargo clippy --all-targets`、schema 幂等 `python scripts/extract_schema_data.py --check`、wasm release 构建 `cargo build --release --target wasm32-wasip2`。`dist/plugin.wasm` 由 `scripts/sync-install.ps1` 同步到本机安装副本；除非明确授权，巡检不执行该安装同步。提交说明和 PR 正文写 `Refs #<n>`（避开自动关闭关键词）。
+- **提交与验证**：提交说明用英文 Conventional Commits 前缀（`fix:`、`feat:`、`docs:` 等）。最低验证门禁为 `cargo test`（写作时基线 389 测全绿；报告实际运行结果），并按改动范围补跑相关 CI 等价检查：`cargo fmt --check`、`cargo clippy --all-targets`、schema 幂等 `python scripts/extract_schema_data.py --check`、工作流 lint（改动涉及 `.github/workflows/` 时：`actionlint` + `python scripts/lint_workflow_plumbing.py`）、wasm release 构建 `cargo build --release --target wasm32-wasip2`。`dist/plugin.wasm` 由 `scripts/sync-install.ps1` 同步到本机安装副本；除非明确授权，巡检不执行该安装同步。提交说明和 PR 正文写 `Refs #<n>`（避开自动关闭关键词）。
 - **推送分支发 PR**：只把新分支推到 `origin`（`springeye/kotlin-toolchain`），经 GitHub MCP 或 `gh` 向 `main` 开 PR；正文含改动摘要、修改文件、`Refs #<n>`、验证命令与结果、风险或缺口。核对远端返回的 PR URL、head 分支，以及正文非空且不是字面占位符；再记录 PR ID 与 head SHA。
 - **实现后收尾**：在 Issue 评论 PR 链接、摘要与验证结果，说明仍需维护者评审与合并；若有 `awaiting-implementation` 则移除（核对远端标签变更），Issue 保持打开。后续由 PR 巡检接手。所有动作记入状态。中断或超时时记录未完成的推送、标签或回复，下轮先核对 worktree 与远端再续做。
 

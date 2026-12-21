@@ -61,7 +61,9 @@ conventions) and the [Issue patrol runbook](agent-issue-patrol.md).
   green at the time of writing; report actual results), plus CI-equivalent
   checks for the changed area: `cargo fmt --check`,
   `cargo clippy --all-targets`, schema idempotency
-  `python scripts/extract_schema_data.py --check`, and the wasm release build
+  `python scripts/extract_schema_data.py --check`, workflow lint
+  (`actionlint` + `python scripts/lint_workflow_plumbing.py` when workflow
+  files changed), and the wasm release build
   `cargo build --release --target wasm32-wasip2`. Record commands or Actions
   links, results, and gaps. Patrol does not run `scripts/sync-install.ps1`
   unless explicitly authorized. Any temporary local probe must stay out of

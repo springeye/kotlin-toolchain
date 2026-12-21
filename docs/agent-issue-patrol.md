@@ -107,7 +107,9 @@ conventions) and the [PR review runbook](agent-pr-review.md).
   `cargo test` (baseline: 389 tests green at the time of writing; report the
   actual result), plus applicable CI checks for the changed files:
   `cargo fmt --check`, `cargo clippy --all-targets`, schema idempotency
-  `python scripts/extract_schema_data.py --check`, and the wasm release build
+  `python scripts/extract_schema_data.py --check`, workflow lint
+  (`actionlint` + `python scripts/lint_workflow_plumbing.py` when workflow
+  files changed), and the wasm release build
   `cargo build --release --target wasm32-wasip2`. `dist/plugin.wasm` is
   installed locally via `scripts/sync-install.ps1`; patrol does not run that
   install sync unless explicitly authorized. Include `Refs #<n>` in the commit
