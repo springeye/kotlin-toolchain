@@ -35,6 +35,23 @@ The Chinese version of this file lives in
   whose Kotlin Toolchain project root differs from the currently open folder
   now offers "Open Kotlin project '…'".
 
+- **YAML structure diagnostics** — the plugin now flags legacy anchors and
+  aliases (`&name` / `*name`), YAML type tags (`!!str`), multiple YAML
+  documents in one file, compound keys (`a: b: c`) and missing mapping keys,
+  several `@`-qualifiers on one key, `${...}` references in mapping keys and
+  other places where references are unsupported, interpolation into
+  boolean/integer values, and template names missing the
+  `.module-template.yaml` postfix — with the official wording and error IDs.
+- **SwiftPM packages are rejected in the test-only dependency block** — a
+  `swiftPackage:` / `localSwiftPackage:` item in the module's test-only
+  dependency block is now reported offline with the official error and the
+  hint to move it to the main dependency block (verified against the CLI).
+- **Fewer false warnings for special dependency notations** — BOM items
+  (`bom: group:artifact:version`) no longer trigger a bogus coordinate
+  warning, local module references (`./module`, `/module`) are recognized as
+  legal, and SwiftPM package options (`products`, `repository`, `version`)
+  are no longer reported as unknown keys.
+
 - **Android resource folders get their own project-tree icon** — the `res/`
   folder of a module with an Android product/platform now shows a resource
   marker in the project view, mirroring the official Amper Android tree
