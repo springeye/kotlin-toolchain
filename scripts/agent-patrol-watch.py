@@ -62,8 +62,6 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-WIT_PACKAGE_RE = re.compile(r"package\s+openidea:plugin@([0-9]+\.[0-9]+\.[0-9]+)")
-
 REGISTRY_REPO = "l0ng-ai/openidea-plugins"
 UPSTREAM_REPO = "JetBrains/kotlin-toolchain"
 HOST_REPO = "l0ng-ai/openidea"
