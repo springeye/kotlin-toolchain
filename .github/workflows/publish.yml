@@ -232,62 +232,24 @@ jobs:
           gh repo clone springeye/openidea-plugins registry
           cd registry
           # The clone above is anonymous; register the job's GH_TOKEN as a git
-          # credential helper so the force-push below can authenticate.
+          # credential helper so the push below can authenticate.
           gh auth setup-git
-          git config user.name "springeye-publish-bot"
-          git config user.email "actions@users.noreply.github.com"
-          # gh repo clone of a fork already registers an `upstream` remote
-          # pointing at the parent repo; re-running `git remote add` would
-          # fail with "remote upstream already exists" under set -e (run
-          # 50715574782). Idempotent: add if missing, else fix the URL.
-          git remote add upstream https://github.com/l0ng-ai/openidea-plugins.git 2>/dev/null \
-            || git remote set-url upstream https://github.com/l0ng-ai/openidea-plugins.git
-          branch="publish/${VERSION}"
-          entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
-
-          attempt=1
-          while true; do
-            # Never append against a stale main: fetch upstream at the moment
-            # of the append, not from the initial clone.
-            git fetch upstream main
-            git checkout -B "$branch" upstream/main
-
-            out="$(python3 - "$VERSION" "$entry_url" "$SHA256" <<'EOF'
-          import sys
-          version, url, sha256 = sys.argv[1], sys.argv[2], sys.argv[3]
-          path = "plugins/springeye.kotlin-toolchain.toml"
-          try:
-              text = open(path, encoding="utf-8").read()
-          except FileNotFoundError:
-              raise SystemExit(f"{path} missing: run the first-time publisher registration by hand first")
-          if f'version = "{version}"' in text:
-              print("SKIP")
-          else:
-              entry = f'\n[[versions]]\nversion = "{version}"\npackage = "{url}"\nsha256 = "{sha256}"\n'
-              open(path, "a", encoding="utf-8", newline="\n").write(entry)
-              print("APPEND")
-          EOF
-          )"
-            if [ "$out" = "SKIP" ]; then
-              echo "::notice::version ${VERSION} is already registered in the registry; skipping branch push and PR"
-              echo "result=skipped" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-
-            git add plugins/springeye.kotlin-toolchain.toml
-            git commit -m "Update springeye.kotlin-toolchain to ${VERSION}"
-            if git push --force-with-lease origin "$branch"; then
-              echo "result=appended" >> "$GITHUB_OUTPUT"
-              break
-            fi
-
-            if [ "$attempt" -ge 3 ]; then
-              echo "::error::registry append failed after ${attempt} attempts (upstream main kept advancing)"
-              exit 1
-            fi
-            echo "::notice::push of ${branch} rejected; retrying against a fresh upstream fetch (attempt ${attempt})"
-            attempt=$((attempt + 1))
-          done
+          # All append/retry logic lives in a committed, locally testable
+          # script (scripts/test_registry_append.py). It handles: idempotent
+          # upstream remote setup (gh repo clone of a fork pre-registers
+          # `upstream`, which aborted run 50715574782), a fresh upstream main
+          # fetch per attempt (PR #912 stale-main conflict), ascending-order
+          # insertion, idempotent SKIP, and up to 3 push retries.
+          out="$(python3 "$GITHUB_WORKSPACE/scripts/registry_append.py" \
+            --version "$VERSION" \
+            --asset-url "https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin" \
+            --sha256 "$SHA256" \
+            --registry-dir "$PWD")"
+          case "$out" in
+            *SKIP*) echo "result=skipped" >> "$GITHUB_OUTPUT" ;;
+            *APPEND*) echo "result=appended" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::registry append failed: ${out}" ; exit 1 ;;
+          esac
 
       - name: Create registry PR
         if: steps.append.outputs.result != 'skipped'
