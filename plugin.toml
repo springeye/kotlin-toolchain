@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.6"
+version = "0.1.7"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,50 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.7
+
+### English
+- More offline checks before you build: dependency versions that the CLI
+  resolves differently (BOM / transitive overrides) are reported in the
+  editor, JVM `release` mismatches between modules are flagged offline, and
+  Maven Central publishing now gets its own diagnostics — missing
+  publishing/signing/sources-jar requirements and the full list of POM
+  properties still required — plus validation of blank Android signing
+  properties and new YAML structure checks (anchors/aliases, tags, multiple
+  documents, compound keys, and more).
+- New quick fixes: set a dependency version to the resolved one (module or
+  version catalog), raise/lower a module's JVM release to match its
+  dependency, create a versioned catalog entry when versions conflict,
+  ignore "module not registered" warnings per folder, and open the Kotlin
+  project a file belongs to.
+- Android `res/` folders get their own icon in the project tree, and the
+  `plugins:` block in `module.yaml` shows a "go to plugin settings class"
+  lens above every plugin name.
+- Plugin manifests: renaming a task now updates its references in the same
+  file, and tasks with a missing or unknown `action:` are flagged with the
+  official wording.
+- More Kotlin CLI commands are available from the IDE: data-collection
+  consent, IDE/Xcode integration helpers, CLI update, the JDK tools
+  (jstack / jmap / jps / jcmd) and the klib tool, all streaming into named
+  log tabs with official option validation.
+
+### 中文
+- 构建前就能看到的离线检查更多：编辑器内即可发现依赖声明版本与 CLI 解析
+  版本不一致（BOM / 传递覆盖）、模块间 JVM `release` 不匹配；Maven Central
+  发布新增专属诊断（发布/签名/源码 jar 设置缺失、仍缺少的 POM 属性清单），
+  另有 Android 签名属性空值校验与新的 YAML 结构检查（锚点/别名、类型标签、
+  多文档、复合键等）。
+- 新增快速修复：把依赖版本改为解析结果（模块或版本目录）、升高/降低模块
+  JVM release 以对齐依赖、版本冲突时创建带版本后缀的 catalog 条目、按目录
+  忽略「模块未登记」警告，以及一键打开文件所属的 Kotlin 工程。
+- Android `res/` 目录在项目树中获得独立图标；`module.yaml` 的 `plugins:`
+  块每个插件名上方显示「跳转到插件 settings 类」透镜。
+- 插件清单：重命名任务时同文件内的引用一并更新；任务缺少或写错 `action:`
+  时按官方文案报出。
+- IDE 内可用更多 Kotlin CLI 命令：数据收集同意、IDE/Xcode 集成助手、
+  更新 CLI、JDK 工具（jstack / jmap / jps / jcmd）与 klib 工具，均以
+  日志页签流式显示并先按官方选项表校验。
+
 ## 0.1.6
 
 ### English
