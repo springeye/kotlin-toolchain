@@ -273,6 +273,33 @@ const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
         "maven-central-publishing-enabled-but-disabled",
         "MavenCentralPublishingEnabledButPublishingDisabled",
     ),
+    // P3 diagnostics family: YAML structure / references / interpolation /
+    // template naming (see the P3 section below for the per-rule evidence).
+    ("alias-not-supported", "AliasesAreNotSupported"),
+    ("tag-not-supported", "TagsAreNotSupported"),
+    (
+        "multiple-yaml-documents",
+        "MultipleYAMLDocumentsAreNotSupported",
+    ),
+    ("compound-key-not-supported", "CompoundKeysAreNotSupported"),
+    ("mapping-key-missing", "MappingKeyIsMissing"),
+    (
+        "multiple-qualifiers-not-supported",
+        "MultipleQualifiersAreNotSupported",
+    ),
+    (
+        "references-not-supported-in-keys",
+        "ReferencesAreNotSupportedInKeys",
+    ),
+    ("references-not-supported", "ReferencesAreNotSupported"),
+    (
+        "type-does-not-support-interpolation",
+        "TypeDoesNotSupportInterpolation",
+    ),
+    (
+        "template-name-without-postfix",
+        "TemplateNameWithoutPostfix",
+    ),
 ];
 
 pub fn b2_official_id(code: &str) -> Option<&'static str> {
@@ -1196,6 +1223,324 @@ fn check(
         out.push(missing_product_diagnostic(&lines));
     }
     out.extend(nested_unknown_keys(text, file));
+    out.extend(yaml_structure_diagnostics(text));
+    out
+}
+
+// ---- P3: YAML structure diagnostics (TreeDiagnosticId parsing family) ----
+//
+// Trigger semantics verified against the official tree readers:
+// - AliasesAreNotSupported / TagsAreNotSupported: parseNode.kt (anchor /
+//   alias children; `!!` standard tag vs custom tag), parseCollections.kt
+//   parseScalarKey (key-position tags), parseObject.kt; messages from
+//   SchemaBundle `validation.structure.unsupported.{alias,standard.tag,tag}`.
+// - MultipleYAMLDocumentsAreNotSupported: readTree.kt parseFile (second
+//   YAML document; message `validation.structure.unsupported.multiple.documents`).
+// - CompoundKeysAreNotSupported / MappingKeyIsMissing: parseCollections.kt
+//   parseScalarKey (`key !is Scalar` / `YamlValue.Missing`; messages
+//   `validation.types.unexpected.compound.key` / `validation.structure.missing.key`).
+// - ReferencesAreNotSupportedInKeys: parseCollections.kt parseScalarKey
+//   `containsReferenceSyntax` (Warning; `validation.types.unsupported.reference.key`).
+//
+// The line-based detectors are deliberately conservative: quoted strings and
+// comments are ignored, and tokens are only recognized at YAML node starts
+// (value after `:`, sequence item after `- `, flow delimiters, key start for
+// tags).
+
+/// Byte mask: `true` for characters inside single/double-quoted strings or in
+/// a trailing YAML comment (`#` at line start or preceded by whitespace).
+fn yaml_ignored_mask(line: &str) -> Vec<bool> {
+    let bytes = line.as_bytes();
+    let mut mask = vec![false; bytes.len()];
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            mask[i] = true;
+            if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                mask[i + 1] = true;
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    mask[i + 1] = true;
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            mask[i] = true;
+        } else if b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            for m in &mut mask[i..] {
+                *m = true;
+            }
+            break;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Scan YAML node properties (`!tag`, `&anchor`, `*alias`) starting at `start`.
+/// `allow_alias` is false at key-start positions (tags only there).
+fn scan_yaml_properties(
+    line_idx: usize,
+    line: &str,
+    mask: &[bool],
+    start: usize,
+    allow_alias: bool,
+    out: &mut Vec<Diagnostic>,
+) {
+    let bytes = line.as_bytes();
+    let ignored = |i: usize| mask.get(i).copied().unwrap_or(false);
+    let is_delim = |b: u8| matches!(b, b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}');
+    let mut pos = start;
+    while pos < bytes.len() {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() || ignored(pos) {
+            break;
+        }
+        let b = bytes[pos];
+        if b == b'!' {
+            let mut end = pos + 1;
+            while end < bytes.len() && !ignored(end) && !is_delim(bytes[end]) {
+                end += 1;
+            }
+            let token = &line[pos..end];
+            let message = if token.starts_with("!!") {
+                // validation.structure.unsupported.standard.tag
+                "Secondary (`!!`) YAML type tags are not supported in Kotlin project files"
+            } else {
+                // validation.structure.unsupported.tag
+                "Unexpected custom YAML type tag"
+            };
+            out.push(value_diagnostic(
+                line_idx,
+                line,
+                pos,
+                token,
+                Severity3::Error,
+                "tag-not-supported",
+                message.to_string(),
+            ));
+            pos = end;
+            // A tag may be followed by an anchor/alias property.
+            continue;
+        }
+        if (b == b'&' || b == b'*') && allow_alias {
+            let next = bytes.get(pos + 1).copied();
+            let ident = next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+            if !ident {
+                break;
+            }
+            let mut end = pos + 1;
+            while end < bytes.len() && !ignored(end) && !is_delim(bytes[end]) {
+                end += 1;
+            }
+            let token = &line[pos..end];
+            out.push(value_diagnostic(
+                line_idx,
+                line,
+                pos,
+                token,
+                Severity3::Error,
+                "alias-not-supported",
+                "YAML anchors/aliases are not supported in Kotlin project files".to_string(),
+            ));
+            pos = end;
+            if b == b'*' {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+/// Alias/tag diagnostics for one line.
+fn yaml_alias_tag_line(line_idx: usize, line: &str, out: &mut Vec<Diagnostic>) {
+    let bytes = line.as_bytes();
+    let mask = yaml_ignored_mask(line);
+    let ignored = |i: usize| mask.get(i).copied().unwrap_or(false);
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return;
+    }
+    let base = line.len() - trimmed.len();
+    if base >= bytes.len() || ignored(base) {
+        return;
+    }
+    let mut value_starts: Vec<usize> = Vec::new();
+    // Key position: first non-space byte (tags only).
+    let key_start = base;
+    // Sequence markers `- ` (including nested `- - `).
+    let mut pos = base;
+    loop {
+        if bytes.get(pos) != Some(&b'-') {
+            break;
+        }
+        let mut j = pos + 1;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j > pos + 1 {
+            value_starts.push(j);
+            pos = j;
+            continue;
+        }
+        break;
+    }
+    // Mapping colons followed by whitespace/end: value node start.
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' && !ignored(i) {
+            let next = bytes.get(i + 1).copied();
+            if next.is_none() || matches!(next, Some(b' ' | b'\t')) {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                value_starts.push(j);
+            }
+        }
+    }
+    // Flow collection delimiters: next node start.
+    for i in 0..bytes.len() {
+        if !ignored(i) && matches!(bytes[i], b'[' | b'{' | b',') {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            value_starts.push(j);
+        }
+    }
+    value_starts.sort_unstable();
+    value_starts.dedup();
+    scan_yaml_properties(line_idx, line, &mask, key_start, false, out);
+    for start in value_starts {
+        scan_yaml_properties(line_idx, line, &mask, start, true, out);
+    }
+}
+
+/// Shared YAML structure diagnostics (module.yaml + project.yaml).
+fn yaml_structure_diagnostics(text: &str) -> Vec<Diagnostic> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().copied().enumerate() {
+        yaml_alias_tag_line(i, line, &mut out);
+    }
+    let mut seen_content = false;
+    let mut reported_multiple = false;
+    for (i, line) in lines.iter().copied().enumerate() {
+        let raw_trimmed = line.trim_start();
+        let is_comment = raw_trimmed.starts_with('#');
+        let is_content = !raw_trimmed.is_empty() && !is_comment;
+        // MultipleYAMLDocumentsAreNotSupported: second document marker
+        // (`---` at column 0) after at least one content line. A leading
+        // `---` at the start of the file is not a diagnostic.
+        if !reported_multiple
+            && line.starts_with("---")
+            && seen_content
+            && (line.len() == 3 || matches!(line.as_bytes()[3], b' ' | b'\t' | b'#'))
+        {
+            out.push(line_diagnostic(
+                i,
+                line,
+                Severity3::Error,
+                "multiple-yaml-documents",
+                "Multiple YAML documents are not supported".to_string(),
+            ));
+            reported_multiple = true;
+        }
+        if is_content {
+            seen_content = true;
+        }
+        if !is_content {
+            continue;
+        }
+        let code_line = strip_comment(line).trim_end();
+        let trimmed = code_line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = code_line.len() - trimmed.len();
+        let mut content = trimmed;
+        let mut content_offset = indent;
+        if let Some(rest) = trimmed.strip_prefix('-')
+            && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'))
+        {
+            let lead = rest.len() - rest.trim_start().len();
+            content = rest.trim_start();
+            content_offset = indent + 1 + lead;
+        }
+        // MappingKeyIsMissing: `: value`, `:` or `- : value` (colon followed
+        // by whitespace/end; `:foo` and `http://` stay clean).
+        if content == ":" || content.starts_with(": ") || content.starts_with(":\t") {
+            out.push(line_diagnostic(
+                i,
+                line,
+                Severity3::Error,
+                "mapping-key-missing",
+                "Expected a mapping key".to_string(),
+            ));
+            continue;
+        }
+        // CompoundKeysAreNotSupported: explicit key indicator `? ...`.
+        if content == "?" || content.starts_with("? ") || content.starts_with("?\t") {
+            out.push(line_diagnostic(
+                i,
+                line,
+                Severity3::Error,
+                "compound-key-not-supported",
+                "Unexpected compound key. Only string keys are supported".to_string(),
+            ));
+            continue;
+        }
+        if let Some(colon) = content.find(':') {
+            let next = content.as_bytes().get(colon + 1).copied();
+            let is_mapping = next.is_none() || matches!(next, Some(b' ' | b'\t'));
+            if !is_mapping {
+                continue;
+            }
+            let key = content[..colon].trim_end();
+            if key.is_empty() {
+                continue;
+            }
+            // CompoundKeysAreNotSupported: mapping key that is a flow
+            // collection (`[a, b]: value` / `{a: b}: value`).
+            if key.starts_with('[') || key.starts_with('{') {
+                out.push(line_diagnostic(
+                    i,
+                    line,
+                    Severity3::Error,
+                    "compound-key-not-supported",
+                    "Unexpected compound key. Only string keys are supported".to_string(),
+                ));
+            }
+            // ReferencesAreNotSupportedInKeys: any mapping key containing
+            // `${` (official containsReferenceSyntax on the key scalar).
+            if key.contains("${") {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    content_offset,
+                    key,
+                    Severity3::Warning,
+                    "references-not-supported-in-keys",
+                    "References are not yet supported in the mapping keys. The string is interpreted literally"
+                        .to_string(),
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -1483,28 +1828,43 @@ fn schema_scalar_diagnostics(
         // Qualifier check runs on the RAW key (official PlatformCtx traces
         // the qualifier on the key element).
         if let Some((bare, qual)) = raw_key.split_once('@')
-            && !qual.contains('+')
             && plain_ident_key(unquote(bare))
-            && !known_qualifiers(qual)
         {
-            // product.unknown.qualifier = "Unknown qualifier: `{0}`"
-            let qual_start = line.find('@').unwrap_or(0);
-            let qual_end = qual_start + 1 + qual.len();
-            let s = utf16_col(line, qual_start);
-            out.push(
-                Diagnostic::new(
-                    Range {
-                        start: Position::new(i as u32, s),
-                        end: Position::new(
-                            i as u32,
-                            s + line[qual_start..qual_end].encode_utf16().count() as u32,
-                        ),
-                    },
-                    Severity3::Error.to_sdk(),
-                    format!("Unknown qualifier: `{qual}`"),
-                )
-                .code("unknown-qualifier"),
-            );
+            if qual.contains('+') {
+                // P3 MultipleQualifiersAreNotSupported (parseObject.kt
+                // parsePropertyKeyContexts, supportContexts true): the context
+                // part after the first `@` contains `+`; do not also emit
+                // unknown-qualifier for the same key.
+                let key_start = line.find(raw_key).unwrap_or(indent);
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    key_start,
+                    raw_key,
+                    Severity3::Error,
+                    "multiple-qualifiers-not-supported",
+                    "Multiple qualifiers are not supported yet".to_string(),
+                ));
+            } else if !known_qualifiers(qual) {
+                // product.unknown.qualifier = "Unknown qualifier: `{0}`"
+                let qual_start = line.find('@').unwrap_or(0);
+                let qual_end = qual_start + 1 + qual.len();
+                let s = utf16_col(line, qual_start);
+                out.push(
+                    Diagnostic::new(
+                        Range {
+                            start: Position::new(i as u32, s),
+                            end: Position::new(
+                                i as u32,
+                                s + line[qual_start..qual_end].encode_utf16().count() as u32,
+                            ),
+                        },
+                        Severity3::Error.to_sdk(),
+                        format!("Unknown qualifier: `{qual}`"),
+                    )
+                    .code("unknown-qualifier"),
+                );
+            }
         }
         let norm = normalize_schema_path(&[key.to_string()])
             .into_iter()
@@ -1583,17 +1943,55 @@ fn check_scalar_entry(
     // `${}` reference syntax is checked before type parsing (official
     // parseNode.kt parses references first for every scalar).
     if value.contains("${") {
-        for (code, msg) in reference_syntax_problems(value) {
+        let syntax_problems = reference_syntax_problems(value);
+        if !syntax_problems.is_empty() {
+            for (code, msg) in syntax_problems {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    byte_start,
+                    value,
+                    Severity3::Error,
+                    code,
+                    msg,
+                ));
+            }
+            return;
+        }
+        // Parse-mode vs CLI-mode reconciliation (readTree.kt:47): the CLI
+        // default is `ReferencesParsingMode.IgnoreButWarn`, which reports
+        // `ReferencesAreNotSupported` (Warning) for any well-formed reference
+        // syntax; this plugin's Parse-mode `${...}` syntax checks above fire
+        // first for malformed syntax, so the Warning is emitted only when
+        // those checks found nothing.
+        let ref_text = unquote(value);
+        if let Some(rendered) = non_interpolatable_type_name(kind)
+            && interpolation_parts_count(ref_text) > 1
+        {
+            // parseReference.kt TypeDoesNotSupportInterpolation: parsed
+            // `parts.size() > 1` (2+ references or text outside `${...}`) on
+            // a type that is not StringInterpolatableType.
             out.push(value_diagnostic(
                 i,
                 line,
                 byte_start,
                 value,
                 Severity3::Error,
-                code,
-                msg,
+                "type-does-not-support-interpolation",
+                format!("Value of type \"{rendered}\" doesn't support string interpolation"),
             ));
+            return;
         }
+        out.push(value_diagnostic(
+            i,
+            line,
+            byte_start,
+            value,
+            Severity3::Warning,
+            "references-not-supported",
+            "References are not yet supported in this file. The string is interpreted literally"
+                .to_string(),
+        ));
         return;
     }
     // YAML null literal (parseNode.kt: unquoted `null`/`~`).
@@ -1708,6 +2106,41 @@ fn check_scalar_entry(
             // notes).
         }
     }
+}
+
+/// Rendered schema type name for the types whose interpolation rejection is
+/// modeled (`Kind::Bool` → `boolean`, `Kind::Int` → `integer`); other types
+/// either allow interpolation (`Str`) or lack render metadata in the generated
+/// schema model (see the DESCOPE note for `Enum`).
+fn non_interpolatable_type_name(kind: &Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Bool => Some("boolean"),
+        Kind::Int => Some("integer"),
+        _ => None,
+    }
+}
+
+/// Number of `StringInterpolationNode.Part` pieces parseReference.kt builds
+/// for a syntactically valid scalar: non-empty text runs plus one part per
+/// `${...}` reference. `> 1` means string interpolation.
+fn interpolation_parts_count(text: &str) -> usize {
+    let mut parts = 0usize;
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        if start > 0 {
+            parts += 1;
+        }
+        let after = &rest[start + 2..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        parts += 1;
+        rest = &after[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts += 1;
+    }
+    parts
 }
 
 fn type_mismatch(
@@ -2446,6 +2879,31 @@ fn apply_chain_diagnostics(
     }
     let mut visited: Vec<String> = Vec::new();
     walk(root, dir, text, read, &mut visited, &lines, &mut out);
+    // P3 TemplateNameWithoutPostfix (templates.kt): current-document apply
+    // entries only (template-internal entries do not map to this document's
+    // lines). Fires only when the resolved template file exists, its
+    // extension is not `amper`, and the path does not end with
+    // `.module-template.yaml`; missing files are handled by
+    // UnresolvedTemplate above.
+    for entry in crate::runconfigs::apply_entries(text) {
+        let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
+        if path.is_empty() || read(&path).is_none() {
+            continue;
+        }
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+        let extension = file_name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+        if extension != "amper" && !path.ends_with(".module-template.yaml") {
+            let line_idx = apply_entry_line(text, &entry);
+            out.push(line_diagnostic(
+                line_idx,
+                lines.get(line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "template-name-without-postfix",
+                "Template names should have a `.module-template.yaml` suffix. Skipping the suffix might result in incorrect functioning of the Kotlin Toolchain."
+                    .to_string(),
+            ));
+        }
+    }
     out
 }
 
@@ -3349,6 +3807,20 @@ fn jvm_release_too_low_diagnostics(
 // - DeprecatedProperty: no deprecated-property metadata in the generated
 //   schema model; the only schema-deprecated enum values (layout `amper`,
 //   product.type `lib`) are covered by their dedicated rules.
+// - PropertyIsNotSettable: generated `schema_data` model lacks `isUserSettable`
+//   property metadata.
+// - NonReferenceableElement: generated `schema_data` model lacks
+//   `canBeReferenced` property metadata.
+// - ReferenceCannotBeUsedInStringInterpolation: needs resolved type of the
+//   referenced property path.
+// - ReferenceSegmentIsNotMapping: needs resolved intermediate node type of the
+//   referenced path.
+// - ExpectedKeyValue / ExpectedSingleKeyValuePair /
+//   MappingShouldHaveSingleKeyValue: `schema_data` does not distinguish
+//   `MapType`/from-key object declarations needed for the official trigger
+//   contexts.
+// - TypeDoesNotSupportInterpolation for non-Bool/Int scalar types (Enum/Path):
+//   generated `schema_data` lacks their rendered type names/semantics.
 
 // ---- Offline P1 inspections (AmperCanConvertToCatalogVersion,
 //      AmperEmptyModuleInspection, AmperModuleNotInProject) ----
@@ -4413,11 +4885,12 @@ mod tests {
 
     #[test]
     fn multiple_qualifiers_skip_unknown_key() {
-        // Official reports MultipleQualifiers (not modeled here); the check
-        // must not false-flag unknown-key.
+        // P3: official reports MultipleQualifiers (parseObject.kt
+        // parsePropertyKeyContexts); the check must not also false-flag
+        // unknown-key.
         let text = "product: jvm/app\ndependencies@android+jvm:\n  - ch.qos.logback:logback-classic:1.5.38\n";
         let out = check_module_yaml(text);
-        assert!(codes(&out).is_empty(), "{:?}", codes(&out));
+        assert_eq!(codes(&out), ["multiple-qualifiers-not-supported"]);
     }
 
     #[test]
@@ -5094,6 +5567,387 @@ mod tests {
             parse_project_modules("modules:\n  - app\ndescription: x\n"),
             vec!["app"]
         );
+    }
+
+    // ---- P3: YAML structure / references / interpolation / template naming ----
+
+    #[test]
+    fn p3_yaml_alias_not_supported() {
+        let anchor = check_module_yaml("product: jvm/app\ndescription: &anchor text\n");
+        let d = anchor
+            .iter()
+            .find(|d| d.code.as_deref() == Some("alias-not-supported"))
+            .expect("anchor alias diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "YAML anchors/aliases are not supported in Kotlin project files"
+        );
+        assert_eq!(d.range.start.line, 1);
+        let alias = check_module_yaml("product: jvm/app\ndescription: *alias\n");
+        assert!(codes(&alias).contains(&"alias-not-supported"));
+        let flow = check_module_yaml("product: jvm/app\ndescription: [&a x, *a]\n");
+        let alias_hits = codes(&flow)
+            .iter()
+            .filter(|c| **c == "alias-not-supported")
+            .count();
+        assert_eq!(alias_hits, 2, "{:?}", codes(&flow));
+        // Quoted strings, comments and mid-word globs stay clean.
+        for text in [
+            "product: jvm/app\ndescription: \"&anchor *alias\"\n",
+            "product: jvm/app\ndescription: 'src/*'\n",
+            "product: jvm/app\ndescription: src/*\n",
+            "product: jvm/app\n# &anchor *alias\ndescription: plain\n",
+        ] {
+            assert!(
+                !codes(&check_module_yaml(text)).contains(&"alias-not-supported"),
+                "unexpected alias diagnostic for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p3_yaml_tags_not_supported() {
+        let standard = check_module_yaml("product: jvm/app\ndescription: !!str foo\n");
+        let d = standard
+            .iter()
+            .find(|d| d.code.as_deref() == Some("tag-not-supported"))
+            .expect("standard tag diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Secondary (`!!`) YAML type tags are not supported in Kotlin project files"
+        );
+        assert_eq!(d.range.start.line, 1);
+        let custom = check_module_yaml("product: jvm/app\ndescription: !custom foo\n");
+        let d = custom
+            .iter()
+            .find(|d| d.code.as_deref() == Some("tag-not-supported"))
+            .expect("custom tag diagnostic");
+        assert_eq!(d.message, "Unexpected custom YAML type tag");
+        // Key position.
+        let key = check_module_yaml("product:\n  !custom type: jvm/app\n");
+        assert!(
+            codes(&key).contains(&"tag-not-supported"),
+            "{:?}",
+            codes(&key)
+        );
+        // Quoted strings, comments and mid-word `!` stay clean.
+        for text in [
+            "product: jvm/app\ndescription: \"!custom !!str\"\n",
+            "product: jvm/app\ndescription: hello!world\n",
+            "product: jvm/app\n# !custom !!str\ndescription: plain\n",
+        ] {
+            assert!(
+                !codes(&check_module_yaml(text)).contains(&"tag-not-supported"),
+                "unexpected tag diagnostic for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p3_multiple_yaml_documents() {
+        let out = check_module_yaml("product: jvm/app\n---\nproduct: jvm/app\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("multiple-yaml-documents"))
+            .expect("multiple docs diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(d.message, "Multiple YAML documents are not supported");
+        assert_eq!(d.range.start.line, 1);
+        // Leading `---` is not a diagnostic.
+        assert!(
+            !codes(&check_module_yaml("---\nproduct: jvm/app\n"))
+                .contains(&"multiple-yaml-documents")
+        );
+        // Comment-only / blank lines do not count as content.
+        assert!(
+            !codes(&check_module_yaml("# comment\n\n---\nproduct: jvm/app\n"))
+                .contains(&"multiple-yaml-documents")
+        );
+        // Shared with project.yaml.
+        let p = check_project_yaml("modules:\n  - app\n---\nmodules:\n  - lib\n");
+        assert!(codes(&p).contains(&"multiple-yaml-documents"));
+    }
+
+    #[test]
+    fn p3_compound_key_not_supported() {
+        for text in [
+            "product:\n  ? [a, b]\n",
+            "product:\n  [a, b]: value\n",
+            "product:\n  {a: b}: value\n",
+        ] {
+            let out = check_module_yaml(text);
+            let d = out
+                .iter()
+                .find(|d| d.code.as_deref() == Some("compound-key-not-supported"))
+                .expect("compound key diagnostic");
+            assert_eq!(d.severity, Severity::Error);
+            assert_eq!(
+                d.message,
+                "Unexpected compound key. Only string keys are supported"
+            );
+        }
+        // Normal keys and flow values stay clean.
+        let ok = check_module_yaml("product: jvm/app\ndependencies: [a:b:1]\n");
+        assert!(
+            !codes(&ok).contains(&"compound-key-not-supported"),
+            "{:?}",
+            codes(&ok)
+        );
+    }
+
+    #[test]
+    fn p3_mapping_key_missing() {
+        for text in [
+            "product: jvm/app\n: value\n",
+            "product: jvm/app\n:\n",
+            "product: jvm/app\napply:\n  - : value\n",
+        ] {
+            let out = check_module_yaml(text);
+            let d = out
+                .iter()
+                .find(|d| d.code.as_deref() == Some("mapping-key-missing"))
+                .expect("mapping key missing diagnostic");
+            assert_eq!(d.severity, Severity::Error);
+            assert_eq!(d.message, "Expected a mapping key");
+        }
+        // `:foo` and normal URL values stay clean.
+        for text in [
+            "product: jvm/app\ndescription: :foo\n",
+            "product: jvm/app\ndescription: http://example.com\n",
+        ] {
+            assert!(
+                !codes(&check_module_yaml(text)).contains(&"mapping-key-missing"),
+                "unexpected mapping-key-missing for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p3_multiple_qualifiers_not_supported() {
+        let out = check_module_yaml("product: jvm/app\ndependencies@android+jvm:\n  - a:b:1\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("multiple-qualifiers-not-supported"))
+            .expect("multiple qualifiers diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(d.message, "Multiple qualifiers are not supported yet");
+        assert!(!codes(&out).contains(&"unknown-qualifier"));
+        assert!(!codes(&out).contains(&"unknown-key"));
+        // Shared project.yaml path (context entry runs schema checks).
+        let p = check_project_yaml_with_context("modules@jvm+jvm:\n  - app\n", None, None);
+        assert!(codes(&p).contains(&"multiple-qualifiers-not-supported"));
+        // A single qualifier stays clean.
+        assert!(
+            !codes(&check_module_yaml(
+                "product: jvm/app\ndependencies@jvm:\n  - a:b:1\n"
+            ))
+            .contains(&"multiple-qualifiers-not-supported")
+        );
+    }
+
+    #[test]
+    fn p3_references_not_supported_in_keys() {
+        let out = check_module_yaml("product:\n  ${key}: value\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("references-not-supported-in-keys"))
+            .expect("key reference diagnostic");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(
+            d.message,
+            "References are not yet supported in the mapping keys. The string is interpreted literally"
+        );
+        // A reference in a value is not a key diagnostic.
+        let value = check_module_yaml("product: jvm/app\ndescription: ${key}\n");
+        assert!(!codes(&value).contains(&"references-not-supported-in-keys"));
+        // No reference syntax in the key -> clean.
+        let plain = check_module_yaml("product:\n  description: value\n");
+        assert!(!codes(&plain).contains(&"references-not-supported-in-keys"));
+    }
+
+    #[test]
+    fn p3_references_not_supported_values() {
+        let out = check_module_yaml("product: jvm/app\ndescription: ${config.name}\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("references-not-supported"))
+            .expect("reference warning");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(
+            d.message,
+            "References are not yet supported in this file. The string is interpreted literally"
+        );
+        assert_eq!(d.range.start.line, 1);
+        // String interpolation on a string-typed value is allowed as a
+        // reference form -> same warning, not an interpolation error.
+        let interp = check_module_yaml("product: jvm/app\ndescription: hello ${config.name}!\n");
+        assert!(codes(&interp).contains(&"references-not-supported"));
+        assert!(!codes(&interp).contains(&"type-does-not-support-interpolation"));
+        // Malformed `${` keeps only the existing syntax diagnostics.
+        let malformed = check_module_yaml("product: jvm/app\ndescription: ${config\n");
+        assert_eq!(codes(&malformed), ["reference-missing-closing-brace"]);
+        // Plain scalar stays clean.
+        assert!(
+            !codes(&check_module_yaml("product: jvm/app\ndescription: plain\n"))
+                .contains(&"references-not-supported")
+        );
+    }
+
+    #[test]
+    fn p3_type_does_not_support_interpolation() {
+        let int_text = "product: jvm/app\nsettings:\n  jvm:\n    release: ${jvmRelease}0\n";
+        let out = check_module_yaml(int_text);
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("type-does-not-support-interpolation"))
+            .expect("integer interpolation diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Value of type \"integer\" doesn't support string interpolation"
+        );
+        assert!(!codes(&out).contains(&"references-not-supported"));
+        let bool_text =
+            "product: jvm/app\nsettings:\n  jvm:\n    storeParameterNames: ${flag}true\n";
+        let out = check_module_yaml(bool_text);
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("type-does-not-support-interpolation"))
+            .expect("boolean interpolation diagnostic");
+        assert_eq!(
+            d.message,
+            "Value of type \"boolean\" doesn't support string interpolation"
+        );
+        // 2+ references also count as interpolation.
+        let two = check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    release: ${a}${b}\n");
+        assert!(codes(&two).contains(&"type-does-not-support-interpolation"));
+        // A single pure reference is not interpolation -> Warning only.
+        let pure =
+            check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    release: ${jvmRelease}\n");
+        assert!(codes(&pure).contains(&"references-not-supported"));
+        assert!(!codes(&pure).contains(&"type-does-not-support-interpolation"));
+        // Malformed syntax still reports syntax first, not interpolation.
+        let malformed =
+            check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    release: ${jvmRelease\n");
+        assert!(codes(&malformed).contains(&"reference-missing-closing-brace"));
+        assert!(!codes(&malformed).contains(&"type-does-not-support-interpolation"));
+    }
+
+    #[test]
+    fn p3_template_name_without_postfix() {
+        let read_bad = |p: &str| -> Option<String> { (p == "/p/foo.yaml").then(|| "".to_string()) };
+        let ctx_bad = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_bad),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\napply:\n  - //foo.yaml\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx_bad));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("template-name-without-postfix"))
+            .expect("template postfix diagnostic");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Template names should have a `.module-template.yaml` suffix. Skipping the suffix might result in incorrect functioning of the Kotlin Toolchain."
+        );
+        assert_eq!(d.range.start.line, 2);
+        // `.module-template.yaml` suffix and `.amper` extension stay clean.
+        let read_ok = |p: &str| -> Option<String> {
+            (p == "/p/common.module-template.yaml" || p == "/p/legacy.amper")
+                .then(|| "".to_string())
+        };
+        let ctx_ok = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_ok),
+            ..Default::default()
+        };
+        for entry in ["//common.module-template.yaml", "//legacy.amper"] {
+            let text = format!("product: jvm/app\napply:\n  - {entry}\n");
+            let out =
+                check_module_yaml_with_context(&text, &|_| Some(true), &|| None, Some(&ctx_ok));
+            assert!(
+                !codes(&out).contains(&"template-name-without-postfix"),
+                "unexpected postfix diagnostic for {entry}: {:?}",
+                codes(&out)
+            );
+        }
+        // Missing file -> UnresolvedTemplate only, not the postfix rule.
+        let read_none = |_p: &str| -> Option<String> { None };
+        let ctx_none = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let missing = "product: jvm/app\napply:\n  - //missing.yaml\n";
+        let out =
+            check_module_yaml_with_context(missing, &|_| Some(true), &|| None, Some(&ctx_none));
+        assert!(codes(&out).contains(&"unresolved-template"));
+        assert!(!codes(&out).contains(&"template-name-without-postfix"));
+        // Only the current document's entries are checked: a template that
+        // applies a bad-named file does not report on the module's lines.
+        let read_nested = |p: &str| -> Option<String> {
+            if p == "/p/common.module-template.yaml" {
+                Some("apply:\n  - //inner.yaml\n".to_string())
+            } else if p == "/p/inner.yaml" {
+                Some(String::new())
+            } else {
+                None
+            }
+        };
+        let ctx_nested = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_nested),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\napply:\n  - //common.module-template.yaml\n";
+        let out =
+            check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx_nested));
+        assert!(
+            !codes(&out).contains(&"template-name-without-postfix"),
+            "{:?}",
+            codes(&out)
+        );
+    }
+
+    #[test]
+    fn p3_official_id_mappings() {
+        for (code, id) in [
+            ("alias-not-supported", "AliasesAreNotSupported"),
+            ("tag-not-supported", "TagsAreNotSupported"),
+            (
+                "multiple-yaml-documents",
+                "MultipleYAMLDocumentsAreNotSupported",
+            ),
+            ("compound-key-not-supported", "CompoundKeysAreNotSupported"),
+            ("mapping-key-missing", "MappingKeyIsMissing"),
+            (
+                "multiple-qualifiers-not-supported",
+                "MultipleQualifiersAreNotSupported",
+            ),
+            (
+                "references-not-supported-in-keys",
+                "ReferencesAreNotSupportedInKeys",
+            ),
+            ("references-not-supported", "ReferencesAreNotSupported"),
+            (
+                "type-does-not-support-interpolation",
+                "TypeDoesNotSupportInterpolation",
+            ),
+            (
+                "template-name-without-postfix",
+                "TemplateNameWithoutPostfix",
+            ),
+        ] {
+            assert_eq!(official_id(code), Some(id), "code {code}");
+        }
     }
 
     // ---- P3: publishing / signing / JVM-release families ----

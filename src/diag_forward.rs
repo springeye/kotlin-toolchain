@@ -581,6 +581,15 @@ pub fn official_id_for_message(message: &str) -> Option<&'static str> {
     if starts("The value of type `") && contains("cannot be used in string interpolation") {
         return Some("ReferenceCannotBeUsedInStringInterpolation");
     }
+    if starts("Value of type \"") && contains("doesn't support string interpolation") {
+        return Some("TypeDoesNotSupportInterpolation");
+    }
+    if starts("References are not yet supported in the mapping keys") {
+        return Some("ReferencesAreNotSupportedInKeys");
+    }
+    if starts("References are not yet supported in this file") {
+        return Some("ReferencesAreNotSupported");
+    }
     if starts("Empty reference path element") {
         return Some("ReferenceSegmentIsEmpty");
     }
@@ -951,6 +960,18 @@ mod tests {
             (
                 "Multiple qualifiers are not supported yet",
                 Some("MultipleQualifiersAreNotSupported"),
+            ),
+            (
+                "References are not yet supported in the mapping keys. The string is interpreted literally",
+                Some("ReferencesAreNotSupportedInKeys"),
+            ),
+            (
+                "References are not yet supported in this file. The string is interpreted literally",
+                Some("ReferencesAreNotSupported"),
+            ),
+            (
+                "Value of type \"integer\" doesn't support string interpolation",
+                Some("TypeDoesNotSupportInterpolation"),
             ),
             (
                 "Unsupported Kotlin compiler version `1.0`. Should be at least `2.0`.",
