@@ -236,7 +236,12 @@ jobs:
           gh auth setup-git
           git config user.name "springeye-publish-bot"
           git config user.email "actions@users.noreply.github.com"
-          git remote add upstream https://github.com/l0ng-ai/openidea-plugins.git
+          # gh repo clone of a fork already registers an `upstream` remote
+          # pointing at the parent repo; re-running `git remote add` would
+          # fail with "remote upstream already exists" under set -e (run
+          # 50715574782). Idempotent: add if missing, else fix the URL.
+          git remote add upstream https://github.com/l0ng-ai/openidea-plugins.git 2>/dev/null \
+            || git remote set-url upstream https://github.com/l0ng-ai/openidea-plugins.git
           branch="publish/${VERSION}"
           entry_url="https://github.com/springeye/kotlin-toolchain/releases/download/${TAG}/springeye.kotlin-toolchain-${VERSION}.oiplugin"
 
