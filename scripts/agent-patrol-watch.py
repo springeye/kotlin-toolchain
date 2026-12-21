@@ -16,7 +16,16 @@ Polls GitHub state for:
     the origin owner, an assignee is the origin owner, or the title/body
     mentions `springeye` or `kotlin-toolchain`. Relevant host events wake the
     host patrol (investigate and report in Chinese; no GitHub writes or code
-    changes without explicit maintainer confirmation).
+    changes without explicit maintainer confirmation), and
+   * host capability updates: the `package openidea:plugin@<ver>` declaration
+     in the SDK's wit directory on l0ng-ai/openidea (`host_sdk_change`) and
+     new stable host releases/tags (`host_release`) — authoritative signals
+     for the host-capability patrol — and the latest commit touching the
+     official JetBrains plugin sources (`sources/frontend`,
+     `sources/frontend-api`, `sources/core-intellij`,
+     `sources/amper-project-wizard`, `sources/amper-project-templates`) on
+     JetBrains/kotlin-toolchain (`official_plugin_change`) for the
+     official-parity patrol.
 
 On real events it prints one JSON object to stdout and exits with code 2 (watch
 mode) or prints the JSON and exits 2 (--once). With no events, --watch stays
@@ -30,16 +39,19 @@ a baseline and reports "已建立基线，无事件".
 API access uses `gh api` when `gh` is on PATH and authenticated; otherwise it
 falls back to unauthenticated urllib requests against api.github.com (proxy env
 vars are honored automatically by urllib). In anonymous mode each round uses
-at most two base endpoints per round, rotated modulo 3: [issues, open pulls],
-[action runs, registry pulls], [upstream releases]; on-demand detail fetches
+at most two base endpoints per round, rotated modulo 6: [issues, open pulls],
+[action runs, registry pulls], [upstream releases], [host issues/PRs],
+[host SDK wit + releases], [official plugin sources]; on-demand detail fetches
 happen only for items that changed. Rate limit responses (403/429) double the next watch interval up
 to 1800 seconds.
 
 Python 3.8+, standard library only.
 """
 import argparse
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -53,6 +65,15 @@ from pathlib import Path
 REGISTRY_REPO = "l0ng-ai/openidea-plugins"
 UPSTREAM_REPO = "JetBrains/kotlin-toolchain"
 HOST_REPO = "l0ng-ai/openidea"
+HOST_WIT_PATH = "sdk/rust/openidea-plugin/wit/plugin.wit"
+OFFICIAL_PLUGIN_SOURCE_PATHS = (
+    "sources/frontend",
+    "sources/frontend-api",
+    "sources/core-intellij",
+    "sources/amper-project-wizard",
+    "sources/amper-project-templates",
+)
+WIT_PACKAGE_RE = re.compile(r"package\s+openidea:plugin@([0-9]+\.[0-9]+\.[0-9]+)")
 EXIT_EVENT = 2
 DEFAULT_INTERVAL = 300
 MAX_BACKOFF_INTERVAL = 1800
@@ -416,6 +437,171 @@ def process_upstream_releases(state, releases, emit, events):
             "html_url": release.get("html_url"),
         }
     state["upstream_releases"] = bucket
+
+
+def fetch_host_sdk_wit(client):
+    """Fetch the SDK wit package declaration from the host repository.
+
+    Uses the contents API for a single file (no clone). Returns a dict with
+    the parsed `package openidea:plugin@<ver>` version and the blob sha, or
+    None when the fetch fails (the caller skips this round).
+    """
+    data = client.get("repos/%s/contents/%s" % (HOST_REPO, HOST_WIT_PATH))
+    if not isinstance(data, dict):
+        return None
+    content = data.get("content") or ""
+    text = ""
+    if content:
+        try:
+            text = base64.b64decode(content).decode("utf-8", "replace")
+        except Exception:
+            text = ""
+    match = WIT_PACKAGE_RE.search(text)
+    return {
+        "version": match.group(1) if match else None,
+        "blob_sha": data.get("sha"),
+    }
+
+
+def fetch_host_releases(client):
+    data = client.get("repos/%s/releases?per_page=30" % HOST_REPO)
+    return data if isinstance(data, list) else []
+
+
+def process_host_sdk(client, state, releases, emit, events):
+    """Track host SDK capability signals; emit events on change.
+
+    Two signals, two event types (both scoped to the host SDK):
+      * `host_sdk_change` (kind="wit_version"): the `package
+        openidea:plugin@<ver>` declaration in HOST_WIT_PATH changed — either
+        the version or the blob sha (wit surface edits within a version).
+      * `host_release` (kind="stable_release"): a new stable (non-draft,
+        non-prerelease, no `-dev-`) host release/tag appeared.
+
+    State compat: the `host_sdk` bucket missing (old state file or fresh
+    baseline) means the currently visible wit version and newest stable
+    release become the baseline silently — no event is emitted for them
+    (same approach as upstream_releases).
+    """
+    bucket = state.get("host_sdk")
+    fresh_bucket = not isinstance(bucket, dict)
+    bucket = bucket if isinstance(bucket, dict) else {}
+
+    wit = fetch_host_sdk_wit(client)
+    if wit is not None:
+        old = bucket.get("wit")
+        if not fresh_bucket and old is not None and (
+            old.get("version") != wit.get("version")
+            or old.get("blob_sha") != wit.get("blob_sha")
+        ):
+            event = make_base_event("host_sdk_change", "host_sdk", HOST_REPO)
+            event.update({
+                "kind": "wit_version",
+                "path": HOST_WIT_PATH,
+                "old_version": old.get("version"),
+                "new_version": wit.get("version"),
+                "old_blob_sha": old.get("blob_sha"),
+                "new_blob_sha": wit.get("blob_sha"),
+            })
+            events.append(event)
+        bucket["wit"] = wit
+
+    stable = [r for r in releases or [] if is_stable_release(r)]
+    stable.sort(key=lambda r: parse_ts(r.get("published_at")), reverse=True)
+    seen_releases = bucket.setdefault("releases", {})
+    if fresh_bucket:
+        for release in stable[:1]:
+            seen_releases[str(release.get("id"))] = {
+                "tag_name": release.get("tag_name"),
+                "published_at": release.get("published_at"),
+                "html_url": release.get("html_url"),
+            }
+    else:
+        for release in stable:
+            release_id = release.get("id")
+            if release_id is None:
+                continue
+            key = str(release_id)
+            if key in seen_releases:
+                continue
+            baseline_seen = max(
+                (parse_ts(v.get("published_at")) for v in seen_releases.values()),
+                default=0.0,
+            )
+            if emit and parse_ts(release.get("published_at")) > baseline_seen:
+                event = make_base_event("host_release", "host_sdk", HOST_REPO)
+                event.update({
+                    "kind": "stable_release",
+                    "tag": release.get("tag_name"),
+                    "name": release.get("name"),
+                    "url": release.get("html_url"),
+                    "published_at": release.get("published_at"),
+                })
+                events.append(event)
+            seen_releases[key] = {
+                "tag_name": release.get("tag_name"),
+                "published_at": release.get("published_at"),
+                "html_url": release.get("html_url"),
+            }
+    state["host_sdk"] = bucket
+
+
+def fetch_official_plugin_commit(client):
+    """Latest commit touching the official JetBrains plugin source dirs.
+
+    One commits API call with one `path` query parameter per source
+    directory; GitHub matches the union of paths. Returns a small dict or
+    None when the fetch fails (the caller skips this round).
+    """
+    query = "&".join(
+        "path=" + urllib.parse.quote(p) for p in OFFICIAL_PLUGIN_SOURCE_PATHS
+    )
+    data = client.get(
+        "repos/%s/commits?%s&per_page=1" % (UPSTREAM_REPO, query)
+    )
+    if not isinstance(data, list) or not data:
+        return None
+    commit = data[0]
+    if not isinstance(commit, dict):
+        return None
+    info = commit.get("commit") or {}
+    return {
+        "sha": commit.get("sha"),
+        "message_preview": body_preview(info.get("message")),
+        "author": ((info.get("author") or {}).get("name")),
+        "date": (info.get("author") or {}).get("date"),
+        "html_url": commit.get("html_url"),
+    }
+
+
+def process_official_plugin(state, commit, emit, events):
+    """Track the official plugin sources' latest commit; emit on change.
+
+    State compat: the `official_plugin` bucket missing (old state file or
+    fresh baseline) means the currently visible commit becomes the baseline
+    silently — no event is emitted for it (same approach as
+    upstream_releases).
+    """
+    bucket = state.get("official_plugin")
+    fresh_bucket = not isinstance(bucket, dict)
+    bucket = bucket if isinstance(bucket, dict) else {}
+    if commit is not None:
+        old = bucket.get("latest")
+        if not fresh_bucket and old is not None and old.get("sha") != commit.get("sha"):
+            event = make_base_event("official_plugin_change", "official_plugin", UPSTREAM_REPO)
+            event.update({
+                "kind": "source_commit",
+                "paths": list(OFFICIAL_PLUGIN_SOURCE_PATHS),
+                "old_sha": old.get("sha"),
+                "new_sha": commit.get("sha"),
+                "message_preview": commit.get("message_preview"),
+                "author": commit.get("author"),
+                "date": commit.get("date"),
+                "url": commit.get("html_url"),
+            })
+            events.append(event)
+        bucket["latest"] = commit
+    state["official_plugin"] = bucket
 
 
 def fetch_host_issues(client, since=None):
@@ -1181,6 +1367,8 @@ def new_state(repo):
         "host_issues": {},
         "host_prs": {},
         "host_watermark": None,
+        "host_sdk": {},
+        "official_plugin": {},
     }
 
 
@@ -1211,6 +1399,8 @@ def build_baseline(client, repo, state_path):
     process_registry_checks(client, state, list(registry_map.values()), False, [])
     process_upstream_releases(state, fetch_upstream_releases(client), False, [])
     process_host_items(client, repo, state, fetch_host_issues(client), False, now, [])
+    process_host_sdk(client, state, fetch_host_releases(client), False, [])
+    process_official_plugin(state, fetch_official_plugin_commit(client), False, [])
 
     state["issues_watermark"] = now
     state["last_checked_at"] = now
@@ -1227,7 +1417,8 @@ def run_incremental(client, repo, state):
     state.setdefault("registry_checks", {})
     # Note: intentionally no setdefault for "upstream_releases" here — its
     # absence signals an old state file, and process_upstream_releases must
-    # treat the first sight as a silent baseline.
+    # treat the first sight as a silent baseline. Same for "host_sdk" and
+    # "official_plugin" (process_host_sdk / process_official_plugin).
     baseline_at = state.get("baseline_at") or iso_now()
     prune_registry_state(state, repo)
     events = []
@@ -1242,10 +1433,12 @@ def run_incremental(client, repo, state):
         registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
         upstream_releases = fetch_upstream_releases(client)
         host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
+        host_releases = fetch_host_releases(client)
+        official_commit = fetch_official_plugin_commit(client)
     else:
-        # Anonymous budget: at most 2 base endpoints per round, rotated mod 4.
+        # Anonymous budget: at most 2 base endpoints per round, rotated mod 6.
         round_index = int(state.get("round") or 0)
-        slot = round_index % 4
+        slot = round_index % 6
         if slot == 0:
             issues_since = subtract_seconds(state.get("issues_watermark"), 120)
             issues = fetch_issues(client, repo, issues_since)
@@ -1254,6 +1447,8 @@ def run_incremental(client, repo, state):
             registry_raw = None
             upstream_releases = None
             host_items = None
+            host_releases = None
+            official_commit = None
         elif slot == 1:
             issues = None
             open_pulls = None
@@ -1262,6 +1457,8 @@ def run_incremental(client, repo, state):
             registry_raw = [p for p in raw_registry if is_registry_auto_pr(p, repo)]
             upstream_releases = None
             host_items = None
+            host_releases = None
+            official_commit = None
         elif slot == 2:
             issues = None
             open_pulls = None
@@ -1269,13 +1466,35 @@ def run_incremental(client, repo, state):
             registry_raw = None
             upstream_releases = fetch_upstream_releases(client)
             host_items = None
-        else:
+            host_releases = None
+            official_commit = None
+        elif slot == 3:
             issues = None
             open_pulls = None
             runs = None
             registry_raw = None
             upstream_releases = None
             host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
+            host_releases = None
+            official_commit = None
+        elif slot == 4:
+            issues = None
+            open_pulls = None
+            runs = None
+            registry_raw = None
+            upstream_releases = None
+            host_items = None
+            host_releases = fetch_host_releases(client)
+            official_commit = None
+        else:
+            issues = None
+            open_pulls = None
+            runs = None
+            registry_raw = None
+            upstream_releases = None
+            host_items = None
+            host_releases = None
+            official_commit = fetch_official_plugin_commit(client)
         state["round"] = round_index + 1
 
     if issues is not None:
@@ -1311,6 +1530,12 @@ def run_incremental(client, repo, state):
 
     if host_items is not None:
         process_host_items(client, repo, state, host_items, True, baseline_at, events)
+
+    if host_releases is not None:
+        process_host_sdk(client, state, host_releases, True, events)
+
+    if official_commit is not None:
+        process_official_plugin(state, official_commit, True, events)
 
     if issues is not None:
         state["issues_watermark"] = now

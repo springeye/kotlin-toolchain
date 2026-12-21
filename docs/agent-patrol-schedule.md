@@ -45,8 +45,11 @@ and hand off seamlessly.
    only on actual events: a new Issue, a new comment, a PR state change
    (opened, closed, reopened, head or base update, review submitted, Draft
    conversion), a CI failure, a new stable upstream release (prerelease,
-   draft, and `-dev-` builds are filtered out), or a relevant host Issue/PR
-   event.
+   draft, and `-dev-` builds are filtered out), a relevant host Issue/PR
+   event, a host SDK capability change (wit package version or blob sha, or
+   a new stable l0ng-ai/openidea release), or a new commit touching the
+   official JetBrains plugin source directories on
+   JetBrains/kotlin-toolchain.
    Routine polls with no change must not wake the whole session; do not
    replace the event detector with a fixed-interval full patrol. On an event,
    the main session dispatches the corresponding patrol subagent under the
@@ -101,6 +104,24 @@ Investigate the Issue/PR (including any impact on this plugin) and produce a Chi
 Do not comment on GitHub, open PRs, or modify any code without explicit maintainer confirmation.
 ```
 
+### Host capability patrol (SDK wit / release change)
+
+```text
+A host SDK capability change was detected (a new openidea:plugin wit package version, a wit surface edit, or a new stable l0ng-ai/openidea release).
+Read AGENTS.md and docs/agent-host-capability-patrol.md at the repository root and follow their rules and authorization boundaries strictly.
+Audit the wit/SDK diff against docs/parity/gap-report.md, then either dispatch the alignment implementation (dedicated worktree, cargo test gate, [agent] branch + PR) or produce a Chinese report for a maintainer decision when uncertain.
+Never merge, push to main, or touch anything outside the authorized worktree/PR flow.
+```
+
+### Official plugin parity patrol
+
+```text
+A new commit was detected on the official JetBrains plugin sources (sources/frontend, sources/frontend-api, sources/core-intellij, sources/amper-project-wizard, sources/amper-project-templates on JetBrains/kotlin-toolchain).
+Read AGENTS.md and docs/agent-official-parity-patrol.md at the repository root and follow their rules and authorization boundaries strictly.
+Audit the functional-surface diff against docs/parity/ conclusions; if upstream_release fired in the same window, merge both signals into one audit and one report.
+Implement 1:1 alignment under the worktree + cargo test + [agent] branch/PR discipline; open a follow-up Issue on springeye/kotlin-toolchain for features blocked by host capabilities; never merge or push to main.
+```
+
 ## Reference schedule
 
 | Patrol | Primary trigger (session alive) | Daily fallback | Rule document |
@@ -109,6 +130,8 @@ Do not comment on GitHub, open PRs, or modify any code without explicit maintain
 | PR tracking and review | Background event detector on PR state change, new comment/review, or CI failure | One full scan per day via automation | [PR review runbook](agent-pr-review.md) |
 | Upstream CLI release patrol | Background event detector on a new stable JetBrains/kotlin-toolchain release (prerelease/`-dev-` filtered) | One fallback scan per day via automation | [CLI upgrade runbook](cli-upgrade-runbook.md) |
 | OpenIDEA host issue/PR patrol | Background event detector on a relevant l0ng-ai/openidea Issue/PR event (relevance filter: author/assignee is the origin owner, or title/body mentions `springeye`/`kotlin-toolchain`) | One fallback scan per day via automation | [Host patrol runbook](agent-host-patrol.md) |
+| Host capability patrol | Background event detector on an SDK wit version/blob-sha change (`host_sdk_change`) or a new stable l0ng-ai/openidea release (`host_release`) | One fallback scan per day via automation | [Host capability patrol runbook](agent-host-capability-patrol.md) |
+| Official plugin parity patrol | Background event detector on a new commit touching the official plugin source dirs on JetBrains/kotlin-toolchain (`official_plugin_change`) | One fallback scan per day via automation | [Official parity patrol runbook](agent-official-parity-patrol.md) |
 | Refactor patrol (reserved, not enabled) | Reserved slot for a future periodic or event trigger | — | Deferred; no rule document yet |
 
 Actual trigger times and hosting tools are configured by the maintainer in
@@ -134,7 +157,7 @@ patrol monitoring automatically. The prompt is kept in its Chinese original
 1. 读取仓库根目录 AGENTS.md 的「AI 巡检」节与 docs/agent-patrol-schedule.zh-CN.md，严格遵循其中的规则、授权边界、薄入口原则与分时段模型规则。
 2. 检查 GitHub CLI：运行 `gh auth status`。如果 gh 不可用或未登录，提示我安装并登录 gh，或退回脚本的匿名模式（未认证 api.github.com 请求）；无论哪种方式都确认代理是否可用（常用 http://127.0.0.1:7897），需要时设置 HTTP_PROXY/HTTPS_PROXY。
 3. 校验脚本并建立基线：先运行 `python -m py_compile scripts/agent-patrol-watch.py` 确认脚本可运行，再运行 `python scripts/agent-patrol-watch.py --once` 建立巡检基线（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY；首次运行只记录基线，预期无事件）。
-4. 在后台 shell 启动事件侦测常驻进程：`python scripts/agent-patrol-watch.py --watch --interval 300`（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY），并确认进程正常启动。事件侦测范围包含 JetBrains/kotlin-toolchain 的新稳定版发布（upstream_release 事件），以及宿主仓库 l0ng-ai/openidea 中与维护者或本插件相关的 Issue/PR 事件（scope=host，见 docs/agent-host-patrol.zh-CN.md）。
-5. 创建每日兜底 automation：cron 表达式 "30 9 * * *"，时区 Asia/Shanghai；prompt 使用本文档的标准薄入口提示词（Issue 巡检 + PR 巡检合并的全量扫描，读取仓库根目录 AGENTS.md、docs/agent-issue-patrol.zh-CN.md 与 docs/agent-pr-review.zh-CN.md 并严格按其中规则与默认授权边界执行），由主会话派发 general 子代理执行；模型按分时段规则选择（09:30 属工作日高峰时段，只用 GLM 系模型，如 magpie/mrj/glm-5.3-flash；周末及法定节假日等空闲时段可用 DeepSeek）。
+4. 在后台 shell 启动事件侦测常驻进程：`python scripts/agent-patrol-watch.py --watch --interval 300`（需要代理时先设置 HTTP_PROXY/HTTPS_PROXY），并确认进程正常启动。事件侦测范围包含 JetBrains/kotlin-toolchain 的新稳定版发布（upstream_release 事件）、宿主仓库 l0ng-ai/openidea 中与维护者或本插件相关的 Issue/PR 事件（scope=host，见 docs/agent-host-patrol.zh-CN.md）、宿主 SDK 能力更新（host_sdk_change / host_release，见 docs/agent-host-capability-patrol.zh-CN.md），以及官方插件源码目录的新提交（official_plugin_change，见 docs/agent-official-parity-patrol.zh-CN.md）。
+5. 创建每日兜底 automation：cron 表达式 "30 9 * * *"，时区 Asia/Shanghai；prompt 使用本文档的标准薄入口提示词（Issue 巡检 + PR 巡检合并的全量扫描，读取仓库根目录 AGENTS.md、docs/agent-issue-patrol.zh-CN.md 与 docs/agent-pr-review.zh-CN.md 并严格按其中规则与默认授权边界执行），由主会话派发 general 子代理执行；模型按分时段规则选择（09:30 属工作日高峰时段，只用 GLM 系模型，如 magpie/mrj/glm-5.3-flash；周末及法定节假日等空闲时段可用 DeepSeek）。宿主能力巡检（docs/agent-host-capability-patrol.zh-CN.md）与官方插件对齐巡检（docs/agent-official-parity-patrol.zh-CN.md）各建一个每日兜底 automation，同样使用对应的标准薄入口提示词与分时段模型规则。
 6. 全部完成后用中文汇报：每一步的执行结果、实际命令输出，以及未能验证或需要我确认的事项。
 ```
