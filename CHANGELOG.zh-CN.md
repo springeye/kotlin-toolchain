@@ -21,6 +21,15 @@
   `storeFile`/`keyAlias` 会被标记（官方警告文案）。
 - **打开文件所属的 Kotlin 工程** —— 编辑的模块文件所属 Kotlin Toolchain 工程根与当前打开
   目录不同时，提供"Open Kotlin project '…'"动作。
+- **Android 资源目录获得独立的项目树图标** —— 声明了 Android
+  product/平台的模块，其 `res/` 目录在项目视图中显示资源标记，对齐官方
+  Amper 的 Android 项目树装饰。
+- **用不同版本新建 catalog 条目** —— 当依赖的内联版本与既有 catalog
+  条目冲突时，新增快速修复可创建带版本后缀的 catalog 条目（如
+  `ktor.client.core.v310`）并把依赖切换到该引用。
+- **不再为某些目录建议登记模块** —— "模块未登记进项目文件"警告现在按
+  目录提供 "Ignore modules in …" 操作；已忽略的目录不再告警，选择按工程
+  记忆保存。
 
 ## [0.1.6] - 2026-12-21
 

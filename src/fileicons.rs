@@ -25,14 +25,14 @@
 //! events (never per keystroke); a last-pushed memo skips identical pushes,
 //! so repeated event bursts cost one in-memory comparison.
 
-use crate::model::{ToolchainModule, ToolchainProject, read_project};
+use crate::model::{ProductKind, ToolchainModule, ToolchainProject, read_project};
 use crate::runconfigs;
 use openidea_plugin::host;
 use std::sync::Mutex;
 
 /// plugin.toml 的 `[[contributes.fileIcons]]` 声明须覆盖的全部图标 id
 /// （静态 1 个 + 动态 9 个）。单测守护两侧一致。
-pub const FILE_ICON_IDS: [&str; 10] = [
+pub const FILE_ICON_IDS: [&str; 11] = [
     "kt-module-yaml",
     "kt-android",
     "kt-ios",
@@ -43,6 +43,7 @@ pub const FILE_ICON_IDS: [&str; 10] = [
     "kt-wasm-js",
     "kt-js",
     "kt-kotlin",
+    "kt-res",
 ];
 
 /// 静态文件名模式（plugin.toml `kt-module-yaml` 的 patterns）。
@@ -80,13 +81,48 @@ pub fn items_for_project(
 }
 
 /// [`items_for_project`] 的核心：从已解析的工程构建 (目录, 图标) 清单。
+/// Android 模块判定（官方 AmperAndroidProjectViewNodeDecorator 的触发条件：
+/// 模块任一 fragment 声明了 ANDROID 平台）：标量 `android/*` product，或
+/// `product: {type: ..., platforms: [...android...]}`。
+fn is_android_module(m: &ToolchainModule) -> bool {
+    match (&m.product, m.platforms.as_deref()) {
+        (Some(ProductKind::Other(t)), _) if t.starts_with("android/") => true,
+        (_, Some(platforms)) => platforms.iter().any(|p| p == "android"),
+        _ => false,
+    }
+}
+
+/// [`items_for_project`] 的核心：已解析的工程模型 (目录, 图标) 契约。
+/// 官方 `AmperProjectViewNodeDecorator` / `AmperAndroidProjectViewNodeDecorator`
+/// 的可表达子集：模块目录 → 平台图标；Android 模块的 `res` 目录 →
+/// 资源根图标（`kt-res`）。官方的加粗文件名/ModuleGroup/Folders 图层依赖
+/// IDEA 树文本渲染，宿主 API 无法表达（见模块头注释），不冒充实现。
 pub fn icon_items(root: &str, p: &ToolchainProject) -> Vec<(String, String)> {
-    p.modules
+    let mut out: Vec<(String, String)> = p
+        .modules
         .iter()
         .map(|m| {
             let id = icon_id_for(m);
             (dir_of(root, m), id.to_string())
         })
+        .collect();
+    for m in &p.modules {
+        if is_android_module(m) {
+            out.push((format!("{}/res", dir_of(root, m)), "kt-res".to_string()));
+        }
+    }
+    out
+}
+
+/// 过滤宿主文件系统里不存在的条目（`res/` 目录在部分模块中缺失）。
+/// `exists` 返回 None（探测失败）时保守保留，避免闪失图标。
+pub fn filter_existing(
+    items: Vec<(String, String)>,
+    exists: &dyn Fn(&str) -> Option<bool>,
+) -> Vec<(String, String)> {
+    items
+        .into_iter()
+        .filter(|(p, _)| exists(p).unwrap_or(true))
         .collect()
 }
 
@@ -119,7 +155,10 @@ pub fn refresh_all() {
     for project in &projects {
         let root = project.root().unwrap_or_default();
         let read = |p: &str| project.read_file(p).ok();
-        items.extend(items_for_project(&root, &read));
+        let project_items = items_for_project(&root, &read);
+        // Android `res/` 目录可能不存在：宿主探测，缺失条目不推送。
+        let exists = |p: &str| project.exists(p).ok();
+        items.extend(filter_existing(project_items, &exists));
     }
     let unchanged = {
         let guard = LAST.lock().expect("fileicons memo poisoned");
@@ -213,8 +252,38 @@ mod tests {
             vec![
                 ("/p/demo/androidApp".to_string(), "kt-android".to_string()),
                 ("/p/demo/shared".to_string(), "kt-kotlin".to_string()),
+                // 官方 AmperAndroidProjectViewNodeDecorator：Android 模块的
+                // res/ 目录获得资源根图标（此处 kt-res）。
+                ("/p/demo/androidApp/res".to_string(), "kt-res".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn android_detection_covers_scalar_and_kmp_platforms() {
+        let scalar = module("app", Some(ProductKind::Other("android/app".into())));
+        let mut kmp = module("shared", Some(ProductKind::Kmp));
+        kmp.platforms = Some(vec!["jvm".into(), "android".into()]);
+        let plain = module("lib", Some(ProductKind::JvmLib));
+        assert!(is_android_module(&scalar));
+        assert!(is_android_module(&kmp));
+        assert!(!is_android_module(&plain));
+    }
+
+    #[test]
+    fn filter_existing_drops_missing_and_keeps_unknown() {
+        let items = vec![
+            ("/a".to_string(), "kt-android".to_string()),
+            ("/a/res".to_string(), "kt-res".to_string()),
+            ("/b/res".to_string(), "kt-res".to_string()),
+        ];
+        let exists = |p: &str| match p {
+            "/b/res" => Some(false), // res/ 目录缺失
+            _ => None,               // 探测失败 → 保留
+        };
+        let kept = filter_existing(items, &exists);
+        assert_eq!(kept.len(), 2);
+        assert!(!kept.iter().any(|(p, _)| p == "/b/res"));
     }
 
     #[test]
@@ -233,7 +302,8 @@ mod tests {
         let items = items_for_project("/p/e2e", &read);
         assert!(items.contains(&("/p/e2e/app".to_string(), "kt-android".to_string())));
         assert!(items.contains(&("/p/e2e/shared".to_string(), "kt-kotlin".to_string())));
-        assert_eq!(items.len(), 2);
+        assert!(items.contains(&("/p/e2e/app/res".to_string(), "kt-res".to_string())));
+        assert_eq!(items.len(), 3);
     }
 
     #[test]

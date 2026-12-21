@@ -35,6 +35,18 @@ The Chinese version of this file lives in
   whose Kotlin Toolchain project root differs from the currently open folder
   now offers "Open Kotlin project '…'".
 
+- **Android resource folders get their own project-tree icon** — the `res/`
+  folder of a module with an Android product/platform now shows a resource
+  marker in the project view, mirroring the official Amper Android tree
+  decoration.
+- **Create a catalog entry with a different version** — when a dependency's
+  inline version conflicts with an existing catalog entry, a new quick fix
+  creates a versioned catalog entry (e.g. `ktor.client.core.v310`) and
+  switches the dependency to it.
+- **Stop suggesting modules for certain folders** — the "module not
+  registered in the project" warning now offers "Ignore modules in …"
+  actions per folder; ignored folders no longer warn, and the choice is
+  remembered per project.
 
 ## [0.1.6] - 2026-12-21
 

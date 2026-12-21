@@ -664,3 +664,10 @@ icon = "icons/run-config/js.svg"
 [[contributes.fileIcons]]
 id = "kt-kotlin"
 icon = "icons/brand-file.svg"
+
+# Android resource root (API 1.8): assigned dynamically by src/fileicons.rs to
+# the `res/` folder of modules with an Android product/platform — the official
+# AmperAndroidProjectViewNodeDecorator's ResourcesRoot layer.
+[[contributes.fileIcons]]
+id = "kt-res"
+icon = "icons/res-root.svg"

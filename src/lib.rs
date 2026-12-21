@@ -144,6 +144,16 @@ pub fn published_paths_key() -> &'static str {
     "kotlin-toolchain/published-problems"
 }
 
+/// Per-project storage key of the module-ignore list (official
+/// AmperCodeInsightSettings.ignoredModules; deviation: IDE stores it in the
+/// project's amper-codeinsight.xml, we key host storage by the project root).
+pub fn ignored_modules_key(root: &str) -> String {
+    format!(
+        "kotlin-toolchain/ignored-modules/{}",
+        root.replace('\\', "/")
+    )
+}
+
 /// `Kotlin Toolchain: Show Problems`: runs `kotlin build` in the invoking
 /// project and publishes one diagnostic per boxed problem to its file.
 ///
@@ -477,7 +487,53 @@ impl Providers for Main {
         if !is_amper_file(doc) {
             return Vec::new();
         }
-        quickfix::code_actions_for(&doc.path, &doc.text, selection)
+        let mut out = quickfix::code_actions_for(&doc.path, &doc.text, selection);
+        // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
+        // module.yaml, persisted per project in host storage (see
+        // resolve_code_action). Pure text plumbing stays in quickfix.rs.
+        let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+        if file.eq_ignore_ascii_case("module.yaml") {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            let ignored = quickfix::parse_ignored_modules(
+                host::storage::get(&ignored_modules_key(&root))
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            );
+            out.extend(quickfix::ignore_module_actions(&doc.path, &ignored));
+        }
+        out
+    }
+
+    // Official IgnoreAllModulesInFix perform step: `ignore-module:<rel>` data
+    // actions append the relative path to the per-project ignore list in host
+    // storage and stay no-op edits (the warning stops via is_path_ignored).
+    fn resolve_code_action(
+        &mut self,
+        doc: &Document,
+        action: CodeAction,
+    ) -> Result<CodeAction, Error> {
+        if let Some(rel) = action
+            .data
+            .as_deref()
+            .and_then(|d| d.strip_prefix("ignore-module:"))
+        {
+            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+                return Err("invalid ignore-module path".into());
+            }
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            let key = ignored_modules_key(&root);
+            let current =
+                quickfix::parse_ignored_modules(host::storage::get(&key).ok().flatten().as_deref());
+            let next = quickfix::with_ignored_module(current, rel);
+            // Best-effort persistence (mirrors fileicons error discipline).
+            let _ = host::storage::set(&key, &serde_json::to_string(&next).unwrap_or_default());
+        }
+        Ok(action)
     }
 
     fn completion(
@@ -1138,6 +1194,19 @@ impl DiagnosticsProvider for Main {
                 &read,
                 wrappernet::cached_latest_version().as_deref(),
             ));
+            // Official isPathIgnored: suppress "module not in project" for
+            // ignored prefixes (per-project list in host storage).
+            if let Some(rel) = module_dir_rel.as_deref() {
+                let ignored = quickfix::parse_ignored_modules(
+                    host::storage::get(&ignored_modules_key(&root))
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
+                if quickfix::is_path_ignored(rel, &ignored) {
+                    out.retain(|d| d.code.as_deref() != Some("module-not-in-project"));
+                }
+            }
             out
         } else if file == "project.yaml" {
             // Batch B2 project rules: fs-backed module-path resolution via
@@ -5182,5 +5251,95 @@ mod shorthand_product_platform_tests {
             module_platforms_of("product:\n  type: lib\n  platforms:\n    - android\n"),
             vec!["android"]
         );
+    }
+}
+
+// ---- Official IgnoreAllModulesInFix wiring ----
+
+#[cfg(test)]
+mod ignore_module_tests {
+    use super::*;
+
+    #[test]
+    fn ignored_modules_key_is_per_project_and_forward_slashed() {
+        assert_eq!(
+            ignored_modules_key("C:/p"),
+            "kotlin-toolchain/ignored-modules/C:/p"
+        );
+        assert_eq!(
+            ignored_modules_key("C:\\p"),
+            "kotlin-toolchain/ignored-modules/C:/p"
+        );
+    }
+
+    #[test]
+    fn module_not_in_project_suppressed_by_ignored_prefix() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ig1"));
+        mock.add_file("/ig1/project.yaml", "modules:\n  - //other\n");
+        mock.add_file("/ig1/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        mock.open_editor("/ig1/app/module.yaml", "yaml", "product: jvm/app\n", &[]);
+        mock.refresh_diagnostics(&mut m);
+        let diags = mock.provider_diagnostics()["/ig1/app/module.yaml"].clone();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("module-not-in-project")),
+            "unregistered module must warn before ignoring: {diags:?}"
+        );
+        // Ignore app/: the same input no longer reports it (official
+        // isPathIgnored short-circuit in AmperModuleNotInProjectInspection).
+        host::storage::set(&ignored_modules_key("/ig1"), r#"["app"]"#).unwrap();
+        mock.refresh_diagnostics(&mut m);
+        let diags = mock.provider_diagnostics()["/ig1/app/module.yaml"].clone();
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("module-not-in-project")),
+            "ignored prefix must suppress the warning: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn ignore_data_action_resolves_into_sorted_storage() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ig2"));
+        mock.add_file("/ig2/project.yaml", "modules:\n  - //other\n");
+        mock.add_file("/ig2/app/sub/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        let doc = Document {
+            path: "/ig2/app/sub/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "product: jvm/app\n".into(),
+        };
+        let actions = m.code_actions(&doc, Range::new(Position::new(0, 0), Position::new(1, 0)));
+        let titles: Vec<String> = actions
+            .iter()
+            .filter(|a| {
+                a.data
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("ignore-module:"))
+            })
+            .map(|a| a.title.clone())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["Ignore modules in app/sub", "Ignore modules in app"]
+        );
+        let chosen = actions
+            .iter()
+            .find(|a| a.data.as_deref() == Some("ignore-module:app/sub"))
+            .unwrap()
+            .clone();
+        let out = m.resolve_code_action(&doc, chosen).expect("resolve ok");
+        assert!(out.edits.is_empty(), "data actions carry no edits");
+        let stored = host::storage::get(&ignored_modules_key("/ig2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, r#"["app/sub"]"#);
     }
 }
