@@ -375,9 +375,13 @@ languages = ["yaml"]
 # plugin.yaml task-action tag folding (AmperTaskActionTypeFoldingBuilder)
 # + module.yaml gutter run/test markers (P2 run entry points: product /
 # product.type / test-settings lines start the module's exported configs
-# via the run-kotlin / test-kotlin commands).
+# via the run-kotlin / test-kotlin commands) + plugin settings inline code
+# lenses (AmperPluginSettingsCodeVisionProvider parity: "Go to plugin
+# settings class" over each key of the top-level `plugins:` mapping in
+# module.yaml / templates; the click opens the plugin's settingsClass
+# declaration via the open-location command).
 [[contributes.providers]]
-kinds = ["folding", "gutter-actions"]
+kinds = ["folding", "gutter-actions", "code-lenses"]
 languages = ["yaml"]
 
 # Run Anything (Ctrl Ctrl) lines: `kotlin run -m app` style entries for the

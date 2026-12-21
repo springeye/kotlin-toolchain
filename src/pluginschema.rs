@@ -420,6 +420,127 @@ pub fn check_plugin_yaml(text: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// Offline task-action tag validation for one `plugin.yaml` document
+/// (`MissingTaskActionType` / `InvalidTaskActionType` text-level residual,
+/// feasibility-verdict row 48 勉强可做 + row 327 partial remains).
+///
+/// Official evidence (byte-verified decompile):
+/// - `frontend/tree/reading/MissingTaskActionType.kt:12-34`: Error,
+///   message `validation.types.tag.task.action.missing` = "Missing task
+///   action function specifier. Add the
+///   `!<fully-qualified-task-action-function-name>` YAML type tag to the
+///   mapping. Available task action functions: {0}".
+/// - `frontend/tree/reading/InvalidTaskActionType.kt:12-40`: Error, message
+///   `validation.types.tag.task.action.invalid` = "The task action function
+///   specifier `{0}` doesn't correspond to any available `@TaskAction`-
+///   annotated top-level functions. Available task action functions: {1}".
+/// - `DiagnosticsKt.formatAvailableTasks`: the available list is
+///   backtick-quoted display names joined with ", ", or `` `<none>` `` when
+///   empty.
+///
+/// Deviation (documented): the available set comes from the repo's text
+/// scanner of the plugin module's `@TaskAction` Kotlin declarations
+/// (`plugincompletion::cached_actions`), not the CLI schema model. Both
+/// checks are therefore **gated on a non-empty available set** — when the
+/// scanner finds no actions we cannot distinguish an action-less plugin
+/// from a scan miss, so nothing is reported (official would report with
+/// `<none>`). PSI-level parameter validation remains descoped (row 48:
+/// "full task-action/type validation needs plugin UAST model").
+pub fn check_plugin_yaml_actions(
+    text: &str,
+    actions: &[crate::plugincompletion::TaskAction],
+) -> Vec<Diagnostic> {
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let available = actions
+        .iter()
+        .map(|a| format!("`{}`", a.qualified_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = Vec::new();
+    let lines = parse_lines(text);
+    let tasks_pos = lines
+        .iter()
+        .position(|l| l.indent == 0 && !l.list_item && l.key == "tasks");
+    let Some(tasks_pos) = tasks_pos else {
+        return out;
+    };
+    let t = &lines[tasks_pos];
+    let task_indent = lines
+        .iter()
+        .skip(tasks_pos + 1)
+        .filter(|l| l.indent > t.indent && !l.list_item)
+        .map(|l| l.indent)
+        .min();
+    let Some(task_indent) = task_indent else {
+        return out;
+    };
+    let mut i = tasks_pos + 1;
+    while i < lines.len() {
+        let l = &lines[i];
+        if l.indent == 0 {
+            break; // left the tasks block
+        }
+        if l.indent != task_indent || l.list_item || l.scalar {
+            i += 1;
+            continue;
+        }
+        // One task mapping: find its `action:` line (registration subkey
+        // level, one 2-space step deeper than the task key).
+        let action = lines[i + 1..]
+            .iter()
+            .take_while(|n| n.indent > l.indent)
+            .find(|n| !n.list_item && !n.scalar && n.key == "action");
+        match action {
+            None => {
+                // MissingTaskActionType: anchored on the task key line.
+                out.push(diag_at(
+                    text,
+                    l.idx,
+                    Severity3::Error,
+                    "missing-task-action-type",
+                    format!(
+                        "Missing task action function specifier. Add the \
+                         `!<fully-qualified-task-action-function-name>` YAML type tag to the \
+                         mapping. Available task action functions: {available}"
+                    ),
+                ));
+            }
+            Some(a) => {
+                // `action: !<Name>` — the tag is the variant selection; a
+                // tag that matches no scanned @TaskAction function is
+                // InvalidTaskActionType (anchored on the action line).
+                let tag = a.value.trim();
+                if let Some(name) = tag.strip_prefix('!').map(str::trim) {
+                    // The tag may be followed by an inline mapping (`!Fqn {}`
+                    // on one line); the specifier is the token after `!`.
+                    let name = name
+                        .split(|c: char| c.is_whitespace() || c == '{')
+                        .next()
+                        .unwrap_or(name)
+                        .trim();
+                    if !name.is_empty() && !actions.iter().any(|act| act.qualified_name == name) {
+                        out.push(diag_at(
+                            text,
+                            a.idx,
+                            Severity3::Error,
+                            "invalid-task-action-type",
+                            format!(
+                                "The task action function specifier `{name}` doesn't correspond \
+                                 to any available `@TaskAction`-annotated top-level functions. \
+                                 Available task action functions: {available}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Fold ranges for `plugin.yaml` (`AmperTaskActionTypeFoldingBuilder`): the
 /// `action: !<qualified.Name>` tag lines fold (the SDK fold is line-granular;
 /// the host renders the placeholder). Returns `(start_line, end_line, kind)`.
@@ -485,6 +606,57 @@ mod tests {
         assert_eq!(codes(&out), ["unknown-key"]);
         assert_eq!(out[0].range.start.line, 3);
         assert_eq!(official_id("unknown-key"), Some("UnknownProperty"));
+    }
+
+    // ---- task-action tag validation（MissingTaskActionType / InvalidTaskActionType）----
+
+    fn action(name: &str) -> crate::plugincompletion::TaskAction {
+        crate::plugincompletion::TaskAction {
+            qualified_name: name.into(),
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn invalid_action_tag_is_an_error_with_official_wording() {
+        let text = "tasks:\n  t:\n    action: !com.example.Nope {}\n";
+        let acts = vec![action("com.example.Build")];
+        let out = check_plugin_yaml_actions(text, &acts);
+        assert_eq!(codes(&out), ["invalid-task-action-type"]);
+        assert_eq!(out[0].severity, Severity::Error);
+        assert_eq!(out[0].range.start.line, 2);
+        assert_eq!(
+            out[0].message,
+            "The task action function specifier `com.example.Nope` doesn't correspond to any \
+             available `@TaskAction`-annotated top-level functions. Available task action \
+             functions: `com.example.Build`"
+        );
+    }
+
+    #[test]
+    fn missing_action_is_an_error_on_the_task_key_line() {
+        let text = "tasks:\n  t:\n    params: {}\n";
+        let out = check_plugin_yaml_actions(text, &[action("com.example.Build")]);
+        assert_eq!(codes(&out), ["missing-task-action-type"]);
+        assert_eq!(out[0].severity, Severity::Error);
+        assert_eq!(out[0].range.start.line, 1);
+        assert_eq!(
+            out[0].message,
+            "Missing task action function specifier. Add the \
+             `!<fully-qualified-task-action-function-name>` YAML type tag to the mapping. \
+             Available task action functions: `com.example.Build`"
+        );
+    }
+
+    #[test]
+    fn valid_tags_and_empty_scan_produce_nothing() {
+        let text = "tasks:\n  t:\n    action: !com.example.Build {}\n  u:\n    action: !com.example.Build {}\n";
+        assert!(check_plugin_yaml_actions(text, &[action("com.example.Build")]).is_empty());
+        // Deviation gate: an empty scanned set reports nothing (a scan miss
+        // must not fabricate official errors with `<none>`).
+        assert!(check_plugin_yaml_actions(text, &[]).is_empty());
+        // No tasks block at all: nothing.
+        assert!(check_plugin_yaml_actions("description: x\n", &[action("a.B")]).is_empty());
     }
 
     #[test]

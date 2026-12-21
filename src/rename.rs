@@ -209,6 +209,188 @@ impl<S: CatalogRefSource> RenameProvider for CatalogRename<S> {
     }
 }
 
+// ---- Task-name rename（官方 AmperTaskNameRenameHandler + AmperMapKeyInplaceRenamer）----
+//
+// 官方证据（byte-verified 反编译源）：
+// - `AmperTaskNameRenameHandler.kt:13-15`：可用条件 = Amper 文件 &&
+//   树路径匹配 `tasks.*`（即 `tasks:` 下的任务键），inplace 改键。
+// - 引用侧：`AmperTaskNameReferenceContributor/Provider.kt` 给 TaskName
+//   语义的 YAML 标量（`checks` / `commands` 的 `performedBy` / `name` 值与
+//   `- name` 列表速记，仓库 plugincompletion.rs 同一判定）挂引用，官方
+//   rename 走引用 usage 搜索一并改写。
+// - 新名合法性：CLI `plugin.invalid.task.name.reference=Expected a task
+//   name, got `{0}` instead. Registered task names are {1}.`
+//   （SchemaBundle.properties:107）——TaskName 是标识符形态（无点、无空白）。
+//
+// 偏差（scope）：引用收集是**同文件文本级**（当前 plugin.yaml 的 checks /
+// commands）；跨文件（apply 模板合入后的任务名引用）需要 CLI 树模型才能
+// 可靠判定归属，超出文本级证据 → 明确降配，不跨文件收集。
+
+/// Task 名合法字符：标识符形态（无 `.`，TaskName 语义）。
+fn is_task_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// 在 `plugin.yaml` 文本中定位 `tasks:` 下的任务键。
+/// 返回（任务键行号, key 段起止 UTF-16 列, 任务名）。
+fn task_key_at(doc_text: &str, at_line: usize, at_col: u32) -> Option<(usize, u32, u32, String)> {
+    // 找顶层 `tasks:` 行。
+    let mut tasks_idx = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        let t = line.trim_start();
+        if line.starts_with("tasks:") && t["tasks:".len()..].trim().is_empty() {
+            tasks_idx = Some(i);
+            break;
+        }
+    }
+    let tasks_idx = tasks_idx?;
+    // 任务键缩进 = tasks 之后的第一个更深映射行（pluginschema 同一推导）。
+    let task_indent = doc_text
+        .lines()
+        .skip(tasks_idx + 1)
+        .filter_map(|l| {
+            let t = l.trim_start();
+            if t.is_empty() || t.starts_with('#') {
+                return None;
+            }
+            let ind = l.len() - t.len();
+            (ind > 0 && !t.starts_with('-')).then_some(ind)
+        })
+        .min()?;
+    let mut found = None;
+    for (i, line) in doc_text.lines().enumerate().skip(tasks_idx + 1) {
+        let t = line.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - t.len();
+        if indent == 0 {
+            break; // 离开 tasks 块
+        }
+        if indent != task_indent || t.starts_with('-') {
+            continue;
+        }
+        let raw_key = t.split(':').next().unwrap_or(t).trim();
+        if raw_key.is_empty() {
+            continue;
+        }
+        // 光标落在此键段上？
+        if i == at_line {
+            let start = (line.len() - t.len()) as u32;
+            let end = start + raw_key.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+            if at_col >= start && at_col <= end {
+                found = Some((i, start, end, raw_key.to_string()));
+            }
+        }
+    }
+    found
+}
+
+/// 收集同文件 `checks` / `commands` 段内对任务名的文本级引用：
+/// 返回 `(行, 起 UTF-16 列)` 列表（段长 = 任务名的 UTF-16 长度）。
+/// 判定与 plugincompletion.rs 的 TaskName 语义一致：`performedBy:` /
+/// `name:` 值与 `- name` 列表速记。
+pub fn task_name_reference_positions(doc_text: &str, task: &str) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    let mut section: Option<String> = None;
+    for (i, line) in doc_text.lines().enumerate() {
+        let t = line.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - t.len();
+        if indent == 0 {
+            section = t.split(':').next().map(|k| k.trim().to_string());
+            continue;
+        }
+        if !matches!(section.as_deref(), Some("checks") | Some("commands")) {
+            continue;
+        }
+        // `- performedBy: name`（列表内映射）与纯映射两种形态都要覆盖。
+        let body = t.strip_prefix("- ").unwrap_or(t);
+        for key in ["performedBy", "name"] {
+            if let Some(rest) = body.strip_prefix(&format!("{key}:")) {
+                let v = rest.trim();
+                let v = if v.len() >= 2
+                    && ((v.starts_with('"') && v.ends_with('"'))
+                        || (v.starts_with('\'') && v.ends_with('\'')))
+                {
+                    &v[1..v.len() - 1]
+                } else {
+                    v.split(" #").next().unwrap_or(v).trim()
+                };
+                if v == task {
+                    // 值起点列：该行内 `{key}:` 之后第一个非空白字节。
+                    let marker = format!("{key}:");
+                    let col = line
+                        .find(&marker)
+                        .and_then(|pos| {
+                            line[pos + marker.len()..]
+                                .char_indices()
+                                .find(|(_, c)| !c.is_whitespace())
+                                .map(|(b, _)| pos + marker.len() + b)
+                        })
+                        .unwrap_or(0) as u32;
+                    out.push((i, col));
+                }
+            }
+        }
+        // `- name` 列表速记（无冒号的纯标量）。
+        if let Some(rest) = t.strip_prefix("- ") {
+            let v = rest.trim();
+            let v = if v.len() >= 2
+                && ((v.starts_with('"') && v.ends_with('"'))
+                    || (v.starts_with('\'') && v.ends_with('\'')))
+            {
+                &v[1..v.len() - 1]
+            } else {
+                v.split(" #").next().unwrap_or(v).trim()
+            };
+            if v == task && !v.contains(':') {
+                let start = line.rfind(v).unwrap_or(0) as u32;
+                out.push((i, start));
+            }
+        }
+    }
+    out
+}
+
+/// prepare_rename 入口：`at` 落在 `plugin.yaml` 的 `tasks.*` 任务键上时
+/// 返回 `(行, 起, 止, 任务名)`（占位符 = 任务名），否则 None。
+pub fn task_rename_prepare(
+    doc_text: &str,
+    at_line: usize,
+    at_col: u32,
+) -> Option<(usize, u32, u32, String)> {
+    task_key_at(doc_text, at_line, at_col)
+}
+
+/// Task-name rename 入口（RenameProvider 接线，lib.rs）：
+/// `at` 落在 `plugin.yaml` 的 `tasks.*` 任务键上时返回
+/// `(任务名, 编辑列表)`；否则 None（catalog 路径继续接管）。
+/// 编辑 = 任务键替换 + 同文件 checks/commands 引用替换。
+/// 返回元组为 `(行, 起 UTF-16 列, 止 UTF-16 列, 替换文本)`——与
+/// catalogrefs/location 元组风格一致，不引入公开类型别名。
+#[allow(clippy::type_complexity)]
+pub fn task_rename(
+    doc_text: &str,
+    at_line: usize,
+    at_col: u32,
+    new_name: &str,
+) -> Option<(String, Vec<(usize, u32, u32, String)>)> {
+    let (_line, start, _end, task) = task_key_at(doc_text, at_line, at_col)?;
+    if new_name.is_empty() || !new_name.chars().all(is_task_name_char) {
+        return None;
+    }
+    let key_len = task.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+    let mut edits = vec![(at_line, start, start + key_len, new_name.to_string())];
+    for (line, col) in task_name_reference_positions(doc_text, &task) {
+        let ref_len = task.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+        edits.push((line, col, col + ref_len, new_name.to_string()));
+    }
+    Some((task, edits))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +629,66 @@ mod tests {
             .find(|(p, _)| p == "P:/proj/app/module.yaml")
             .expect("当前文档");
         assert_eq!(app.1[0].text, "ktor.client.core");
+    }
+
+    // ---- Task-name rename（官方 AmperTaskNameRenameHandler parity）----
+
+    const PLUGIN_YAML: &str = "product: jvm/amper-plugin\ntasks:\n  build:\n    action: !com.example.BuildAction\n    taskOutputDir: out\n  clean:\n    action: !com.example.CleanAction\nchecks:\n  - name: build-check\n    performedBy: build\n  - clean\ncommands:\n  - performedBy: clean\n";
+
+    fn plugin_doc() -> Document {
+        doc("P:/proj/plugin.yaml", PLUGIN_YAML)
+    }
+
+    #[test]
+    fn task_key_prepare_covers_the_whole_key() {
+        let d = plugin_doc();
+        // 光标落在 `  build:` 的 `build` 键上（行 2，列 2..7）。
+        let got = task_rename_prepare(&d.text, 2, 4).expect("任务键上");
+        assert_eq!(got.0, 2);
+        assert_eq!((got.1, got.2), (2, 7));
+        assert_eq!(got.3, "build");
+        // 光标在 action 行（非任务键）→ None。
+        assert!(task_rename_prepare(&d.text, 3, 6).is_none());
+        // 光标在顶层键上 → None。
+        assert!(task_rename_prepare(&d.text, 1, 1).is_none());
+    }
+
+    #[test]
+    fn task_rename_edits_key_and_same_file_references() {
+        let d = plugin_doc();
+        let (_task, edits) = task_rename(&d.text, 2, 4, "package").expect("合法新名");
+        // `- clean` 是 clean 任务的引用，与 build 无关；重命名 build 只改
+        // 任务键 + performedBy: build 两处。
+        let key_edit = edits.iter().find(|(l, _, _, _)| *l == 2).unwrap();
+        assert_eq!((key_edit.1, key_edit.2), (2, 7));
+        assert_eq!(key_edit.3, "package");
+        let by_ref = edits
+            .iter()
+            .find(|(l, _, _, _)| *l == 9)
+            .expect("performedBy: build 引用必须改写");
+        assert_eq!(by_ref.1, 17); // `    performedBy: ` 值列
+        assert_eq!(by_ref.3, "package");
+        assert_eq!(edits.len(), 2);
+    }
+
+    #[test]
+    fn task_rename_rejects_invalid_names_and_non_task_cursors() {
+        let d = plugin_doc();
+        // 含点/空白的新名非法（TaskName 语义，SchemaBundle:107）。
+        assert!(task_rename(&d.text, 2, 4, "with.dot").is_none());
+        assert!(task_rename(&d.text, 2, 4, "").is_none());
+        assert!(task_rename(&d.text, 2, 4, "a b").is_none());
+        // 非任务键光标。
+        assert!(task_rename(&d.text, 3, 6, "ok").is_none());
+    }
+
+    #[test]
+    fn task_reference_positions_require_task_name_semantics_sections() {
+        // tasks 块内的同名键值不是引用（`tasks:` 不在 checks/commands）。
+        let text = "tasks:\n  build:\n    action: !x\n    name: build\n";
+        assert!(task_name_reference_positions(text, "build").is_empty());
+        // performedBy 值必须精确等于任务名。
+        let text2 = "checks:\n  - performedBy: other\n";
+        assert!(task_name_reference_positions(text2, "build").is_empty());
     }
 }
