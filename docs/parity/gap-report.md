@@ -227,7 +227,7 @@ Source column paths are relative to `_ref_official-plugin/decompiled/` (from `gr
 | 11 | `ConfigureAmperFix` | `intellij.amper/com/intellij/amper/codeInsight/inspections/ConfigureAmperFix.kt:29` | Partial | `file_actions` + optional `process:powershell` to fetch latest Maven metadata and wrapper templates like `fetchLatestVersion`; ours embeds pinned 0.15.0 templates (`src/wrapper.rs:156-185`) | M | P2 |
 | 12 | `CreateProjectFileWithModule` | `intellij.amper/com/intellij/amper/codeInsight/inspections/CreateProjectFileWithModule.kt:16` | Not replicated | `file_actions` Create project.yaml listing the module dir | M | P2 |
 | 13 | `IgnoreAllModulesInFix` | `intellij.amper/com/intellij/amper/codeInsight/inspections/IgnoreAllModulesInFix.kt:21` | Not replicated | Needs project-level ignored-path settings; host has no project-settings store (plugin `storage` is private, not a substitute) | M | P3 |
-| 14 | `OpenAmperProjectFix` | `intellij.amper/com/intellij/amper/codeInsight/inspections/OpenAmperProjectFix.kt:20` | Not replicated | Not feasible-SDK: project open/link API | XL | P3 |
+| 14 | `OpenAmperProjectFix` | `intellij.amper/com/intellij/amper/codeInsight/inspections/OpenAmperProjectFix.kt:20` | Replicated (P3 batch) | `workspace.open-project` on a differing Amper project root via the file-action resolve channel; outside-project documents skipped (no `fs.read` grants) | S | done |
 | 15 | `RegisterModuleFix` | `intellij.amper/com/intellij/amper/codeInsight/inspections/RegisterModuleFix.kt:10` | Not replicated | `code-actions` multi-file edit appending `//dir` to existing project.yaml `modules` | M | P2 |
 | 16 | `AmperConvertCatalogDependencyIntention` (XML #1) | `intellij.amper/com/intellij/amper/codeInsight/intention/AmperConvertCatalogDependencyIntention.kt:17` | Partial | ⑧ converts `$catalog`/`$libs` to plain GAV when catalog declaration has a version (`src/quickfix.rs:1024-1085`); official expands TOML inline notation after resolution | S | P2 |
 | 17 | `AmperCreateCatalogIntention` (XML #8) | `intellij.amper/com/intellij/amper/codeInsight/intention/AmperCreateCatalogIntention.kt:30` | Partial | ⑨ only when `catalog.yaml`/`libs.versions.toml` already exists (`src/quickfix.rs:1131-1253`); creating a new catalog file needs `file_actions` | M | P2 |
@@ -266,8 +266,8 @@ Source column paths are relative to `_ref_official-plugin/decompiled/` (from `gr
 | 50 | `RunSyncQuickFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/RunSyncQuickFix.kt:16` | Not replicated | Not feasible-SDK: no sync pipeline | XL | P3 |
 | 51 | `SortProjectModuleListFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/SortProjectModuleListFix.kt:25` | Not replicated | Sort project.yaml `modules` list text edit | S | P2 |
 | 52 | `UnresolvedGradleMavenDependencyQuickFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UnresolvedGradleMavenDependencyQuickFix.kt:16` | Replicated | `catalog_replace_actions` GAV → `$catalog.<key>` on exact vocabulary hit (`src/quickfix.rs:245-305`) | — | — |
-| 53 | `UpdateVersionToMatchResolvedInCatalog` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UpdateVersionToMatchResolvedInCatalog.kt:26` | Not replicated | Version-only replacement from catalog entry; vocabulary exists | S | P2 |
-| 54 | `UpdateVersionToMatchResolvedLocally` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UpdateVersionToMatchResolvedLocally.kt:18` | Not replicated | Needs resolved-version state (dependency resolution output) | M | P3 |
+| 53 | `UpdateVersionToMatchResolvedInCatalog` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UpdateVersionToMatchResolvedInCatalog.kt:26` | Replicated (P3 batch) | paired catalog-entry variant of UpdateVersionToMatchResolvedLocally (effective version parsed from forwarded CLI message) | S | done |
+| 54 | `UpdateVersionToMatchResolvedLocally` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UpdateVersionToMatchResolvedLocally.kt:18` | Replicated (P3 batch) | resolved version parsed from the CLI-forwarded DependencyVersionIsOverridden message (stored per round in plugin storage) | S | done |
 | 55 | `AmperShowDirectReferencesToDependency` | `intellij.amper/com/intellij/amper/codeInsight/toml/AmperShowDirectReferencesToDependency.kt:29` | Not replicated | Needs TOML provider + references UI; SDK lacks ReferencesProvider (`report-w2d.md`) | M | P3 |
 | 56 | `UpdateWithCatalogVersionFix` | `intellij.amper/com/intellij/amper/codeInsight/toml/UpdateWithCatalogVersionFix.kt:38` | Not replicated | Version update for TOML/pom inputs; text edit + TOML provider | M | P2 |
 
@@ -289,8 +289,8 @@ Source paths relative to `_ref_official-plugin/decompiled/` (`ground-truth-edito
 | 10 | `InlineThisUsageAndKeepTemplate` | `intellij.amper/com/intellij/amper/codeInsight/intention/templates/AmperInlineTemplateIntentionBase.kt:121` | Not replicated | Single-usage inline selection: per-usage code actions can replace the popup choice | M | P3 |
 | 11 | `ExtractToExistingTemplateAction` | `intellij.amper/com/intellij/amper/codeInsight/intention/templates/AmperMoveToTemplateAction.kt:193` | Partial | ⑫ move to an already-applied template (`src/quickfix.rs:1428-1494`) | S | P2 |
 | 12 | `ExtractToNewTemplateAction` | `intellij.amper/com/intellij/amper/codeInsight/intention/templates/AmperMoveToTemplateAction.kt:240` | Not replicated | Needs new template file creation via `file_actions` | M | P2 |
-| 13 | `SetJdkVersion` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/JvmReleaseTooLowForDependencyQuickFixFactory.kt:153` | Not replicated | Needs dependency JVM-target metadata | M | P3 |
-| 14 | `SetJvmRelease` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/JvmReleaseTooLowForDependencyQuickFixFactory.kt:173` | Not replicated | Needs dependency JVM-target metadata | M | P3 |
+| 13 | `SetJdkVersion` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/JvmReleaseTooLowForDependencyQuickFixFactory.kt:153` | Replicated (P3 batch) | jdk-variant of the raise fix when the module pins `jvm.jdk.version` without an explicit `jvm.release` | S | done |
+| 14 | `SetJvmRelease` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/JvmReleaseTooLowForDependencyQuickFixFactory.kt:173` | Replicated (P3 batch) | raise/lower pair computed offline from explicit `settings.jvm.release` of both module files | S | done |
 | 15 | `SetEmptyObjectFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/MissingValueQuickFixFactory.kt:74` | Not replicated | `code-actions` insert `{}` for missing value; pairs with MissingValue/blank diagnostics | S | P1 |
 | 16 | `DisablePublishingInModuleFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/PublishingSettingsMissingInDependenciesQuickFixFactory.kt:55` | Not replicated | `code-actions` text edit publishing settings | S | P2 |
 | 17 | `EnablePublishingInDependencyFix` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/PublishingSettingsMissingInDependenciesQuickFixFactory.kt:118` | Not replicated | Multi-file `code-actions` edit (dependency module publishing) | S | P2 |
@@ -419,7 +419,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | JavaIncrementalCompilationRequiresJava16 | Not replicated | Offline settings check | S | P2 |
 | JdkDistributionRequiresLicense | Not replicated | Needs JDK license metadata | M | P3 |
 | JdkVersionTooLow | Not replicated | Needs dependency/toolchain metadata | M | P3 |
-| JvmReleaseTooLowForDependency | Not replicated | Dependency metadata | M | P3 |
+| JvmReleaseTooLowForDependency | Replicated (P3 batch, explicit-vs-explicit offline comparison; defaults not guessed) | local files only | S | done |
 | KeystoreFileDoesNotExist | Not replicated | Offline properties/path check | S | P2 |
 | KeystorePropertiesDoesNotContainKey | Not replicated | Offline properties check | S | P2 |
 | NotifyKlibsIoRequiresMultiplatform | Not replicated | Offline publishing check | S | P2 |
@@ -428,8 +428,8 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | KotlinVersionDoesNotSupportJvmTarget | Not replicated | Version matrix | S | P3 |
 | LocalSwiftPackageInRemotePublication | Not replicated | SwiftPM/publishing model | M | P3 |
 | LocalSwiftPackageOutsideProject | Not replicated | Offline path check | S | P3 |
-| MandatoryFieldInPropertiesFileMustBePresent | Not replicated | Offline properties check | S | P3 |
-| MavenCentralPublishingEnabledButPublishingDisabled | Not replicated | Offline publishing check | S | P2 |
+| MandatoryFieldInPropertiesFileMustBePresent | Replicated (P3 batch) | offline properties check | S | done |
+| MavenCentralPublishingEnabledButPublishingDisabled | Replicated (P3 batch) | offline publishing check | S | done |
 | ModuleDependencyDoesntHaveNeededPlatforms | Not replicated | Offline module graph + platforms check | M | P2 |
 | ModuleDependencyLoopProblem | Not replicated | Offline module graph cycle check | M | P2 |
 | ModuleDependencySelfProblem | Not replicated | Offline self-dependency check | S | P2 |
@@ -440,11 +440,11 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ProductTypeDoesNotSupportPlatform | Not replicated | Needs productType→platforms table (schema data partial) | M | P2 |
 | ProductTypeHasNoDefaultPlatforms | Replicated | Same rule as ProductPlatformsShouldNotBeEmpty | — | — |
 | PublishingSettingsMissingInDependencies | Not replicated | Offline module graph/publishing check | M | P2 |
-| RequiredPropertiesMissingForMavenCentralPublication | Not replicated | Offline publishing check | M | P3 |
+| RequiredPropertiesMissingForMavenCentralPublication | Replicated (P3 batch, chain-aware) | offline publishing check | M | done |
 | SerializationVersionWithoutSerialization | Not replicated | Offline settings/dependency check | S | P2 |
 | SigningEnabledWithoutPropertiesFile | Not replicated | Offline publishing check | S | P2 |
-| SigningIsRequiredForMavenCentralPublication | Not replicated | Offline publishing check | S | P2 |
-| SourcesJarIsRequiredForMavenCentralPublication | Not replicated | Offline publishing check | S | P3 |
+| SigningIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
+| SourcesJarIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
 | SwiftPMDependencyInNonApplePlatform | Not replicated | Offline platform check | S | P3 |
 | TemplateApplicationLoop | Not replicated | Apply-chain cycle guard exists in `runconfigs::feature_state_via_chain` but emits no diagnostic | S | P2 |
 | TemplateNameWithoutPostfix | Not replicated | Offline template naming check | S | P3 |

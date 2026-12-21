@@ -8,7 +8,33 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Update a dependency version to the resolved one** — when the CLI reports
+  that a dependency's declared version is overridden (BOM or transitive
+  resolution), the quick fix "Set dependency version here to match resolved
+  version …" rewrites the module dependency (and, when it comes from a
+  version catalog entry, "Set dependency version in catalog …" updates the
+  catalog entry as well). The resolved version is taken from the CLI output,
+  never guessed.
+- **Fix a JVM release mismatch between modules** — when your module's
+  `settings.jvm.release` is lower than a local module dependency's, the
+  diagnostics family now reports it offline and offers "Raise JVM release
+  here to … (to match '…')" plus the paired "Lower JVM release in '…' to …"
+  fix on the dependency's file.
+- **Maven Central publication diagnostics** — with
+  `settings.publishing.mavenCentral.enabled: true`, the plugin now reports
+  offline: publishing/signing/sources-jar requirements that are not enabled,
+  and the full list of POM properties still required for Maven Central
+  (group, version, URL, licenses, developers, SCM) with the official
+  messages.
+- **Keystore properties validation** — for Android app modules with signing
+  enabled, a blank `storeFile`/`keyAlias` in the signing properties file is
+  flagged (official warning wording).
+- **Open the Kotlin project this file belongs to** — editing a module file
+  whose Kotlin Toolchain project root differs from the currently open folder
+  now offers "Open Kotlin project '…'".
+
 
 ## [0.1.6] - 2026-12-21
 

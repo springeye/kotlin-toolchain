@@ -443,6 +443,10 @@ pub fn code_actions_for(path: &str, text: &str, selection: Range) -> Vec<CodeAct
     // FixMainClassName（mainClass 最近候选改写）。
     out.extend(add_compose_dependencies_actions(path, text, selection));
     out.extend(fix_main_class_actions(path, text, selection));
+    // P3: UpdateVersionToMatchResolvedLocally(+InCatalog) 与
+    // SetJvmRelease/SetJdkVersion（官方 JVM release 双向修复）。
+    out.extend(update_resolved_version_actions(path, text, selection));
+    out.extend(jvm_release_fix_actions(path, text, selection));
 
     out
 }
@@ -4083,6 +4087,8 @@ pub(crate) fn batch_e_file_actions(
                 out.extend(fa_generate_keystore_properties(
                     doc_path, doc_text, selection,
                 ));
+                // P3: OpenAmperProjectFix（外部 Amper 工程根 → open-project）。
+                out.extend(fa_open_amper_project(doc_path));
             }
         }
     }
@@ -4277,6 +4283,442 @@ fn fa_inline_all_remove_template(doc_path: &str, doc_text: &str) -> Vec<FileActi
         None,
     )]
 }
+// ---- P3 quick fixes ----
+
+/// `//x` / `../x` module dependency item → dependency `module.yaml` absolute
+/// path, anchored on the containing module directory (the diagnostics_check
+/// JVM-release family shares this via its own `dir`-anchored context).
+pub(crate) fn module_dep_target_path_from(dir: &str, item: &str) -> Option<String> {
+    let item = crate::diagnostics_check::strip_comment(item)
+        .trim()
+        .trim_matches('"');
+    if item.is_empty() || item.starts_with('$') || item.contains(':') || item.contains('*') {
+        return None;
+    }
+    if let Some(rel) = item.strip_prefix("//") {
+        let rel = rel.trim_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        let mut d = std::path::PathBuf::from(dir);
+        loop {
+            let p = d.join("project.yaml").to_string_lossy().replace('\\', "/");
+            if read_doc_text(&p).is_some() {
+                let root = d.to_string_lossy().replace('\\', "/");
+                return Some(format!("{root}/{rel}/module.yaml"));
+            }
+            d = d.parent()?.to_path_buf();
+        }
+    }
+    if item.starts_with('.') {
+        let joined = format!("{dir}/{item}");
+        let absolute = joined.starts_with('/');
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in joined.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segs.pop();
+                }
+                s => segs.push(s),
+            }
+        }
+        let joined = segs.join("/");
+        if joined.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{}/module.yaml",
+            if absolute {
+                format!("/{joined}")
+            } else {
+                joined
+            }
+        ));
+    }
+    None
+}
+
+/// Official SetJvmRelease / SetJdkVersion (JvmReleaseTooLowForDependencyQuick
+/// FixFactory): raise this module's `settings.jvm.release` to the dependency's
+/// release, or lower the dependency's to ours. The jdk variant applies when
+/// this document pins `jvm.jdk.version` without an explicit `jvm.release`
+/// (the official fix targets `jvm.jdk.version` when the release originates
+/// from the JDK setting). Titles are the official bundle strings
+/// (quickfix.raise/lower.*.in[.current].module.name).
+fn jvm_release_fix_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let root = find_project_root(path);
+    let mismatches =
+        crate::diagnostics_check::jvm_release_mismatches(text, &root, &dir, &read_doc_text);
+    if mismatches.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    // Release / jdk-version lines of this document.
+    let find_kv = |t: &str, prop: &str| -> Option<(usize, String)> {
+        crate::diagnostics_check::settings_kv_triples(t)
+            .into_iter()
+            .find(|(p, _, _)| p == prop)
+            .map(|(_, l, v)| (l, v))
+    };
+    let release_kv = find_kv(text, "jvm.release");
+    let jdk_kv = find_kv(text, "jvm.jdk.version");
+    let mut out = Vec::new();
+    for m in mismatches {
+        let idx = m.dep_line_idx as u32;
+        if idx < selection.start.line || idx > selection.end.line {
+            continue;
+        }
+        // Raise here: jdk variant when the release originates from jdk.version
+        // (official originatesFromJdkVersion), plain release otherwise.
+        if let Some(replace_at) = match (&release_kv, &jdk_kv) {
+            (Some((l, _)), _) | (None, Some((l, _))) => Some(*l),
+            (None, None) => None,
+        } {
+            let is_jdk = release_kv.is_none() && jdk_kv.is_some();
+            if let Some(line) = lines.get(replace_at) {
+                let (byte_start, value) = value_at_colon(line);
+                if value.parse::<u32>().is_ok() {
+                    let start = Position::new(replace_at as u32, utf16_len(&line[..byte_start]));
+                    let end = Position::new(
+                        replace_at as u32,
+                        utf16_len(&line[..byte_start]) + utf16_len(value),
+                    );
+                    let (title, new_value) = if is_jdk {
+                        (
+                            format!(
+                                "Raise JDK version here to {} (to match '{}')",
+                                m.dep_release, m.dep_name
+                            ),
+                            m.dep_release.to_string(),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Raise JVM release here to {} (to match '{}')",
+                                m.dep_release, m.dep_name
+                            ),
+                            m.dep_release.to_string(),
+                        )
+                    };
+                    out.push(CodeAction {
+                        title,
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(
+                            path.to_string(),
+                            vec![TextEdit {
+                                range: Range { start, end },
+                                text: new_value,
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+            }
+        }
+        // Lower in the dependency module (cross-file edit, official paired fix).
+        if let Some(dep_text) = read_doc_text(&m.dep_module_yaml) {
+            let dep_lines: Vec<&str> = dep_text.lines().collect();
+            if let Some((dl, dv)) = find_kv(&dep_text, "jvm.release")
+                && dv == m.dep_release.to_string()
+                && let Some(line) = dep_lines.get(dl)
+            {
+                let (byte_start, _) = value_at_colon(line);
+                let start = Position::new(dl as u32, utf16_len(&line[..byte_start]));
+                let end = Position::new(
+                    dl as u32,
+                    utf16_len(&line[..byte_start]) + utf16_len(&dv.to_string()),
+                );
+                out.push(CodeAction {
+                    title: format!("Lower JVM release in '{}' to {}", m.dep_name, m.own_release),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(
+                        m.dep_module_yaml.clone(),
+                        vec![TextEdit {
+                            range: Range { start, end },
+                            text: m.own_release.to_string(),
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+        }
+        // (no further per-mismatch tail)
+    }
+    out
+}
+
+/// `(byte start of the value, trimmed value)` after the first `:` on a line.
+fn value_at_colon(line: &str) -> (usize, &str) {
+    let after = line.find(':').map(|p| p + 1).unwrap_or(0);
+    let rest = crate::diagnostics_check::strip_comment(&line[after..]);
+    let lead = rest.len() - rest.trim_start().len();
+    (after + lead, rest.trim())
+}
+
+/// UpdateVersionToMatchResolvedLocally (+ UpdateVersionToMatchResolvedInCatalog,
+/// ModuleDependencyWithOverriddenVersionQuickFixFactory): the trigger is the
+/// CLI-forwarded DependencyVersionIsOverridden diagnostic, whose printed
+/// message carries both the declared and the RESOLVED effective version
+/// (FrontendDrBundle `dependency[.version.from.bom].is.overridden`: two
+/// backticked versions around the coordinates). The resolved version is
+/// stored by lib.rs when forwarding CLI output; without that store the fix is
+/// not offered (never guessed).
+fn parse_overridden_message(message: &str) -> Option<(String, String, String)> {
+    let spans: Vec<&str> = message
+        .split('`')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, s)| s)
+        .collect();
+    if spans.len() < 3 {
+        return None;
+    }
+    if !message.contains("is overridden") || !message.contains("actual version") {
+        return None;
+    }
+    let gav = spans[1].to_string();
+    if gav.matches(':').count() != 1 {
+        return None;
+    }
+    Some((gav, spans[0].to_string(), spans[2].to_string()))
+}
+
+/// The edit target rewriting the overridden version: inline `{gav}:{declared}`
+/// → `{gav}:{effective}`, or the `version:` sub-key of a map-form item below
+/// it → `effective`. Returns `(line_idx, start, end, replacement)`.
+fn overridden_version_edit_target(
+    lines: &[&str],
+    gav: &str,
+    declared: &str,
+    effective: &str,
+) -> Option<(usize, u32, u32, String)> {
+    let needle = format!("{gav}:{declared}");
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(col) = line.find(needle.as_str()) {
+            let start = utf16_len(&line[..col]);
+            return Some((
+                i,
+                start,
+                start + utf16_len(&needle),
+                format!("{gav}:{effective}"),
+            ));
+        }
+    }
+    // Map form: `- group:artifact` item block, `version: declared` below.
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains(gav) {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        for (j, next) in lines.iter().enumerate().skip(i + 1).take(8) {
+            let nt = next.trim_start();
+            if nt.is_empty() || nt.starts_with('#') {
+                continue;
+            }
+            let nindent = next.len() - nt.len();
+            if nindent <= indent {
+                break;
+            }
+            if let Some(v) = nt.strip_prefix("version:") {
+                let v = crate::diagnostics_check::strip_comment(v).trim();
+                if v == declared {
+                    let val_start = next.rfind(declared).unwrap_or(0);
+                    let start = utf16_len(&next[..val_start]);
+                    return Some((j, start, start + utf16_len(declared), effective.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Catalog-file variant: when the overridden coordinates equal a catalog
+/// entry's GAV, offer updating the catalog version instead (official
+/// UpdateVersionToMatchResolvedInCatalog). Returns `(path, line, range, new)`.
+fn catalog_version_edit(
+    doc_path: &str,
+    gav: &str,
+    declared: &str,
+    effective: &str,
+) -> Option<(String, usize, u32, u32, String)> {
+    let (cat_path, cat_text, is_toml) = find_catalog_file(doc_path)?;
+    let entries = catalog_gav_entries(doc_path);
+    let full = format!("{gav}:{declared}");
+    if !entries.iter().any(|(_, g)| *g == full) {
+        return None;
+    }
+    let cat_lines: Vec<&str> = cat_text.lines().collect();
+    if is_toml {
+        // Inline table or section form: the declared version in quotes on a
+        // line belonging to the matching library entry.
+        let module = gav; // `group:artifact`
+        for (i, line) in cat_lines.iter().enumerate() {
+            if !line.contains(&format!("version = \"{declared}\"")) {
+                continue;
+            }
+            let module_match = line.contains(&format!("module = \"{module}\""))
+                || cat_lines[..i]
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .any(|l| l.contains(&format!("module = \"{module}\"")));
+            if module_match {
+                let needle = format!("\"{declared}\"");
+                let col = line.find(&needle)?;
+                let start = utf16_len(&line[..col]);
+                return Some((
+                    cat_path,
+                    i,
+                    start,
+                    start + utf16_len(&needle),
+                    format!("\"{effective}\""),
+                ));
+            }
+        }
+        None
+    } else {
+        let needle = &full;
+        for (i, line) in cat_lines.iter().enumerate() {
+            if let Some(col) = line.find(needle.as_str()) {
+                let start = utf16_len(&line[..col]);
+                return Some((
+                    cat_path,
+                    i,
+                    start,
+                    start + utf16_len(needle),
+                    format!("{gav}:{effective}"),
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn update_resolved_version_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let stored = openidea_plugin::host::storage::get(crate::forwarded_diags_key())
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Vec<crate::StoredForwardedDiag>>(&v).ok())
+        .unwrap_or_default();
+    let doc_path = path.replace('\\', "/");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for d in &stored {
+        if d.code != "DependencyVersionIsOverridden" || d.path != doc_path {
+            continue;
+        }
+        let Some(line) = d.line else { continue };
+        if line < selection.start.line || line > selection.end.line {
+            continue;
+        }
+        let Some((gav, declared, effective)) = parse_overridden_message(&d.message) else {
+            continue;
+        };
+        if declared == effective {
+            continue;
+        }
+        let Some((li, start, end, replacement)) =
+            overridden_version_edit_target(&lines, &gav, &declared, &effective)
+        else {
+            continue;
+        };
+        out.push(CodeAction {
+            title: format!("Set dependency version here to match resolved version {effective}"),
+            kind: Some("quickfix".into()),
+            preferred: true,
+            edits: vec![(
+                path.to_string(),
+                vec![TextEdit {
+                    range: Range {
+                        start: Position::new(li as u32, start),
+                        end: Position::new(li as u32, end),
+                    },
+                    text: replacement,
+                }],
+            )],
+            data: None,
+        });
+        if let Some((cat_path, ci, cstart, cend, ctext)) =
+            catalog_version_edit(path, &gav, &declared, &effective)
+        {
+            out.push(CodeAction {
+                title: format!(
+                    "Set dependency version in catalog to match resolved version {effective}"
+                ),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                edits: vec![(
+                    cat_path,
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position::new(ci as u32, cstart),
+                            end: Position::new(ci as u32, cend),
+                        },
+                        text: ctext,
+                    }],
+                )],
+                data: None,
+            });
+        }
+    }
+    out
+}
+
+/// OpenAmperProjectFix (AmperNoBuildSystemConfiguredInspectionBase): the
+/// module file belongs to an Amper project root that is NOT the open host
+/// project → offer opening that root via the file-action resolve channel
+/// (`workspace.open-project`; data-carried, executed under the command
+/// budget in lib.rs). Outside-project documents are skipped: detecting their
+/// project.yaml needs `fs.read` grants the manifest does not declare.
+pub(crate) const OPEN_PROJECT_DATA_PREFIX: &str = "kt-open-project:";
+
+fn fa_open_amper_project(path: &str) -> Vec<FileAction> {
+    if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
+        return Vec::new();
+    }
+    let Some(handle) = openidea_plugin::host::project_of(path) else {
+        return Vec::new();
+    };
+    let Ok(open_root) = handle.root() else {
+        return Vec::new();
+    };
+    let open_root = open_root.replace('\\', "/");
+    let open_root = open_root.trim_end_matches('/');
+    let Some((amper_root, _, _)) = project_yaml_doc(path) else {
+        return Vec::new();
+    };
+    let amper_root = amper_root.trim_end_matches('/');
+    if amper_root == open_root {
+        return Vec::new();
+    }
+    let name = std::path::Path::new(amper_root)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    vec![FileAction {
+        title: format!("Open Kotlin project \"{name}\""),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        operations: Vec::new(),
+        edits: Vec::new(),
+        open: None,
+        data: Some(format!("{OPEN_PROJECT_DATA_PREFIX}{amper_root}")),
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4305,6 +4747,139 @@ mod tests {
     }
 
     // ---- P2 sweep 测试 ----
+
+    #[test]
+    fn p3_parse_overridden_message_shapes() {
+        let m1 = "Declared version `1.2.0` of dependency `com.example:lib` is overridden, the actual version is `1.3.0`.";
+        assert_eq!(
+            parse_overridden_message(m1),
+            Some(("com.example:lib".into(), "1.2.0".into(), "1.3.0".into()))
+        );
+        let m2 = "Version `2.0` of dependency `org.a:b` taken from BOM is overridden, the actual version is `2.1`.";
+        assert_eq!(
+            parse_overridden_message(m2),
+            Some(("org.a:b".into(), "2.0".into(), "2.1".into()))
+        );
+        // Implicit-reason suffix variant keeps the same three spans.
+        let m3 = "Declared version `1.2.0` of dependency `com.example:lib` is overridden, the actual version is `1.3.0`.\nThe reason for the dependency declaration: added by default.";
+        assert_eq!(
+            parse_overridden_message(m3),
+            Some(("com.example:lib".into(), "1.2.0".into(), "1.3.0".into()))
+        );
+        assert_eq!(parse_overridden_message("unrelated message"), None);
+    }
+
+    #[test]
+    fn p3_overridden_version_edit_inline_and_map() {
+        let inline = "dependencies:\n  - com.example:lib:1.2.0\n";
+        let lines: Vec<&str> = inline.lines().collect();
+        let (li, s, e, text) =
+            overridden_version_edit_target(&lines, "com.example:lib", "1.2.0", "1.3.0")
+                .expect("inline target");
+        assert_eq!(li, 1);
+        let line = lines[1];
+        let byte = line.find("com.example:lib:1.2.0").unwrap();
+        let u16col: usize = line[..byte].chars().map(char::len_utf16).sum();
+        assert_eq!(s as usize, u16col);
+        assert_eq!(e - s, "com.example:lib:1.2.0".encode_utf16().count() as u32);
+        assert_eq!(text, "com.example:lib:1.3.0");
+        let map = "dependencies:\n  - com.example:lib\n    version: 1.2.0\n";
+        let lines: Vec<&str> = map.lines().collect();
+        let (li, s, e, text) =
+            overridden_version_edit_target(&lines, "com.example:lib", "1.2.0", "1.3.0")
+                .expect("map target");
+        assert_eq!(li, 2);
+        assert_eq!(e - s, "1.2.0".encode_utf16().count() as u32);
+        assert_eq!(text, "1.3.0");
+    }
+
+    #[test]
+    fn p3_update_resolved_version_via_mock_host() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/catalog.yaml",
+            "dependencies:\n  foo: com.example:lib:1.2.0\n",
+        );
+        let text = "dependencies:\n  - com.example:lib:1.2.0\n";
+        let stored = vec![crate::StoredForwardedDiag {
+            path: "/p/module.yaml".into(),
+            code: "DependencyVersionIsOverridden".into(),
+            line: Some(1),
+            message:
+                "Declared version `1.2.0` of dependency `com.example:lib` is overridden, the actual version is `1.3.0`."
+                    .into(),
+        }];
+        openidea_plugin::host::storage::set(
+            crate::forwarded_diags_key(),
+            &serde_json::to_string(&stored).unwrap(),
+        )
+        .unwrap();
+        let actions = update_resolved_version_actions(PATH, text, sel(1));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Set dependency version here to match resolved version 1.3.0")
+            .expect("local fix");
+        assert_eq!(fix.edits[0].0, PATH);
+        assert_eq!(fix.edits[0].1[0].text, "com.example:lib:1.3.0");
+        let cat = actions
+            .iter()
+            .find(|a| {
+                a.title == "Set dependency version in catalog to match resolved version 1.3.0"
+            })
+            .expect("catalog fix");
+        assert_eq!(cat.edits[0].0, "/p/catalog.yaml");
+        assert_eq!(cat.edits[0].1[0].text, "com.example:lib:1.3.0");
+    }
+
+    #[test]
+    fn p3_jvm_release_fix_via_mock_host() {
+        let mock = mock_host("/p");
+        mock.add_file("/p/lib/module.yaml", "settings:\n  jvm:\n    release: 21\n");
+        let text = "dependencies:\n  - ../lib\nsettings:\n  jvm:\n    release: 17\n";
+        let actions = jvm_release_fix_actions("/p/app/module.yaml", text, sel(1));
+        let raise = actions
+            .iter()
+            .find(|a| a.title == "Raise JVM release here to 21 (to match 'lib')")
+            .expect("raise fix");
+        assert_eq!(raise.edits[0].0, "/p/app/module.yaml");
+        assert_eq!(raise.edits[0].1[0].text, "21");
+        let lower = actions
+            .iter()
+            .find(|a| a.title == "Lower JVM release in 'lib' to 17")
+            .expect("lower fix");
+        assert_eq!(lower.edits[0].0, "/p/lib/module.yaml");
+        assert_eq!(lower.edits[0].1[0].text, "17");
+    }
+
+    #[test]
+    fn p3_open_project_file_action_and_resolve() {
+        // Amper project root (/p/sub) differs from the open host project (/p):
+        // OpenAmperProjectFix offers opening /p/sub via the resolve channel.
+        // (The project.yaml must stay inside the open project: reads outside
+        // the root are rejected by the host sandbox.)
+        let mock = mock_host("/p");
+        mock.add_file("/p/sub/project.yaml", "dependencies:\n  - app\n");
+        let actions = batch_e_file_actions("/p/sub/app/module.yaml", "product: jvm/app\n", sel(0));
+        let fa = actions
+            .iter()
+            .find(|a| a.title == "Open Kotlin project \"sub\"")
+            .expect("open-project action");
+        assert!(fa.edits.is_empty() && fa.operations.is_empty());
+        assert_eq!(
+            fa.data.as_deref(),
+            Some("kt-open-project:/p/sub"),
+            "data prefix"
+        );
+        // Same root (doc directly under the open root) → no action.
+        let actions = batch_e_file_actions("/p/app/module.yaml", "product: jvm/app\n", sel(0));
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.title != "Open Kotlin project \"p\"")
+        );
+    }
 
     #[test]
     fn extract_to_new_template_names_and_apply_ref() {
