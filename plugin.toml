@@ -579,6 +579,78 @@ id = "kt-new"
 title = "Kotlin Toolchain: New Project"
 category = "Kotlin Toolchain"
 
+# P3 薄封装批（2026-12-21）：剩余官方命令面，全部经 process:kotlin 批 +
+# 日志 tab。选项均按本机 `--help` 实测表透传（src/cli.rs）。
+# `kt-consent <give|revoke|show>`：data-collection-consent 三个官方子命令。
+[[contributes.commands]]
+id = "kt-consent"
+title = "Kotlin Toolchain: Data Collection Consent (give|revoke|show)"
+category = "Kotlin Toolchain"
+
+# `kotlin ide-integration <sub>` 四个官方子命令（官方 IDE 集成内部步骤，
+# hiddenFromHelp；--project-dir/--build-dir，generate-klibs 另有
+# --with-plugins）。
+[[contributes.commands]]
+id = "kt-ide-commonize"
+title = "Kotlin Toolchain: IDE Integration — Commonize Native Distribution"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-ide-generate-klibs"
+title = "Kotlin Toolchain: IDE Integration — Generate Klibs"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-ide-manage-xcode"
+title = "Kotlin Toolchain: IDE Integration — Manage Xcode"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-ide-prepare-compose-resources"
+title = "Kotlin Toolchain: IDE Integration — Prepare Compose Resources"
+category = "Kotlin Toolchain"
+
+# `kotlin update`（--self/--target-dir/-r/--repository/--dev/--target-version/
+# -c/--create）。
+[[contributes.commands]]
+id = "kt-update"
+title = "Kotlin Toolchain: Update CLI"
+category = "Kotlin Toolchain"
+
+# `kotlin tool jdk <jstack|jmap|jps|jcmd> [-- tool_arguments…]`（JDK 工具
+# 参数经 -- 分隔符原样透传）。
+[[contributes.commands]]
+id = "kt-jdk-jstack"
+title = "Kotlin Toolchain: JDK jstack"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-jdk-jmap"
+title = "Kotlin Toolchain: JDK jmap"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-jdk-jps"
+title = "Kotlin Toolchain: JDK jps"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-jdk-jcmd"
+title = "Kotlin Toolchain: JDK jcmd"
+category = "Kotlin Toolchain"
+
+# `kotlin tool klib [--kotlin-version <v>] [-- klib_arguments…]`。
+[[contributes.commands]]
+id = "kt-klib"
+title = "Kotlin Toolchain: klib Tool"
+category = "Kotlin Toolchain"
+
+# `kotlin tool xcode-integration`（hiddenFromHelp；--project-dir/--build-dir）。
+[[contributes.commands]]
+id = "kt-xcode-integration"
+title = "Kotlin Toolchain: Xcode Integration"
+category = "Kotlin Toolchain"
+
 # 编辑器右键（仅 .kt 文件时显示）。
 [[contributes.menus]]
 menu = "editor.context"

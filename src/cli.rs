@@ -281,6 +281,47 @@ pub const CONVERT_OPTIONS: OptionSpec = OptionSpec {
     value_flags: &["--pom"],
 };
 
+/// 共享的「项目布局」选项组（P3 薄封装批，2026-12-21 本机
+/// `--help` 实测）：`kotlin ide-integration commonize-native-distribution`
+/// / `manage-xcode` / `prepare-compose-resources` 与 `kotlin tool
+/// xcode-integration` 均只暴露 `--project-dir`、`--build-dir` 两个取值
+/// 选项（官方 ide/CommonizeNativeDistributionCommand.kt 等）。
+pub const PROJECT_LAYOUT_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["--project-dir", "--build-dir"],
+    value_flags: &["--project-dir", "--build-dir"],
+};
+
+/// `kotlin ide-integration generate-klibs`（2026-12-21 `--help` 实测）：
+/// 项目布局两选项 + `--with-plugins`（flag）。
+pub const IDE_GENERATE_KLIBS_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["--project-dir", "--build-dir", "--with-plugins"],
+    value_flags: &["--project-dir", "--build-dir"],
+};
+
+/// `kotlin update`（2026-12-21 `--help` 实测）：`--self`、`--target-dir`、
+/// `-r/--repository`、`--dev`、`--target-version`、`-c/--create`。
+pub const UPDATE_OPTIONS: OptionSpec = OptionSpec {
+    flags: &[
+        "--self",
+        "--target-dir",
+        "-r",
+        "--repository",
+        "--dev",
+        "--target-version",
+        "-c",
+        "--create",
+    ],
+    value_flags: &["--target-dir", "-r", "--repository", "--target-version"],
+};
+
+/// `kotlin tool klib`（2026-12-21 `--help` 实测）：唯一选项
+/// `--kotlin-version`（取值）。位置参数 klib_arguments 由
+/// `kt-klib` 命令在 `--` 分隔符之后透传，不进本表。
+pub const KLIB_OPTIONS: OptionSpec = OptionSpec {
+    flags: &["--kotlin-version"],
+    value_flags: &["--kotlin-version"],
+};
+
 /// `kotlin run`（官方 `RunCommand.kt:66-173`；`-m/-p/-v` 来自共享 option
 /// 助手 modulesOption/platformOptions/buildTypeOption）：`-m/--module`、
 /// `-p/--platform`、`-d/--device-id`、`--wait-for-debugger`（flag）、
