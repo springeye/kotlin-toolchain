@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.1.6] - 2026-12-21
+
 ### Added
 
 - **Extract a section into a new template** — with the cursor on a top-level
@@ -26,7 +30,7 @@ The Chinese version of this file lives in
   completion now also scans `.java` sources for `public static void main`
   and offers the Java class alongside the Kotlin `MainKt` candidates.
 - **Generate a keystore properties scaffold** — with the cursor in the
-  Android `signing:` settings, a "Generate keystore.properties" file action
+  Android `signing:` section, a "Generate keystore.properties" file action
   creates the official four-key scaffold (`storeFile`, `storePassword`,
   `keyAlias`, `keyPassword`, no real passwords) with a comment pointing to
   `kotlin tool generate-keystore` for creating the actual keystore.

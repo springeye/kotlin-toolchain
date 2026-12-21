@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.5"
+version = "0.1.6"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,44 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.6
+
+### English
+- More offline checks as you type: dozens of new diagnostics in `module.yaml`
+  and `project.yaml` catch invalid configuration earlier, using the official
+  wording — from wrong enum values and bad Maven coordinates to Android apps
+  missing `android.applicationId` and malformed `project.yaml` module lists.
+- Run Anything support: press Ctrl Ctrl and type `kotlin run -m <module>`
+  (or pick a suggested `kotlin test …` entry) to start the project's
+  run/test configurations right from the dialog.
+- Run/test icons in the editor gutter of `module.yaml`: the `product:` and
+  `test-settings:` lines show a marker that runs or tests that module
+  without leaving the file.
+- Extract a section into a new template: move a top-level section of
+  `module.yaml` into an applied template with one action.
+- Compose dependency sets can be completed in one step, and a wrong JVM
+  `mainClass` gets a one-click fix to the nearest scanned entry point.
+- Main-class completion now also finds Java entry points
+  (`public static void main`).
+- A "Generate keystore.properties" scaffold for Android signing, pointing at
+  the official keystore generation command for the real keystore.
+
+### 中文
+- 离线检查更多：`module.yaml` 与 `project.yaml` 新增数十项实时诊断，编辑时
+  即可提前发现非法配置，沿用官方文案——涵盖非法枚举值、错误 Maven 坐标、
+  Android 应用缺少 `android.applicationId`、`project.yaml` 模块列表格式
+  问题等。
+- Run Anything 支持：按 Ctrl Ctrl 输入 `kotlin run -m <模块>`（或选择
+  `kotlin test …` 候选项），直接在对话框里启动工程的 run/test 配置。
+- `module.yaml` 行号槽运行图标：`product:` 与 `test-settings:` 行显示
+  运行标记，点击即可运行或测试该模块，无需离开当前文件。
+- 抽取段为新模板：一键把 `module.yaml` 的顶层段移入新的 apply 模板。
+- Compose 依赖集可一步补齐；JVM `mainClass` 写错时一键修正为最近的
+  扫描入口类。
+- 主类补全现在也能发现 Java 入口（`public static void main`）。
+- Android signing 新增「Generate keystore.properties」脚手架，附注释指向
+  官方 keystore 生成命令。
+
 ## 0.1.5
 
 ### English
