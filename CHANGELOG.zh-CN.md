@@ -27,7 +27,7 @@
   jcmd —— `--` 之后的参数原样转发）、**klib 工具**（可选 `--kotlin-version`，`--` 后
   为工具参数）以及 **Xcode 集成**。所有选项先按官方选项表校验，再传给 CLI。
 
-- **依赖版本对齐解析结果** —— 当 CLI 报告依赖的声明版本被覆盖（BOM 或传递解析）时，
+- **依赖版本改为解析结果** —— 当 CLI 报告依赖的声明版本被覆盖（BOM 或传递解析）时，
   提供"Set dependency version here to match resolved version …"快速修复改写模块依赖；
   若版本来自版本目录条目，还提供"Set dependency version in catalog …"同步修改目录条目。
   解析版本取自 CLI 输出，绝不猜测。
@@ -53,8 +53,8 @@
   不再触发错误的坐标告警，本地模块引用（`./module`、`/module`）被识别为合法，
   SwiftPM 包的选项（`products`、`repository`、`version`）不再被报为未知键。
 - **Android 资源目录获得独立的项目树图标** —— 声明了 Android
-  product/平台的模块，其 `res/` 目录在项目视图中显示资源标记，对齐官方
-  Amper 的 Android 项目树装饰。
+  product/平台的模块，其 `res/` 目录在项目视图中显示资源标记，与官方
+  Amper 的 Android 项目树装饰一致。
 - **用不同版本新建 catalog 条目** —— 当依赖的内联版本与既有 catalog
   条目冲突时，新增快速修复可创建带版本后缀的 catalog 条目（如
   `ktor.client.core.v310`）并把依赖切换到该引用。
@@ -93,8 +93,8 @@
 
 - **Run Anything（`Ctrl Ctrl`）支持**——在 Run Anything 对话框输入
   `kotlin run -m <模块>`（或选择 `kotlin test -m app` 之类的候选项），
-  即可列出并启动本工程的 Toolchain run/test 配置。对齐官方 Amper 插件
-  的 Run Anything provider（help 命令 `kotlin`）。
+  即可列出并启动本工程的 Toolchain run/test 配置。与官方 Amper 插件
+  的 Run Anything provider 一致（help 命令 `kotlin`）。
 - **`module.yaml` 行号槽运行图标**——`product:` 行（及其 `type:` 子项）
   与 `test-settings:` 行现在会在编辑器行号槽显示运行图标；点击即可运行
   或测试该模块，无需离开当前文件。

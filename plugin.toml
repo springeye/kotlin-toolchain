@@ -43,7 +43,7 @@ change-notes = """
   另有 Android 签名属性空值校验与新的 YAML 结构检查（锚点/别名、类型标签、
   多文档、复合键等）。
 - 新增快速修复：把依赖版本改为解析结果（模块或版本目录）、升高/降低模块
-  JVM release 以对齐依赖、版本冲突时创建带版本后缀的 catalog 条目、按目录
+  JVM release 以匹配依赖、版本冲突时创建带版本后缀的 catalog 条目、按目录
   忽略「模块未登记」警告，以及一键打开文件所属的 Kotlin 工程。
 - Android `res/` 目录在项目树中获得独立图标；`module.yaml` 的 `plugins:`
   块每个插件名上方显示「跳转到插件 settings 类」透镜。

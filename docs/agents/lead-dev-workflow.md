@@ -39,7 +39,8 @@ not credentials: PR titles prefixed `[agent]`, the `internal-agent` label, and t
 - `cargo test` — all green
 - `cargo clippy` — no new warnings
 - User-facing changes: update README / CHANGELOG in both languages
-  (English master + `.zh-CN.md` twin)
+  (English master + `.zh-CN.md` twin); CHANGELOG wording must follow the
+  jargon ban in AGENTS.md (plain human language only)
 - Commits: English Conventional Commits (`feat:`/`fix:`/`docs:`/…) via
   `git commit -F <file>` (never long `-m`); run `git status` after EVERY commit —
   a known anomaly can write pre-commit workspace content back after a commit;
