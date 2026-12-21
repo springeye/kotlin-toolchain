@@ -5,6 +5,8 @@
 
 ## [未发布]
 
+## [0.1.7] - 2026-12-21
+
 ### 新增
 
 - **「Go to plugin settings class」行内透镜** —— 在 `module.yaml` 与模块模板里，

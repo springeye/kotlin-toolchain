@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-21
+
 ### Added
 
 - **"Go to plugin settings class" code lenses** — in `module.yaml` and module
