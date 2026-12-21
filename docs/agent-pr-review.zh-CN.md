@@ -16,7 +16,7 @@
 
 - 按目标仓库受信任版本的规则评审，每轮一次性反馈。评审与结论绑定当前 head SHA；发布前重新拉取 PR 并复核 head SHA。head 或影响结论的 base 变化后重新验证并复审；跟踪此前评审意见是否已解决。
 - **PR 验证 worktree**：默认位于 `<git-common-dir>/agent-patrol/pr-verify-worktree`，仅由 PR 巡检随 `prs.lock` 独占使用。严禁复用 Issue 写入 worktree 或 `workspace-write.lock`，也不得在主工作区检出或测试。以分离头指针检出 PR head；验证前后（含失败或上次中断残留）执行 `git reset --hard` 与 `git clean -fd` 清理构建/测试副产物，结束时保持 worktree 干净且为分离头指针。不得修改或推送作者代码。
-- **验证**：最低门禁为 `cargo test`（写作时基线 389 测全绿；报告实际结果），并按改动范围补跑 CI 等价检查：`cargo fmt --check`、`cargo clippy --all-targets`、schema 幂等 `python scripts/extract_schema_data.py --check`、wasm release 构建 `cargo build --release --target wasm32-wasip2`。记录命令或 Actions 链接、结果与缺口。除非明确授权，巡检不运行 `scripts/sync-install.ps1`。任何临时本地探针都不得进入 PR 分支。
+- **验证**：最低门禁为 `cargo test`（写作时基线 389 测全绿；报告实际结果），并按改动范围补跑 CI 等价检查：`cargo fmt --check`、`cargo clippy --all-targets`、schema 幂等 `python scripts/extract_schema_data.py --check`、工作流 lint（改动涉及 `.github/workflows/` 时：`actionlint` + `python scripts/lint_workflow_plumbing.py`）、wasm release 构建 `cargo build --release --target wasm32-wasip2`。记录命令或 Actions 链接、结果与缺口。除非明确授权，巡检不运行 `scripts/sync-install.ps1`。任何临时本地探针都不得进入 PR 分支。
 - **CI 失败**：绝不自动重跑、批准或取消工作流。核对当前 head SHA 的最新工作流运行；失败时读取 Actions 日志，必要时在 PR 验证 worktree 本地复现，并向维护者报告：head SHA、run 与 job 链接、失败步骤与日志摘录、可能原因（产品断言失败还是基础设施/临时故障）及建议下一步。决定权始终留给维护者。若工作流等待首次审批，报告并留给维护者审批。
 - **注册表 PR 处理**：评审注册表 diff 并监控其 CI、评审与合并状态；发现失败或问题时附链接与证据报告维护者。不得向注册表分支推送修复，也不得合并该 PR。
 
