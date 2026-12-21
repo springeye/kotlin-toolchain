@@ -194,6 +194,15 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.SPRINGEYE_GH_TOKEN }}
     steps:
+      # Checkout main (not the tag): the registry append script is maintained on
+      # main — bug fixes to scripts/registry_append.py land there, and tags are
+      # cut from main at release time anyway. Without this, $GITHUB_WORKSPACE is
+      # an empty dir and the append step fails (run 50805393105).
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
       - name: Check registry token
         run: |
           if [ -z "$GH_TOKEN" ]; then
