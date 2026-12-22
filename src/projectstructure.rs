@@ -1,13 +1,27 @@
-//! POC spike (parity #4 items 7–8, upstream l0ng-ai/openidea#12098 route):
-//! map the Kotlin Toolchain `module.yaml` model onto the host's Project
-//! Structure API (`Project::set_structure`, wit `openidea:plugin@1.24.0`
-//! project-structure interface) and expose a manual `kt-sync-structure`
-//! command that rebuilds and applies the contribution.
+//! Project Structure sync (parity #4 items 7–8, upstream
+//! l0ng-ai/openidea#12098 route): map the Kotlin Toolchain `module.yaml`
+//! model onto the host's Project Structure API (`Project::set_structure`,
+//! wit `openidea:plugin@1.24.0` project-structure interface) and apply it
+//! automatically: once on the first config-file open in a project (there is
+//! no `project-opened` event kind — wit events.wit variant list, so the
+//! first `file-opened` of a project.yaml/module.yaml stands in for it),
+//! and save-debounced (2 s, `host::schedule` re-arming one timer id) after
+//! each project.yaml/module.yaml save. The manual `kt-sync-structure`
+//! command stays as an explicit escape hatch.
 //!
 //! The mapping is a pure function over the same injected-read model the rest
 //! of the plugin uses (`model::read_project`), so it is unit-testable without
-//! a host; the wasm command wires `project.read_file` in and calls
+//! a host; the apply path wires `project.read_file` in and calls
 //! `Project::set_structure`.
+//!
+//! Module JDKs: wit module-settings.jdk must be "the path of a JDK
+//! `build.sdks(kind: "jdk")` lists, else `invalid`" — so JDK paths come from
+//! `Project::sdks` (API 1.21, requires the `build.read` capability). We
+//! match the module's `settings.jvm.jdk.version` against the listed JDK
+//! versions (prefer the active SDK); when nothing matches, `jdk` stays
+//! `None` and the language level keeps carrying the version. A rejected
+//! `set` retries once with the JDKs stripped (wit `set`: an unknown scope or
+//! JDK is `invalid` and changes nothing).
 //!
 //! Coverage (what wit Structure can express):
 //! - modules: path, jdk (from `settings.jvm.jdk.version`), language-level
@@ -19,9 +33,12 @@
 //!   kotlin-toolchain.toml mirrors `kotlin init` output). Platform variant
 //!   fragment folders (src@jvm, test@android …) are listed as extra roots.
 //! - excluded: none (module.yaml has no exclude key).
-//! - libraries: catalog/Maven dependencies are NOT mapped (the CLI resolves
-//!   them at build time; jar paths are unknown offline) — left as a TODO, see
-//!   `unmapped` in the returned report.
+//! - libraries: deliberately EMPTY (maintainer decision Q10): external
+//!   dependencies (Maven coordinates, `$catalog.*`/`$libs.*` refs) are NOT
+//!   mapped — a wit `library.classes` needs jar paths that only exist after
+//!   a build, which this static, offline mapping must not assume. Documented
+//!   as a known limitation in README and CHANGELOG; the gap analysis stays
+//!   in `unmapped`. TODO: map built jars once a build-status surface exists.
 //!
 //! Known expressiveness gaps collected for the upstream feedback list (see
 //! `MappingReport`): external Maven/catalog dependencies have no offline jar
@@ -32,7 +49,12 @@
 //! flat roots+modules list with no fragment/platform dimension.
 
 use crate::model::{ToolchainModule, read_project};
-use openidea_plugin::{ProjectStructure, StructureDependency, StructureLibrary, StructureModule};
+use openidea_plugin::{
+    NotificationAction, NotificationLevel, Project, ProjectStructure, SdkInfo, StructureDependency,
+    StructureLibrary, StructureModule,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 /// Everything the mapper learned while building one structure, for the
 /// command's user-facing report and the PR's coverage analysis.
@@ -45,6 +67,8 @@ pub struct MappingReport {
     pub test_roots: Vec<String>,
     /// Module-to-module dependency edges mapped (kind "module").
     pub module_deps: usize,
+    /// Modules whose `jdk` was filled with a `Project::sdks`-listed path.
+    pub jdk_modules: usize,
     /// Dependency items left unmapped, with the reason (catalog/Maven, BOM,
     /// platform-scoped fragments …). Feeds the upstream expressiveness list.
     pub unmapped: Vec<String>,
@@ -289,7 +313,13 @@ fn scope_and_exported(item: &str, test_scope: bool) -> (String, bool, String) {
 
 /// Build the Project Structure contribution for the Kotlin Toolchain project
 /// at `root`. `read` is the injected file reader used everywhere else.
-pub fn map_structure(root: &str, read: &dyn Fn(&str) -> Option<String>) -> MappingReport {
+/// `jdk_of` resolves a module to its `Project::sdks`-listed JDK path (see
+/// [`jdk_path_for`]); returning `None` leaves the wit `jdk` unset.
+pub fn map_structure_with_jdks(
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    jdk_of: &dyn Fn(&ToolchainModule, Option<&str>) -> Option<String>,
+) -> MappingReport {
     let root = root.trim_end_matches(['/', '\\']);
     let project = read_project(root, read);
     let mut report = MappingReport::default();
@@ -321,7 +351,11 @@ pub fn map_structure(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Mappi
         // cannot know statically; only kmp `platforms` are enumerated.
 
         // Module record.
-        let jdk = jdk_version_of(&text);
+        let jdk_version = jdk_version_of(&text);
+        let jdk_path = jdk_of(m, jdk_version.as_deref());
+        if jdk_path.is_some() {
+            report.jdk_modules += 1;
+        }
         let mut deps: Vec<StructureDependency> = Vec::new();
         for (item, test_scope) in dependency_items(&text) {
             match classify_dep(&item) {
@@ -355,8 +389,8 @@ pub fn map_structure(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Mappi
             } else {
                 m.path.replace('\\', "/")
             },
-            jdk: None, // JDK paths come from Project::sdks; POC leaves None.
-            language_level: jdk.clone(),
+            jdk: jdk_path,
+            language_level: jdk_version,
             dependencies: deps,
         });
     }
@@ -371,16 +405,265 @@ pub fn map_structure(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Mappi
         modules,
     };
     report.notes.push(format!(
-        "mapped {} modules, {} module dependencies; {} external dependency items unmapped (see PR analysis)",
+        "mapped {} modules, {} module dependencies, {} module JDK(s) resolved from Project::sdks; {} external dependency items unmapped (libraries stay empty: jars only exist post-build)",
         project.modules.len(),
         report.module_deps,
+        report.jdk_modules,
         report.unmapped.len()
     ));
     report
 }
 
+/// The pure `map_structure` entry (no JDK resolution): used by tests and any
+/// future caller that maps without a live project.
+#[cfg_attr(not(test), allow(dead_code))] // tests + future offline callers
+pub fn map_structure(root: &str, read: &dyn Fn(&str) -> Option<String>) -> MappingReport {
+    map_structure_with_jdks(root, read, &|_, _| None)
+}
+
+// --- JDK resolution (wit project-structure.module-settings.jdk) ---
+
+/// JDK SDKs visible to the host for `project` (wit workspace `build.sdks`
+/// with `kind: "jdk"`, API 1.21; requires the `build.read` capability).
+/// Empty on denial, untrusted projects or hosts older than 1.21: the module
+/// `jdk` then stays unset (graceful degrade, language level still carries
+/// the version).
+pub fn jdk_sdks(project: &Project) -> Vec<SdkInfo> {
+    project.sdks(Some("jdk")).unwrap_or_default()
+}
+
+/// Leading digit run of a version string ("17.0.10" → "17", "21" → "21";
+/// "" when the string does not start with a digit).
+fn major_of(version: &str) -> &str {
+    let end = version
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .map(char::len_utf8)
+        .sum();
+    &version[..end]
+}
+
+/// The major version of an SdkInfo ("17.0.10" → "17"); `None` when absent or
+/// not starting with digits.
+fn sdk_major(sdk: &SdkInfo) -> Option<&str> {
+    let v = sdk.version.as_deref()?;
+    let m = major_of(v);
+    (!m.is_empty()).then_some(m)
+}
+
+/// Pick the module JDK path for a `settings.jvm.jdk.version` value from the
+/// `Project::sdks(kind: "jdk")` list. wit project-structure: `jdk` must be
+/// "the path of a JDK `build.sdks(kind: "jdk")` lists, else `invalid`", so
+/// we never invent a path. Preference: an active SDK with a matching major
+/// version, any SDK with a matching major version, the active SDK, else a
+/// sole listed SDK. The SDK `home` is preferred (a directory), falling back
+/// to `path`.
+pub fn jdk_path_for(sdks: &[SdkInfo], version: Option<&str>) -> Option<String> {
+    if sdks.is_empty() {
+        return None;
+    }
+    let home_of = |s: &SdkInfo| s.home.clone().unwrap_or_else(|| s.path.clone());
+    if let Some(v) = version {
+        // A declared version that no listed JDK provides stays unresolved:
+        // claiming a different major JDK would mislead the host's model.
+        let major = major_of(v);
+        let matches = |s: &SdkInfo| sdk_major(s).is_some_and(|m| m == major);
+        if let Some(s) = sdks.iter().find(|s| s.active && matches(s)) {
+            return Some(home_of(s));
+        }
+        return sdks.iter().find(|s| matches(s)).map(home_of);
+    }
+    // No declared version: the active JDK, else a sole listed JDK.
+    if let Some(s) = sdks.iter().find(|s| s.active) {
+        return Some(home_of(s));
+    }
+    if sdks.len() == 1 {
+        return Some(home_of(&sdks[0]));
+    }
+    None
+}
+
+// --- Idempotent auto-sync state ---
+
+/// Last contribution applied per project root. wit `set` "replaces this
+/// plugin's contribution and applies it" on every call — re-applying
+/// identical data is wasted host work (roots/index rebuild), so identical
+/// structures are skipped locally. `ProjectStructure` derives `PartialEq`.
+fn last_applied() -> &'static Mutex<HashMap<String, ProjectStructure>> {
+    static LAST: OnceLock<Mutex<HashMap<String, ProjectStructure>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// True when `structure` is byte-equal to the last contribution applied for
+/// `root` (or when both are the empty structure — nothing to do).
+pub fn should_apply(root: &str, structure: &ProjectStructure) -> bool {
+    let last = last_applied().lock().unwrap();
+    match last.get(root) {
+        Some(prev) => prev != structure,
+        None => structure != &ProjectStructure::default(),
+    }
+}
+
+/// Record `structure` as the applied contribution for `root`.
+pub fn record_applied(root: &str, structure: &ProjectStructure) {
+    last_applied()
+        .lock()
+        .unwrap()
+        .insert(root.to_string(), structure.clone());
+}
+
+/// Roots whose open-time sync already ran this session (once per project).
+fn open_synced_roots() -> &'static Mutex<HashSet<String>> {
+    static SYNCED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SYNCED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// True when the open-time structure sync already ran for `root`.
+pub fn open_synced(root: &str) -> bool {
+    open_synced_roots().lock().unwrap().contains(root)
+}
+
+/// Mark the open-time structure sync as done for `root`.
+pub fn mark_open_synced(root: &str) {
+    open_synced_roots()
+        .lock()
+        .unwrap()
+        .insert(root.trim_end_matches(['/', '\\']).to_string());
+}
+
+/// Test hook: clear all sync state (statics are process-global).
+#[allow(dead_code)] // test-only; clippy sees lib tests in the same crate
+pub fn reset_sync_state_for_tests() {
+    last_applied().lock().unwrap().clear();
+    open_synced_roots().lock().unwrap().clear();
+}
+
+/// Test-only: the state statics are process-global, so tests that exercise
+/// them (here and in lib.rs) serialize on one lock.
+#[cfg(test)]
+pub(crate) fn sync_state_test_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Apply `structure` for `root` through `set`, skipping the call when
+/// identical data was already applied. On `invalid` — wit `set`: "an unknown
+/// scope or JDK is `invalid` and changes nothing" — retries once with the
+/// module JDKs stripped (an SDK list can go stale between probe and set).
+/// Returns `true` when a contribution was actually pushed.
+fn apply_with_degrade(
+    root: &str,
+    structure: &ProjectStructure,
+    set: &dyn Fn(&ProjectStructure) -> Result<(), openidea_plugin::Error>,
+) -> Result<bool, openidea_plugin::Error> {
+    if !should_apply(root, structure) {
+        return Ok(false);
+    }
+    match set(structure) {
+        Ok(()) => {}
+        Err(e) if structure.modules.iter().any(|m| m.jdk.is_some()) => {
+            eprintln!("[kc-structure] set rejected ({e}); retrying with module JDKs stripped");
+            let mut degraded = structure.clone();
+            for m in &mut degraded.modules {
+                m.jdk = None;
+            }
+            set(&degraded)?;
+            record_applied(root, &degraded);
+            return Ok(true);
+        }
+        Err(e) => return Err(e),
+    }
+    record_applied(root, structure);
+    Ok(true)
+}
+
+/// Rebuild and apply the structure contribution for one open project.
+/// Returns `(summary, applied)`; `applied == false` means the contribution
+/// was identical to what is already in place (skipped).
+pub fn apply_structure(project: &Project) -> Result<(String, bool), openidea_plugin::Error> {
+    let root = project
+        .root()
+        .map_err(|e| format!("reading project root: {e}"))?
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+    let sdks = jdk_sdks(project);
+    let read = |p: &str| project.read_file(&p.replace('\\', "/")).ok();
+    let report = map_structure_with_jdks(&root, &read, &|_, v| jdk_path_for(&sdks, v));
+    let set = |s: &ProjectStructure| project.set_structure(s);
+    let applied = apply_with_degrade(&root, &report.structure, &set)?;
+    let mut notes = report.notes.clone();
+    if !applied {
+        notes.push("structure unchanged, host contribution kept as is".into());
+    }
+    Ok((
+        format!(
+            "{} source roots, {} test roots, {} modules; {}",
+            report.structure.source_roots.len(),
+            report.structure.test_roots.len(),
+            report.structure.modules.len(),
+            notes.join("; ")
+        ),
+        applied,
+    ))
+}
+
+/// Apply the structure contribution to every open project (timer handler
+/// helper). Returns per-root summaries; failures are collected, not fatal —
+/// one broken project must not stop the others — and surface as a Warning
+/// balloon in the failing project's window (silent on success to avoid
+/// notification spam on every save).
+pub fn apply_all_projects() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for project in openidea_plugin::host::projects().unwrap_or_default() {
+        let Ok(root) = project.root() else {
+            continue;
+        };
+        match apply_structure(&project) {
+            Ok((summary, _)) => out.push((root, summary)),
+            Err(e) => {
+                eprintln!("[kc-structure] sync failed for {root}: {e}");
+                notify_auto_failure(&project, &e);
+            }
+        }
+    }
+    out
+}
+
+/// Failure-only balloon for the automatic sync paths (open-time +
+/// save-debounced). wit host.wit:114-119 `notify-project` (API 1.5): shows in
+/// the target project's window, with or without action buttons. Successes
+/// stay silent; the failure message names the manual command as the retry.
+fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
+    let _ = project.notify(
+        NotificationLevel::Warning,
+        "Kotlin Toolchain",
+        &format!(
+            "Automatic project structure sync failed: {e}. \
+             Run the 'Kotlin Toolchain: Sync Project Structure' command to retry."
+        ),
+        &[],
+    );
+}
+
+/// True when `project` looks like a Kotlin Toolchain project: a root
+/// `project.yaml`, or a root `module.yaml` (single-module layout), is
+/// readable. Anything else has no structure to map — the command says so
+/// instead of silently applying an empty contribution.
+fn is_toolchain_project(project: &Project) -> bool {
+    let Ok(root) = project.root() else {
+        return false;
+    };
+    let read = |p: &str| project.read_file(&p.replace('\\', "/")).ok();
+    read(&format!("{root}/project.yaml")).is_some()
+        || read(&format!("{root}/module.yaml")).is_some()
+}
+
 /// `kt-sync-structure` command body: rebuild the contribution from the
-/// project files and apply it live via `Project::set_structure`.
+/// project files and apply it live via `Project::set_structure` (also marks
+/// the project's open-time sync as done). Always shows a visible result
+/// balloon via `Project::notify` — wit host.wit:110-113 `notify` carries up
+/// to three command buttons; host.wit:114-119 `notify-project` (used here)
+/// targets the project's window and fails with `not-found` once it closed.
 pub fn sync_command(
     ctx: &openidea_plugin::Invocation,
 ) -> Result<Option<String>, openidea_plugin::Error> {
@@ -390,16 +673,58 @@ pub fn sync_command(
     let root = project
         .root()
         .map_err(|e| format!("reading project root: {e}"))?;
-    let read = |p: &str| project.read_file(&p.replace('\\', "/")).ok();
-    let report = map_structure(&root, &read);
-    project.set_structure(&report.structure)?;
-    let notes = report.notes.join("; ");
-    Ok(Some(format!(
-        "Project Structure applied: {} source roots, {} test roots, {} modules; {notes}",
-        report.structure.source_roots.len(),
-        report.structure.test_roots.len(),
-        report.structure.modules.len(),
-    )))
+    mark_open_synced(&root);
+    if !is_toolchain_project(&project) {
+        let message = "No Kotlin Toolchain project structure was found here \
+                       (no project.yaml and no root module.yaml) — nothing was applied.";
+        let _ = project.notify(NotificationLevel::Warning, "Kotlin Toolchain", message, &[]);
+        return Ok(Some(message.to_string()));
+    }
+    match apply_structure(&project) {
+        Ok((summary, applied)) => {
+            let state = if applied {
+                "Project structure synced"
+            } else {
+                "Project structure already up to date"
+            };
+            let body = format!(
+                "{state}: {} modules, {} source roots (libraries are not included — \
+                 they need built jars).",
+                module_count_of(&summary),
+                root_count_of(&summary, "source")
+            );
+            let _ = project.notify(
+                NotificationLevel::Info,
+                "Kotlin Toolchain",
+                &body,
+                &[NotificationAction::new("Sync again", "kt-sync-structure")],
+            );
+            Ok(Some(format!("{state}: {summary}")))
+        }
+        Err(e) => {
+            let body = format!("Project structure sync failed: {e}");
+            let _ = project.notify(NotificationLevel::Error, "Kotlin Toolchain", &body, &[]);
+            Err(e)
+        }
+    }
+}
+
+/// `N modules` count from an apply summary ("…, 2 modules; …").
+fn module_count_of(summary: &str) -> &str {
+    summary
+        .split(", ")
+        .find(|part| part.ends_with(" modules"))
+        .and_then(|part| part.split(' ').next())
+        .unwrap_or("?")
+}
+
+/// `M source roots` count from an apply summary ("2 source roots, …").
+fn root_count_of<'a>(summary: &'a str, kind: &str) -> &'a str {
+    summary
+        .split(", ")
+        .find(|part| part.starts_with(kind) && part.ends_with("roots"))
+        .and_then(|part| part.split(' ').next())
+        .unwrap_or("?")
 }
 
 #[cfg(test)]
@@ -574,5 +899,169 @@ mod tests {
         // Guard: the shared model helper stays reachable for future library
         // mapping work.
         assert!(!crate::model::parse_catalog_keys("dependencies: [$catalog.a]").is_empty());
+    }
+
+    fn sdk(name: &str, version: Option<&str>, home: Option<&str>, active: bool) -> SdkInfo {
+        SdkInfo {
+            kind: "jdk".into(),
+            name: name.into(),
+            path: format!("/jdks/{name}/bin/java"),
+            version: version.map(str::to_string),
+            source: "user".into(),
+            home: home.map(str::to_string),
+            active,
+        }
+    }
+
+    #[test]
+    fn jdk_path_matches_version_prefers_active_uses_home() {
+        let sdks = [
+            sdk("tem-11", Some("11.0.21"), Some("/jdks/11"), false),
+            sdk("graal-21", Some("21.0.3"), Some("/jdks/21"), true),
+        ];
+        // Major-version match wins; home (directory) preferred over path.
+        assert!(
+            jdk_path_for(&sdks, Some("17")).is_none(),
+            "17 does not match 11/21"
+        );
+        assert_eq!(jdk_path_for(&sdks, Some("21")), Some("/jdks/21".into()));
+        // A matching inactive SDK is still used when no active one matches.
+        let only11 = [sdk("tem-11", Some("11.0.21"), None, false)];
+        assert_eq!(
+            jdk_path_for(&only11, Some("11")),
+            Some("/jdks/tem-11/bin/java".into())
+        );
+        // No version given: the active JDK, else a sole SDK, else none.
+        assert_eq!(jdk_path_for(&sdks, None), Some("/jdks/21".into()));
+        let two_inactive = [
+            sdk("a", Some("11"), None, false),
+            sdk("b", Some("17"), None, false),
+        ];
+        assert_eq!(jdk_path_for(&two_inactive, None), None);
+        assert_eq!(jdk_path_for(&[], Some("17")), None);
+    }
+
+    #[test]
+    fn identical_structure_reapply_is_skipped() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        let st = ProjectStructure {
+            modules: vec![StructureModule {
+                path: "app".into(),
+                jdk: None,
+                language_level: Some("17".into()),
+                dependencies: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        // Never applied: non-empty structure must be applied once.
+        assert!(should_apply("/proj", &st));
+        let calls = std::cell::RefCell::new(0u32);
+        let set = |_s: &ProjectStructure| {
+            *calls.borrow_mut() += 1;
+            Ok(())
+        };
+        assert!(apply_with_degrade("/proj", &st, &set).unwrap());
+        assert_eq!(*calls.borrow(), 1);
+        // Identical re-apply is skipped locally (the host re-applies and
+        // rebuilds roots/index on every set, so identical data is not pushed).
+        assert!(!apply_with_degrade("/proj", &st, &set).unwrap());
+        assert_eq!(*calls.borrow(), 1);
+        // A change re-applies.
+        let mut changed = st.clone();
+        changed.modules[0].language_level = Some("21".into());
+        assert!(apply_with_degrade("/proj", &changed, &set).unwrap());
+        assert_eq!(*calls.borrow(), 2);
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn rejected_set_with_jdk_retries_stripped() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        let st = ProjectStructure {
+            modules: vec![StructureModule {
+                path: ".".into(),
+                jdk: Some("/stale/jdk".into()),
+                language_level: Some("17".into()),
+                dependencies: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let seen: std::sync::Mutex<Vec<ProjectStructure>> = std::sync::Mutex::new(Vec::new());
+        let set = |s: &ProjectStructure| {
+            let mut all = seen.lock().unwrap();
+            if s.modules.iter().any(|m| m.jdk.is_some()) {
+                // wit set: an unknown JDK is `invalid` and changes nothing.
+                return Err("invalid: /stale/jdk".into());
+            }
+            all.push(s.clone());
+            Ok(())
+        };
+        assert!(apply_with_degrade("/proj", &st, &set).unwrap());
+        let applied = seen.into_inner().unwrap();
+        assert_eq!(applied.len(), 1, "only the stripped retry landed");
+        assert_eq!(applied[0].modules[0].jdk, None);
+        assert_eq!(applied[0].modules[0].language_level.as_deref(), Some("17"));
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn empty_structure_is_never_pushed_and_clears_only_after_apply() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        assert!(!should_apply("/none", &ProjectStructure::default()));
+        let calls = std::cell::RefCell::new(0u32);
+        let set = |_s: &ProjectStructure| {
+            *calls.borrow_mut() += 1;
+            Ok(())
+        };
+        assert!(!apply_with_degrade("/none", &ProjectStructure::default(), &set).unwrap());
+        assert_eq!(*calls.borrow(), 0);
+        // After a real contribution, reverting the config to empty must push
+        // the empty structure once (wit set: an empty structure clears it).
+        record_applied(
+            "/gone",
+            &ProjectStructure {
+                modules: vec![StructureModule {
+                    path: ".".into(),
+                    jdk: None,
+                    language_level: None,
+                    dependencies: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(apply_with_degrade("/gone", &ProjectStructure::default(), &set).unwrap());
+        assert_eq!(*calls.borrow(), 1);
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn map_structure_fills_jdk_via_resolver() {
+        set_files(&[
+            ("project.yaml", "modules: [//app]\n"),
+            (
+                "app/module.yaml",
+                "product: jvm/app\nsettings:\n  jvm:\n    jdk:\n      version: 17\n",
+            ),
+        ]);
+        let sdks = [sdk("tem-17", Some("17.0.10"), Some("/jdks/17"), true)];
+        let read_fn = abs_read as fn(&str) -> Option<String>;
+        let report = map_structure_with_jdks("/proj", &read_fn, &|_m, v| jdk_path_for(&sdks, v));
+        assert_eq!(report.jdk_modules, 1);
+        assert_eq!(report.structure.modules[0].jdk.as_deref(), Some("/jdks/17"));
+        assert_eq!(
+            report.structure.modules[0].language_level.as_deref(),
+            Some("17")
+        );
+        // Without resolvable JDKs the module jdk stays unset (degrade).
+        let report = map_structure_with_jdks("/proj", &read_fn, &|_m, v| jdk_path_for(&[], v));
+        assert_eq!(report.jdk_modules, 0);
+        assert_eq!(report.structure.modules[0].jdk, None);
+        assert_eq!(
+            report.structure.modules[0].language_level.as_deref(),
+            Some("17")
+        );
     }
 }

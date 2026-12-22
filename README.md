@@ -35,6 +35,7 @@ plugin itself does no compiler integration (see
 ### Managing the project
 
 - **Kotlin Modules tool window** — the project's module tree at a glance.
+- **Project Structure sync** — the IDE's Project Structure view shows the Kotlin Toolchain model without any action: source/test roots, module JDKs and module-to-module dependencies are applied when you first open a config file and refreshed 2 seconds after each `project.yaml` / `module.yaml` save. The `Kotlin Toolchain: Sync Project Structure` command stays for on-demand use and always shows a result notification (success with counts, a clear "nothing was applied" message when the open project is not a Kotlin Toolchain project, or the failure reason). Known limitation: external libraries (Maven coordinates, `$catalog.*` references) are not listed in Project Structure — their jar files only exist after a build, which the offline mapping cannot assume. The module JDK is resolved from the JDKs the IDE knows about; when none matches, it stays unset and the module's declared JDK version still shows as the language level.
 - **Project icons** — platform icons per module directory, toolchain logos on config files.
 - **CLI commands** — Build (with the official `-m`/`-p`/`-v` option table), Check, Clean, Package, Publish (with `-m` and `--transitive`/`--non-transitive`), Convert Project, Jaeger, Generate Keystore, the hidden `kotlin task`, Run and Test with the full official option tables, the six `kotlin show` reports, and the rest of the `kotlin` CLI, callable from the IDE.
 
@@ -144,6 +145,8 @@ Declared in `plugin.toml`, requested at install time:
 | --- | --- |
 | `project.read` (required) | Reading `project.yaml` / `module.yaml` / `libs.versions.toml` and project files for completion, navigation, diagnostics, project detection |
 | `project.write` (required) | Creating/modifying files inside the opened project |
+| `project.structure` (required) | Contributing the Kotlin Toolchain project model (source/test roots, modules, JDKs, module dependencies) to the IDE's Project Structure; the contribution lives in memory only and disappears when the plugin is disabled or uninstalled |
+| `build.read` (required) | Read-only probe of the JDKs the IDE knows about, so each module's JDK in the Project Structure contribution is a real, IDE-listed JDK; when the probe is unavailable the module JDK stays unset (graceful degrade) |
 | `process:kotlin` (required) | Running the Kotlin Toolchain CLI subprocess (`run`, `test`, `build`, `check`, `package`, …) |
 | `events` (required) | Reacting to configuration-file changes and project lifecycle |
 | `storage` (required) | Persisting published-diagnostics state between runs |

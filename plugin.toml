@@ -241,12 +241,19 @@ wasm = "dist/plugin.wasm"
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").
 [capabilities]
-required = ["project.read", "project.write", "project.structure", "process:kotlin", "events", "storage"]
-# project.structure（API 1.24，POC spike）：Kotlin Toolchain 工程模型经
+required = ["project.read", "project.write", "project.structure", "build.read", "process:kotlin", "events", "storage"]
+# project.structure（API 1.24）：Kotlin Toolchain 工程模型经
 # Project::set_structure 贡献到宿主 Project Structure（roots/模块 JDK/模块
 # 依赖）。官方 JetBrains 插件同路线（上游 #12098 裁定）；贡献只存内存、
-# 不写 .openidea/settings.toml，随插件停用移除。POC 阶段仅 kt-sync-structure
-# 命令手动触发。
+# 不写 .openidea/settings.toml，随插件停用移除。自动触发：项目内首次打开
+# 配置文件时应用一次 + project.yaml/module.yaml 保存后 2 秒去抖重应用
+# （wit events 无 project-opened 事件，以 file-opened 订阅代之）；
+# kt-sync-structure 命令仍可手动触发。外部依赖（Maven 坐标/$catalog 引用）
+# 不映射为 libraries：jar 路径只有构建后才存在（维护者裁定 Q10，见
+# README 已知限制）。
+# build.read（API 1.21）：Project::sdks(kind: "jdk") 只读探测宿主已装 JDK，
+# 为 wit module-settings.jdk 提供合法路径（非 build.sdks 列出的路径会被
+# 宿主以 invalid 拒绝整次贡献）。探测失败时模块 jdk 留空并降级。
 # LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
 # （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
 # 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
@@ -625,13 +632,13 @@ id = "kt-new-module"
 title = "Kotlin Toolchain: New Module From Template"
 category = "Kotlin Toolchain"
 
-# POC spike（API 1.24 project.structure）：从 project.yaml/module.yaml 重建
-# 工程结构（source/test roots、模块 JDK 与模块间依赖）并经
-# Project::set_structure 实时应用到宿主 Project Structure。手动触发；
-# 自动 sync 是后续正式实现。映射与表达力缺口见 src/projectstructure.rs。
+# Project Structure sync（API 1.24 project.structure，自动）：项目内首次
+# 打开 project.yaml/module.yaml 应用一次，保存后 2 秒去抖重应用；本命令
+# 保留为手动触发口。libraries 留空（jar 需构建产物，已知限制）；
+# 映射与表达力缺口见 src/projectstructure.rs。
 [[contributes.commands]]
 id = "kt-sync-structure"
-title = "Kotlin Toolchain: Sync Project Structure (POC)"
+title = "Kotlin Toolchain: Sync Project Structure"
 category = "Kotlin Toolchain"
 
 # P10-W2C/D1-3：`kotlin new <project-path> [脚手架选项…]` 薄封装
