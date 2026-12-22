@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.7"
+version = "0.1.8"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,40 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.8
+
+### English
+- Project Structure fills in on its own: when you open, focus or save a
+  configuration file — including a config file tab the IDE restored after a
+  restart — the Project Structure view shows the Kotlin Toolchain model
+  (source and test folders, modules and module dependencies). Every sync that
+  applies changes shows a notification with the counts; the
+  `Kotlin Toolchain: Sync Project Structure` command still works on demand
+  and always shows a result.
+- Module JDKs in Project Structure are filled in when you grant the optional
+  build-information permission (`build.read`). Without it, those lines stay
+  empty and everything else works the same.
+- The plugin wakes up for configuration-file events right after a restart, so
+  background checks and structure refreshes keep working without running a
+  command first.
+- Module dependencies written with scope suffixes (`: exported`,
+  `: compile-only`, `: runtime-only`) now point at the right module, and a
+  failure during the automatic sync when a project opens now shows a warning
+  notification with the reason instead of failing silently.
+
+### 中文
+- Project Structure 视图自动填充：打开、聚焦或保存配置文件时（包括 IDE 重启
+  后恢复的配置文件页签），Project Structure 视图即呈现 Kotlin Toolchain 工程
+  模型（source/test 目录、模块与模块依赖）。每次真正应用了变更的同步都会弹出
+  带统计数字的通知；`Kotlin Toolchain: Sync Project Structure` 命令仍可随时
+  手动执行，并总会显示结果通知。
+- 授予可选的构建信息读取权限（`build.read`）后，Project Structure 中的模块
+  JDK 会一并填入；不授予时这些行留空，其余功能不受影响。
+- 插件在重启后也会直接响应配置文件事件，后台检查与结构刷新无需先执行命令。
+- 带作用域后缀（`: exported`、`: compile-only`、`: runtime-only`）的模块依赖
+  现在会指向正确的模块；打开项目时自动同步若失败，会弹出带原因的警告通知，
+  不再静默失败。
+
 ## 0.1.7
 
 ### English
@@ -249,7 +283,7 @@ activation = ["on-event:editor-focused", "on-event:file-opened", "on-event:file-
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").
 [capabilities]
-required = ["project.read", "project.write", "project.structure", "build.read", "process:kotlin", "events", "storage"]
+required = ["project.read", "project.write", "project.structure", "process:kotlin", "events", "storage"]
 # project.structure（API 1.24）：Kotlin Toolchain 工程模型经
 # Project::set_structure 贡献到宿主 Project Structure（roots/模块 JDK/模块
 # 依赖）。官方 JetBrains 插件同路线（上游 #12098 裁定）；贡献只存内存、
@@ -260,9 +294,11 @@ required = ["project.read", "project.write", "project.structure", "build.read", 
 # kt-sync-structure 命令仍可手动触发。外部依赖（Maven 坐标/$catalog 引用）
 # 不映射为 libraries：jar 路径只有构建后才存在（维护者裁定 Q10，见
 # README 已知限制）。
-# build.read（API 1.21）：Project::sdks(kind: "jdk") 只读探测宿主已装 JDK，
-# 为 wit module-settings.jdk 提供合法路径（非 build.sdks 列出的路径会被
-# 宿主以 invalid 拒绝整次贡献）。探测失败时模块 jdk 留空并降级。
+# build.read（API 1.21，可选）：Project::sdks(kind: "jdk") 只读探测宿主已装
+# JDK，为 wit module-settings.jdk 提供合法路径（非 build.sdks 列出的路径会被
+# 宿主以 invalid 拒绝整次贡献）。未授权时 Project::sdks 返回 denied 错误，
+# jdk_sdks 以空列表降级（模块 jdk 留空，语言级别仍携带版本）；其余结构同步
+# 功能不受影响，因此 0.1.7 升级无需强制新增授权。
 # LSP-first 语义（计划二 Task 4）：可信工程内的宿主 language server 查询
 # （lsp_definition/lsp_hover_info 等，API 1.21）。可选授权：工程不授或不可信
 # 时 definition/hover 静默落自研正则路线（降级语义见 README「能力说明」）。
@@ -280,7 +316,7 @@ required = ["project.read", "project.write", "project.structure", "build.read", 
 # 稳定模板（官方 latestKnownVersion 回退语义），其余功能不受影响。沙箱无
 # 宿主环境读取能力，官方的 KOTLIN_CLI_DOWNLOAD_ROOT 覆盖对插件取数不生效
 # （该变量仍由生成的 wrapper 脚本本体在 CLI 自举时读取，行为不变）。
-optional = ["code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com"]
+optional = ["build.read", "code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com"]
 
 # New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
 # the host's built-in generators/*.toml schema and mirrors the official

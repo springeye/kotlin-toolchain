@@ -6201,6 +6201,46 @@ mod ignore_module_tests {
         assert_eq!(mock.project_notifications().len(), 1);
     }
 
+    /// 可选 build.read 未授权时 Project::sdks 返回 denied（SDK
+    /// crates/ide-plugin/src/wit_host.rs 的 require(Capability::BuildRead)），
+    /// jdk_sdks 必须降级为空列表：结构贡献照常应用，模块 jdk 留空，
+    /// 语言级别仍携带 module.yaml 声明的 JDK 版本。
+    #[test]
+    fn structure_sync_degrades_when_build_read_not_granted() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        projectstructure::reset_sync_state_for_tests();
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-nobuildread"));
+        mock.add_file("/p-nobuildread/project.yaml", "modules:\n  - //app\n");
+        mock.add_file(
+            "/p-nobuildread/app/module.yaml",
+            "product: jvm/app\nsettings:\n  jvm:\n    jdk:\n      version: 17\n",
+        );
+        // A listed JDK would be picked if Project::sdks succeeded; without
+        // the grant it must be denied and treated as an empty SDK list.
+        mock.set_sdks(vec![jdk("tem-17", Some("17.0.10"), Some("/jdks/17"), true)]);
+        let proj = mock.invocation().project().unwrap();
+        assert!(matches!(
+            proj.sdks(Some("jdk")),
+            Err(openidea_plugin::Error::Denied(_))
+        ));
+        let (_, applied) = projectstructure::apply_structure(&proj).unwrap();
+        assert!(applied, "structure still applies without build.read");
+        let st = mock.project_structure().expect("structure applied");
+        assert_eq!(st.modules.len(), 1);
+        assert_eq!(st.modules[0].path, "app");
+        assert_eq!(st.modules[0].jdk, None, "module JDK degrades to unset");
+        assert_eq!(st.modules[0].language_level.as_deref(), Some("17"));
+        assert_eq!(st.source_roots, vec!["app/src".to_string()]);
+        projectstructure::reset_sync_state_for_tests();
+    }
+
     /// 宿主重启后恢复配置页签：不会触发 file-opened，但前端在启动/活动编辑器
     /// 变化时上报 editor-focused（bridge.ts:53-65 → plugin_set_active_file →
     /// WorkbenchEvent::EditorFocused）。activate 订阅该事件，聚焦恢复的
