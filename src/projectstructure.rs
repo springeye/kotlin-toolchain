@@ -243,14 +243,21 @@ enum DepKind {
     External(&'static str),
 }
 
+/// Module ref text after the `module:` / `//` prefix, with any official
+/// scope/export suffix (`: exported`, `: compile-only`, `: runtime-only`,
+/// with or without a following space) dropped: module names cannot contain
+/// ':', so the target is the part before the first ':'.
+fn dep_target(rest: &str) -> String {
+    rest.split(':').next().unwrap_or(rest).trim().to_string()
+}
+
 fn classify_dep(item: &str) -> DepKind {
     let item = item.trim();
     if let Some(m) = item.strip_prefix("module:") {
-        return DepKind::Module(m.trim().trim_end_matches(':').to_string());
+        return DepKind::Module(dep_target(m));
     }
     if let Some(m) = item.strip_prefix("//") {
-        let m = m.split_whitespace().next().unwrap_or(m);
-        return DepKind::Module(m.trim().to_string());
+        return DepKind::Module(dep_target(m));
     }
     if item.starts_with("$catalog.") || item.starts_with("$libs.") {
         return DepKind::External("catalog reference");
@@ -648,7 +655,7 @@ pub fn notify_auto_success(project: &Project, summary: &str) {
 /// save-debounced). wit host.wit:114-119 `notify-project` (API 1.5): shows in
 /// the target project's window, with or without action buttons. The failure
 /// message names the manual command as the retry.
-fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
+pub fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
     let _ = project.notify(
         NotificationLevel::Warning,
         "Kotlin Toolchain",
@@ -915,6 +922,54 @@ mod tests {
         assert_eq!(scope, "runtime");
         let (scope, _, _) = scope_and_exported("module:lib", true);
         assert_eq!(scope, "test");
+    }
+
+    /// Dogfood regression (2026-12-22): official scope/export suffixes
+    /// (`//dsm-sdk: exported`) and no-space forms (`module:shared:exported`)
+    /// must yield the bare module name, never a trailing ':'.
+    #[test]
+    fn dependency_targets_strip_scope_suffixes() {
+        let cases = [
+            ("//dsm-sdk: exported", "dsm-sdk"),
+            ("//dsm-sdk: compile-only", "dsm-sdk"),
+            ("//dsm-sdk: runtime-only", "dsm-sdk"),
+            ("//dsm-sdk", "dsm-sdk"),
+            ("module:shared:exported", "shared"),
+            ("module:shared: exported", "shared"),
+            ("module:shared", "shared"),
+        ];
+        for (item, want) in cases {
+            match classify_dep(item) {
+                DepKind::Module(name) => assert_eq!(name, want, "{item}"),
+                DepKind::External(reason) => panic!("{item} classified external: {reason}"),
+            }
+        }
+        // End to end: targets resolve to the module folders, not "dsm-sdk:".
+        let r = report_for(&[
+            ("project.yaml", "modules: [//app, //shared, //dsm-sdk]\n"),
+            (
+                "app/module.yaml",
+                "product: jvm/app\ndependencies:\n  - //shared: exported\n  - //dsm-sdk: exported\n",
+            ),
+            (
+                "shared/module.yaml",
+                "product: kmp/lib\ndependencies:\n  - module:dsm-sdk:exported\n",
+            ),
+            ("dsm-sdk/module.yaml", "product: jvm/lib\n"),
+        ]);
+        let app = &r.structure.modules[0];
+        assert_eq!(app.dependencies[0].target, "shared");
+        assert_eq!(app.dependencies[0].scope, "compile");
+        assert!(app.dependencies[0].exported);
+        assert_eq!(app.dependencies[1].target, "dsm-sdk");
+        assert!(app.dependencies[1].exported);
+        let shared = &r.structure.modules[1];
+        assert_eq!(shared.dependencies[0].target, "dsm-sdk");
+        assert!(
+            !r.notes.iter().any(|n| n.contains("names no known module")),
+            "{:?}",
+            r.notes
+        );
     }
 
     #[test]
