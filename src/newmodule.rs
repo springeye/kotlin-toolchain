@@ -22,6 +22,7 @@
 use openidea_plugin::{Error, Invocation, PickItem, host};
 
 /// plugin.toml `[[contributes.commands]]` 的对应 id（声明一致性测试钉住）。
+#[cfg(test)]
 pub const COMMAND_ID: &str = "kt-new-module";
 
 /// 官方 UI 顺序的 7 个模板：

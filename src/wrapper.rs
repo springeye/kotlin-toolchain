@@ -151,7 +151,7 @@ pub fn detect(root: &str, read: &dyn Fn(&str) -> Option<String>) -> Detection {
 }
 
 /// The file action that adds the missing wrapper scripts (data mode: the
-/// listing carries only the title/data; [`add_wrapper_operations`]
+/// listing carries only the title/data; [`add_wrapper_operations_with`]
 /// materializes the create operations when the user picks it).
 pub fn add_wrapper_action() -> FileAction {
     FileAction {
@@ -168,6 +168,7 @@ pub fn add_wrapper_action() -> FileAction {
 /// The create operations for [`add_wrapper_action`], one per script in
 /// `missing` — never touching an existing file (`FileOperation::Create`
 /// fails instead, and one failed step rolls back the whole action).
+#[cfg(test)]
 pub fn add_wrapper_operations(missing: &[&str]) -> Vec<FileOperation> {
     add_wrapper_operations_with(missing, &|rel| {
         if rel == WRAPPER_BAT_PATH {

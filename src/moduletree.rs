@@ -150,6 +150,7 @@ pub fn module_yaml_of(key: &str, root: &str) -> Option<String> {
 /// 构建只读树：根（项目名）→ 应用模块直接挂根，库模块（kmp/lib、jvm/lib）
 /// 挂 Libraries 分组（官方形态；分组仅在有库模块时出现）。全展开——阶段一
 /// 语义的包装（无依赖子节点、无收起态），既有测试的稳定入口。
+#[cfg(test)]
 pub fn tree_items(p: &ToolchainProject) -> Vec<openidea_plugin::views::TreeItem> {
     let expanded: HashSet<String> = p
         .modules

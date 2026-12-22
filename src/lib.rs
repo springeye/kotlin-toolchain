@@ -367,6 +367,11 @@ const STRUCT_SAVE_DEBOUNCE_MS: u32 = 2000;
 /// Open-time apply delay (wit schedule: 250 ms minimum).
 const STRUCT_OPEN_DELAY_MS: u32 = 250;
 
+/// Per-navigation `[kc-def]` debug logging for definition lookups.
+/// Set to `true` (temporarily) to log every go-to-definition in the host
+/// log; left `false` so normal builds stay silent.
+const DEBUG_NAV_LOGS: bool = false;
+
 /// True when `path` names a structure-relevant config file
 /// (project.yaml / module.yaml, any directory).
 fn touches_structure(path: &str) -> bool {
@@ -716,13 +721,15 @@ impl Providers for Main {
             // 用；空集/不可用（无 code.semantics、无 server）落自研正则路线。
             let handle = host::project_of(&doc.path);
             let locs = kotlinnav::definition_at_lsp(handle.as_ref(), &doc.path, &doc.text, at);
-            eprintln!(
-                "[kc-def] path={} at={}:{} kotlin hit={}",
-                doc.path,
-                at.line,
-                at.character,
-                locs.is_some()
-            );
+            if DEBUG_NAV_LOGS {
+                eprintln!(
+                    "[kc-def] path={} at={}:{} kotlin hit={}",
+                    doc.path,
+                    at.line,
+                    at.character,
+                    locs.is_some()
+                );
+            }
             return locs.into_iter().collect();
         }
         if !is_amper_file(doc) {
@@ -744,14 +751,16 @@ impl Providers for Main {
                     .collect()
             }
         };
-        eprintln!(
-            "[kc-def] path={} at={}:{} yaml locs={} first={}",
-            doc.path,
-            at.line,
-            at.character,
-            locs.len(),
-            locs.first().map(|l| l.path.as_str()).unwrap_or("-")
-        );
+        if DEBUG_NAV_LOGS {
+            eprintln!(
+                "[kc-def] path={} at={}:{} yaml locs={} first={}",
+                doc.path,
+                at.line,
+                at.character,
+                locs.len(),
+                locs.first().map(|l| l.path.as_str()).unwrap_or("-")
+            );
+        }
         locs
     }
 }
