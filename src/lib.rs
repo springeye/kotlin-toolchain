@@ -115,8 +115,9 @@ mod projectstructure;
 mod newmodule;
 
 use openidea_plugin::{
-    Context, Error, Event, ExecutionConfigurations, Invocation, Location, NotificationLevel,
-    Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range, TestResults, TextEdit,
+    Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
+    NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
+    TestResults, TextEdit,
     diagnostics::DiagnosticsProvider,
     host,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
@@ -354,13 +355,19 @@ const DIAG_DEBOUNCE_MS: u32 = 2000;
 /// Project Structure auto-sync (parity #4 items 7–8): the config files whose
 /// save re-applies the structure contribution (project.yaml/module.yaml only;
 /// toml/catalog changes don't affect the structure model). Glob-subscribed
-/// on `file-opened` too — wit events has no `project-opened` kind (the
-/// variant list: file-opened, file-saved, editor-focused, …), so the first
-/// config-file open in a project stands in for the open trigger.
+/// on `file-opened` too — wit events has no `project-opened` kind
+/// (events.wit:18-27 variant list: file-opened, file-saved, editor-focused, …),
+/// so the first config-file open in a project stands in for the open trigger.
+/// A restored session fires no `file-opened` for re-opened tabs, so
+/// `editor-focused` on a config file is the second open trigger:
+/// `subscribe-paths` accepts only file-opened/file-saved/files-changed/
+/// document-changed (events.wit:82-87, crates/ide-host/src/plugins/
+/// event_paths.rs:35-39), so that event is subscribed unfiltered and filtered
+/// in the handler by `touches_structure`.
 const STRUCT_SAVE_GLOBS: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
 /// Timer id: save-debounced structure re-apply (re-armed per save burst).
 pub const STRUCT_SAVE_TIMER_ID: &str = "kt-structure-save";
-/// Timer id: one-time structure apply on the first config-file open.
+/// Timer id: one-time structure apply on the first config-file open/focus.
 pub const STRUCT_OPEN_TIMER_ID: &str = "kt-structure-open";
 /// Save debounce for the structure re-apply (maintainer decision Q1: 2 s).
 const STRUCT_SAVE_DEBOUNCE_MS: u32 = 2000;
@@ -378,6 +385,31 @@ fn touches_structure(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let file = normalized.rsplit('/').next().unwrap_or("");
     file == "module.yaml" || file == "project.yaml"
+}
+
+/// Arms the one-time open-time structure sync for the project containing the
+/// config file `path` (project.yaml/module.yaml), unless that project already
+/// synced this session. Shared by the `file-opened` and `editor-focused`
+/// triggers; the 250 ms timer keeps the host call budget (wit events.schedule:
+/// 250 ms minimum) and applies in the timer arm under a status-bar task
+/// (60 s background budget).
+fn arm_structure_open_sync(path: &str) {
+    for project in host::projects().unwrap_or_default() {
+        let Ok(root) = project.root() else {
+            continue;
+        };
+        let in_root = {
+            let path = path.replace('\\', "/");
+            let root_cmp = root.replace('\\', "/");
+            path.starts_with(&format!("{}/", root_cmp.trim_end_matches('/')))
+        };
+        if in_root
+            && !projectstructure::open_synced(&root)
+            && let Err(e) = host::schedule(STRUCT_OPEN_TIMER_ID, STRUCT_OPEN_DELAY_MS)
+        {
+            eprintln!("[kc-structure] schedule open sync failed: {e}");
+        }
+    }
 }
 
 /// Event-driven CLI diagnostic forwarder (F6): runs inside the timer event
@@ -1911,6 +1943,17 @@ impl Plugin for Main {
         // applies the contribution once (wit events has no project-opened
         // kind; file-opened supports path globs, wit events.subscribe-paths).
         let _ = host::subscribe_paths("file-opened", &STRUCT_SAVE_GLOBS);
+        // Restored-session open trigger: the host restores tabs without firing
+        // `file-opened`, but the workbench reports the active editor path at
+        // startup and on every active-editor change (frontend trackActiveFile,
+        // src/features/plugins/bridge.ts:53-65) -> plugin_set_active_file
+        // (crates/ide-host/src/plugins/commands.rs:270-281) ->
+        // WorkbenchEvent::EditorFocused (crates/ide-host/src/plugins/mod.rs:
+        // 2462-2466). subscribe-paths rejects editor-focused (event_paths.rs:
+        // 35-39), so subscribe unfiltered; handle_events filters config files.
+        // plugin.toml declares `on-event:editor-focused` so the event reaches
+        // the plugin before first activation after a restart (events.wit:29-31).
+        let _ = host::subscribe(EventKind::EditorFocused);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
@@ -1981,23 +2024,16 @@ impl Plugin for Main {
                 Event::FileOpened(path) if touches_structure(path) => {
                     // Open-time apply (Q1): once per project session, armed by
                     // the first project.yaml/module.yaml open. wit events has
-                    // no project-opened kind, so this stands in for it.
-                    for project in host::projects().unwrap_or_default() {
-                        let Ok(root) = project.root() else {
-                            continue;
-                        };
-                        let in_root = {
-                            let path = path.replace('\\', "/");
-                            path.starts_with(&format!("{}/", root.trim_end_matches(['/', '\\'])))
-                        };
-                        if in_root
-                            && !projectstructure::open_synced(&root)
-                            && let Err(e) =
-                                host::schedule(STRUCT_OPEN_TIMER_ID, STRUCT_OPEN_DELAY_MS)
-                        {
-                            eprintln!("[kc-structure] schedule open sync failed: {e}");
-                        }
-                    }
+                    // no project-opened kind, so config-file opens stand in
+                    // for it.
+                    arm_structure_open_sync(path);
+                }
+                Event::EditorFocused(Some(path)) if touches_structure(path) => {
+                    // Restored-session open trigger: the host restores tabs
+                    // without firing `file-opened`; focusing a restored
+                    // project.yaml/module.yaml (active editor at startup)
+                    // still delivers `editor-focused` with that path.
+                    arm_structure_open_sync(path);
                 }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
                     // One-time apply per project (roots not yet synced).
@@ -6163,6 +6199,113 @@ mod ignore_module_tests {
         m.handle_events(std::slice::from_ref(&open), &mock.invocation());
         assert!(!mock.timers().contains_key(STRUCT_OPEN_TIMER_ID));
         assert_eq!(mock.project_notifications().len(), 1);
+    }
+
+    /// 宿主重启后恢复配置页签：不会触发 file-opened，但前端在启动/活动编辑器
+    /// 变化时上报 editor-focused（bridge.ts:53-65 → plugin_set_active_file →
+    /// WorkbenchEvent::EditorFocused）。activate 订阅该事件，聚焦恢复的
+    /// 配置文件即武装一次性同步；同一工程再次聚焦不再触发（已同步缓存）。
+    #[test]
+    fn structure_restored_session_focus_syncs_without_file_opened() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-restore"));
+        mock.add_file("/p-restore/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-restore/app/module.yaml", "product: jvm/app\n");
+        mock.set_sdks(vec![jdk("tem-17", Some("17.0.10"), Some("/jdks/17"), true)]);
+        let mut m = Main::default();
+        m.activate(&mock.context("springeye.kotlin-toolchain"))
+            .unwrap();
+        assert!(
+            mock.subscriptions().contains(&EventKind::EditorFocused),
+            "activate subscribes editor-focused for the restored-session trigger"
+        );
+        // Restore scenario: project open + focused config editor, NO FileOpened.
+        let focus = Event::EditorFocused(Some("/p-restore/app/module.yaml".into()));
+        m.handle_events(std::slice::from_ref(&focus), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(STRUCT_OPEN_TIMER_ID),
+            Some(&STRUCT_OPEN_DELAY_MS),
+            "editor-focused on a restored config file arms the open-sync timer"
+        );
+        let ev = mock.fire_timer(STRUCT_OPEN_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let st = mock
+            .project_structure()
+            .expect("structure applied on restore");
+        assert_eq!(st.modules.len(), 1);
+        assert_eq!(st.modules[0].path, "app");
+        assert_eq!(st.modules[0].jdk.as_deref(), Some("/jdks/17"));
+        assert_eq!(st.source_roots, vec!["app/src".to_string()]);
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "restored-session apply notifies success");
+        assert_eq!(
+            notes[0].1.notification.level,
+            openidea_plugin::NotificationLevel::Info
+        );
+        assert!(
+            notes[0]
+                .1
+                .notification
+                .body
+                .contains("Project structure synced"),
+            "{}",
+            notes[0].1.notification.body
+        );
+        // Already synced this session: another config focus neither re-arms
+        // nor re-applies (per-project once cache).
+        let focus_root = Event::EditorFocused(Some("/p-restore/project.yaml".into()));
+        m.handle_events(std::slice::from_ref(&focus_root), &mock.invocation());
+        assert!(!mock.timers().contains_key(STRUCT_OPEN_TIMER_ID));
+        assert_eq!(mock.project_notifications().len(), 1);
+    }
+
+    /// editor-focused 仅在路径属于本工程的 project.yaml/module.yaml 时武装
+    /// 同步；非配置文件、无聚焦（None）、其他工程的路径都忽略。
+    #[test]
+    fn structure_editor_focus_ignores_non_config_and_foreign_paths() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-focus-ignore"));
+        mock.add_file("/p-focus-ignore/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-focus-ignore/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        for event in [
+            Event::EditorFocused(Some("/p-focus-ignore/app/src/Main.kt".into())),
+            Event::EditorFocused(Some("/p-focus-ignore/README.md".into())),
+            Event::EditorFocused(None),
+            Event::EditorFocused(Some("/elsewhere/app/module.yaml".into())),
+        ] {
+            m.handle_events(std::slice::from_ref(&event), &mock.invocation());
+        }
+        assert!(
+            !mock.timers().contains_key(STRUCT_OPEN_TIMER_ID),
+            "no open-sync timer for non-config or foreign focus"
+        );
+        assert!(mock.project_structure().is_none());
+    }
+
+    /// plugin.toml 必须声明 on-event 激活（events.wit:29-31）：宿主重启后
+    /// 运行期订阅清空，未声明的 kind 不会唤醒插件，恢复页签的
+    /// editor-focused 就收不到，首次结构同步仍会落空。
+    #[test]
+    fn plugin_toml_declares_event_activation_for_restored_session() {
+        let toml = include_str!("../plugin.toml");
+        let line = toml
+            .lines()
+            .find(|l| l.trim_start().starts_with("activation = ["))
+            .expect("plugin.toml declares activation");
+        for kind in [
+            "on-event:editor-focused",
+            "on-event:file-opened",
+            "on-event:file-saved",
+            "on-event:files-changed",
+        ] {
+            assert!(
+                line.contains(kind),
+                "activation line must contain {kind}: {line}"
+            );
+        }
     }
 
     /// 保存 2 秒去抖：多次保存共砭同一 timer id，触发后应用一次。

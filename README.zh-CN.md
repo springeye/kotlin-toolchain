@@ -26,7 +26,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 ### 管理工程
 
 - **Kotlin Modules 工具窗**——一览工程的模块树。
-- **Project Structure 同步**——IDE 的 Project Structure 视图自动呈现 Kotlin Toolchain 工程模型：首次打开配置文件即应用 source/test 根目录、模块 JDK 与模块间依赖，`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带同样统计数字（模块数与 source 根目录数）的结果通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出结果通知：成功带统计（附"再同步一次"按钮）、没有变化时提示"已是最新"、非 Kotlin Toolchain 工程会明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure——它们的 jar 只有构建后才存在，离线映射无法假定。模块 JDK 从 IDE 已知的 JDK 列表解析；没有匹配项时保持为空，模块声明的 JDK 版本仍会以语言级别的形式呈现。
+- **Project Structure 同步**——IDE 的 Project Structure 视图自动呈现 Kotlin Toolchain 工程模型：首次打开或聚焦配置文件时即应用 source/test 根目录、模块 JDK 与模块间依赖（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带同样统计数字（模块数与 source 根目录数）的结果通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出结果通知：成功带统计（附"再同步一次"按钮）、没有变化时提示"已是最新"、非 Kotlin Toolchain 工程会明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure——它们的 jar 只有构建后才存在，离线映射无法假定。模块 JDK 从 IDE 已知的 JDK 列表解析；没有匹配项时保持为空，模块声明的 JDK 版本仍会以语言级别的形式呈现。
 - **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
 - **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）、Convert Project、Jaeger、Generate Keystore、隐藏命令 `kotlin task`、带完整官方选项表的 Run 与 Test、六个 `kotlin show` 报表等整套 `kotlin` CLI 命令都能从 IDE 里调。
 
