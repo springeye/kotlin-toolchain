@@ -1,8 +1,8 @@
 # docs/parity — 2026-12-19 parity audit & reference restore
 
-Internal working documents, not user-facing docs. Bilingual rule exemption applies
-(English masters only; the `.zh-CN.md` twins live in session scratch and are not
-committed).
+Internal working documents, not user-facing docs. Bilingual rule exemption applies:
+by maintainer decision (2026-12-22) `docs/parity/` is English-master single-language,
+with no `.zh-CN.md` twins maintained.
 
 Provenance:
 
