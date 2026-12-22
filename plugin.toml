@@ -237,10 +237,10 @@ engines.openidea = "^1.24"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
 wasm = "dist/plugin.wasm"
-# 事件激活声明（wit events.wit:29-32：声明 `on-event:<kind>` 才会在首次使用前
+# 事件激活声明（wit events.wit:29-31：声明 `on-event:<kind>` 才会在首次使用前
 # 收到该事件）。activate 里的订阅（subscribe_paths/subscribe）只存内存，宿主
 # 重启后清空；全新会话中宿主只为「manifest 已声明 on-event 或运行期已订阅」的
-# 事件唤醒插件（crates/ide-host/src/plugins/mod.rs:2713-2725 `wants`），所以
+# 事件唤醒插件（crates/ide-host/src/plugins/mod.rs:2716-2725 `wants`），所以
 # 这里声明本插件用到的事件种类。`editor-focused` 负责宿主重启后恢复已打开配置
 # 文件页签时触发首次结构同步（恢复不产生 file-opened）；其余三项让原有的
 # file-opened / 保存防抖 / 配置变更刷新在重启后同样不必等首次命令激活。

@@ -356,12 +356,12 @@ const DIAG_DEBOUNCE_MS: u32 = 2000;
 /// save re-applies the structure contribution (project.yaml/module.yaml only;
 /// toml/catalog changes don't affect the structure model). Glob-subscribed
 /// on `file-opened` too — wit events has no `project-opened` kind
-/// (events.wit:19-27 variant list: file-opened, file-saved, editor-focused, …),
+/// (events.wit:18-27 variant list: file-opened, file-saved, editor-focused, …),
 /// so the first config-file open in a project stands in for the open trigger.
 /// A restored session fires no `file-opened` for re-opened tabs, so
 /// `editor-focused` on a config file is the second open trigger:
 /// `subscribe-paths` accepts only file-opened/file-saved/files-changed/
-/// document-changed (events.wit:97-101, crates/ide-host/src/plugins/
+/// document-changed (events.wit:82-87, crates/ide-host/src/plugins/
 /// event_paths.rs:35-39), so that event is subscribed unfiltered and filtered
 /// in the handler by `touches_structure`.
 const STRUCT_SAVE_GLOBS: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
@@ -1943,7 +1943,7 @@ impl Plugin for Main {
         // 2462-2466). subscribe-paths rejects editor-focused (event_paths.rs:
         // 35-39), so subscribe unfiltered; handle_events filters config files.
         // plugin.toml declares `on-event:editor-focused` so the event reaches
-        // the plugin before first activation after a restart (events.wit:29-32).
+        // the plugin before first activation after a restart (events.wit:29-31).
         let _ = host::subscribe(EventKind::EditorFocused);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
@@ -6276,7 +6276,7 @@ mod ignore_module_tests {
         assert!(mock.project_structure().is_none());
     }
 
-    /// plugin.toml 必须声明 on-event 激活（events.wit:29-32）：宿主重启后
+    /// plugin.toml 必须声明 on-event 激活（events.wit:29-31）：宿主重启后
     /// 运行期订阅清空，未声明的 kind 不会唤醒插件，恢复页签的
     /// editor-focused 就收不到，首次结构同步仍会落空。
     #[test]
