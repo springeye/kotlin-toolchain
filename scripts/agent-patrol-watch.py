@@ -73,6 +73,10 @@ OFFICIAL_PLUGIN_SOURCE_PATHS = (
     "sources/amper-project-wizard",
     "sources/amper-project-templates",
 )
+# Multi-path commits API union matches are not ordered globally by date, so a
+# small window is inspected and the newest author date wins (see
+# fetch_official_plugin_commit; regression observed 2026-12-22).
+OFFICIAL_PLUGIN_SCAN_DEPTH = 30
 WIT_PACKAGE_RE = re.compile(r"package\s+openidea:plugin@([0-9]+\.[0-9]+\.[0-9]+)")
 EXIT_EVENT = 2
 DEFAULT_INTERVAL = 300
@@ -550,28 +554,39 @@ def fetch_official_plugin_commit(client):
     """Latest commit touching the official JetBrains plugin source dirs.
 
     One commits API call with one `path` query parameter per source
-    directory; GitHub matches the union of paths. Returns a small dict or
-    None when the fetch fails (the caller skips this round).
+    directory; GitHub matches the union of paths. The response ordering is
+    NOT guaranteed to be globally newest-first for multi-path unions (a
+    directory with no recent activity can surface its stale dir-latest
+    first — observed 2026-12-22: 01770a2e of 2026-10-28 came back while the
+    real newest was 0b09b3f4 of 2026-12-15), so up to
+    OFFICIAL_PLUGIN_SCAN_DEPTH commits are inspected and the first one with
+    the newest author date wins; ties keep the earlier (higher) list
+    position. Returns a small dict or None when the fetch fails (the caller
+    skips this round).
     """
     query = "&".join(
         "path=" + urllib.parse.quote(p) for p in OFFICIAL_PLUGIN_SOURCE_PATHS
     )
     data = client.get(
-        "repos/%s/commits?%s&per_page=1" % (UPSTREAM_REPO, query)
+        "repos/%s/commits?%s&per_page=%d"
+        % (UPSTREAM_REPO, query, OFFICIAL_PLUGIN_SCAN_DEPTH)
     )
-    if not isinstance(data, list) or not data:
-        return None
-    commit = data[0]
-    if not isinstance(commit, dict):
-        return None
-    info = commit.get("commit") or {}
-    return {
-        "sha": commit.get("sha"),
-        "message_preview": body_preview(info.get("message")),
-        "author": ((info.get("author") or {}).get("name")),
-        "date": (info.get("author") or {}).get("date"),
-        "html_url": commit.get("html_url"),
-    }
+    best = None
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        info = item.get("commit") or {}
+        author = info.get("author") or {}
+        candidate = {
+            "sha": item.get("sha"),
+            "message_preview": body_preview(info.get("message")),
+            "author": author.get("name"),
+            "date": author.get("date"),
+            "html_url": item.get("html_url"),
+        }
+        if best is None or parse_ts(candidate["date"]) > parse_ts(best["date"]):
+            best = candidate
+    return best
 
 
 def process_official_plugin(state, commit, emit, events):
@@ -581,26 +596,54 @@ def process_official_plugin(state, commit, emit, events):
     fresh baseline) means the currently visible commit becomes the baseline
     silently — no event is emitted for it (same approach as
     upstream_releases).
+
+    Anti-regression: a fetched commit that is older than the recorded
+    baseline, lacks a parseable date, or is listed under `ignored_shas`
+    must never overwrite `latest` nor emit an event. This guards against
+    stale multi-path union ordering (regression observed 2026-12-22:
+    baseline fell back to a 2026-10-28 commit) and against
+    `ignored_shas` false positives repeating. Such a sha is remembered
+    under `ignored_shas` so later rounds stay quiet too. Only a commit
+    with a parseable date newer than the baseline can advance it.
     """
     bucket = state.get("official_plugin")
     fresh_bucket = not isinstance(bucket, dict)
     bucket = bucket if isinstance(bucket, dict) else {}
     if commit is not None:
         old = bucket.get("latest")
-        if not fresh_bucket and old is not None and old.get("sha") != commit.get("sha"):
-            event = make_base_event("official_plugin_change", "official_plugin", UPSTREAM_REPO)
-            event.update({
-                "kind": "source_commit",
-                "paths": list(OFFICIAL_PLUGIN_SOURCE_PATHS),
-                "old_sha": old.get("sha"),
-                "new_sha": commit.get("sha"),
-                "message_preview": commit.get("message_preview"),
-                "author": commit.get("author"),
-                "date": commit.get("date"),
-                "url": commit.get("html_url"),
-            })
-            events.append(event)
-        bucket["latest"] = commit
+        new_sha = commit.get("sha")
+        ignored = bucket.get("ignored_shas")
+        ignored = set(ignored) if isinstance(ignored, list) else set()
+        new_date = parse_ts(commit.get("date"))
+        old_date = parse_ts(old.get("date")) if isinstance(old, dict) else 0.0
+        if not fresh_bucket and old is not None and old.get("sha") != new_sha:
+            # Not-newer rule: a commit with no parseable date, or older than
+            # the baseline, or already known false-positive, can never
+            # regress the baseline nor emit an event. `latest` stays as-is;
+            # the sha is remembered so later rounds also stay quiet.
+            if new_sha in ignored or not new_date or new_date < old_date:
+                # Stale fetch or known false-positive sha: never regress the
+                # baseline and never emit for it. `latest` is kept as-is; the
+                # stale commit is remembered so later rounds also stay quiet.
+                ignored.add(new_sha)
+                bucket["ignored_shas"] = sorted(ignored)
+            else:
+                event = make_base_event("official_plugin_change", "official_plugin", UPSTREAM_REPO)
+                event.update({
+                    "kind": "source_commit",
+                    "paths": list(OFFICIAL_PLUGIN_SOURCE_PATHS),
+                    "old_sha": old.get("sha"),
+                    "new_sha": new_sha,
+                    "message_preview": commit.get("message_preview"),
+                    "author": commit.get("author"),
+                    "date": commit.get("date"),
+                    "url": commit.get("html_url"),
+                })
+                events.append(event)
+                bucket["latest"] = commit
+                bucket["ignored_shas"] = sorted(ignored)
+        elif old is None or fresh_bucket:
+            bucket["latest"] = commit
     state["official_plugin"] = bucket
 
 
