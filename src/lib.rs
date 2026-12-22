@@ -2013,7 +2013,8 @@ impl Plugin for Main {
                                 );
                             }
                             Err(e) => {
-                                eprintln!("[kc-structure] open-time sync failed for {root}: {e}")
+                                eprintln!("[kc-structure] open-time sync failed for {root}: {e}");
+                                projectstructure::notify_auto_failure(&project, &e);
                             }
                         }
                     }
@@ -6306,6 +6307,48 @@ mod ignore_module_tests {
                 .notification
                 .body
                 .contains("Sync Project Structure")
+        );
+    }
+
+    /// Open-time auto-sync failure notifies too (dogfood 2026-12-22): the
+    /// first-open apply previously only logged to stderr, leaving the user
+    /// with no visible reason why Project Structure stayed empty.
+    #[test]
+    fn open_time_sync_failure_notifies_with_manual_hint() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        projectstructure::reset_sync_state_for_tests();
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-open-fail"));
+        mock.add_file("/p-open-fail/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-open-fail/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        let open = Event::FileOpened("/p-open-fail/app/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(STRUCT_OPEN_TIMER_ID),
+            Some(&STRUCT_OPEN_DELAY_MS)
+        );
+        let ev = mock.fire_timer(STRUCT_OPEN_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "only the failure notification");
+        let note = &notes[0].1.notification;
+        assert_eq!(note.level, openidea_plugin::NotificationLevel::Warning);
+        assert!(
+            note.body
+                .contains("Automatic project structure sync failed"),
+            "{}",
+            note.body
+        );
+        assert!(
+            note.body.contains("Sync Project Structure"),
+            "{}",
+            note.body
         );
     }
 }

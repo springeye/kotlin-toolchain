@@ -12,6 +12,10 @@ The Chinese version of this file lives in
 
 - **Automatic project structure sync** — the IDE's Project Structure view now shows the Kotlin Toolchain project model (source/test roots, module JDKs, module-to-module dependencies) without any action: it is applied when you first open a config file and refreshed 2 seconds after each `project.yaml` / `module.yaml` save. Every sync that applies changes now shows a notification with the counts (modules and source roots), whether it ran automatically or from the `Kotlin Toolchain: Sync Project Structure` command, so you can tell it worked; an automatic refresh that finds nothing changed stays silent. The command stays for on-demand use and always shows a visible result notification: success with counts (and a "Sync again" button), "already up to date" when nothing changed, a clear "nothing was applied" message when the open project is not a Kotlin Toolchain project, or the failure reason. Known limitation: external libraries (Maven coordinates, `$catalog.*` references) are not listed in Project Structure, because their jar files only exist after a build.
 
+### Fixed
+
+- **Structure sync handles dependency scope suffixes and reports failures on open** — module dependencies written with the official scope suffix (`//dsm-sdk: exported`, `: compile-only`, `: runtime-only`, with or without a space) now resolve to the right module folder instead of keeping a trailing colon, so the Project Structure view accepts the project. When the automatic sync that runs as a project opens fails, a warning notification now explains why and points at the `Kotlin Toolchain: Sync Project Structure` command instead of failing silently.
+
 ## [0.1.7] - 2026-12-21
 
 ### Added
