@@ -6351,4 +6351,90 @@ mod ignore_module_tests {
             note.body
         );
     }
+
+    /// A closed project makes `Project::notify` fail with `NotFound`
+    /// (widget host.wit:117-119); the sync success path must retry once with
+    /// `host::notify` so the balloon is still visible instead of swallowed.
+    #[test]
+    fn auto_sync_success_falls_back_to_global_notify_when_project_closed() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-notify-ok"));
+        let project = host::projects().unwrap().remove(0);
+        // Closing the project after the handle was obtained makes
+        // project.notify return Err(NotFound) in the mock host.
+        mock.set_project_root(None);
+        projectstructure::notify_auto_success(&project, "1 source roots, 0 test roots, 1 modules");
+        assert!(mock.project_notifications().is_empty());
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "fallback global notification is recorded");
+        assert_eq!(notes[0].level, NotificationLevel::Info);
+        assert_eq!(notes[0].title, "Kotlin Toolchain");
+        assert!(
+            notes[0].body.contains("Project structure synced"),
+            "{}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.contains("1 modules, 1 source roots"),
+            "{}",
+            notes[0].body
+        );
+    }
+
+    /// The automatic failure path falls back the same way and keeps its
+    /// Warning level and manual-retry hint.
+    #[test]
+    fn auto_sync_failure_falls_back_to_global_notify_when_project_closed() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-notify-fail"));
+        let project = host::projects().unwrap().remove(0);
+        mock.set_project_root(None);
+        let err = openidea_plugin::Error::Failed("boom".into());
+        projectstructure::notify_auto_failure(&project, &err);
+        assert!(mock.project_notifications().is_empty());
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Warning);
+        assert!(
+            notes[0]
+                .body
+                .contains("Automatic project structure sync failed"),
+            "{}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.contains("Sync Project Structure"),
+            "{}",
+            notes[0].body
+        );
+    }
+
+    /// On fallback the action buttons are dropped because `host::notify`
+    /// (`ui.show-notification`) takes no actions (wit host.wit:107-109).
+    #[test]
+    fn notify_fallback_drops_action_buttons() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-notify-actions"));
+        let project = host::projects().unwrap().remove(0);
+        mock.set_project_root(None);
+        projectstructure::notify_project_or_fallback(
+            &project,
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            "Project structure synced",
+            &[openidea_plugin::NotificationAction::new(
+                "Sync again",
+                "kt-sync-structure",
+            )],
+        );
+        assert!(mock.project_notifications().is_empty());
+        assert_eq!(mock.notifications().len(), 1);
+        assert!(
+            mock.notifications_with_actions().is_empty(),
+            "fallback has no action buttons"
+        );
+    }
 }

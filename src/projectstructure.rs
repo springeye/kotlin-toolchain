@@ -51,7 +51,7 @@
 use crate::model::{ToolchainModule, read_project};
 use openidea_plugin::{
     NotificationAction, NotificationLevel, Project, ProjectStructure, SdkInfo, StructureDependency,
-    StructureLibrary, StructureModule,
+    StructureLibrary, StructureModule, host,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -648,7 +648,37 @@ pub fn apply_all_projects() -> Vec<(String, String)> {
 /// "Sync again" button (auto sync runs on its own cadence).
 pub fn notify_auto_success(project: &Project, summary: &str) {
     let body = success_body("Project structure synced", summary);
-    let _ = project.notify(NotificationLevel::Info, "Kotlin Toolchain", &body, &[]);
+    notify_project_or_fallback(
+        project,
+        NotificationLevel::Info,
+        "Kotlin Toolchain",
+        &body,
+        &[],
+    );
+}
+
+/// Sends a balloon to `project` via `Project::notify` (`ui.notify-project`,
+/// wit host.wit:114-119) and, when the host rejects it (for example the
+/// project closed before the call, which is `not-found` per host.wit:117-119),
+/// logs the rejection and retries once with the global `host::notify`
+/// (`ui.show-notification`, wit host.wit:107-109). Action buttons cannot be
+/// carried by `host::notify`; they are dropped on the fallback.
+pub(crate) fn notify_project_or_fallback(
+    project: &Project,
+    level: NotificationLevel,
+    title: &str,
+    body: &str,
+    actions: &[NotificationAction],
+) {
+    if let Err(e) = project.notify(level, title, body, actions) {
+        eprintln!("[kc-notify] project.notify failed: {e}; falling back to host::notify");
+        // `host::notify` maps to `ui.show-notification` (wit host.wit:107-109),
+        // which returns no result — "A plain notification has nothing the host
+        // could refuse" (crates/ide-plugin/src/wit_host.rs:752-755) — so there
+        // is no per-call Err to report; the call itself is always sent.
+        host::notify(level, title, body);
+        eprintln!("[kc-notify] host::notify fallback ok (show-notification has no result)");
+    }
 }
 
 /// Failure balloon for the automatic sync paths (open-time +
@@ -656,7 +686,8 @@ pub fn notify_auto_success(project: &Project, summary: &str) {
 /// the target project's window, with or without action buttons. The failure
 /// message names the manual command as the retry.
 pub fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
-    let _ = project.notify(
+    notify_project_or_fallback(
+        project,
         NotificationLevel::Warning,
         "Kotlin Toolchain",
         &format!(
@@ -699,7 +730,13 @@ pub fn sync_command(
     if !is_toolchain_project(&project) {
         let message = "No Kotlin Toolchain project structure was found here \
                        (no project.yaml and no root module.yaml) — nothing was applied.";
-        let _ = project.notify(NotificationLevel::Warning, "Kotlin Toolchain", message, &[]);
+        notify_project_or_fallback(
+            &project,
+            NotificationLevel::Warning,
+            "Kotlin Toolchain",
+            message,
+            &[],
+        );
         return Ok(Some(message.to_string()));
     }
     match apply_structure(&project) {
@@ -710,7 +747,8 @@ pub fn sync_command(
                 "Project structure already up to date"
             };
             let body = success_body(state, &summary);
-            let _ = project.notify(
+            notify_project_or_fallback(
+                &project,
                 NotificationLevel::Info,
                 "Kotlin Toolchain",
                 &body,
@@ -720,7 +758,13 @@ pub fn sync_command(
         }
         Err(e) => {
             let body = format!("Project structure sync failed: {e}");
-            let _ = project.notify(NotificationLevel::Error, "Kotlin Toolchain", &body, &[]);
+            notify_project_or_fallback(
+                &project,
+                NotificationLevel::Error,
+                "Kotlin Toolchain",
+                &body,
+                &[],
+            );
             Err(e)
         }
     }
