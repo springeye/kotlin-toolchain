@@ -237,6 +237,14 @@ engines.openidea = "^1.24"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
 wasm = "dist/plugin.wasm"
+# 事件激活声明（wit events.wit:29-32：声明 `on-event:<kind>` 才会在首次使用前
+# 收到该事件）。activate 里的订阅（subscribe_paths/subscribe）只存内存，宿主
+# 重启后清空；全新会话中宿主只为「manifest 已声明 on-event 或运行期已订阅」的
+# 事件唤醒插件（crates/ide-host/src/plugins/mod.rs:2713-2725 `wants`），所以
+# 这里声明本插件用到的事件种类。`editor-focused` 负责宿主重启后恢复已打开配置
+# 文件页签时触发首次结构同步（恢复不产生 file-opened）；其余三项让原有的
+# file-opened / 保存防抖 / 配置变更刷新在重启后同样不必等首次命令激活。
+activation = ["on-event:editor-focused", "on-event:file-opened", "on-event:file-saved", "on-event:files-changed"]
 
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").
@@ -246,8 +254,9 @@ required = ["project.read", "project.write", "project.structure", "build.read", 
 # Project::set_structure 贡献到宿主 Project Structure（roots/模块 JDK/模块
 # 依赖）。官方 JetBrains 插件同路线（上游 #12098 裁定）；贡献只存内存、
 # 不写 .openidea/settings.toml，随插件停用移除。自动触发：项目内首次打开
-# 配置文件时应用一次 + project.yaml/module.yaml 保存后 2 秒去抖重应用
-# （wit events 无 project-opened 事件，以 file-opened 订阅代之）；
+# 配置文件或宿主重启后聚焦恢复的配置文件（editor-focused）时应用一次 +
+# project.yaml/module.yaml 保存后 2 秒去抖重应用（wit events 无
+# project-opened 事件，以 file-opened/editor-focused 订阅代之）；
 # kt-sync-structure 命令仍可手动触发。外部依赖（Maven 坐标/$catalog 引用）
 # 不映射为 libraries：jar 路径只有构建后才存在（维护者裁定 Q10，见
 # README 已知限制）。
@@ -633,7 +642,8 @@ title = "Kotlin Toolchain: New Module From Template"
 category = "Kotlin Toolchain"
 
 # Project Structure sync（API 1.24 project.structure，自动）：项目内首次
-# 打开 project.yaml/module.yaml 应用一次，保存后 2 秒去抖重应用；本命令
+# 打开/聚焦 project.yaml/module.yaml（含重启后恢复的编辑器）应用一次，
+# 保存后 2 秒去抖重应用；本命令
 # 保留为手动触发口。libraries 留空（jar 需构建产物，已知限制）；
 # 映射与表达力缺口见 src/projectstructure.rs。
 [[contributes.commands]]

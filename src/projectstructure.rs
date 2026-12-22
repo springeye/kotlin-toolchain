@@ -3,11 +3,12 @@
 //! model onto the host's Project Structure API (`Project::set_structure`,
 //! wit `openidea:plugin@1.24.0` project-structure interface) and apply it
 //! automatically: once on the first config-file open in a project (there is
-//! no `project-opened` event kind — wit events.wit variant list, so the
-//! first `file-opened` of a project.yaml/module.yaml stands in for it),
-//! and save-debounced (2 s, `host::schedule` re-arming one timer id) after
-//! each project.yaml/module.yaml save. The manual `kt-sync-structure`
-//! command stays as an explicit escape hatch.
+//! no `project-opened` event kind — wit events.wit:19-27 variant list, so the
+//! first `file-opened` of a project.yaml/module.yaml stands in for it, and
+//! `editor-focused` on a config file covers tabs the host restored without a
+//! `file-opened` event), and save-debounced (2 s, `host::schedule` re-arming
+//! one timer id) after each project.yaml/module.yaml save. The manual
+//! `kt-sync-structure` command stays as an explicit escape hatch.
 //!
 //! The mapping is a pure function over the same injected-read model the rest
 //! of the plugin uses (`model::read_project`), so it is unit-testable without

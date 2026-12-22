@@ -7,10 +7,11 @@
 
 ### 新增
 
-- **工程结构自动同步**——IDE 的 Project Structure 视图现在无需任何操作即可呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块 JDK、模块间依赖）：首次打开配置文件时应用，`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带统计数字（模块数与 source 根目录数）的通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令，都能确认同步已经生效；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出可见的结果通知：成功带统计数字（附"再同步一次"按钮）、没有变化时提示"已是最新"、当前打开的不是 Kotlin Toolchain 工程时明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure 中——它们的 jar 只有构建后才存在。
+- **工程结构自动同步**——IDE 的 Project Structure 视图现在无需任何操作即可呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块 JDK、模块间依赖）：首次打开或聚焦配置文件时应用（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带统计数字（模块数与 source 根目录数）的通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令，都能确认同步已经生效；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出可见的结果通知：成功带统计数字（附"再同步一次"按钮）、没有变化时提示"已是最新"、当前打开的不是 Kotlin Toolchain 工程时明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure 中——它们的 jar 只有构建后才存在。
 
 ### 修复
 
+- **重启后无需重新打开文件即可同步工程结构**——IDE 重启并恢复 `project.yaml` / `module.yaml` 页签后，Project Structure 视图会自动填充，不再需要你重新打开或聚焦配置文件。插件在重启后也会直接响应配置文件事件，后台检查与结构刷新无需先执行一次命令。
 - **结构同步正确处理依赖作用域后缀，并在打开时报告失败**——带有官方作用域后缀的模块依赖（`//dsm-sdk: exported`、`: compile-only`、`: runtime-only`，后缀前有无空格均可）现在会解析到正确的模块目录，不再残留冒号，Project Structure 视图能正常接受该工程。打开项目时自动执行的结构同步若失败，现在会弹出警告通知说明原因，并提示用 `Kotlin Toolchain: Sync Project Structure` 命令重试，而不是静默失败。
 
 ## [0.1.7] - 2026-12-21
