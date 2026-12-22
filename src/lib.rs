@@ -2004,6 +2004,9 @@ impl Plugin for Main {
                         projectstructure::mark_open_synced(&root);
                         match projectstructure::apply_structure(&project) {
                             Ok((summary, applied)) => {
+                                if applied {
+                                    projectstructure::notify_auto_success(&project, &summary);
+                                }
                                 eprintln!(
                                     "[kc-structure] open-time sync {}: {summary}",
                                     if applied { "applied" } else { "skipped" }
@@ -6135,9 +6138,21 @@ mod ignore_module_tests {
         assert_eq!(st.modules[0].path, "app");
         assert_eq!(st.modules[0].jdk.as_deref(), Some("/jdks/17"));
         assert_eq!(st.source_roots, vec!["app/src".to_string()]);
+        // Maintainer dogfood feedback (2026-12-22): the first automatic apply
+        // notifies success with the same counts wording as the manual command.
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "open-time success notifies");
+        assert_eq!(
+            notes[0].1.notification.level,
+            openidea_plugin::NotificationLevel::Info
+        );
+        let body = &notes[0].1.notification.body;
+        assert!(body.contains("Project structure synced"), "{body}");
+        assert!(body.contains("1 modules, 1 source roots"), "{body}");
         // Second open in the same project: no re-arm, no redundant apply.
         m.handle_events(std::slice::from_ref(&open), &mock.invocation());
         assert!(!mock.timers().contains_key(STRUCT_OPEN_TIMER_ID));
+        assert_eq!(mock.project_notifications().len(), 1);
     }
 
     /// 保存 2 秒去抖：多次保存共砭同一 timer id，触发后应用一次。
@@ -6165,11 +6180,27 @@ mod ignore_module_tests {
         assert_eq!(st.modules.len(), 1);
         assert_eq!(st.modules[0].jdk, None);
         assert!(!mock.timers().contains_key(STRUCT_SAVE_TIMER_ID));
-        // A later identical save round pushes nothing new (idempotent apply).
+        // Save-debounced success also notifies, same counts wording.
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "save-debounced success notifies");
+        assert_eq!(
+            notes[0].1.notification.level,
+            openidea_plugin::NotificationLevel::Info
+        );
+        let body = &notes[0].1.notification.body;
+        assert!(body.contains("Project structure synced"), "{body}");
+        assert!(body.contains("1 modules, 1 source roots"), "{body}");
+        // A later identical save round pushes nothing new (idempotent apply)
+        // and a skipped re-apply is not a sync: it stays silent.
         m.handle_events(std::slice::from_ref(&save), &mock.invocation());
         let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
         m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
         assert_eq!(mock.project_structure(), Some(st));
+        assert_eq!(
+            mock.project_notifications().len(),
+            1,
+            "skipped identical re-apply stays silent"
+        );
     }
 
     /// kt-sync-structure 手动命令保留：重建并应用，重复执行报告
@@ -6192,6 +6223,15 @@ mod ignore_module_tests {
         let notes = mock.project_notifications();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].1.notification.body.contains("synced"));
+        assert!(
+            notes[0]
+                .1
+                .notification
+                .body
+                .contains("1 modules, 1 source roots"),
+            "{}",
+            notes[0].1.notification.body
+        );
         assert!(
             notes[0]
                 .1
@@ -6238,7 +6278,7 @@ mod ignore_module_tests {
     }
 
     /// Auto-sync failure (here: project.structure capability denied) tells the
-    /// user why and points at the manual command; success stays silent.
+    /// user why and points at the manual command; no success toast replaces it.
     #[test]
     fn auto_sync_failure_notifies_with_manual_hint() {
         let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
@@ -6258,7 +6298,7 @@ mod ignore_module_tests {
         let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
         m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
         let notes = mock.project_notifications();
-        assert_eq!(notes.len(), 1, "failure-only notification");
+        assert_eq!(notes.len(), 1, "only the failure notification");
         assert!(notes[0].1.notification.body.contains("failed"));
         assert!(
             notes[0]

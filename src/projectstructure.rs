@@ -610,8 +610,9 @@ pub fn apply_structure(project: &Project) -> Result<(String, bool), openidea_plu
 /// Apply the structure contribution to every open project (timer handler
 /// helper). Returns per-root summaries; failures are collected, not fatal —
 /// one broken project must not stop the others — and surface as a Warning
-/// balloon in the failing project's window (silent on success to avoid
-/// notification spam on every save).
+/// balloon in the failing project's window. A contribution that actually
+/// changed notifies Info with the same counts message as the manual command;
+/// a skipped identical re-apply stays silent.
 pub fn apply_all_projects() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for project in openidea_plugin::host::projects().unwrap_or_default() {
@@ -619,7 +620,12 @@ pub fn apply_all_projects() -> Vec<(String, String)> {
             continue;
         };
         match apply_structure(&project) {
-            Ok((summary, _)) => out.push((root, summary)),
+            Ok((summary, applied)) => {
+                if applied {
+                    notify_auto_success(&project, &summary);
+                }
+                out.push((root, summary));
+            }
             Err(e) => {
                 eprintln!("[kc-structure] sync failed for {root}: {e}");
                 notify_auto_failure(&project, &e);
@@ -629,10 +635,19 @@ pub fn apply_all_projects() -> Vec<(String, String)> {
     out
 }
 
-/// Failure-only balloon for the automatic sync paths (open-time +
+/// Success balloon for the automatic sync paths (open-time +
+/// save-debounced) when a contribution was actually applied. Uses the same
+/// counts wording as the manual command's success toast, without the
+/// "Sync again" button (auto sync runs on its own cadence).
+pub fn notify_auto_success(project: &Project, summary: &str) {
+    let body = success_body("Project structure synced", summary);
+    let _ = project.notify(NotificationLevel::Info, "Kotlin Toolchain", &body, &[]);
+}
+
+/// Failure balloon for the automatic sync paths (open-time +
 /// save-debounced). wit host.wit:114-119 `notify-project` (API 1.5): shows in
-/// the target project's window, with or without action buttons. Successes
-/// stay silent; the failure message names the manual command as the retry.
+/// the target project's window, with or without action buttons. The failure
+/// message names the manual command as the retry.
 fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
     let _ = project.notify(
         NotificationLevel::Warning,
@@ -687,12 +702,7 @@ pub fn sync_command(
             } else {
                 "Project structure already up to date"
             };
-            let body = format!(
-                "{state}: {} modules, {} source roots (libraries are not included — \
-                 they need built jars).",
-                module_count_of(&summary),
-                root_count_of(&summary, "source")
-            );
+            let body = success_body(state, &summary);
             let _ = project.notify(
                 NotificationLevel::Info,
                 "Kotlin Toolchain",
@@ -709,6 +719,18 @@ pub fn sync_command(
     }
 }
 
+/// Shared success toast body for every sync path (manual + automatic):
+/// "<state>: N modules, M source roots (libraries are not included — they
+/// need built jars)."
+fn success_body(state: &str, summary: &str) -> String {
+    format!(
+        "{state}: {} modules, {} source roots (libraries are not included — \
+         they need built jars).",
+        module_count_of(summary),
+        root_count_of(summary, "source")
+    )
+}
+
 /// `N modules` count from an apply summary ("…, 2 modules; …").
 fn module_count_of(summary: &str) -> &str {
     summary
@@ -720,9 +742,10 @@ fn module_count_of(summary: &str) -> &str {
 
 /// `M source roots` count from an apply summary ("2 source roots, …").
 fn root_count_of<'a>(summary: &'a str, kind: &str) -> &'a str {
+    let suffix = format!(" {kind} roots");
     summary
         .split(", ")
-        .find(|part| part.starts_with(kind) && part.ends_with("roots"))
+        .find(|part| part.ends_with(&suffix))
         .and_then(|part| part.split(' ').next())
         .unwrap_or("?")
 }
