@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Automatic project structure sync** — the IDE's Project Structure view now shows the Kotlin Toolchain project model (source/test roots, module JDKs, module-to-module dependencies) without any action: it is applied when you first open a config file and refreshed 2 seconds after each `project.yaml` / `module.yaml` save. The `Kotlin Toolchain: Sync Project Structure` command stays for on-demand use and now always shows a visible result notification: success with counts (and a "Sync again" button), a clear "nothing was applied" message when the open project is not a Kotlin Toolchain project, or the failure reason. Known limitation: external libraries (Maven coordinates, `$catalog.*` references) are not listed in Project Structure, because their jar files only exist after a build.
+
 ## [0.1.7] - 2026-12-21
 
 ### Added

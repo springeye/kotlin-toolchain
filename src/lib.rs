@@ -105,9 +105,9 @@ mod indexer;
 // （API 1.8 fileIcons 动态指派，映射同 runconfigs::config_type）。
 mod fileicons;
 
-// POC spike（parity #4 项 7–8，上游 l0ng-ai/openidea#12098 路线）：
-// module.yaml 模型 → wit project-structure Structure 的映射 +
-// `kt-sync-structure` 手动同步命令（正式自动 sync 是后续工作）。
+// parity #4 项 7–8（上游 l0ng-ai/openidea#12098 路线）：module.yaml 模型 →
+// wit project-structure Structure 的映射 + 自动同步（首次打开配置文件
+// 应用一次 + 保存 2s 去抖）+ `kt-sync-structure` 手动命令。
 mod projectstructure;
 
 // 「新建 module.yaml 模板文件」（round3 #5，近似官方 fileTemplates 单文件
@@ -350,6 +350,30 @@ const DIAG_SAVE_GLOBS: [&str; 7] = [
 /// Debounce window: a burst of saves replaces the same timer id; the build
 /// runs once 2 s after the last save.
 const DIAG_DEBOUNCE_MS: u32 = 2000;
+
+/// Project Structure auto-sync (parity #4 items 7–8): the config files whose
+/// save re-applies the structure contribution (project.yaml/module.yaml only;
+/// toml/catalog changes don't affect the structure model). Glob-subscribed
+/// on `file-opened` too — wit events has no `project-opened` kind (the
+/// variant list: file-opened, file-saved, editor-focused, …), so the first
+/// config-file open in a project stands in for the open trigger.
+const STRUCT_SAVE_GLOBS: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
+/// Timer id: save-debounced structure re-apply (re-armed per save burst).
+pub const STRUCT_SAVE_TIMER_ID: &str = "kt-structure-save";
+/// Timer id: one-time structure apply on the first config-file open.
+pub const STRUCT_OPEN_TIMER_ID: &str = "kt-structure-open";
+/// Save debounce for the structure re-apply (maintainer decision Q1: 2 s).
+const STRUCT_SAVE_DEBOUNCE_MS: u32 = 2000;
+/// Open-time apply delay (wit schedule: 250 ms minimum).
+const STRUCT_OPEN_DELAY_MS: u32 = 250;
+
+/// True when `path` names a structure-relevant config file
+/// (project.yaml / module.yaml, any directory).
+fn touches_structure(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let file = normalized.rsplit('/').next().unwrap_or("");
+    file == "module.yaml" || file == "project.yaml"
+}
 
 /// Event-driven CLI diagnostic forwarder (F6): runs inside the timer event
 /// with a status-bar task (60 s background budget) and publishes the same
@@ -1874,6 +1898,10 @@ impl Plugin for Main {
         // F6: save-debounced CLI diagnostic forwarding listens to config
         // file saves (debounced via host::schedule in handle_events).
         let _ = host::subscribe_paths("file-saved", &DIAG_SAVE_GLOBS);
+        // Project Structure auto-sync: the first config-file open per project
+        // applies the contribution once (wit events has no project-opened
+        // kind; file-opened supports path globs, wit events.subscribe-paths).
+        let _ = host::subscribe_paths("file-opened", &STRUCT_SAVE_GLOBS);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
@@ -1923,10 +1951,77 @@ impl Plugin for Main {
                         }
                     }
                 }
+                Event::FileSaved(path) if touches_structure(path) => {
+                    // Project Structure auto-sync (Q1): coalesce save bursts
+                    // by re-arming the same timer id, 2 s after the last
+                    // config-file save.
+                    if let Err(e) = host::schedule(STRUCT_SAVE_TIMER_ID, STRUCT_SAVE_DEBOUNCE_MS) {
+                        eprintln!("[kc-structure] schedule debounce failed: {e}");
+                    }
+                    // F6: coalesce save bursts by re-arming the same timer id.
+                    if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
+                        eprintln!("[kc-diag] schedule debounce failed: {e}");
+                    }
+                }
                 Event::FileSaved(_) => {
                     // F6: coalesce save bursts by re-arming the same timer id.
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
+                    }
+                }
+                Event::FileOpened(path) if touches_structure(path) => {
+                    // Open-time apply (Q1): once per project session, armed by
+                    // the first project.yaml/module.yaml open. wit events has
+                    // no project-opened kind, so this stands in for it.
+                    for project in host::projects().unwrap_or_default() {
+                        let Ok(root) = project.root() else {
+                            continue;
+                        };
+                        let in_root = {
+                            let path = path.replace('\\', "/");
+                            path.starts_with(&format!("{}/", root.trim_end_matches(['/', '\\'])))
+                        };
+                        if in_root
+                            && !projectstructure::open_synced(&root)
+                            && let Err(e) =
+                                host::schedule(STRUCT_OPEN_TIMER_ID, STRUCT_OPEN_DELAY_MS)
+                        {
+                            eprintln!("[kc-structure] schedule open sync failed: {e}");
+                        }
+                    }
+                }
+                Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
+                    // One-time apply per project (roots not yet synced).
+                    let _task =
+                        host::begin_task("Kotlin Toolchain: syncing project structure", false);
+                    for project in host::projects().unwrap_or_default() {
+                        let Ok(root) = project.root() else {
+                            continue;
+                        };
+                        if projectstructure::open_synced(&root) {
+                            continue;
+                        }
+                        projectstructure::mark_open_synced(&root);
+                        match projectstructure::apply_structure(&project) {
+                            Ok((summary, applied)) => {
+                                eprintln!(
+                                    "[kc-structure] open-time sync {}: {summary}",
+                                    if applied { "applied" } else { "skipped" }
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("[kc-structure] open-time sync failed for {root}: {e}")
+                            }
+                        }
+                    }
+                }
+                Event::Timer(id) if id == STRUCT_SAVE_TIMER_ID => {
+                    // Save-debounced re-apply: identical structures are
+                    // skipped locally (wit set re-applies on every call).
+                    let _task =
+                        host::begin_task("Kotlin Toolchain: syncing project structure", false);
+                    for (root, summary) in projectstructure::apply_all_projects() {
+                        eprintln!("[kc-structure] save-debounced sync {root}: {summary}");
                     }
                 }
                 Event::Timer(id) if id == DIAG_FORWARD_TIMER_ID => {
@@ -3021,9 +3116,10 @@ mod tests {
             mock.timers().get(DIAG_FORWARD_TIMER_ID),
             Some(&DIAG_DEBOUNCE_MS)
         );
-        // Second save before the timer fires re-arms the same timer id.
+        // Second save before the timer fires re-arms the same timer ids
+        // (diag + structure auto-sync), nothing new is scheduled.
         m.handle_events(&[save], &mock.invocation());
-        assert_eq!(mock.timers().len(), 1);
+        assert_eq!(mock.timers().len(), 2);
         assert!(
             mock.process_runs().is_empty(),
             "debounced until timer fires"
@@ -5975,5 +6071,201 @@ mod ignore_module_tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored, r#"["app/sub"]"#);
+    }
+
+    // ---- Project Structure 自动同步（parity #4 项 7–8 批④）----
+
+    /// These tests span several host calls on the global mock host; a lock
+    /// keeps the three of them from interleaving with each other (they still
+    /// tolerate unrelated tests touching unrelated state).
+    fn structure_mock() -> openidea_plugin::mock::MockHost {
+        projectstructure::reset_sync_state_for_tests();
+        openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "build.read",
+            "events",
+            "storage",
+        ])
+    }
+
+    fn jdk(
+        name: &str,
+        version: Option<&str>,
+        home: Option<&str>,
+        active: bool,
+    ) -> openidea_plugin::SdkInfo {
+        openidea_plugin::SdkInfo {
+            kind: "jdk".into(),
+            name: name.into(),
+            path: format!("/jdks/{name}"),
+            version: version.map(str::to_string),
+            source: "user".into(),
+            home: home.map(str::to_string),
+            active,
+        }
+    }
+
+    /// wit events 无 project-opened 事件：项目内首次打开配置文件 →
+    /// 250 ms 定时器 → 应用一次结构贡献；同一工程第二次打开不再触发。
+    #[test]
+    fn structure_syncs_once_on_first_config_open() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-open"));
+        mock.add_file("/p-open/project.yaml", "modules:\n  - //app\n");
+        mock.add_file(
+            "/p-open/app/module.yaml",
+            "product: jvm/app\nsettings:\n  jvm:\n    jdk:\n      version: 17\n",
+        );
+        mock.set_sdks(vec![jdk("tem-17", Some("17.0.10"), Some("/jdks/17"), true)]);
+        let mut m = Main::default();
+        let open = Event::FileOpened("/p-open/app/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(STRUCT_OPEN_TIMER_ID),
+            Some(&STRUCT_OPEN_DELAY_MS),
+            "first config-file open arms the open-sync timer"
+        );
+        let ev = mock.fire_timer(STRUCT_OPEN_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let st = mock.project_structure().expect("structure applied");
+        assert_eq!(st.modules.len(), 1);
+        assert_eq!(st.modules[0].path, "app");
+        assert_eq!(st.modules[0].jdk.as_deref(), Some("/jdks/17"));
+        assert_eq!(st.source_roots, vec!["app/src".to_string()]);
+        // Second open in the same project: no re-arm, no redundant apply.
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        assert!(!mock.timers().contains_key(STRUCT_OPEN_TIMER_ID));
+    }
+
+    /// 保存 2 秒去抖：多次保存共砭同一 timer id，触发后应用一次。
+    #[test]
+    fn structure_save_debounce_coalesces_and_applies_once() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-save"));
+        mock.add_file("/p-save/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-save/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        let save = Event::FileSaved("/p-save/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(STRUCT_SAVE_TIMER_ID),
+            Some(&STRUCT_SAVE_DEBOUNCE_MS)
+        );
+        // A burst of saves re-arms the same single timer id (coalescing).
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
+        assert_eq!(mock.timers().len(), 2, "structure timer + diag timer");
+        // Fire it: applied once. No sdks registered → module jdk unset.
+        let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let st = mock.project_structure().expect("structure applied");
+        assert_eq!(st.modules.len(), 1);
+        assert_eq!(st.modules[0].jdk, None);
+        assert!(!mock.timers().contains_key(STRUCT_SAVE_TIMER_ID));
+        // A later identical save round pushes nothing new (idempotent apply).
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
+        let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        assert_eq!(mock.project_structure(), Some(st));
+    }
+
+    /// kt-sync-structure 手动命令保留：重建并应用，重复执行报告
+    /// already up to date 且不再重复 set。
+    #[test]
+    fn manual_sync_command_reports_unchanged_on_second_run() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-cmd"));
+        mock.add_file("/p-cmd/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-cmd/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        let first = m
+            .run_command("kt-sync-structure", &mock.invocation(), None)
+            .unwrap();
+        let first = first.expect("some report");
+        assert!(first.contains("synced"), "first run: {first}");
+        // UX (2026-12-22 dogfood feedback): the command always shows a visible
+        // result balloon — success carries a "Sync again" button.
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.notification.body.contains("synced"));
+        assert!(
+            notes[0]
+                .1
+                .actions
+                .iter()
+                .any(|a| a.command == "kt-sync-structure")
+        );
+        let second = m
+            .run_command("kt-sync-structure", &mock.invocation(), None)
+            .unwrap();
+        let second = second.expect("some report");
+        assert!(
+            second.contains("already up to date"),
+            "second run: {second}"
+        );
+        assert_eq!(mock.project_notifications().len(), 2);
+    }
+
+    /// A non-Toolchain project (no project.yaml / root module.yaml) gets an
+    /// explicit "nothing was applied" message instead of a silent no-op.
+    #[test]
+    fn manual_sync_on_non_toolchain_project_explains_itself() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-other"));
+        mock.add_file("/p-other/README.md", "not a toolchain project\n");
+        let mut m = Main::default();
+        let out = m
+            .run_command("kt-sync-structure", &mock.invocation(), None)
+            .unwrap();
+        let out = out.expect("some report");
+        assert!(
+            out.contains("No Kotlin Toolchain project structure"),
+            "{out}"
+        );
+        assert!(mock.project_structure().is_none(), "nothing applied");
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].1.notification.level,
+            openidea_plugin::NotificationLevel::Warning
+        );
+        assert!(notes[0].1.notification.body.contains("nothing was applied"));
+    }
+
+    /// Auto-sync failure (here: project.structure capability denied) tells the
+    /// user why and points at the manual command; success stays silent.
+    #[test]
+    fn auto_sync_failure_notifies_with_manual_hint() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        projectstructure::reset_sync_state_for_tests();
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-fail"));
+        mock.add_file("/p-fail/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-fail/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        let save = Event::FileSaved("/p-fail/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
+        let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "failure-only notification");
+        assert!(notes[0].1.notification.body.contains("failed"));
+        assert!(
+            notes[0]
+                .1
+                .notification
+                .body
+                .contains("Sync Project Structure")
+        );
     }
 }

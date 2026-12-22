@@ -5,6 +5,10 @@
 
 ## [未发布]
 
+### 新增
+
+- **工程结构自动同步**——IDE 的 Project Structure 视图现在无需任何操作即可呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块 JDK、模块间依赖）：首次打开配置文件时应用，`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。`Kotlin Toolchain: Sync Project Structure` 命令保留供手动触发，并且总会弹出可见的结果通知：成功带统计数字（附"再同步一次"按钮）、当前打开的不是 Kotlin Toolchain 工程时明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure 中——它们的 jar 只有构建后才存在。
+
 ## [0.1.7] - 2026-12-21
 
 ### 新增
