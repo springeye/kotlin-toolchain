@@ -430,13 +430,35 @@ fn top_key_items(
 /// module platforms (D3-1), already-written keys are dropped (D3-1), and
 /// non-empty schema docs fill the item detail (D3-4).
 ///
-/// TODO(D3-1 residual): the official chain's remaining `isUserSettable` and
-/// `getContextModifiers` steps are NOT implementable on the current table —
-/// plugins/mavenPlugins have no `{id: {enabled}}` mapping-form children in
-/// schema_data (modeled as Kind::Str, child: None) and there is no
-/// user-settable / context-modifier metadata exported by the generator.
-/// Revisit when `scripts/extract_schema_data.py` exports those flags; do not
-/// guess the semantics (P10 red line).
+/// BLOCKED ON SOURCE (adjudicated 2026-12-22, no code change possible without
+/// fabricating semantics — P10 red line):
+/// - `isUserSettable`: upstream DOES export the flag — declared via the
+///   `@ReadOnly` annotation (`build-sources/amper-frontend-schema-generator/.../
+///   parseAndGenerateSchemaNode.kt:131` -> `isUserSettable = false`; property
+///   default true). But in the entire schema surface the generator parses
+///   (`sources/frontend-api/.../frontend/schema/**`, catalog.kt, productType.kt)
+///   ZERO properties carry `@ReadOnly`: the only hits are in
+///   `frontend/plugins/pluginYamlSchema.kt:43,47,51,129` (the plugin-internal
+///   data surface, not module/project YAML). An exported flag would therefore
+///   be uniformly true and the official filter
+///   (AmperSchemaCompletionProvider.kt:327-329 `... && isUserSettable()`)
+///   would be a no-op on this table — nothing to implement until upstream
+///   marks a module/project schema property read-only.
+/// - `getContextModifiers` (AmperSchemaCompletionProvider.kt:101,149-186):
+///   NOT a metadata gap — it is runtime-derived from the written YAML path
+///   (PlatformCtx values + "test" per KeyValue context) and consumed by
+///   `isPropertyCompatibleWithModifier` (:386+, platform-agnostic vs
+///   specificToPlatforms, isTemplate/product leaf-platform intersection).
+///   Unlocking it requires modeling those template/product leaf-platform
+///   semantics in this table — a dedicated measured work item, not a small
+///   closeout.
+/// - plugins/mavenPlugins `{id: {enabled}}` children: upstream declares
+///   `@CustomSchemaDeclaration(MavenMojoSettings::class)`
+///   (frontend/schema/maven.kt:36-37, root.kt:56) — children come from
+///   registered maven-plugin mojos at runtime, so no static `{id: {enabled}}`
+///   metadata exists in the KDoc surface the generator parses.
+///   Revisit when upstream adds `@ReadOnly` to a module/project schema
+///   property, or when a dedicated work item ports isPropertyCompatibleWithModifier.
 fn schema_subkeys(
     path: &[String],
     cli: (u32, u32, u32),
