@@ -32,6 +32,7 @@ use std::sync::Mutex;
 
 /// plugin.toml 的 `[[contributes.fileIcons]]` 声明须覆盖的全部图标 id
 /// （静态 1 个 + 动态 9 个）。单测守护两侧一致。
+#[cfg(test)]
 pub const FILE_ICON_IDS: [&str; 11] = [
     "kt-module-yaml",
     "kt-android",
@@ -48,6 +49,7 @@ pub const FILE_ICON_IDS: [&str; 11] = [
 
 /// 静态文件名模式（plugin.toml `kt-module-yaml` 的 patterns）。
 /// 与官方 `FileUtilsKt.isAmperFile` 四类文件名一一对应（大小写不敏感匹配）。
+#[cfg(test)]
 pub const STATIC_PATTERNS: [&str; 4] = [
     "module.yaml",
     "project.yaml",
