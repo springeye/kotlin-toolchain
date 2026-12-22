@@ -3,8 +3,14 @@
 > 👉 Human-readable brief: see `summary.md` (this report is the row-by-row working cross-check).
 > 👉 Final feasibility verdict: see `feasibility-verdict.md`.
 
-Scope: plugin `springeye.kotlin-toolchain` v0.1.4 (repo HEAD `ca64295`) versus official JetBrains
-plugin `org.jetbrains.kotlin-toolchain` 263.9005.22 and Kotlin Toolchain CLI v0.15.0.
+Scope (audit baseline, 2026-12-19): plugin `springeye.kotlin-toolchain` v0.1.4 (repo HEAD
+`ca64295`) versus official JetBrains plugin `org.jetbrains.kotlin-toolchain` 263.9005.22 and
+Kotlin Toolchain CLI v0.15.0.
+Status update (2026-12-22): the plugin is now at v0.1.7 (HEAD `4b0ba8f`); the feasible
+P1/P2 surface and the P3 high-value/medium-value batches have landed (PRs #2, #9, #10, #25,
+#26, #27, #31–#36). Individual §3 rows updated below with per-row DONE markers; the totals
+and remaining scope statements describe the audit snapshot unless marked otherwise. See
+`feasibility-verdict.md` for the implemented-state reconciliation.
 Method: cross-check of every item in the freshly restored ground truth against the current
 `src/` and `plugin.toml`; prior notes were reconciled against the new measurements and the new
 measurements win. No tracked repo file was modified.
@@ -115,7 +121,7 @@ Our command inventory (`plugin.toml:293-390`, dispatch `src/lib.rs:1178-1204`): 
 
 | # | Command | Official evidence | Current implementation (ours) | Status | Feasibility / channel | Effort | Priority |
 |---|---|---|---|---|---|---|---|
-| 1 | `build` | `RootCommand.kt:96`, `BuildCommand.kt:17` | `show-problems` runs `kotlin build` through `host::run_command` and publishes diagnostics (`src/lib.rs:116-201`); no dedicated build log-tab command, no option passthrough | Partial | `host::open_log_tab(ProcessLog)` via existing `batch_command` pattern (`src/lib.rs:1215-1225`) + official `build --help` option table; diagnostics remain on `show-problems` | S | P1 |
+| 1 | `build` | `RootCommand.kt:96`, `BuildCommand.kt:17` | Done (PR #35): `kt-build` forwards via `open_log_tab(ProcessLog)` with the `build --help` option table (`src/lib.rs:1952`, `src/cli.rs` BUILD_OPTIONS); diagnostics remain on `show-problems` | — | S | P1 |
 | 2 | `check` | `RootCommand.kt:97`, `CheckCommand.kt:21` | `kt-check` + `CHECK_OPTIONS` (`-m/--module`, `-s/--skip`) (`src/cli.rs:70-73`) | Replicated | — | — | — |
 | 3 | `clean` | `RootCommand.kt:98`, `CleanCommand.kt:85` | `kt-clean` + `CLEAN_OPTIONS` (`--shared`, `--all`, `--old`, `--older-than-days`, `--dry-run`); `old` shortcut (`src/lib.rs:1231-1239`) | Replicated | — | — | — |
 | 4 | `clean-shared-caches` (hidden) | `RootCommand.kt:99`, `CleanSharedCachesCommand.kt:12,16` ("Deprecated: use 'clean --shared' instead.") | Absent | Not replicated | Deprecated alias; `kt-clean --shared` already covers it. Optional S wrapper; otherwise skip | S | P3 |
@@ -125,13 +131,13 @@ Our command inventory (`plugin.toml:293-390`, dispatch `src/lib.rs:1178-1204`): 
 | 8 | `generate-completion` | `RootCommand.kt:103-105` (Clikt built-in), `KnownCommands.kt:16` | Absent | Not replicated | Shell completion script generation is not meaningful inside the IDE; wrapper trivial but useless | S | P3 |
 | 9 | `ide-integration` (hidden) | `RootCommand.kt:106`, `IdeIntegrationCommand.kt:17,27` | Absent; 4 nested subcommands listed below | Not replicated | Wrappers are trivial (`ProcessLog`), but these are internal steps of the official IDE sync pipeline; host has no sync, so low value | S | P3 |
 | 10 | `init` | `RootCommand.kt:107`, `InitCommand.kt:13` | `kt-init` accepts 4 template ids or official scaffold options, forces `--target-dir <project root>`, auto-adds `--no-git`/`--no-ai` (`src/lib.rs:1326-1364`, `1399-1423`) | Replicated | Residual bug: shared `SCAFFOLD_OPTIONS` includes `--target-dir` (`src/cli.rs:110,120`) that `scaffold_command` also appends unconditionally (see §4 F2) | — | — |
-| 11 | `new` | `RootCommand.kt:108`, `NewCommand.kt:22` | `kt-new <project-path> [options…]` through `scaffold_command` (`src/lib.rs:1370-1394`) | Partial | Shared `SCAFFOLD_OPTIONS` accepts Init-only `--target-dir`; split the option tables (`InitCommand.kt:17-21` vs `AbstractNewProjectCommand.kt:101-146`) | S | P1 |
+| 11 | `new` | `RootCommand.kt:108`, `NewCommand.kt:22` | Done (PR #2): option tables split into `INIT_OPTIONS` / `NEW_OPTIONS` (`src/cli.rs:106,129`); `kt-new` parses with `NEW_OPTIONS` (`src/lib.rs:2373`) | — | S | P1 |
 | 12 | `package` | `RootCommand.kt:109`, `PackageCommand.kt:27` | `kt-package` + `PACKAGE_OPTIONS` (`-m`, `-p/--platform`, `-v/--variant`, `-f/--format`, `--ipa-export-options-plist-path`) (`src/cli.rs:77-100`) | Replicated | — | — | — |
-| 13 | `publish` | `RootCommand.kt:110`, `PublishCommand.kt:56-75` | `kt-publish <repository-id>` only; no `-m/--module`, no `--transitive/--non-transitive`; credentials left to environment/CLI wizard (`src/lib.rs:1300-1317`) | Partial | Add `PUBLISH_OPTIONS` and allow options after repository token (same `parse_options` channel); credentials stay out of plugin | S | P2 |
+| 13 | `publish` | `RootCommand.kt:110`, `PublishCommand.kt:56-75` | Done (PR #2): `PUBLISH_OPTIONS` with `-m/--module` (repeatable) and `--transitive/--non-transitive` (`src/cli.rs:158`), parsed after the repository token (`src/lib.rs:2286`); credentials stay with the environment/CLI wizard | — | S | P2 |
 | 14 | `run` | `RootCommand.kt:111`, `RunCommand.kt:66` | Per-module config `run -m <id>` (+ `--compose-hot-reload` for compose `jvm/app`), `run-kotlin` command starts it (`src/runconfigs.rs:310-394`, `src/lib.rs:1085-1121`) | Partial | No `-p/-d/-v/--main-class/--jvm-args/--port` passthrough: `PluginRunConfiguration` in the SDK exposes only id/name/program/args/cwd/test/framework (`report-w2c.md`, `src/runconfigs.rs:119-148`). Platforms/device selection needs SDK config-input API | M | P2 |
 | 15 | `show` | `RootCommand.kt:112`, `ShowCommand.kt:10-17` | Absent as command; the former own `kotlin-show` view (U2) was cut in P10 (Appendix A) | Not replicated | Thin wrappers per subcommand via `ProcessLog`; see nested table (6 subcommands) | — | — |
 | 16 | `task` (hidden) | `RootCommand.kt:113`, `TaskCommand.kt:15-31` | Absent | Not replicated | Thin wrapper `kt-task <taskName…>` (names are positional, repeatable) via `ProcessLog` | S | P2 |
-| 17 | `test` | `RootCommand.kt:114`, `TestCommand.kt:30` | Per-module config `test -m <id> --format=teamcity`, `test-kotlin` command (`src/runconfigs.rs:129-148,150-159`) | Partial | No test-filter options; `--format=teamcity` output is not consumed since the `test_results` provider was removed in P10 (see Appendix A / §4 F4) | M | P2 |
+| 17 | `test` | `RootCommand.kt:114`, `TestCommand.kt:30` | Done (PR #9): the `test_results` provider is registered again (`src/lib.rs:1686`) with a teamcity/pretty parser (`src/testparse.rs`) and wiring test (`src/lib.rs:3415`); test-filter options still absent | — | M | P2 |
 | 18 | `tool` | `RootCommand.kt:115`, `ToolCommand.kt:11-19` | Only `kt-jaeger` and `kt-convert` exist; see nested table | Partial | Per-subcommand wrappers; see nested table | — | — |
 | 19 | `update` | `RootCommand.kt:116`, `UpdateCommand.kt:81` | Absent | Not replicated | Thin wrapper via `ProcessLog`; low value because wrapper scripts pin their own CLI version | S | P3 |
 
@@ -145,7 +151,7 @@ Root options (not exposed by any plugin command; evidence `ground-truth-cli.md` 
 | `show tasks` | `show/ShowTasksCommand.kt:15` | Absent | Not replicated | `ProcessLog` wrapper | S | P2 |
 | `show checks` | `show/ShowChecksCommand.kt:31` | Absent | Not replicated | `ProcessLog` wrapper | S | P2 |
 | `show commands` | `show/ShowCustomCommandsCommand.kt:30` | Absent (custom-command list for `kt-do` is not surfaced; `kt-do` error message points to `kotlin show commands`) | Not replicated | `ProcessLog` wrapper | S | P2 |
-| `tool jaeger` | `tools/JaegerToolCommand.kt:56` | `kt-jaeger` runs `tool jaeger` with no option passthrough | Partial | Extend `kt-jaeger` with option table from `JaegerToolCommand.kt` | S | P2 |
+| `tool jaeger` | `tools/JaegerToolCommand.kt:56` | Done (PR #35): `kt-jaeger` forwards with an option table matching `JaegerToolCommand.kt` (`src/cli.rs:256`) | — | S | P2 |
 | `tool jdk` | `tools/JdkToolCommand.kt:22` | Absent | Not replicated | Wrapper (no subcommand args runs nothing); low value | S | P3 |
 | `tool jdk jstack` | `tools/JdkToolCommand.kt:24-29` | Absent | Not replicated | Thin wrapper; arguments after `--` | S | P3 |
 | `tool jdk jmap` | `tools/JdkToolCommand.kt:24-29` | Absent | Not replicated | Thin wrapper | S | P3 |
@@ -154,7 +160,7 @@ Root options (not exposed by any plugin command; evidence `ground-truth-cli.md` 
 | `tool generate-keystore` | `tools/KeystoreToolCommand.kt:18` | Absent | Not replicated | Wrapper + option table (`--properties-file`, `--keystore-file`, `--keystore-password`, `--key-alias`, `--key-password`, `--dn`); usable for publishing setup | S | P2 |
 | `tool klib` | `tools/KlibToolCommand.kt:32` | Absent | Not replicated | Wrapper (+ `--kotlin-version`) | S | P3 |
 | `tool xcode-integration` (hidden) | `tools/XCodeIntegrationCommand.kt:30,34` | Absent | Not replicated | Wrapper; Xcode-only workflow | S | P3 |
-| `tool convert-project` | `tools/ConvertProjectCommand.kt:25` | `kt-convert` runs bare `tool convert-project`; no `--pom`, `--overwrite-existing`, `--enable-compatibility-plugins` passthrough (`src/lib.rs:1196`) | Partial | Option table + `parse_options`; consistent with `PACKAGE_OPTIONS` pattern | S | P2 |
+| `tool convert-project` | `tools/ConvertProjectCommand.kt:25` | Done (PR #35): option table + passthrough for `--pom`, `--overwrite-existing`, `--enable-compatibility-plugins` (`src/cli.rs:272`) | — | S | P2 |
 | `ide-integration commonize-native-distribution` | `ide/CommonizeNativeDistributionCommand.kt:17` | Absent | Not replicated | Wrapper; official-plugin sync internal, low value in host without sync | S | P3 |
 | `ide-integration generate-klibs` | `ide/GenerateKlibsCommand.kt:25` | Absent | Not replicated | Wrapper | S | P3 |
 | `ide-integration manage-xcode` | `ide/ManageXcodeCommand.kt:17` | Absent | Not replicated | Wrapper | S | P3 |
@@ -341,7 +347,7 @@ introduce actions of their own are counted here.
 | 18 | `PublishingSettingsMissingInDependenciesQuickFixFactory` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/PublishingSettingsMissingInDependenciesQuickFixFactory.kt:29` | Not replicated | Actions `DisablePublishingInModuleFix`/`EnablePublishingInDependencyFix` counted in §3.3.3 #16–17 | — | — |
 | 19 | `UnresolvedModuleDeclarationQuickFixFactory` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UnresolvedModuleDeclarationQuickFixFactory.kt:9` | Not replicated | `code-actions` fix module declaration/path against project modules | M | P2 |
 | 20 | `UnresolvedModuleDependencyQuickFixFactory` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UnresolvedModuleDependencyQuickFixFactory.kt:11` | Not replicated | `code-actions` fix module dependency reference against project modules | M | P2 |
-| 21 | `UnresolvedTemplateQuickFixFactory` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UnresolvedTemplateQuickFixFactory.kt:11` | Partial | Actions `FixTemplateReferenceFix`/`RemoveTemplateReferenceFix` replicated (§3.3.2 #38, §3.3.4 #11); no diagnostic yet | — | — |
+| 21 | `UnresolvedTemplateQuickFixFactory` | `intellij.amper/com/intellij/amper/codeInsight/quickFixes/UnresolvedTemplateQuickFixFactory.kt:11` | Done (PR #34): quickfixes replicated and the diagnostic is now emitted (`src/diagnostics_check.rs:210`, emission ~L2961) | `FixTemplateReferenceFix`/`RemoveTemplateReferenceFix` replicated (§3.3.2 #38, §3.3.4 #11); no diagnostic yet | — | — |
 
 #### 3.3.6 QuickFix contributors (5 registered; 7 classes incl. interface + base)
 
@@ -373,7 +379,7 @@ Evidence: `plugin.xml:239-248`, classes under `_ref_official-plugin/decompiled/i
 
 | # | shortName / class | Evidence | Status | Feasibility / channel | Effort | Priority |
 |---|---|---|---|---|---|---|
-| 1 | `AmperCanConvertToCatalogVersion` — `AmperCanConvertToCatalogVersionInspectionForYaml` (yaml, WARNING) | `plugin.xml:239`; `codeInsight/inspections/AmperCanConvertToCatalogVersionInspectionForYaml.kt:13` | Partial | Quickfix exists (`catalog_replace_actions`); no diagnostic emission. Add offline diagnostic comparing raw GAV dependencies with catalog entries (`quickfix::catalog_gav_entries` exists) | S | P1 |
+| 1 | `AmperCanConvertToCatalogVersion` — `AmperCanConvertToCatalogVersionInspectionForYaml` (yaml, WARNING) | `plugin.xml:239`; `codeInsight/inspections/AmperCanConvertToCatalogVersionInspectionForYaml.kt:13` | Done (PR #2): offline diagnostic emitted by comparing raw GAV dependencies with catalog entries (`src/diagnostics_check.rs:3956`; official-ID mapping at L105) alongside the existing `catalog_replace_actions` quickfix | — | S | P1 |
 | 2 | `AmperCanExtractToCatalogVersion` — `AmperCanExtractToCatalogVersionInspectionForYaml` (yaml, INFORMATION) | `plugin.xml:240`; `…/AmperCanExtractToCatalogVersionInspectionForYaml.kt:13` | Partial | Quickfix `create_catalog_actions` exists; add INFORMATION diagnostic when catalog file exists and GAV not in catalog | S | P2 |
 | 3 | `AmperEmptyModuleInspection` — `AmperEmptyModuleInspectionForYaml` (yaml, WARNING) | `plugin.xml:241`; `…/AmperEmptyModuleInspectionForYaml.kt:19`; base `AmperEmptyModuleInspectionBase.kt:32` | Not replicated | Offline: module with no source dirs/product content; `Project::find_files` available | S | P1 |
 | 4 | `AmperNoBuildSystemConfigured` — `AmperNoBuildSystemConfiguredInspectionForYaml` (yaml, WARNING) | `plugin.xml:242`; `…/AmperNoBuildSystemConfiguredInspectionForYaml.kt:14`; base `…InspectionBase.kt:26` | Replicated | `missing-wrapper` diagnostic with official wording (`src/lib.rs:824-842`); fix residual under `ConfigureAmperFix` (§3.3.2 #11) | — | — |
@@ -435,7 +441,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ModuleDependencySelfProblem | Not replicated | Offline self-dependency check | S | P2 |
 | NoCatalogValue | Not replicated | Offline catalog key check | S | P2 |
 | ObsoleteLibProductType | Not replicated | Offline warning for deprecated `lib` (completion already marks it deprecated, `src/completion.rs:86`) | S | P2 |
-| ProductNotDefined | Partial | `missing-product` rule matches semantics but `official_id` returns `MissingProperties` (§4 F1) | S | P1 |
+| ProductNotDefined | Done (PR #2) | `official_id` maps `missing-product` to `ProductNotDefined` (`src/diagnostics_check.rs:95`, test ~L4468) | S | P1 |
 | ProductPlatformsShouldNotBeEmpty | Replicated | `product-platforms-missing` (`src/diagnostics_check.rs:629-639,770-784`) | — | — |
 | ProductTypeDoesNotSupportPlatform | Not replicated | Needs productType→platforms table (schema data partial) | M | P2 |
 | ProductTypeHasNoDefaultPlatforms | Replicated | Same rule as ProductPlatformsShouldNotBeEmpty | — | — |
@@ -455,7 +461,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | UnknownQualifiers | Not replicated | Offline qualifier syntax check | S | P2 |
 | UnresolvedModuleDeclaration | Not replicated | Offline `//path` module check | M | P2 |
 | UnresolvedModuleDependency | Not replicated | Offline `//path` dependency check | M | P2 |
-| UnresolvedTemplate | Partial | Dangling-apply detection exists only in quickfix (`template_reference_actions`), no diagnostic | S | P2 |
+| UnresolvedTemplate | Done (PR #34) | Diagnostic emitted (`src/diagnostics_check.rs:210`, emission ~L2961, tests ~L5374); dangling-apply detection stays in quickfix | S | P2 |
 | UnsupportedLayout | Not replicated | Offline layout enum check (completion marks `amper` deprecated) | S | P2 |
 | UselessSetting | Not replicated | Deprecated official ID (DeprecationLevel.ERROR); do not implement | S | P3 |
 | VersionCannotBeEmpty | Not replicated | Deprecated official ID; `BlankValueNotAllowed` supersedes blank versions | S | P3 |
@@ -508,7 +514,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | LocalDependenciesAreNotSupported | Descoped | CLI-verified 2026-12-21: local-module items parse fine; failures are resolve-time only | S | P3 |
 | MavenClassifiersAreNotSupported | Not replicated | Deprecated classifier check | S | P3 |
 | MavenCoordinatesHaveLineBreak | Not replicated | Coordinate check | S | P2 |
-| MavenCoordinatesHavePartEndingWithDot | Partial | Quickfix exists ("Remove trailing dots"); no diagnostic | S | P2 |
+| MavenCoordinatesHavePartEndingWithDot | Done (PR #2) | Forwarded CLI diagnostics map to the official ID (`src/diag_forward.rs:501`); quickfix stays ("Remove trailing dots") | S | P2 |
 | MavenCoordinatesHaveSlash | Partial | Quickfix exists ("Remove slashes"); no diagnostic | S | P2 |
 | MavenCoordinatesHaveSpace | Partial | Quickfix exists ("Remove spaces"); no diagnostic | S | P2 |
 | MavenCoordinatesHaveTooFewParts | Not replicated | Coordinate check | S | P2 |
@@ -608,7 +614,7 @@ Evidence: `_ref_official-plugin/decompiled/intellij.amper/com/intellij/amper/cod
 |---|---|---|---|---|---|---|
 | 1 | `addCompletions` | 66 | Partial | Gate `is_toolchain_yaml` lacks `plugin.yaml` and is case-sensitive (`FileUtilsKt.kt` uses `equalsIgnoreCase`); type dispatch covers Object/Enum/Bool only; `AmperValueCompletionProvider` extension loop has no generic host hook (we hand-wire 2 providers) | M | P2 |
 | 2 | `AmperTreePath.getContextModifiers` | 149 | Not replicated | No ancestor-path modifier extraction (`@platform`, `test-`) for filtering; only typed path normalization (`src/completion.rs:112-131`) | M | P2 |
-| 3 | `handleObjectTypeCompletion` | 187 | Partial | Name/value split partial; no `{...}` lookup; shorthand only for `product` (`src/completion.rs:694-716`) | M | P2 |
+| 3 | `handleObjectTypeCompletion` | 187 | Done (PR #10) | Nested `{...}` object lookup via `nested_items_for_object` + `AmperNestedPropertyInsertHandler`-style nested snippets (`src/completion.rs:499-577`) | M | P2 |
 | 4 | `fillObjectProperties` | 247 | Partial | Written-key exclusion, hidden `mavenPlugins`, platform filter, product-type gate implemented; missing `isUserSettable`, external-dependency omit set (`artifactId/groupId/classifier/version`), nested mapping recursion, full modifier compatibility | M | P2 |
 | 5 | `isPropertyApplicableForProduct` | 382 | Partial | `entry_allowed_by_product_type` + `product_type_of` (`src/completion.rs:195-209`, `src/lib.rs:520-563`); unknown type skips filtering | S | P2 |
 | 6 | `isPropertyCompatibleWithModifier` | 386 | Partial | `subkey_allowed_by_platform` only handles `settings.*` platform keys from `product.platforms`; no context-modifier union, template exception or leaf-platform expansion | M | P2 |
@@ -695,7 +701,7 @@ Evidence: `plugin.xml:342-344`, `:415`, `:476`, `:507`, `:614-617`, `:679`, `:71
 
 | # | Producer | Evidence | Status | Feasibility / channel | Effort | Priority |
 |---|---|---|---|---|---|---|
-| 1 | `AmperModuleFileConfigurationProducer` | `plugin.xml:342`; `intellij.amper/com/intellij/amper/execution/run/AmperModuleFileConfigurationProducer.kt:17` | Partial | Configs are exported per module; `run-kotlin` derives the module from selection/editor; no "run from module.yaml gutter/context" producer concept | S | P2 |
+| 1 | `AmperModuleFileConfigurationProducer` | `plugin.xml:342`; `intellij.amper/com/intellij/amper/execution/run/AmperModuleFileConfigurationProducer.kt:17` | Done (PR #26) | Run Anything entries + module.yaml gutter run markers exported per module (`src/runconfigs.rs:450-545`: `GutterMarker`, Run Anything suggestions) | S | P2 |
 | 2 | `AmperJavaMainConfigurationProducer` | `plugin.xml:343`; `…/java/execution/AmperJavaMainConfigurationProducer.kt:13` | Not replicated | Per-Java-main config; heuristic scan via `find_files` + regex main | M | P2 |
 | 3 | `AmperJavaTestConfigurationProducer` | `plugin.xml:344`; `…/java/execution/AmperJavaTestConfigurationProducer.kt:20` | Not replicated | Per-Java-test config; heuristic scan | M | P2 |
 | 4 | `AmperAndroidRunConfigurationProducer` | `plugin.xml:415`; `intellij.amper.android/com/intellij/amper/android/AmperAndroidRunConfigurationProducer.kt:23` | Partial | `kt-android` type + generic run config; no device selection/`-p` (SDK fields) | S | P3 |
@@ -751,7 +757,7 @@ Evidence: `docs/cli-upgrade-runbook.md` §3.1/§3.4/§6 (official `AmperWrapperD
 | Wrapper detection and pin parsing (bat/sh, zero spawn) | `runbook` §3.1 (`AmperWrapperData.kt:106-108`) | Replicated | `src/wrapper.rs:78-151`; pin also drives completion version gating | — | — |
 | Wrapper templates (`kotlin.bat` CRLF / `kotlin` LF) with stable 0.15.0 pin + dist sha | `runbook` §3.1; `src/wrapper/kotlin.bat`, `kotlin.sh` | Replicated | Tests pin CRLF/LF and sha (`src/wrapper.rs:229-252`) | — | — |
 | Missing wrapper diagnostic ("Kotlin Toolchain is not configured") | `runbook` §3.4 (`AmperNoBuildSystemConfiguredInspectionBase`) | Replicated | `src/lib.rs:824-842` | — | — |
-| `ConfigureAmperFix` runtime fetch of latest wrapper (`fetchLatestVersion` + `downloadKotlinWrappersTo`) | `runbook` §3.4; `intellij.amper/com/intellij/amper/codeInsight/inspections/ConfigureAmperFix.kt:29` | Partial | Ours embeds the pinned template offline (`src/wrapper.rs:156-185`); runtime fetch possible through optional `process:powershell` (same mechanism as `src/lsinstall.rs`) | — | — |
+| `ConfigureAmperFix` runtime fetch of latest wrapper (`fetchLatestVersion` + `downloadKotlinWrappersTo`) | `runbook` §3.4; `intellij.amper/com/intellij/amper/codeInsight/inspections/ConfigureAmperFix.kt:29` | Done (PR #22) | Runtime wrapper version fetch landed (`src/wrappernet.rs`: metadata GET + sha256 verification, memoized; `src/wrapper.rs:183` stamps runtime-fetched scripts) | — | — |
 | Execution always uses the project wrapper (first token = wrapper path, cwd = project root, registry override) | `runbook` §3.1 (`UtilsKt.kt:35-52`, `AmperTaskManager.kt:36-52`) | Partial | Not feasible-SDK for 1:1: host pins program strings per capability; command channel runs bare `kotlin` from PATH, dynamic run configs must export bare `kotlin` (host exact-match pin rule; `runbook` §6; `src/wrapper.rs:17-30`); optional project-scoped `process:kotlin` pin in Settings maps bare `kotlin` to the wrapper | XL | P3 |
 | Wrapper env family (`KOTLIN_CLI_DOWNLOAD_ROOT`, `KOTLIN_CLI_JRE_DOWNLOAD_ROOT`, `KOTLIN_CLI_BOOTSTRAP_CACHE_DIR`, `KOTLIN_CLI_JAVA_HOME`, `KOTLIN_CLI_JAVA_OPTIONS`, `KOTLIN_CLI_NO_WELCOME_BANNER`, `KOTLIN_CLI_WRAPPER_ALWAYS_USE_INTRINSIC_VERSION`) | `runbook` §3.1 | Replicated (inherited) | Host child processes inherit the user's environment; no plugin action needed | — | — |
 | Own features (not official, not gaps): CLI-version compatibility notice, console rules/links | `runbook` §6; `docs/cli-upgrade-runbook.md` §2 principle 3 | — | Declared self-owned features in `src/console_view.rs`, `src/lib.rs:824-873` | — | — |
