@@ -4,58 +4,86 @@
 
 需要插件 API `^1.24` 的 OpenIDEA 宿主（v0.1.61+）。插件 id 为 `springeye.kotlin-toolchain`。
 
-## YAML 编辑支持
+## 亮点
+
+- **Schema 感知的 YAML 编辑**：`project.yaml` / `module.yaml` / `libs.versions.toml` 的补全、hover 文档、导航与 rename。
+- **诊断与 quick fix**：结构校验，附官方重构动作（catalog ↔ Maven 坐标、模板重构）。
+- **运行与测试**：逐模块配置、web 表单编辑页，`jvm/app` 另有 Compose Hot-Reload。
+- **新建项目向导**：官方 `kotlin` CLI 0.15.0 模板搬进 OpenIDEA。
+- **完整 CLI 面**：从 `Build` 到 `Generate Keystore`，每个 `kotlin` 命令都有 IDE 入口。
+- **纯本地**：插件自身无网络访问，无遥测。
+
+## 编辑
+
+### 补全
 
 - **Schema 补全**：`module.yaml` / `project.yaml` 键补全，schema 数据从上游 JetBrains schema 源生成——hidden 键、平台与产品类型门控、`Since` 版本门控、已写键排除。
 - **引用补全**：`$libs.*` / `$catalog.*` catalog 引用补全，含 Gradle 别名归一（`-`/`_`/`.` 折叠为段分隔符）。
+
+### Hover 与 inlay 提示
+
 - **Hover 文档**：键的 schema KDoc、catalog 引用解析出的 `group:artifact:version`。
+- **Inlay 提示**：catalog 引用解析的 `group:artifact:version`、product 平台展开；版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
+
+### 导航与重命名
+
+- **跳转定义**：YAML 文件内 catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件。
+- **Kotlin 源码**：可选 `code.semantics` 授权时优先走宿主 language server，否则内置单文件降级。
 - **重命名**：`libs.versions.toml` catalog 键的跨文件重命名。
 
-## 导航
+## 诊断与 quick fix
 
-- YAML 文件内跳转定义：catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件。
-- Kotlin 源码跳转：可选 `code.semantics` 授权时优先走宿主 language server，否则内置单文件降级。
+- **YAML 结构校验**：unknown-key、missing-product、invalid-product-type、bad-dependency 等检查，附 quick fix。
+- **`kotlin build` 诊断**：输出经 `Show Problems` 命令解析为逐文件编辑器诊断；控制台 `file:line:col` 链接点击跳转。
+- **Quick fix**：最近键 rename、product 修复、bad-dependency 修复。
+- **官方重构面**：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入已 apply 的模板；模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复。
 
-## 诊断
+## 运行与测试
 
-- YAML 结构校验：unknown-key、missing-product、invalid-product-type、bad-dependency 等检查，附 quick fix。
-- `kotlin build` 输出经 `Show Problems` 命令解析为逐文件编辑器诊断；控制台 `file:line:col` 链接点击跳转。
+- **逐模块配置**：从 `project.yaml` / `module.yaml` 导出 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
+- **按平台分型**：Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型，带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
+- **表单编辑**：每种配置类型带 web 表单编辑页。
 
-## Quick fix 与 intention
+## 项目向导与项目视图
 
-- 最近键 rename、product 修复、bad-dependency 修复。
-- 官方重构面：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入已 apply 的模板；模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复。
+### 新建项目向导（OpenIDEA 0.1.61+）
 
-## Inlay 提示
+- **「Kotlin (Toolchain)」**入口：Welcome / File › New Project › Kotlin 下，复刻官方 `kotlin` CLI 0.15.0 交互流——参数化 Kotlin Multiplatform application（按目标平台逐项勾选——Android、iOS、Desktop、Web、Server，与 CLI `--target-platform` 的五个平台一致，模块布局、`app/` 分组与 `core` 模块按 CLI 同组合产物生成），加四个 CLI 模板：JVM console application、Kotlin Multiplatform library、Ktor server application、Spring Boot application。
+- **官方模板原文**：13 个生成组合逐文件对照 CLI 0.15.0 实测产物核验；附 JDK 选择字段与带 CLI 校验规则的 Project id 字段。经 `[[contributes.projectGenerators]]` 声明；不运行程序、零能力授权。
+- **文本产物齐全**：全部文本文件（含 iOS Xcode 工程）都会生成；唯一省略是启动图标 PNG 与 iOS 资源目录图片。
 
-- catalog 引用解析的 `group:artifact:version`、product 平台展开。
-- 版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
+### Kotlin Modules 工具窗
 
-## Kotlin Modules 工具窗
+- **只读模块树**：应用模块挂工程根、库模块独立分组、IDE 模块图标、工具栏 refresh 按钮。
+- **点击打开**：双击打开模块 `module.yaml` 并停靠 `product` 行。
+- **依赖**（`$libs.*` / `$catalog.*`）懒加载展开并解析为 catalog Maven 坐标。
 
-- 项目模块只读树：应用模块挂工程根、库模块独立分组、IDE 模块图标、工具栏 refresh 按钮。
-- 双击打开模块 `module.yaml` 并停靠 `product` 行。
-- 依赖（`$libs.*` / `$catalog.*`）懒加载展开并解析为 catalog Maven 坐标。
+### 项目树图标
 
-## 运行与测试配置
-
-- 从 `project.yaml` / `module.yaml` 导出每模块 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
-- 配置按模块平台分型（Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型），带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
-- 每种配置类型带 web 表单编辑页。
-
-## 新建项目向导生成器（OpenIDEA 0.1.61+）
-
-- Welcome / File › New Project › Kotlin 下的「Kotlin (Toolchain)」入口，复刻官方 `kotlin` CLI 0.15.0 交互流：参数化 Kotlin Multiplatform application（按目标平台逐项勾选——Android、iOS、Desktop、Web、Server，与 CLI `--target-platform` 的五个平台一致，模块布局、`app/` 分组与 `core` 模块按 CLI 同组合产物生成），加四个 CLI 模板：JVM console application、Kotlin Multiplatform library、Ktor server application、Spring Boot application。
-- 内容取官方模板原文（13 个生成组合逐文件对照 CLI 0.15.0 实测产物核验），附 JDK 选择字段与带 CLI 校验规则的 Project id 字段。经 `[[contributes.projectGenerators]]` 声明；不运行程序、零能力授权。
-- 全部文本文件（含 iOS Xcode 工程）都会生成；唯一省略是启动图标 PNG 与 iOS 资源目录图片。
-
-## 项目树图标
-
-- Amper 配置文件（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；模块目录显示平台图标；库模块/未知产品目录与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
+- **Amper 配置文件**（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；模块目录显示平台图标；库模块/未知产品目录与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
 
 ## CLI 命令
 
-`Build`（含官方 `-m`/`-p`/`-v` 选项表）、`Check`、`Clean`、`Package`、`Publish`、`Init From Template`、`New Project`、`New Module From Template`（`module.yaml` 骨架逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）、`Convert Project`（官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项）、`Jaeger`（官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表）、`Generate Keystore`（`kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储）、`Run Task`（隐藏命令 `kotlin task`，task 名可重复）、带完整官方选项表的 `Run`/`Test`（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）以及六个 `kotlin show` 报表（`Show Modules`/`Show Settings`/`Show Dependencies`/`Show Tasks`/`Show Checks`/`Show Custom Commands`，各自按官方选项表打开日志 tab）、自定义 `kotlin do` 命令、半自动安装 JetBrains Kotlin LSP（`Install Kotlin LSP`）、编辑器与项目视图菜单的快速运行/测试，以及 `Show Problems` 诊断入口。
+| 命令 | 作用 |
+| --- | --- |
+| Build | 构建工程，含官方 `-m`/`-p`/`-v` 选项表。 |
+| Check | 运行构建检查。 |
+| Clean | 清理构建产物。 |
+| Package | 打包工程。 |
+| Publish | 发布工程。 |
+| Init From Template | 从模板初始化工程。 |
+| New Project | 新建工程。 |
+| New Module From Template | 插入 `module.yaml` 骨架，逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom。 |
+| Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
+| Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
+| Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |
+| Run Task | 隐藏命令 `kotlin task`，task 名可重复。 |
+| Run / Test | 运行或测试，带完整官方选项表（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）。 |
+| Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | 六个 `kotlin show` 报表，各自按官方选项表打开日志 tab。 |
+| 自定义命令 | 运行自定义 `kotlin do` 命令。 |
+| Install Kotlin LSP | 半自动安装 JetBrains Kotlin LSP。 |
+| 快速运行/测试（编辑器与项目视图菜单） | 从右键菜单直接运行/测试当前模块。 |
+| Show Problems | 诊断入口，把 `kotlin build` 输出解析为编辑器诊断（见上文）。 |
 
 ## 权限
 
