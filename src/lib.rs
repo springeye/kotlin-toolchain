@@ -105,6 +105,11 @@ mod indexer;
 // （API 1.8 fileIcons 动态指派，映射同 runconfigs::config_type）。
 mod fileicons;
 
+// POC spike（parity #4 项 7–8，上游 l0ng-ai/openidea#12098 路线）：
+// module.yaml 模型 → wit project-structure Structure 的映射 +
+// `kt-sync-structure` 手动同步命令（正式自动 sync 是后续工作）。
+mod projectstructure;
+
 // 「新建 module.yaml 模板文件」（round3 #5，近似官方 fileTemplates 单文件
 // 形态）：pick 选 7 个官方模板骨架 → pick_directory 选目录 → project.write。
 mod newmodule;
@@ -2067,6 +2072,7 @@ impl Plugin for Main {
             ),
             "kt-install-lsp" => lsinstall::install_command(),
             "kt-new-module" => newmodule::new_module_command(ctx),
+            "kt-sync-structure" => projectstructure::sync_command(ctx),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
