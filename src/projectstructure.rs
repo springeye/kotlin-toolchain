@@ -746,6 +746,14 @@ pub fn sync_command(
             } else {
                 "Project structure already up to date"
             };
+            if applied {
+                eprintln!("[kc-structure] manual sync applied: {summary}");
+            } else {
+                eprintln!(
+                    "[kc-structure] manual sync skipped \
+                     (structure unchanged, host contribution kept as is): {summary}"
+                );
+            }
             let body = success_body(state, &summary);
             notify_project_or_fallback(
                 &project,
@@ -774,8 +782,14 @@ pub fn sync_command(
 /// "<state>: N modules, M source roots (libraries are not included — they
 /// need built jars)."
 fn success_body(state: &str, summary: &str) -> String {
+    let unknown_refs = summary.matches("names no known module").count();
+    let unknown_clause = if unknown_refs > 0 {
+        format!(", {unknown_refs} unknown module ref(s)")
+    } else {
+        String::new()
+    };
     format!(
-        "{state}: {} modules, {} source roots (libraries are not included — \
+        "{state}: {} modules, {} source roots{unknown_clause} (libraries are not included — \
          they need built jars).",
         module_count_of(summary),
         root_count_of(summary, "source")
@@ -1014,6 +1028,25 @@ mod tests {
             "{:?}",
             r.notes
         );
+    }
+
+    #[test]
+    fn success_body_appends_unknown_module_ref_count() {
+        let summary = "1 source roots, 0 test roots, 2 modules; \
+            module app: dependency '//missing: exported' names no known module; \
+            module lib: dependency '//other' names no known module; \
+            mapped 2 modules, 2 module dependencies, 0 module JDK(s) resolved";
+        let body = success_body("Project structure synced", summary);
+        assert!(
+            body.contains("2 modules, 1 source roots, 2 unknown module ref(s) ("),
+            "{body}"
+        );
+        let clean = success_body(
+            "Project structure synced",
+            "1 source roots, 0 test roots, 1 modules; mapped 1 modules",
+        );
+        assert!(clean.contains("1 modules, 1 source roots ("), "{clean}");
+        assert!(!clean.contains("unknown module ref"), "{clean}");
     }
 
     #[test]
