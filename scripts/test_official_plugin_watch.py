@@ -15,6 +15,7 @@ Run: python scripts/test_official_plugin_watch.py
 Exit 0 = all cases pass.
 """
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -131,5 +132,54 @@ events = []
 mod.process_official_plugin(state, nodate, True, events)
 check("case9 dateless fetch cannot regress", events == [] and
       state["official_plugin"]["latest"]["sha"] == newest["sha"])
+
+# Case 10: is_watcher_invocation — only this script's --watch invocations
+# are killable peers; --once runs (automation daily fallback), the PowerShell
+# wrapper, and unrelated scripts are never matched.
+name = "agent-patrol-watch.py"
+check("case10 watch matched",
+      mod.is_watcher_invocation("python scripts/agent-patrol-watch.py --watch", name))
+check("case10 once never matched",
+      not mod.is_watcher_invocation("python scripts/agent-patrol-watch.py --once", name))
+check("case10 wrapper not matched",
+      not mod.is_watcher_invocation("pwsh -File scripts/watch-prs-issues.ps1 --watch", name))
+check("case10 other script not matched",
+      not mod.is_watcher_invocation("python fix_official_union_baseline.py --watch", name))
+check("case10 empty cmdline not matched",
+      not mod.is_watcher_invocation("", name))
+
+# Case 11: kill_stale_watchers with a mocked process list — kills only other
+# --watch peers, skips self pid and --once runs.
+fake_procs = [
+    {"pid": 111, "cmdline": "python scripts/agent-patrol-watch.py --watch"},
+    {"pid": 222, "cmdline": "python scripts/agent-patrol-watch.py --once"},
+    {"pid": 333, "cmdline": "pwsh -File scripts/watch-prs-issues.ps1"},
+    {"pid": 444, "cmdline": "python C:/other/agent-patrol-watch.py --watch --interval 60"},
+]
+orig_list, orig_getpid, orig_kill = (
+    mod.list_script_processes, os.getpid, None,
+)
+killed_pids = []
+mod.list_script_processes = lambda: fake_procs
+os.getpid = lambda: 111
+orig_taskkill = mod.subprocess.run
+mod.subprocess.run = lambda cmd, **kw: killed_pids.append(cmd[-1])
+try:
+    killed = mod.kill_stale_watchers()
+finally:
+    mod.list_script_processes = orig_list
+    os.getpid = orig_getpid
+    mod.subprocess.run = orig_taskkill
+check("case11 kills only watch peers", killed == [444], killed)
+check("case11 self skipped", 111 not in killed)
+check("case11 once skipped", 222 not in killed)
+check("case11 wrapper skipped", 333 not in killed)
+
+# Case 12: constant demotion — core-intellij is out of the watch list.
+check("case12 core-intellij removed",
+      "sources/core-intellij" not in mod.OFFICIAL_PLUGIN_SOURCE_PATHS,
+      mod.OFFICIAL_PLUGIN_SOURCE_PATHS)
+check("case12 templates kept",
+      "sources/amper-project-templates" in mod.OFFICIAL_PLUGIN_SOURCE_PATHS)
 
 print("all cases passed")
