@@ -22,7 +22,7 @@ Polls GitHub state for:
      new stable host releases/tags (`host_release`) — authoritative signals
      for the host-capability patrol — and the latest commit touching the
      official JetBrains plugin sources (`sources/frontend`,
-     `sources/frontend-api`, `sources/core-intellij`,
+     `sources/frontend-api`,
      `sources/amper-project-wizard`, `sources/amper-project-templates`) on
      JetBrains/kotlin-toolchain (`official_plugin_change`) for the
      official-parity patrol.
@@ -69,10 +69,15 @@ HOST_WIT_PATH = "sdk/rust/openidea-plugin/wit/plugin.wit"
 OFFICIAL_PLUGIN_SOURCE_PATHS = (
     "sources/frontend",
     "sources/frontend-api",
-    "sources/core-intellij",
     "sources/amper-project-wizard",
     "sources/amper-project-templates",
 )
+# `sources/core-intellij` was dropped from the watch list on 2026-12-23: the
+# directory was emptied upstream on 2026-12-21 (KTC-6106 removed the IntelliJ
+# platform code), so it no longer produces new commits — keeping it only let
+# its stale dir-latest commit surface in the multi-path union and interfere
+# with baseline tracking (see the 2026-12-22 regression note below).
+# `sources/amper-project-templates` stays: templates remain live upstream.
 # Multi-path commits API union matches are not ordered globally by date, so a
 # small window is inspected and the newest author date wins (see
 # fetch_official_plugin_commit; regression observed 2026-12-22).
@@ -1650,6 +1655,130 @@ def run_watch(client, repo, state_path, interval):
         time.sleep(delay)
 
 
+# --------------------------------------------------------------------------
+# watcher single-instance guard (--watch mode only)
+# --------------------------------------------------------------------------
+
+def list_script_processes():
+    """List running instances of this watcher script.
+
+    Pure stdlib: on Windows uses PowerShell Get-CimInstance (process id +
+    command line); elsewhere falls back to reading /proc via os.listdir.
+    Returns a list of dicts: {"pid": int, "cmdline": str}. Best-effort —
+    failures yield an empty list (guard then does nothing rather than kill
+    blindly).
+    """
+    me = Path(__file__).resolve()
+    results = []
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name like "
+                    "'%python%'\" | "
+                    "Select-Object ProcessId,CommandLine | "
+                    "ConvertTo-Json -Compress",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            return results
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return results
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return results
+        if isinstance(data, dict):  # single object, not a list
+            data = [data]
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = int(item.get("ProcessId"))
+            except (TypeError, ValueError):
+                continue
+            cmdline = item.get("CommandLine") or ""
+            results.append({"pid": pid, "cmdline": cmdline})
+    else:
+        script_name = me.name
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % entry, "r", encoding="utf-8",
+                          errors="replace") as handle:
+                    parts = handle.read().split("\0")
+            except OSError:
+                continue
+            cmdline = " ".join(p for p in parts if p)
+            if script_name in cmdline:
+                try:
+                    results.append({"pid": int(entry), "cmdline": cmdline})
+                except ValueError:
+                    pass
+    return results
+
+
+def is_watcher_invocation(cmdline, script_name):
+    """True when a command line runs THIS watcher script in --watch mode.
+
+    Only `--watch` invocations are peers that must be killed. `--once`
+    invocations (the automation daily fallback) must never be touched.
+    """
+    if not cmdline or script_name not in cmdline:
+        return False
+    if "watch-prs-issues" in cmdline:
+        # The PowerShell wrapper itself is not the python watcher.
+        return False
+    return "--watch" in cmdline
+
+
+def kill_stale_watchers():
+    """Kill all other --watch instances of this script; never --once runs.
+
+    Called at startup in --watch mode so a newly started watcher replaces
+    (rather than races with) any older instance still running old code —
+    root cause of the 2026-12-23 official_plugin double-watcher baseline
+    regression. Returns the list of killed pids.
+    """
+    me = Path(__file__).resolve()
+    script_name = me.name
+    current_pid = os.getpid()
+    killed = []
+    for proc in list_script_processes():
+        pid = proc["pid"]
+        if pid == current_pid:
+            continue
+        if not is_watcher_invocation(proc["cmdline"], script_name):
+            continue
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(pid)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=15,
+                )
+            else:
+                os.kill(pid, 9)
+            killed.append(pid)
+            print(
+                "已终止旧 watcher 实例 pid=%d (cmdline=%s)"
+                % (pid, proc["cmdline"][:200]),
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(
+                "警告: 终止旧 watcher 实例 pid=%d 失败: %s" % (pid, exc),
+                file=sys.stderr,
+            )
+    return killed
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Event detector for the AI patrol workflow (GitHub polling)."
@@ -1677,6 +1806,12 @@ def main(argv=None):
         except ApiError as exc:
             print("警告: %s" % exc, file=sys.stderr)
             return 1
+    killed = kill_stale_watchers()
+    if killed:
+        print(
+            "启动防护: 已清理 %d 个旧 --watch 实例 %s" % (len(killed), killed),
+            file=sys.stderr,
+        )
     return run_watch(client, repo, path, args.interval)
 
 
