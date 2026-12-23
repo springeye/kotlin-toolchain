@@ -114,6 +114,12 @@ mod projectstructure;
 // 形态）：pick 选 7 个官方模板骨架 → pick_directory 选目录 → project.write。
 mod newmodule;
 
+// 右键模块目录生成可运行的最小源码骨架（项目视图右键
+// kt-generate-module-skeleton）：正文取自 generators/kotlin-toolchain.toml，
+// 已存在文件不覆盖，Ktor/Spring/Android 缺失 settings/依赖段文本级合并。
+mod skeleton;
+mod skeleton_templates;
+
 use openidea_plugin::{
     Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
@@ -2216,6 +2222,7 @@ impl Plugin for Main {
             ),
             "kt-install-lsp" => lsinstall::install_command(),
             "kt-new-module" => newmodule::new_module_command(ctx),
+            "kt-generate-module-skeleton" => skeleton::generate_skeleton_command(ctx, arg),
             "kt-sync-structure" => projectstructure::sync_command(ctx),
             _ => Err(format!("unknown command {id}").into()),
         }

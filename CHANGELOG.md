@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Generate a module skeleton from the project view** — right-click a module folder that already has a `module.yaml` and choose **Kotlin Toolchain: Generate Module Skeleton** to fill in the source files the module needs to run. It works for JVM console apps, Ktor servers, Spring Boot apps, KMP libraries, Android apps, iOS apps and Wasm JS apps, using the same CLI 0.15.0 template files as the New Project wizard. Existing files are never overwritten; a notification lists the files that were added or skipped. For Ktor, Spring Boot and Android, the missing settings and dependency entries are added to `module.yaml` without changing what you already wrote. Library modules without platforms get placeholder source and test folders, and unsupported module types show a short notice.
+
 ## [0.1.8] - 2026-12-22
 
 ### Added

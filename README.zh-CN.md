@@ -33,6 +33,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 ### 新建工程
 
 - **新建项目向导**——官方 CLI 的 5 个模板（Kotlin Multiplatform application、JVM console application、KMP library、Ktor server application、Spring Boot application），生成产物与 CLI 逐文件一致。
+- **生成模块骨架**——如果模块已经写好 `module.yaml` 但缺少源码，在项目视图里右键模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可按模块类型补齐可运行所需的最小文件集（JVM 控制台应用、Ktor 服务、Spring Boot、KMP 库、Android、iOS、Wasm JS），文件内容取自 CLI 0.15.0 模板。已有的文件不会被覆盖，完成后通知会列出新增和跳过的文件。Ktor、Spring Boot 和 Android 还会把缺失的 settings 与依赖条目补进 `module.yaml`，保留你已经写好的值和顺序。没有声明平台的库模块会创建占位的源码与测试目录；其余产品类型目前会提示暂不支持。
 
 每项功能的细节见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)（[英文版](docs/overview.md)）。
 
