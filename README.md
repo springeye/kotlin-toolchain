@@ -42,6 +42,7 @@ plugin itself does no compiler integration (see
 ### Creating a project
 
 - **New Project wizard** — the official CLI's five templates (Kotlin Multiplatform application, JVM console application, KMP library, Ktor server application, Spring Boot application), generated file-for-file identically.
+- **Generate module skeleton** — for a module whose `module.yaml` is already written but whose source files are missing, right-click the module directory in the project view and choose **Kotlin Toolchain: Generate Module Skeleton**. It fills in the smallest set of source files that the module type needs (JVM console app, Ktor server, Spring Boot, KMP library, Android, iOS, Wasm JS), using the CLI 0.15.0 template text. Existing files are never overwritten; a notification lists what was added or skipped. For Ktor, Spring Boot and Android it also adds the missing settings and dependency entries to `module.yaml` while keeping your existing values and order. Library modules without platforms get placeholder source and test folders; other product types currently show a "not supported yet" notice.
 
 Every feature is covered in detail in [docs/overview.md](docs/overview.md).
 

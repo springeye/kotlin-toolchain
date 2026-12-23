@@ -99,6 +99,27 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
   project, is produced; launcher icon PNGs and the iOS asset-catalog images
   are the only omissions.
 
+### Generate module skeleton
+
+- **Right-click a module directory** in the project view (with an existing
+  `module.yaml`) and choose **Kotlin Toolchain: Generate Module Skeleton**.
+  The command walks up from the selected path to the nearest `module.yaml`
+  inside the project and fills in the minimal runnable source set for that
+  module type: JVM console application, Ktor server (`settings.ktor`),
+  Spring Boot (`settings.springBoot`), KMP library (per declared
+  `platforms`), Android app, iOS app, and Wasm JS app.
+- **Same template text as the CLI** — every generated file comes from the
+  CLI 0.15.0 template bodies used by the New Project wizard. Existing files
+  are never overwritten; the result notification lists added files, skipped
+  files, and what was merged into `module.yaml`.
+- **module.yaml completion** — for Ktor, Spring Boot and Android modules the
+  missing `settings` entries and `dependencies` / `test-dependencies` items
+  are inserted into the existing `module.yaml` textually, keeping the user's
+  existing values, comments and order. KMP platforms without a template
+  actual file are reported in the notification; `jvm/lib` and platform-less
+  `kmp/lib` modules get placeholder `src/` and `test/` folders; product
+  types without a template show a "not supported yet" notice.
+
 ### Kotlin Modules tool window
 
 - **Read-only module tree**: app modules under the project root, libraries
@@ -127,6 +148,7 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
 | Init From Template | Initialize a project from a template. |
 | New Project | Create a new project. |
 | New Module From Template | Insert a `module.yaml` skeleton copied byte-for-byte from one of the seven official New File templates: JVM Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom. |
+| Generate Module Skeleton | Project-view right-click on a module directory: fill in the minimal CLI-template source files for its module type without overwriting existing files, and merge missing settings/dependencies into `module.yaml` (Ktor / Spring Boot / Android). |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |

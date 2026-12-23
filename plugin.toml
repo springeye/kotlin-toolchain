@@ -677,6 +677,14 @@ id = "kt-new-module"
 title = "Kotlin Toolchain: New Module From Template"
 category = "Kotlin Toolchain"
 
+# 右键模块目录生成最小可运行源码骨架（src/skeleton.rs）：从选中路径向上找
+# 最近 module.yaml，正文逐字取自 generators/kotlin-toolchain.toml，已存在文件
+# 不覆盖；Ktor/Spring/Android 缺失的 settings/依赖段文本级补进现有 module.yaml。
+[[contributes.commands]]
+id = "kt-generate-module-skeleton"
+title = "Kotlin Toolchain: Generate Module Skeleton"
+category = "Kotlin Toolchain"
+
 # Project Structure sync（API 1.24 project.structure，自动）：项目内首次
 # 打开/聚焦 project.yaml/module.yaml（含重启后恢复的编辑器）应用一次，
 # 保存后 2 秒去抖重应用；本命令
@@ -785,6 +793,12 @@ command = "run-kotlin"
 [[contributes.menus]]
 menu = "projectView.context"
 command = "test-kotlin"
+
+# 项目视图右键仅对单个选中目录显示：按模块类型补齐可运行最小源码骨架。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "kt-generate-module-skeleton"
+when = "resourceIsDir && resourceSelectionCount == 1"
 
 # Kotlin Modules 工具窗（P1，阶段一只读树）：项目 → 模块（product 标注），
 # 库模块独立 Libraries 分组。原生树渲染（无 web），双击节点打开对应

@@ -52,6 +52,12 @@
 - **官方模板原文**：13 个生成组合逐文件对照 CLI 0.15.0 实测产物核验；附 JDK 选择字段与带 CLI 校验规则的 Project id 字段。经 `[[contributes.projectGenerators]]` 声明；不运行程序、零能力授权。
 - **文本产物齐全**：全部文本文件（含 iOS Xcode 工程）都会生成；唯一省略是启动图标 PNG 与 iOS 资源目录图片。
 
+### 生成模块骨架
+
+- **右键模块目录**（已有 `module.yaml`），选择 **Kotlin Toolchain: Generate Module Skeleton**。命令从选中路径向上找到项目根内最近的 `module.yaml`，按模块类型补齐可运行所需的最小源码集：JVM 控制台应用、Ktor 服务（`settings.ktor`）、Spring Boot（`settings.springBoot`）、KMP 库（按声明的 `platforms`）、Android 应用、iOS 应用、Wasm JS 应用。
+- **与 CLI 模板同一份正文**：生成的文件内容取自新建项目向导所用的 CLI 0.15.0 模板正文。已存在的文件不会被覆盖；结果通知会列出新增文件、跳过文件以及 `module.yaml` 补了哪些段。
+- **`module.yaml` 自动补齐**：Ktor、Spring Boot 与 Android 模块会将模板中缺失的 `settings` 条目与 `dependencies` / `test-dependencies` 项以文本方式补进现有 `module.yaml`，保留用户已写的值、注释和顺序。没有对应模板 actual 正文的 KMP 平台会在通知中提示；`jvm/lib` 与未声明平台的 `kmp/lib` 模块会创建占位的 `src/`、`test/` 目录；其余产品类型提示暂不支持。
+
 ### Kotlin Modules 工具窗
 
 - **只读模块树**：应用模块挂工程根、库模块独立分组、IDE 模块图标、工具栏 refresh 按钮。
@@ -74,6 +80,7 @@
 | Init From Template | 从模板初始化工程。 |
 | New Project | 新建工程。 |
 | New Module From Template | 插入 `module.yaml` 骨架，逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom。 |
+| Generate Module Skeleton | 项目视图右键模块目录：按模块类型补齐 CLI 模板的最小源码文件（不覆盖已有文件），并为 Ktor / Spring Boot / Android 合并缺失的 settings 与依赖段进 `module.yaml`。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |
