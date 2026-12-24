@@ -17,8 +17,11 @@ Polls GitHub state for:
     mentions `springeye` or `kotlin-toolchain`. Relevant host events wake the
     host patrol (investigate and report in Chinese; no GitHub writes or code
     changes without explicit maintainer confirmation), and
-   * host capability updates: the `package openidea:plugin@<ver>` declaration
-     in the SDK's wit directory on l0ng-ai/openidea (`host_sdk_change`) and
+   * host capability updates: the SDK wit directory tree on l0ng-ai/openidea
+     (`host_sdk_change`, kind `wit_tree`: any file added/removed/modified
+     under the wit directory — e.g. PR #12449 adding editor-tab-title.wit)
+     and the `package openidea:plugin@<ver>` declaration in plugin.wit
+     (`host_sdk_change`, kind `wit_version`) and
      new stable host releases/tags (`host_release`) — authoritative signals
      for the host-capability patrol — and the latest commit touching the
      official JetBrains plugin sources (`sources/frontend`,
@@ -49,6 +52,7 @@ Python 3.8+, standard library only.
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -66,6 +70,7 @@ REGISTRY_REPO = "l0ng-ai/openidea-plugins"
 UPSTREAM_REPO = "JetBrains/kotlin-toolchain"
 HOST_REPO = "l0ng-ai/openidea"
 HOST_WIT_PATH = "sdk/rust/openidea-plugin/wit/plugin.wit"
+HOST_WIT_DIR = "sdk/rust/openidea-plugin/wit"
 OFFICIAL_PLUGIN_SOURCE_PATHS = (
     "sources/frontend",
     "sources/frontend-api",
@@ -472,6 +477,40 @@ def fetch_host_sdk_wit(client):
     }
 
 
+def fetch_host_sdk_wit_tree(client):
+    """Fingerprint the whole SDK wit directory tree on the host repository.
+
+    Uses the contents API on the wit directory (one call). The fingerprint is
+    a sha256 over the sorted "name blob_sha" lines of all regular files, so
+    ANY file added, removed, or modified under the directory changes the
+    fingerprint (e.g. #12449 adding editor-tab-title.wit). Returns a dict
+    {"fingerprint", "files": {"<name>": "<blob_sha>"}, "count"} or None when
+    the fetch fails (the caller skips this round).
+    """
+    data = client.get("repos/%s/contents/%s" % (HOST_REPO, HOST_WIT_DIR))
+    if not isinstance(data, list):
+        return None
+    files = {}
+    for entry in data:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        name = entry.get("name")
+        sha = entry.get("sha")
+        if name and sha:
+            files[name] = sha
+    if not files:
+        return None
+    canonical = "\n".join(
+        name + " " + files[name] for name in sorted(files)
+    )
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {
+        "fingerprint": fingerprint,
+        "files": files,
+        "count": len(files),
+    }
+
+
 def fetch_host_releases(client):
     data = client.get("repos/%s/releases?per_page=30" % HOST_REPO)
     return data if isinstance(data, list) else []
@@ -480,7 +519,11 @@ def fetch_host_releases(client):
 def process_host_sdk(client, state, releases, emit, events):
     """Track host SDK capability signals; emit events on change.
 
-    Two signals, two event types (both scoped to the host SDK):
+    Three signals, three event kinds (all scoped to the host SDK):
+      * `host_sdk_change` (kind="wit_tree"): ANY file added/removed/modified
+        under the wit directory (fingerprint over sorted name+blob_sha lines
+        — catches new wit files like editor-tab-title.wit from #12449, which
+        a plugin.wit-only blob check missed).
       * `host_sdk_change` (kind="wit_version"): the `package
         openidea:plugin@<ver>` declaration in HOST_WIT_PATH changed — either
         the version or the blob sha (wit surface edits within a version).
@@ -488,9 +531,13 @@ def process_host_sdk(client, state, releases, emit, events):
         non-prerelease, no `-dev-`) host release/tag appeared.
 
     State compat: the `host_sdk` bucket missing (old state file or fresh
-    baseline) means the currently visible wit version and newest stable
-    release become the baseline silently — no event is emitted for them
-    (same approach as upstream_releases).
+    baseline) means the currently visible wit version, wit-tree fingerprint
+    and newest stable release become the baseline silently — no event is
+    emitted for them (same approach as upstream_releases). Backward
+    compatibility for the wit-tree addition specifically: an existing
+    `host_sdk` bucket WITHOUT a `wit_tree` key is treated as first-sight for
+    the tree only (record baseline silently), while the plugin.wit version
+    tracking keeps its existing baseline.
     """
     bucket = state.get("host_sdk")
     fresh_bucket = not isinstance(bucket, dict)
@@ -514,6 +561,43 @@ def process_host_sdk(client, state, releases, emit, events):
             })
             events.append(event)
         bucket["wit"] = wit
+
+    # Wit-directory tree fingerprint: a missing `wit_tree` key in an
+    # existing bucket means the pre-#12449 baseline (plugin.wit blob only) —
+    # migrate silently, no event for the current visible state.
+    wit_tree = fetch_host_sdk_wit_tree(client)
+    if wit_tree is not None:
+        old_tree = bucket.get("wit_tree")
+        if (
+            not fresh_bucket
+            and isinstance(old_tree, dict)
+            and old_tree.get("fingerprint") != wit_tree.get("fingerprint")
+        ):
+            old_files = old_tree.get("files") or {}
+            new_files = wit_tree.get("files") or {}
+            added = sorted(set(new_files) - set(old_files))
+            removed = sorted(set(old_files) - set(new_files))
+            modified = sorted(
+                name for name in set(old_files) & set(new_files)
+                if old_files[name] != new_files[name]
+            )
+            event = make_base_event("host_sdk_change", "host_sdk", HOST_REPO)
+            event.update({
+                "kind": "wit_tree",
+                "dir": HOST_WIT_DIR,
+                "old_fingerprint": old_tree.get("fingerprint"),
+                "new_fingerprint": wit_tree.get("fingerprint"),
+                "file_count": wit_tree.get("count"),
+                "added": added,
+                "removed": removed,
+                "modified": modified,
+            })
+            events.append(event)
+        bucket["wit_tree"] = {
+            "fingerprint": wit_tree.get("fingerprint"),
+            "files": wit_tree.get("files"),
+            "count": wit_tree.get("count"),
+        }
 
     stable = [r for r in releases or [] if is_stable_release(r)]
     stable.sort(key=lambda r: parse_ts(r.get("published_at")), reverse=True)
@@ -650,6 +734,72 @@ def process_official_plugin(state, commit, emit, events):
         elif old is None or fresh_bucket:
             bucket["latest"] = commit
     state["official_plugin"] = bucket
+
+
+def fetch_host_issue(client, number):
+    """Single host Issue (or PR) by number; None when not found."""
+    data = client.get("repos/%s/issues/%d" % (HOST_REPO, number))
+    return data if isinstance(data, dict) else None
+
+
+def tracked_host_issue_events(client, investigated):
+    """Re-check investigated-but-still-relevant host issues individually.
+
+    The relevance-window scan (latest 50 by updated_at) can miss state
+    changes on issues that left the window (root cause of the #12096
+    blindness: the tab-title issue went in early, the implementing PR
+    #12449 merged on 2026-12-24 while #12096 no longer surfaced in the
+    window). This re-checks every investigated issue number directly —
+    cheap (one call per number, batched here by the caller's budget) — and
+    emits events for: closed, reopened (state change), or new comments
+    since the recorded last check.
+
+    `investigated` is the list stored in host.json under "investigated";
+    each entry needs at least "number". Entries may carry "last_checked_at"
+    (ISO); when absent, the entry's own "created_at" (or its reply_at) is
+    used as the comment cutoff. Returns (events, updated_state) where
+    updated_state maps number -> {"state", "comments", "last_checked_at"}
+    for the caller to persist into host.json.
+    """
+    events = []
+    updates = {}
+    for entry in investigated or []:
+        if not isinstance(entry, dict):
+            continue
+        number = entry.get("number")
+        if not isinstance(number, int):
+            continue
+        item = fetch_host_issue(client, number)
+        if item is None:
+            continue
+        old_state = entry.get("state")
+        new_state = item.get("state")
+        comments = fetch_issue_comments(client, HOST_REPO, number, None)
+        comment_count = len(comments) if isinstance(comments, list) else 0
+        old_count = entry.get("comments")
+        cutoff = entry.get("last_checked_at") or entry.get("reply_at") or entry.get("created_at")
+        cutoff_ts = parse_ts(cutoff) if cutoff else 0.0
+        if new_state and new_state != old_state:
+            event = host_issue_event("host_issue_state_change", number, item)
+            event.update({
+                "from_state": old_state,
+                "to_state": new_state,
+                "source": "tracked_recheck",
+            })
+            events.append(event)
+        if isinstance(old_count, int) and comment_count > old_count:
+            for comment in comments or []:
+                if parse_ts(comment.get("created_at")) > cutoff_ts:
+                    events.append(comment_event(
+                        "issue_comment", "host", HOST_REPO, number, comment,
+                        source="tracked_recheck",
+                    ))
+        updates[str(number)] = {
+            "state": new_state,
+            "comments": comment_count,
+            "last_checked_at": iso_now(),
+        }
+    return events, updates
 
 
 def fetch_host_issues(client, since=None):
@@ -1420,6 +1570,84 @@ def new_state(repo):
     }
 
 
+def host_json_path():
+    return state_file_path().parent / "host.json"
+
+
+def load_host_investigated(path):
+    """Read the investigated list from host.json (best effort)."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        return data.get("investigated") or []
+    return []
+
+
+def update_host_json_tracked(path, updates):
+    """Persist tracked-issue recheck results into host.json (atomic).
+
+    Updates each entry in "investigated" matching a number in `updates`
+    with state/comments/last_checked_at; appends a note about the recheck.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    entries = data.get("investigated")
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if isinstance(entry, dict):
+            update = updates.get(str(entry.get("number")))
+            if update:
+                entry["state"] = update["state"]
+                entry["comments"] = update["comments"]
+                entry["last_checked_at"] = update["last_checked_at"]
+    notes = data.setdefault("notes", [])
+    notes.append(
+        "%s: tracked-issue recheck of %d investigated item(s) by watcher."
+        % (iso_now(), len(updates))
+    )
+    if len(notes) > 50:
+        del notes[: len(notes) - 50]
+    parent = path.parent
+    tmp_path = parent / (path.name + ".tmp." + str(os.getpid()))
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(path))
+        return True
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def run_tracked_issue_recheck(client, emit, events):
+    """Re-check investigated host issues; returns True when host.json was read."""
+    path = host_json_path()
+    investigated = load_host_investigated(path)
+    if not investigated:
+        return False
+    recheck_events, updates = tracked_host_issue_events(client, investigated)
+    if recheck_events and emit:
+        events.extend(recheck_events)
+    if updates:
+        update_host_json_tracked(path, updates)
+    return True
+
+
 def build_baseline(client, repo, state_path):
     issues = fetch_issues(client, repo, None)
     open_pulls = fetch_open_pulls(client, repo)
@@ -1483,6 +1711,7 @@ def run_incremental(client, repo, state):
         host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
         host_releases = fetch_host_releases(client)
         official_commit = fetch_official_plugin_commit(client)
+        run_tracked_issue_recheck(client, True, events)
     else:
         # Anonymous budget: at most 2 base endpoints per round, rotated mod 6.
         round_index = int(state.get("round") or 0)
@@ -1525,6 +1754,7 @@ def run_incremental(client, repo, state):
             host_items = fetch_host_issues(client, subtract_seconds(state.get("host_watermark"), 120))
             host_releases = None
             official_commit = None
+            run_tracked_issue_recheck(client, True, events)
         elif slot == 4:
             issues = None
             open_pulls = None

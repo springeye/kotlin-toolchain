@@ -15,6 +15,8 @@ Run: python scripts/test_official_plugin_watch.py
 Exit 0 = all cases pass.
 """
 import importlib.util
+import base64
+import json
 import os
 import sys
 from pathlib import Path
@@ -181,5 +183,265 @@ check("case12 core-intellij removed",
       mod.OFFICIAL_PLUGIN_SOURCE_PATHS)
 check("case12 templates kept",
       "sources/amper-project-templates" in mod.OFFICIAL_PLUGIN_SOURCE_PATHS)
+
+# ---- wit-tree fingerprint (2026-12-24 #12096/#12449 blindness fix) ----
+
+class TreeClient:
+    """Fake client that answers the wit dir listing; anything else -> None."""
+    def __init__(self, entries):
+        self.entries = entries
+        self.last_path = None
+
+    def get(self, path):
+        self.last_path = path
+        if ("contents/" + mod.HOST_WIT_DIR) in path:
+            return self.entries
+        return None
+
+
+def tree_entry(name, sha, kind="file"):
+    return {"name": name, "sha": sha, "type": kind}
+
+
+A_SHA = "a" * 40
+B_SHA = "b" * 40
+C_SHA = "c" * 40
+base_entries = [tree_entry("plugin.wit", A_SHA), tree_entry("views.wit", B_SHA)]
+
+# Case 13: fingerprint is stable across order, changes on any change.
+t1 = mod.fetch_host_sdk_wit_tree(TreeClient(base_entries))
+t2 = mod.fetch_host_sdk_wit_tree(TreeClient(list(reversed(base_entries))))
+check("case13 fingerprint stable", t1["fingerprint"] == t2["fingerprint"])
+tree_client = TreeClient(base_entries)
+mod.fetch_host_sdk_wit_tree(tree_client)
+check("case13 dir path requested",
+      mod.HOST_WIT_DIR in tree_client.last_path, tree_client.last_path)
+added = base_entries + [tree_entry("editor-tab-title.wit", C_SHA)]
+t3 = mod.fetch_host_sdk_wit_tree(TreeClient(added))
+check("case13 new file changes fingerprint",
+      t3["fingerprint"] != t1["fingerprint"])
+t4 = mod.fetch_host_sdk_wit_tree(TreeClient(
+    [tree_entry("plugin.wit", A_SHA), tree_entry("views.wit", C_SHA)]))
+check("case13 modified file changes fingerprint",
+      t4["fingerprint"] != t1["fingerprint"])
+check("case13 empty dir -> None",
+      mod.fetch_host_sdk_wit_tree(TreeClient([])) is None)
+check("case13 non-list -> None",
+      mod.fetch_host_sdk_wit_tree(TreeClient({"message": "nf"})) is None)
+check("case13 subdirs ignored",
+      mod.fetch_host_sdk_wit_tree(TreeClient(
+          base_entries + [tree_entry("sub", C_SHA, kind="dir")]))["count"] == 2)
+
+# Case 14: baseline migration — existing bucket WITHOUT wit_tree key
+# (pre-#12449 plugin.wit-blob baseline) must adopt the tree silently.
+state = {"host_sdk": {"wit": {"version": "1.26.0", "blob_sha": A_SHA},
+                      "releases": {}}}
+events = []
+mod.process_host_sdk(TreeClient(base_entries), state, [], True, events)
+bucket = state["host_sdk"]
+check("case14 migration silent", events == [], events)
+check("case14 tree recorded", bucket["wit_tree"]["count"] == 2)
+
+# Case 15: after migration, a NEW wit file (editor-tab-title.wit) fires
+# a wit_tree event naming the added file.
+events = []
+mod.process_host_sdk(TreeClient(added), state, [], True, events)
+check("case15 event fired", len(events) == 1, events)
+event = events[0]
+check("case15 kind/type", event["type"] == "host_sdk_change"
+      and event["kind"] == "wit_tree", event)
+check("case15 added file named",
+      event["added"] == ["editor-tab-title.wit"], event.get("added"))
+check("case15 modified/removed empty",
+      event["modified"] == [] and event["removed"] == [])
+
+# Case 16: removal and modification also detected (separately).
+state2 = {"host_sdk": {"wit_tree": {"fingerprint": t1["fingerprint"],
+                                    "files": {"plugin.wit": A_SHA,
+                                              "views.wit": B_SHA},
+                                    "count": 2},
+                       "releases": {}}}
+events = []
+mod.process_host_sdk(TreeClient([tree_entry("plugin.wit", A_SHA)]),
+                     state2, [], True, events)
+check("case16 removal detected",
+      len(events) == 1 and events[0]["removed"] == ["views.wit"], events)
+
+state3 = {"host_sdk": {"wit_tree": {"fingerprint": t1["fingerprint"],
+                                    "files": {"plugin.wit": A_SHA,
+                                              "views.wit": B_SHA},
+                                    "count": 2},
+                       "releases": {}}}
+events = []
+mod.process_host_sdk(TreeClient(
+    [tree_entry("plugin.wit", A_SHA), tree_entry("views.wit", C_SHA)]),
+    state3, [], True, events)
+check("case16 modification detected",
+      len(events) == 1 and events[0]["modified"] == ["views.wit"], events)
+
+# Case 17: fresh bucket (no host_sdk at all) — silent baseline for tree.
+state4 = {}
+events = []
+mod.process_host_sdk(TreeClient(base_entries), state4, [], True, events)
+check("case17 fresh bucket silent", events == []
+      and state4["host_sdk"]["wit_tree"]["count"] == 2)
+
+# Case 18: wit-tree fetch failure must keep the existing tree baseline
+# (no event, no wipe), while plugin.wit version tracking still runs.
+state5 = {"host_sdk": {"wit": {"version": "1.25.0", "blob_sha": "old"},
+                       "wit_tree": {"fingerprint": "keep", "files": {"x": "y"},
+                                    "count": 1},
+                       "releases": {}}}
+
+
+class FailTreeClient(TreeClient):
+    def get(self, path):
+        if path.endswith("/plugin.wit"):
+            # Single-file wit fetch (contents payload dict).
+            return {
+                "name": "plugin.wit",
+                "sha": A_SHA,
+                "content": base64.b64encode(
+                    b"package openidea:plugin@1.26.0;").decode("ascii"),
+            }
+        if ("contents/" + mod.HOST_WIT_DIR) in path:
+            return None  # tree fetch fails
+        return super().get(path)
+
+
+client = FailTreeClient(base_entries)
+events = []
+mod.process_host_sdk(client, state5, [], True, events)
+tree = state5["host_sdk"]["wit_tree"]
+check("case18 tree kept on fetch failure",
+      tree["fingerprint"] == "keep" and tree["files"] == {"x": "y"},
+      tree)
+# plugin.wit version DID change (1.25.0 -> 1.26.0) so a wit_version event
+# fires; the point is that NO wit_tree event fires and the tree baseline
+# survives the failed tree fetch.
+wit_events = [e for e in events if e.get("kind") == "wit_tree"]
+check("case18 no wit_tree events", wit_events == [], events)
+check("case18 tree untouched",
+      len(state5["host_sdk"]["wit_tree"]["files"]) == 1)
+wit = state5["host_sdk"]["wit"]
+check("case18 wit still updated", wit["version"] == "1.26.0"
+      and wit["blob_sha"] == A_SHA, wit)
+
+# ---- tracked host-issue recheck (host.json investigated list) ----
+
+def investigated_entry(number, state=None, comments=None, **kw):
+    entry = {"number": number, "title": "t", "type": "new_issue"}
+    entry.update(kw)
+    if state is not None:
+        entry["state"] = state
+    if comments is not None:
+        entry["comments"] = comments
+    return entry
+
+
+class IssueClient:
+    """Maps issue numbers to dicts; answers issue + comments endpoints."""
+    def __init__(self, issues):
+        self.issues = issues  # {number: issue dict}
+        self.comment_log = {}  # {number: [comments]}
+        for number, item in issues.items():
+            self.comment_log[number] = [{
+                "id": 1, "body": "c1", "created_at": "2026-12-23T00:00:00Z",
+                "user": {"login": "l0ng-ai"},
+                "html_url": "https://example.com/c1",
+            }]
+
+    def get(self, path):
+        if path.startswith("repos/%s/issues/" % mod.HOST_REPO):
+            rest = path[len("repos/%s/issues/" % mod.HOST_REPO):]
+            if "/" in rest:
+                number_part, tail = rest.split("/", 1)
+                number = int(number_part)
+                if tail.startswith("comments"):
+                    return self.comment_log.get(number, [])
+                return None
+            try:
+                return self.issues.get(int(rest))
+            except ValueError:
+                return None
+        return None
+
+
+issue_ok = {"number": 12096, "state": "closed", "title": "tab title",
+            "html_url": "https://example.com/12096",
+            "user": {"login": "springeye"}, "created_at": "2026-12-22T03:13:16Z"}
+client = IssueClient({12096: issue_ok})
+events, updates = mod.tracked_host_issue_events(
+    client, [investigated_entry(12096, state="open", comments=1)])
+check("case19 closed detected", any(
+    e["type"] == "host_issue_state_change" and e["to_state"] == "closed"
+    for e in events), events)
+check("case19 update recorded", updates["12096"]["state"] == "closed"
+      and updates["12096"]["comments"] == 1)
+
+# Case 20: unchanged open issue, same comment count -> no events, still updated.
+issue_open = dict(issue_ok, state="open")
+client = IssueClient({12096: issue_open})
+events, updates = mod.tracked_host_issue_events(
+    client, [investigated_entry(12096, state="open", comments=1,
+                                last_checked_at="2026-12-24T00:00:00Z")])
+check("case20 quiet when unchanged", events == [], events)
+check("case20 last_checked advanced",
+      updates["12096"]["last_checked_at"] >= "2026-12-24T00:00:00Z")
+
+# Case 21: new comment after last_checked_at fires issue_comment event.
+later_comment = {"id": 2, "body": "new", "created_at": "2026-12-24T12:00:00Z",
+                 "user": {"login": "l0ng-ai"},
+                 "html_url": "https://example.com/c2"}
+client = IssueClient({12096: issue_open})
+client.comment_log[12096] = [client.comment_log[12096][0], later_comment]
+events, updates = mod.tracked_host_issue_events(
+    client, [investigated_entry(12096, state="open", comments=1,
+                                last_checked_at="2026-12-24T00:00:00Z")])
+check("case21 new comment detected", any(
+    e["type"] == "issue_comment" and e.get("source") == "tracked_recheck"
+    and e["comment_id"] == 2 for e in events), events)
+
+# Case 22: reopened issue (open -> closed -> open) fires state change.
+client = IssueClient({12096: issue_open})
+events, updates = mod.tracked_host_issue_events(
+    client, [investigated_entry(12096, state="closed", comments=1)])
+check("case22 reopen detected", any(
+    e["type"] == "host_issue_state_change" and e["to_state"] == "open"
+    for e in events), events)
+
+# Case 23: unknown issue number / bad entries are skipped safely.
+client = IssueClient({})
+events, updates = mod.tracked_host_issue_events(
+    client, [investigated_entry(99999), {"number": "x"}, "junk", None])
+check("case23 bad entries skipped", events == [] and updates == {},
+      (events, updates))
+
+# Case 24: update_host_json_tracked — atomic update of matching entries
+# plus a note; load_host_investigated round-trips.
+import tempfile
+tmpdir = tempfile.mkdtemp()
+hj = Path(tmpdir) / "host.json"
+hj.write_text(json.dumps({
+    "repo": mod.HOST_REPO,
+    "investigated": [investigated_entry(12096, state="open", comments=1)],
+    "notes": ["old note"],
+}, ensure_ascii=False, indent=1), encoding="utf-8")
+ok = mod.update_host_json_tracked(hj, {
+    "12096": {"state": "closed", "comments": 2,
+              "last_checked_at": "2026-12-24T15:00:00Z"}})
+check("case24 update ok", ok is True)
+reloaded = json.loads(hj.read_text(encoding="utf-8"))
+entry = reloaded["investigated"][0]
+check("case24 entry updated", entry["state"] == "closed"
+      and entry["comments"] == 2
+      and entry["last_checked_at"] == "2026-12-24T15:00:00Z")
+check("case24 note appended", len(reloaded["notes"]) == 2)
+check("case24 load round-trip",
+      mod.load_host_investigated(hj)[0]["number"] == 12096)
+check("case24 missing file tolerated",
+      mod.load_host_investigated(Path(tmpdir) / "nope.json") == [])
+check("case24 stray tmp removed", not any(
+    p.name.startswith("host.json.tmp") for p in Path(tmpdir).iterdir()))
 
 print("all cases passed")

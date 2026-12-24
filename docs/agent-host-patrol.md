@@ -28,6 +28,44 @@ Draft conversion, merge), `pr_comment`, `pr_review`. All carry
 `"scope": "host"` and `"repo": "l0ng-ai/openidea"`. A daily fallback scan
 also covers anything missed while the session was offline.
 
+### Tracked-issue recheck (added 2026-12-24)
+
+**Blind-spot background**: the detector's relevance scan only sees the
+"latest 50 by updated_at" window; once an investigated issue slides out of
+that window, its later changes (closed, reopened, new comments) can never
+fire an event again. Actual case: host Issue #12096 (editor tab title
+provider) was investigated on 2026-12-22 and archived; host PR #12449 merged
+on 2026-12-24 and closed it — but #12096 was long out of the window, so both
+patrols (the host watcher and the capability watcher's plugin.wit blob
+comparison) missed the newly implemented host API until a manual
+reconciliation found it.
+
+**New logic**
+(`scripts/agent-patrol-watch.py::tracked_host_issue_events`, run by
+`run_tracked_issue_recheck` alongside every host relevance scan round):
+
+- Reads the `investigated` list from `host.json` and queries each tracked
+  number individually (cheap: two calls per number — the issue + all
+  comments).
+- A `state` change (closed/reopened) emits `host_issue_state_change`; a
+  comment-count increase emits `issue_comment` events for comments after
+  `last_checked_at` (falling back to `reply_at`/`created_at`), each with
+  `source: tracked_recheck`.
+- Recheck results (state/comments/last_checked_at) are written back into
+  the matching `host.json` entries atomically, so a change never fires
+  twice.
+
+**When a patrol session receives a `tracked_recheck` event**: investigate
+and report as usual under this runbook; if the event shows the host has
+implemented a plugin-relevant API surface (like #12449 implementing the tab
+title provider and closing #12096), the report must include a suggested
+status update for the matching parity Issue row and follow the "plugin
+alignment plan" section of
+[agent-host-capability-patrol](agent-host-capability-patrol.md) to pick the
+follow-up path (current SDK pin suffices → dispatch the alignment
+implementation; needs an SDK pin upgrade → register gate conditions in the
+parity Issue).
+
 ## Patrol actions
 
 - Investigate the Issue/PR: read it and its comments/reviews; when host

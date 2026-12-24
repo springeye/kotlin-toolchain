@@ -16,6 +16,18 @@
 
 `new_issue`、`issue_comment`、`new_pr`、`pr_state_change`（打开/关闭/重开、转 Draft、合并）、`pr_comment`、`pr_review`。均带 `"scope": "host"` 与 `"repo": "l0ng-ai/openidea"`。每日兜底扫描覆盖会话离线期间遗漏的事件。
 
+### 已调查条目的逐条复查（tracked-issue recheck，2026-12-24 补）
+
+**盲区背景**：事件侦测脚本对宿主的相关性扫描只看「最近更新 50 条」窗口，已调查条目一旦滑出窗口，其后续变化（closed、reopened、新评论）就再也触发不了事件。实际案例：宿主 Issue #12096（editor tab title provider）2026-12-22 调查后归档，宿主 PR #12449 于 2026-12-24 合并并关闭该 Issue——但 #12096 早已不在 50 条窗口内，两条巡检（host watcher 与 capability watcher 的 plugin.wit blob 比对）都漏掉了，宿主已实现的 API 面直到人工对账才发现。
+
+**新逻辑**（`scripts/agent-patrol-watch.py::tracked_host_issue_events`，由 `run_tracked_issue_recheck` 在 host 相关性扫描的每一轮一并执行）：
+
+- 读取 `host.json` 的 `investigated` 列表，对每个已调查编号单独调用 issues API（数量少，每条一轮两次调用：issue 本体 + 全量评论）。
+- `state` 变化（closed/reopened）→ `host_issue_state_change` 事件；有 `comments` 计数增长 → 按 `last_checked_at`（缺省回退 `reply_at`/`created_at`）截取新评论发 `issue_comment` 事件（`source: tracked_recheck`）。
+- 复查结果（state/comments/last_checked_at）原子写回 `host.json` 对应条目，避免同一变化重复触发。
+
+**巡检会话收到 `tracked_recheck` 事件时**：按本细则正常调查产出报告；若事件表明宿主已实现某插件相关 API 面（如 #12449 实现 tab title provider 并关闭 #12096），报告必须包含对 parity Issue 对应行的状态更新建议，并按[宿主能力巡检](agent-host-capability-patrol.zh-CN.md)的「本插件对齐计划」节判定跟进路径（现有 SDK pin 可实现 → 派发对齐实现；需 SDK pin 升级 → 登记 parity Issue 注明门禁条件）。
+
 ## 巡检动作
 
 - 调查该 Issue/PR：阅读正文与评论/评审；涉及宿主行为时查阅宿主源码检出 `C:\Users\develop\scoop\apps\Rustup\current\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\2ecabf4`，判断对本插件的影响（运行时能力、manifest、打包、发布流程）。
