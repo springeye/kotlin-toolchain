@@ -10,11 +10,20 @@
   `sdk/rust/openidea-plugin/wit/plugin.wit` 中的
   `package openidea:plugin@<版本>` 声明（SDK 与宿主同仓库）。侦测脚本通过
   GitHub contents API 读取该文件（不 clone），同时跟踪 blob sha，因此同一
-  版本内的 wit 面编辑也算变更。次级信号：`l0ng-ai/openidea` 的稳定版
+  版本内的 wit 面编辑也算变更。**wit 目录树整体监视**（2026-12-24 补）：
+  侦测脚本对 `sdk/rust/openidea-plugin/wit/` 目录清单做指纹（各文件
+  sha+name 排序拼接后 sha256），目录下任何文件新增/删除/修改都触发
+  `host_sdk_change`（`kind: "wit_tree"`）——修复首案例：宿主 PR #12449
+  新增独立 wit 文件 `editor-tab-title.wit` 而 plugin.wit 主文件 blob 未变，
+  旧的单文件 blob 比对完全漏掉。旧状态文件（`host_sdk` 桶无 `wit_tree` 键）
+  首轮静默迁移为目录树指纹基线，不会对当前可见状态补发事件。
+  次级信号：`l0ng-ai/openidea` 的稳定版
   release/tag（过滤 draft、prerelease 与 `-dev-` 构建）。
 - **状态桶**（`<git-common-dir>/agent-patrol/watch-state.json`）：`host_sdk`
-  （`wit` 版本/blob sha + 已见稳定 release）。
+  （`wit` 版本/blob sha、`wit_tree` 目录指纹 + 已见稳定 release）。
 - **事件**（均带 `"scope": "host_sdk"` 与 `"repo": "l0ng-ai/openidea"`）：
+  - `host_sdk_change`（`kind: "wit_tree"`）——wit 目录树变化
+    （`added`/`removed`/`modified` 文件名列表、新旧指纹）。
   - `host_sdk_change`（`kind: "wit_version"`）——wit 版本或 blob sha 变化
     （`old_version`/`new_version`、`old_blob_sha`/`new_blob_sha`）。
   - `host_release`（`kind: "stable_release"`）——新的稳定版 release/tag
@@ -39,6 +48,28 @@
 4. 能力 **breaking change** 的对齐同样走本 runbook：审计对本插件 manifest
    与运行时 API 用法的影响，之后要么走实现（worktree + PR 纪律），要么
    报告请维护者决策。
+
+## 本插件对齐计划（发现宿主已实现新 API 面时必答）
+
+发现宿主已实现本插件等待中的 API 面（如宿主 PR #12449 实现 editor tab
+title provider——新增独立 wit 文件 `editor-tab-title.wit`、API 1.26、关闭
+宿主 Issue #12096，本插件两条巡检曾双双漏掉），巡检产出**必须**包含
+「本插件对齐计划」小节，对每个相关 API 逐条判定并三选一：
+
+- **(a) 可用现有 SDK pin 直接实现**：立即派发对齐实现——专用写入 worktree
+  （`workspace-write.lock` 独占）+ `cargo test` 门禁 + `[agent]` 分支 + PR
+  （流程同上文「事件触发后的流程」第 3 步）。
+- **(b) 需要 SDK pin 升级**（wit 版本更高或新增 wit 文件——#12449 即此
+  类）：登记到对应 parity Issue，注明**门禁条件**：宿主发布包含该 API 的
+  稳定版 + 本插件 `Cargo.toml` SDK pin 升级到包含该 wit 的稳定 rev。
+  门禁满足后由巡检事件（`host_release` 稳定版事件或 SDK pin 升级任务）或
+  维护者指令触发实现派发。
+- **(c) 不适用本插件**：注明跳过原因（如宿主 2026-12-22 回复已把
+  key/value presentation provider 排除在范围外）。
+
+第一案例：#12449 tab title provider（宿主 main-line，API 1.26）→ 判定
+(b)：待宿主稳定版带 API 1.26 + 本插件 SDK pin（现 wit 1.24.0）升级后，
+对齐实现 `AmperEditorTabTitleProvider` 行。
 
 ## 授权边界
 
