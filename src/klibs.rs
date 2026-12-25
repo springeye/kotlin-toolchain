@@ -21,8 +21,8 @@
 //! user-triggered entry points above — never in completion, diagnostics or any
 //! background path. Requires the optional `net:api.klibs.io` capability; when
 //! it is not granted the feature is disabled and tells the user where to grant
-//! it. Requests are bounded (2 s in code-action resolve, 3 s in the command)
-//! and a `tasks.begin` task keeps the call inside the 60 s background budget.
+//! it. Requests are bounded (10 s each; three sequential requests still fit the
+//! 60 s background budget) and a `tasks.begin` task keeps the call inside it.
 //!
 //! The pure helpers (JSON parsing, platform mapping, version selection,
 //! dependency/catalog insertion, entry-name derivation) are unit-tested with
@@ -58,10 +58,11 @@ pub const DATA_TOML_PREFIX: &str = "klibs:toml:";
 const OPEN_SITE_ARG: &str = "open-site";
 const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
 
-/// Per-request `net.fetch` timeout: code-action resolve path (2 s) and command
-/// path (3 s). Three sequential requests still fit the 60 s task budget.
-const ACTION_TIMEOUT_MS: u32 = 2000;
-const COMMAND_TIMEOUT_MS: u32 = 3000;
+/// Per-request `net.fetch` timeout, shared by the code-action resolve path and
+/// the command path. Measured slowest klibs.io endpoint (`GET .../versions`)
+/// takes 5.6-6.3 s; 10 s leaves headroom, and three sequential requests stay
+/// inside the 60 s task budget.
+const REQUEST_TIMEOUT_MS: u32 = 10_000;
 
 /// Search page size (one page is enough for the picker).
 const SEARCH_LIMIT: u32 = 20;
@@ -192,6 +193,11 @@ pub struct RawResponse {
 /// Minimal HTTP transport so the request/parse logic stays testable.
 pub trait HttpClient {
     fn request(&self, method: &str, url: &str, body: Option<&str>) -> KResult<RawResponse>;
+
+    /// Per-request timeout this client applies, for diagnostics logging.
+    fn timeout_ms(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Production transport backed by `host::fetch` (`net:api.klibs.io`).
@@ -200,6 +206,10 @@ pub struct NetClient {
 }
 
 impl HttpClient for NetClient {
+    fn timeout_ms(&self) -> Option<u32> {
+        Some(self.timeout_ms)
+    }
+
     fn request(&self, method: &str, url: &str, body: Option<&str>) -> KResult<RawResponse> {
         let mut req = if method.eq_ignore_ascii_case("POST") {
             HttpRequest::post(url, body.unwrap_or("").as_bytes().to_vec())
@@ -231,6 +241,38 @@ impl HttpClient for NetClient {
     }
 }
 
+/// Failure category used in the `[kc-klibs]` stderr trace. Timeouts surface as
+/// transport errors; classify them by the host's error wording.
+fn error_category(err: &KlibsError) -> &'static str {
+    match err {
+        KlibsError::Denied => "denied",
+        KlibsError::Cancelled => "cancelled",
+        KlibsError::Network(m) => {
+            let lower = m.to_ascii_lowercase();
+            if lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("deadline")
+            {
+                "timeout"
+            } else {
+                "network"
+            }
+        }
+        KlibsError::Http { .. } => "http",
+        KlibsError::Parse(_) => "parse",
+        KlibsError::Empty(_) => "empty",
+        KlibsError::Invalid(_) => "invalid",
+    }
+}
+
+fn log_failure(err: &KlibsError) {
+    eprintln!(
+        "[kc-klibs] failed ({}): {}",
+        error_category(err),
+        clean_text(&err.to_string())
+    );
+}
+
 fn api_call(
     client: &dyn HttpClient,
     method: &str,
@@ -238,21 +280,60 @@ fn api_call(
     body: Option<&str>,
 ) -> KResult<Vec<u8>> {
     let url = format!("{API_BASE}{path}");
-    let resp = client.request(method, &url, body)?;
+    let timeout = client
+        .timeout_ms()
+        .map_or_else(|| "default".to_string(), |ms| format!("{ms}ms"));
+    eprintln!("[kc-klibs] request {method} {url} timeout={timeout}");
+    let started = std::time::Instant::now();
+    let resp = match client.request(method, &url, body) {
+        Ok(resp) => resp,
+        Err(e) => {
+            eprintln!(
+                "[kc-klibs] request errored after {}ms",
+                started.elapsed().as_millis()
+            );
+            log_failure(&e);
+            return Err(e);
+        }
+    };
+    let elapsed = started.elapsed().as_millis();
+    eprintln!(
+        "[kc-klibs] response {method} {url} status={} elapsed={elapsed}ms",
+        resp.status
+    );
     if !(200..300).contains(&resp.status) {
         let preview: String = String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        return Err(KlibsError::Http {
+        let err = KlibsError::Http {
             status: resp.status,
             detail: preview.trim().to_string(),
-        });
+        };
+        log_failure(&err);
+        return Err(err);
     }
     if resp.body.len() > MAX_BODY_BYTES {
-        return Err(KlibsError::Parse("response body is too large".into()));
+        let err = KlibsError::Parse("response body is too large".into());
+        log_failure(&err);
+        return Err(err);
     }
     Ok(resp.body)
+}
+
+fn parse_body<T>(bytes: Vec<u8>, parse: fn(&str) -> KResult<T>) -> KResult<T> {
+    let Ok(text) = String::from_utf8(bytes) else {
+        let err = KlibsError::Parse("response is not valid UTF-8".into());
+        log_failure(&err);
+        return Err(err);
+    };
+    match parse(&text) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            log_failure(&e);
+            Err(e)
+        }
+    }
 }
 
 // ------------------------------------------------------ request building ---
@@ -1108,9 +1189,7 @@ pub fn search_projects(
     let body = search_request_body(query, filters).to_string();
     let path = format!("/search/projects?page=1&limit={SEARCH_LIMIT}");
     let bytes = api_call(client, "POST", &path, Some(&body))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
-    parse_project_search(&text)
+    parse_body(bytes, parse_project_search)
 }
 
 /// `GET /project/{owner}/{name}/packages`.
@@ -1125,9 +1204,7 @@ pub fn project_packages(
         encode_segment(name)
     );
     let bytes = api_call(client, "GET", &path, None)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
-    parse_package_overviews(&text)
+    parse_body(bytes, parse_package_overviews)
 }
 
 /// `GET /package/{group}/{artifact}/versions`.
@@ -1142,9 +1219,7 @@ pub fn package_versions(
         encode_segment(artifact)
     );
     let bytes = api_call(client, "GET", &path, None)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
-    parse_package_overviews(&text)
+    parse_body(bytes, parse_package_overviews)
 }
 
 // ------------------------------------------------------ interactive chain ---
@@ -1358,7 +1433,7 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
         Vec::new()
     };
     let client = NetClient {
-        timeout_ms: ACTION_TIMEOUT_MS,
+        timeout_ms: REQUEST_TIMEOUT_MS,
     };
     let selection = match choose_library(&client, &query, &filters, Some(&_task)) {
         Ok(LibraryChoice::Selected(s)) => *s,
@@ -1573,7 +1648,7 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
         return Ok(None);
     }
     let client = NetClient {
-        timeout_ms: COMMAND_TIMEOUT_MS,
+        timeout_ms: REQUEST_TIMEOUT_MS,
     };
     let selection = match choose_library(&client, &query, &filters, Some(&task)) {
         Ok(LibraryChoice::Selected(s)) => *s,
@@ -2053,7 +2128,7 @@ mod tests {
         ]);
         mock.set_project_root(Some("/proj"));
         mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
-            assert!(req.timeout_ms == Some(ACTION_TIMEOUT_MS));
+            assert!(req.timeout_ms == Some(REQUEST_TIMEOUT_MS));
             let body = if req.method == "POST" && req.url.contains("/search/projects") {
                 PROJECT_SEARCH_JSON.as_bytes().to_vec()
             } else if req.url.ends_with("/project/ktorio/ktor/packages") {
