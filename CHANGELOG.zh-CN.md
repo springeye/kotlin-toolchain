@@ -5,6 +5,10 @@
 
 ## [未发布]
 
+### 改进
+
+- **插件基础更新**——插件内部使用的 SDK 基线更新到当前 IDE 版本（API 1.26）。插件现有功能没有任何变化；这次更新是为后续新功能做准备。
+
 ### 新增
 
 - **从项目视图生成模块骨架**——右键已有 `module.yaml` 的模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可补齐该模块运行所需的源码文件。支持 JVM 控制台应用、Ktor 服务、Spring Boot 应用、KMP 库、Android 应用、iOS 应用与 Wasm JS 应用，使用与新建项目向导相同的 CLI 0.15.0 模板文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。Ktor、Spring Boot 与 Android 还会把缺失的 settings 和依赖条目补进 `module.yaml`，不改动你已经写好的内容。未声明平台的库模块会创建占位的源码与测试目录，暂不支持的模块类型会给出简短提示。
