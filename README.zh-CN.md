@@ -134,7 +134,7 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 | `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本）。仅两个只读 GET，单次 2 秒超时、结果记忆化，且只在你点击该快速修复时执行，绝无后台请求。未授权时快速修复回退到内嵌逐字节一致的模板，其余功能不受影响 |
-| `net:api.klibs.io`（可选） | klibs.io 库检索（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 2–3 秒超时），只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行，绝不在补全、诊断或任何后台路径里发起。未授权时功能禁用，并提示去插件权限设置中授权 |
+| `net:api.klibs.io`（可选） | klibs.io 库检索（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 10 秒超时），只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行，绝不在补全、诊断或任何后台路径里发起。未授权时功能禁用，并提示去插件权限设置中授权 |
 
 无遥测。插件侧网络流量仅限于上表的两个只读 GET（仅在授权后由你手动触发
 wrapper 快速修复时发生）以及只读的 klibs.io 请求（仅在授权 `net:api.klibs.io`
