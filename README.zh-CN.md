@@ -25,6 +25,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ### 管理工程
 
+- **从 klibs.io 添加依赖库**——这是本插件自己新增的功能（官方插件和 CLI 没有）。把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，或运行 **Kotlin Toolchain: Add Library from klibs.io** 命令。在 klibs.io 上搜索 Kotlin Multiplatform 库，依次选择库（列表会显示描述、平台、最新稳定版、许可证和 star 数）、包（只有一个包时自动选中）和版本（最新稳定版排在第一项）。`module.yaml` 会在光标所在的依赖列表（或第一个依赖列表）末尾追加选中的 `group:artifact:version` 行；`libs.versions.toml` 会在 `[libraries]` 段追加一条 `name = { module = "group:artifact", version = "x.y.z" }`，并在通知里提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。module.yaml 场景会自动按当前模块的平台过滤；命令里也可以选择平台筛选或沿用模块平台。该功能需要可选权限 `net:api.klibs.io`：未授权时功能禁用，并提示去插件权限设置中授权；搜索失败会弹出通知（附 **Open klibs.io** 按钮），不会阻塞编辑器。
 - **Kotlin Modules 工具窗**——一览工程的模块树。
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示
   `module.yaml (<模块名>)`（例如 `module.yaml (app)`），一眼区分各模块；
@@ -133,9 +134,11 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 | `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本）。仅两个只读 GET，单次 2 秒超时、结果记忆化，且只在你点击该快速修复时执行，绝无后台请求。未授权时快速修复回退到内嵌逐字节一致的模板，其余功能不受影响 |
+| `net:api.klibs.io`（可选） | klibs.io 库检索（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 2–3 秒超时），只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行，绝不在补全、诊断或任何后台路径里发起。未授权时功能禁用，并提示去插件权限设置中授权 |
 
-无遥测。插件侧唯一的网络流量就是上表的两个只读 GET，且仅在授权后由你
-手动触发 wrapper 快速修复时发生。
+无遥测。插件侧网络流量仅限于上表的两个只读 GET（仅在授权后由你手动触发
+wrapper 快速修复时发生）以及只读的 klibs.io 请求（仅在授权 `net:api.klibs.io`
+后由你触发 klibs.io code action 或命令时发生）。
 
 新建项目向导生成器不派生任何能力：创建骨架只在 IDE 自身的 New Project 流程内写工程文件，不运行程序、不声明远程字段、无 `after` 步骤。
 

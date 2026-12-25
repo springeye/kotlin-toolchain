@@ -12,6 +12,7 @@
   一眼区分各模块。标题优先取模块的 `pomSettings.name`，未声明时回退模块
   目录名；保存重命名几秒后页签随之更新。悬停页签会显示简短提示，说明这是
   Kotlin Toolchain 模块配置文件。需要 OpenIDEA 0.1.63 或更高版本。
+- **从 klibs.io 添加依赖库**——现在可以在 IDE 里搜索 klibs.io 上的 Kotlin Multiplatform 库：把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，或运行 **Kotlin Toolchain: Add Library from klibs.io** 命令。选好库、包和版本（最新稳定版排在第一项）后，`module.yaml` 会多出一行 `group:artifact:version`，`libs.versions.toml` 会追加一条条目，并提示在 `module.yaml` 里引用它的写法。这是本插件自己新增的功能，官方插件和 CLI 没有，需要在插件权限设置里授予可选的 klibs.io 网络权限后才能使用。
 
 ### 改进
 

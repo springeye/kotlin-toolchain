@@ -21,7 +21,11 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
   OpenIDEA.
 - **Full CLI surface** — every `kotlin` command available as an IDE entry
   point, from `Build` to `Generate Keystore`.
-- **Local only** — no network access from the plugin, no telemetry.
+- **Add libraries from klibs.io** — a plugin-only feature (not in the official
+  plugin or CLI): search klibs.io and add the chosen dependency to `module.yaml`
+  or `libs.versions.toml`.
+- **No telemetry** — network requests are read-only and run only when you
+  explicitly trigger the wrapper version fetch or the klibs.io search.
 
 ## Editing
 
@@ -50,6 +54,35 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
   optional `code.semantics` grant is present (built-in single-file fallback
   otherwise).
 - **Rename** — cross-file rename of `libs.versions.toml` catalog keys.
+
+### Add libraries from klibs.io (plugin-only)
+
+This feature is added by this plugin: neither the official plugin nor the
+Kotlin Toolchain CLI has a klibs.io search.
+
+- **Code action**: **Add library from klibs.io…** in a dependency list of
+  `module.yaml` (the list under the cursor is used, else the first dependency
+  list; a missing list is created at the end of the file) and inside the
+  `[libraries]` section of `libs.versions.toml` (a new
+  `name = { module = "group:artifact", version = "x.y.z" }` entry is appended
+  and the notification shows the `$libs.…` reference to use in `module.yaml`).
+- **Command**: **Kotlin Toolchain: Add Library from klibs.io** asks for an
+  optional platform filter and a keyword, writes to the focused `module.yaml`
+  or `libs.versions.toml`, and otherwise lets you pick a module from the
+  project.
+- **Flow**: search projects (name, description, platforms, latest stable
+  version, license, stars) → pick the library → pick a package when there is
+  more than one → pick a version (the latest stable release is listed first) →
+  insert the dependency. `module.yaml` scene searches use the module's
+  `product.platforms` as the klibs.io platform filter; the command offers a
+  platform picker. Line endings (CRLF/LF) and existing dependency indentation
+  are preserved.
+- **Permission and failures**: needs the optional `net:api.klibs.io` grant.
+  Without it the feature stays disabled and the notification points at the
+  plugin permissions settings; network errors, timeouts and empty results show
+  a notification with an **Open klibs.io** button and never block the editor.
+  Requests are read-only and only run from these two entry points, never in
+  completion, diagnostics or background paths.
 
 ## Diagnostics & quick fixes
 
@@ -149,6 +182,7 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
 | New Project | Create a new project. |
 | New Module From Template | Insert a `module.yaml` skeleton copied byte-for-byte from one of the seven official New File templates: JVM Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom. |
 | Generate Module Skeleton | Project-view right-click on a module directory: fill in the minimal CLI-template source files for its module type without overwriting existing files, and merge missing settings/dependencies into `module.yaml` (Ktor / Spring Boot / Android). |
+| Add Library from klibs.io (plugin-only) | Search klibs.io and add the chosen library to the focused `module.yaml` or `libs.versions.toml` (or a picked module). Needs `net:api.klibs.io`. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |
@@ -162,11 +196,15 @@ Requires an OpenIDEA host with plugin API `^1.24` (v0.1.61+). Plugin id:
 
 ## Permissions
 
-Required: `project.read`, `project.write`, `process:kotlin`, `events`,
-`storage`. Optional: `code.semantics` (host language server for Kotlin
+Required: `project.read`, `project.write`, `project.structure`,
+`process:kotlin`, `events`, `storage`. Optional: `build.read` (module JDKs in
+Project Structure), `code.semantics` (host language server for Kotlin
 sources), `process:powershell` (semi-automatic Kotlin LSP download performed
-by the host on the user's behalf). No network access from the plugin itself;
-no telemetry. The New Project generator derives no capabilities.
+by the host on the user's behalf), `net:cache-redirector.jetbrains.com`
+(wrapper version fetch) and `net:api.klibs.io` (klibs.io library search).
+Network requests are read-only and run only when you trigger the corresponding
+feature; there is no telemetry. The New Project generator derives no
+capabilities.
 
 ## Screenshots & demo
 
