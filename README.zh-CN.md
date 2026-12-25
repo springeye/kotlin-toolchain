@@ -26,6 +26,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 ### 管理工程
 
 - **从 klibs.io 添加依赖库**——这是本插件自己新增的功能（官方插件和 CLI 没有）。把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，会弹出带 **Search klibs.io** 按钮的通知，点击后为同一文件启动检索。也可以运行 **Kotlin Toolchain: Add Library from klibs.io** 命令（默认快捷键 `Ctrl+Alt+G`，macOS 为 `Meta+Alt+G`，可在 Settings › Keymap 重新绑定），或在 `module.yaml` / `libs.versions.toml` 编辑器内右键选择 **Kotlin Toolchain: Add Library from klibs.io**，直接为当前文件启动检索。会打开一个可搜索的选择器：输入至少两个字符即可实时搜索 klibs.io，条目会显示描述、平台、最新稳定版、许可证和 star 数，还可以继续加载后面的结果页。依次选择库、包（只有一个包时自动选中）和版本（最新稳定版排在第一项）。`module.yaml` 会在光标所在的依赖列表（或第一个依赖列表）末尾追加选中的 `group:artifact:version` 行；`libs.versions.toml` 会在 `[libraries]` 段追加一条 `name = { module = "group:artifact", version = "x.y.z" }`，并在通知里提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。module.yaml 场景会自动按当前模块的平台过滤；命令里也可以选择平台筛选或沿用模块平台。该功能需要可选权限 `net:api.klibs.io`：搜索失败会留在选择器里提示，方便修改关键词重试（未授权时提示去插件权限设置中授权）；选定库之后的失败会弹出通知（附 **Open klibs.io** 按钮），不会阻塞编辑器。
+- **依赖版本过期提示与一键升级**——插件自有功能：`module.yaml` 依赖坐标和 `libs.versions.toml` 的 `[versions]` 段里过期的版本会显示行内提示 `↑ x.y.z`，给出最新稳定版。把光标放在该行选择 **Upgrade to x.y.z**（Alt+Enter），或在文件内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示过期数量（例如 `⚠ 3`），没有过期时显示中性状态；**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。检查结果缓存 24 小时；打开、聚焦或保存配置文件时只检查缺失或过期的条目，逐条顺序请求，失败时保持安静。需要可选权限 `net:api.klibs.io`。
 - **Kotlin Modules 工具窗**——一览工程的模块树。
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示
   `module.yaml (<模块名>)`（例如 `module.yaml (app)`），一眼区分各模块；
@@ -129,16 +130,18 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `project.structure`（必需） | 把 Kotlin Toolchain 工程模型（source/test 根目录、模块、模块间依赖，以及授予 `build.read` 时的模块 JDK）贡献到 IDE 的 Project Structure；贡献只存内存，插件停用或卸载后随之消失 |
 | `process:kotlin`（必需） | 运行 Kotlin Toolchain CLI 子进程（`run`、`test`、`build`、`check`、`package` 等） |
 | `events`（必需） | 响应配置文件变动与项目生命周期 |
-| `storage`（必需） | 跨运行持久化已发布诊断的状态 |
+| `storage`（必需） | 跨运行持久化已发布诊断的状态与 24 小时依赖版本更新缓存 |
 | `build.read`（可选） | 只读探测 IDE 已知的 JDK 列表：授权后 Project Structure 视图中每个模块的 JDK 行会填入宿主真实列出的 JDK；未授权时这些行保持为空（模块声明的 JDK 版本仍会以语言级别的形式呈现），其余功能照常可用 |
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 | `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本）。仅两个只读 GET，单次 2 秒超时、结果记忆化，且只在你点击该快速修复时执行，绝无后台请求。未授权时快速修复回退到内嵌逐字节一致的模板，其余功能不受影响 |
-| `net:api.klibs.io`（可选） | klibs.io 库检索（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 10 秒超时），只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行，绝不在补全、诊断或任何后台路径里发起。未授权时功能禁用，并提示去插件权限设置中授权 |
+| `net:api.klibs.io`（可选） | klibs.io 库检索与依赖版本过期检测（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 10 秒超时，逐条顺序请求）。检索只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行；版本检查在你打开、聚焦或保存 `module.yaml` / `libs.versions.toml` 时（仅缺失或过期条目，结果在 `storage` 中缓存 24 小时）、执行 **Kotlin Toolchain: Check Outdated Dependencies** 时或点击状态栏 **Dependencies** 项时执行。补全、诊断、inlay 提示与 quick fix 只读缓存，绝不发起请求。未授权时两项功能均禁用，并提示去插件权限设置中授权 |
 
 无遥测。插件侧网络流量仅限于上表的两个只读 GET（仅在授权后由你手动触发
-wrapper 快速修复时发生）以及只读的 klibs.io 请求（仅在授权 `net:api.klibs.io`
-后由你触发 klibs.io code action 或命令时发生）。
+wrapper 快速修复时发生）以及只读的 klibs.io 请求（库检索在授权
+`net:api.klibs.io` 后由你触发 klibs.io code action 或命令时发生；依赖版本
+检查在授权后由配置文件打开/聚焦/保存、手动检查命令或点击状态栏项触发，
+结果缓存 24 小时）。
 
 新建项目向导生成器不派生任何能力：创建骨架只在 IDE 自身的 New Project 流程内写工程文件，不运行程序、不声明远程字段、无 `after` 步骤。
 
