@@ -11,7 +11,8 @@
 - **运行与测试**：逐模块配置、web 表单编辑页，`jvm/app` 另有 Compose Hot-Reload。
 - **新建项目向导**：官方 `kotlin` CLI 0.15.0 模板搬进 OpenIDEA。
 - **完整 CLI 面**：从 `Build` 到 `Generate Keystore`，每个 `kotlin` 命令都有 IDE 入口。
-- **纯本地**：插件自身无网络访问，无遥测。
+- **从 klibs.io 添加依赖库**：插件自有功能（官方插件和 CLI 没有），在 klibs.io 上检索并把选中的依赖写进 `module.yaml` 或 `libs.versions.toml`。
+- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取或 klibs.io 检索时才会发生。
 
 ## 编辑
 
@@ -30,6 +31,15 @@
 - **跳转定义**：YAML 文件内 catalog 引用（`$libs.*`、`$catalog.*`）、`//path` 模块引用、`apply` 模板文件。
 - **Kotlin 源码**：可选 `code.semantics` 授权时优先走宿主 language server，否则内置单文件降级。
 - **重命名**：`libs.versions.toml` catalog 键的跨文件重命名。
+
+### 从 klibs.io 添加依赖库（插件自有功能）
+
+这项功能由本插件提供，官方插件与 Kotlin Toolchain CLI 都没有 klibs.io 检索。
+
+- **Code action**：在 `module.yaml` 的依赖列表中（使用光标所在的依赖列表，否则取第一个依赖列表；文件中没有依赖列表时在末尾新建）以及 `libs.versions.toml` 的 `[libraries]` 段内提供 **Add library from klibs.io…**（追加 `name = { module = "group:artifact", version = "x.y.z" }` 条目，通知里给出在 `module.yaml` 中引用所需的 `$libs.…` 写法）。
+- **命令**：**Kotlin Toolchain: Add Library from klibs.io** 先选择可选的平台筛选、输入关键词，写入当前焦点的 `module.yaml` 或 `libs.versions.toml`；没有焦点文件时从项目模型里选择模块。
+- **流程**：搜索项目（展示名称、描述、平台、最新稳定版、许可证、star 数）→ 选库 → 包不唯一时选包 → 选版本（最新稳定版排在第一项）→ 插入依赖。module.yaml 场景自动使用模块的 `product.platforms` 作为 klibs.io 平台筛选；命令里可以选择平台筛选。写入时保持文件换行风格（CRLF/LF）与现有依赖缩进。
+- **权限与失败处理**：需要可选权限 `net:api.klibs.io`。未授权时功能禁用，并提示去插件权限设置中授权；网络错误、超时或空结果会弹出通知（附 **Open klibs.io** 按钮），绝不阻塞编辑器。请求均为只读，且只在这两个入口中发起，绝不在补全、诊断或后台路径调用。
 
 ## 诊断与 quick fix
 
@@ -81,6 +91,7 @@
 | New Project | 新建工程。 |
 | New Module From Template | 插入 `module.yaml` 骨架，逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom。 |
 | Generate Module Skeleton | 项目视图右键模块目录：按模块类型补齐 CLI 模板的最小源码文件（不覆盖已有文件），并为 Ktor / Spring Boot / Android 合并缺失的 settings 与依赖段进 `module.yaml`。 |
+| Add Library from klibs.io（插件自有） | 在 klibs.io 上检索库并写入当前焦点的 `module.yaml` 或 `libs.versions.toml`（没有焦点文件时选模块）。需要 `net:api.klibs.io`。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |
@@ -94,7 +105,7 @@
 
 ## 权限
 
-必需：`project.read`、`project.write`、`process:kotlin`、`events`、`storage`。可选：`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）。插件自身无网络访问，无遥测。新建项目生成器不派生任何能力。
+必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取）与 `net:api.klibs.io`（klibs.io 库检索）。网络请求均为只读，且只在你主动触发对应功能时发生；无遥测。新建项目生成器不派生任何能力。
 
 ## 截图与演示
 
