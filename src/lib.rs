@@ -2132,9 +2132,6 @@ impl Plugin for Main {
                 Event::Timer(id) if id == DIAG_FORWARD_TIMER_ID => {
                     run_debounced_cli_forward(ctx);
                 }
-                Event::Timer(id) if id == klibs::INSERT_TIMER_ID => {
-                    klibs::handle_insert_timer(ctx);
-                }
                 _ => {}
             }
         }
