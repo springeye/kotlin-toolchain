@@ -125,11 +125,11 @@ fn contains_java_main(code: &str) -> bool {
     false
 }
 
-/// Heuristic `public static void main(` detection with the same comment
-/// stripping as [`has_kotlin_main`].
-pub fn has_java_main(text: &str) -> bool {
+/// Zero-based line of the first `public static void main(` declaration,
+/// using the same comment stripping as [`kotlin_main_line`].
+fn java_main_line(text: &str) -> Option<u32> {
     let mut in_block_comment = false;
-    for raw in text.lines() {
+    for (line_idx, raw) in text.lines().enumerate() {
         let mut line = raw.trim();
         loop {
             if in_block_comment {
@@ -157,10 +157,17 @@ pub fn has_java_main(text: &str) -> bool {
         }
         let code = line.split("//").next().unwrap_or(line);
         if contains_java_main(code) {
-            return true;
+            return Some(line_idx as u32);
         }
     }
-    false
+    None
+}
+
+/// Heuristic `public static void main(` detection with the same comment
+/// stripping as [`kotlin_main_line`].
+#[cfg(test)]
+pub fn has_java_main(text: &str) -> bool {
+    java_main_line(text).is_some()
 }
 
 /// True when `code` contains `fun main(...)` (whitespace allowed between the
@@ -197,12 +204,11 @@ fn contains_fun_main(code: &str) -> bool {
     false
 }
 
-/// Heuristic `fun main(` detection: strips `//` line comments, `*` doc
-/// comment lines and `/* ... */` block comments; brackets/strings are not
-/// parsed (acceptable heuristic, anchored to the Kotlin source fixtures).
-pub fn has_kotlin_main(text: &str) -> bool {
+/// Zero-based line of the first `fun main(` declaration, using the same
+/// comment stripping as the previous bool detector.
+fn kotlin_main_line(text: &str) -> Option<u32> {
     let mut in_block_comment = false;
-    for raw in text.lines() {
+    for (line_idx, raw) in text.lines().enumerate() {
         let mut line = raw.trim();
         loop {
             if in_block_comment {
@@ -230,10 +236,18 @@ pub fn has_kotlin_main(text: &str) -> bool {
         }
         let code = line.split("//").next().unwrap_or(line);
         if contains_fun_main(code) {
-            return true;
+            return Some(line_idx as u32);
         }
     }
-    false
+    None
+}
+
+/// Heuristic `fun main(` detection: strips `//` line comments, `*` doc
+/// comment lines and `/* ... */` block comments; brackets/strings are not
+/// parsed (acceptable heuristic, anchored to the Kotlin source fixtures).
+#[cfg(test)]
+pub fn has_kotlin_main(text: &str) -> bool {
+    kotlin_main_line(text).is_some()
 }
 
 /// The `package` declaration of a Kotlin file (leading comments ignored).
@@ -303,16 +317,26 @@ fn facade_class_name(path: &str) -> Option<String> {
     Some(out)
 }
 
-/// Derives sorted unique main-class FQ names from `(path, content)` pairs.
-/// `.kt` files yield JVM file-facade names (`MainKt`), `.java` files the
-/// package + file-stem class name; both are merged and de-duplicated.
-pub fn candidates_from_sources(sources: &[(String, String)]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// One discovered main-class candidate with its source file and the
+/// zero-based declaration line (Search Everywhere `mainClass` target).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MainClassHit {
+    pub class: String,
+    pub path: String,
+    pub line: u32,
+}
+
+/// Derives sorted unique main-class candidates with source locations from
+/// `(path, content)` pairs. `.kt` files yield JVM file-facade names
+/// (`MainKt`), `.java` files the package + file-stem class name; both are
+/// merged and de-duplicated by FQ name (first source wins).
+pub fn candidate_hits_from_sources(sources: &[(String, String)]) -> Vec<MainClassHit> {
+    let mut out: Vec<MainClassHit> = Vec::new();
     for (path, text) in sources {
         if path.ends_with(".kt") {
-            if !has_kotlin_main(text) {
+            let Some(line) = kotlin_main_line(text) else {
                 continue;
-            }
+            };
             let Some(class) = facade_class_name(path) else {
                 continue;
             };
@@ -320,13 +344,17 @@ pub fn candidates_from_sources(sources: &[(String, String)]) -> Vec<String> {
                 Some(pkg) => format!("{pkg}.{class}"),
                 None => class,
             };
-            if !out.contains(&fq) {
-                out.push(fq);
+            if !out.iter().any(|h| h.class == fq) {
+                out.push(MainClassHit {
+                    class: fq,
+                    path: path.clone(),
+                    line,
+                });
             }
         } else if path.ends_with(".java") {
-            if !has_java_main(text) {
+            let Some(line) = java_main_line(text) else {
                 continue;
-            }
+            };
             let Some(class) = java_class_name(path) else {
                 continue;
             };
@@ -334,13 +362,28 @@ pub fn candidates_from_sources(sources: &[(String, String)]) -> Vec<String> {
                 Some(pkg) => format!("{pkg}.{class}"),
                 None => class,
             };
-            if !out.contains(&fq) {
-                out.push(fq);
+            if !out.iter().any(|h| h.class == fq) {
+                out.push(MainClassHit {
+                    class: fq,
+                    path: path.clone(),
+                    line,
+                });
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.class.cmp(&b.class));
     out
+}
+
+/// Derives sorted unique main-class FQ names from `(path, content)` pairs.
+/// `.kt` files yield JVM file-facade names (`MainKt`), `.java` files the
+/// package + file-stem class name; both are merged and de-duplicated.
+#[cfg(test)]
+pub fn candidates_from_sources(sources: &[(String, String)]) -> Vec<String> {
+    candidate_hits_from_sources(sources)
+        .into_iter()
+        .map(|h| h.class)
+        .collect()
 }
 
 /// Nearest candidate within the official rename tolerance (edit distance
@@ -384,6 +427,8 @@ struct CacheEntry {
     source_files: Vec<String>,
     fingerprint: String,
     classes: Vec<String>,
+    #[serde(default)]
+    hits: Vec<MainClassHit>,
 }
 
 fn cache_key(module_dir: &str) -> String {
@@ -464,13 +509,12 @@ fn find_source_files(
     out
 }
 
-/// Cached main-class candidates for the module owning `doc_path`.
-pub fn cached_candidates(
+fn cached_hits(
     root: &str,
     doc_path: &str,
     find: &dyn Fn(&str, u32) -> Vec<String>,
     read: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
+) -> Vec<MainClassHit> {
     let doc_path = normalize_path(doc_path);
     let module_dir = match doc_path.rsplit_once('/') {
         Some((dir, _)) => dir.to_string(),
@@ -494,19 +538,44 @@ pub fn cached_candidates(
     if let Ok(Some(value)) = host::storage::get(&key)
         && let Ok(entry) = serde_json::from_str::<CacheEntry>(&value)
         && entry.fingerprint == fp
+        && entry.hits.len() == entry.classes.len()
     {
-        return entry.classes;
+        return entry.hits;
     }
-    let classes = candidates_from_sources(&contents);
+    let hits = candidate_hits_from_sources(&contents);
     let entry = CacheEntry {
         source_files: contents.iter().map(|(p, _)| p.clone()).collect(),
         fingerprint: fp,
-        classes: classes.clone(),
+        classes: hits.iter().map(|h| h.class.clone()).collect(),
+        hits: hits.clone(),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
         let _ = host::storage::set(&key, &json);
     }
-    classes
+    hits
+}
+
+/// Cached main-class candidates (FQ names) for the module owning `doc_path`.
+pub fn cached_candidates(
+    root: &str,
+    doc_path: &str,
+    find: &dyn Fn(&str, u32) -> Vec<String>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    cached_hits(root, doc_path, find, read)
+        .into_iter()
+        .map(|h| h.class)
+        .collect()
+}
+
+/// Cached main-class candidates with source file + declaration line.
+pub fn cached_candidate_hits(
+    root: &str,
+    doc_path: &str,
+    find: &dyn Fn(&str, u32) -> Vec<String>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<MainClassHit> {
+    cached_hits(root, doc_path, find, read)
 }
 
 /// Completion items for `settings.jvm.mainClass` values. `typed` is the

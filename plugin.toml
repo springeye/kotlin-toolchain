@@ -587,6 +587,13 @@ languages = ["yaml"]
 prefix = "kotlin"
 title = "Kotlin Toolchain"
 
+# Search Everywhere custom category (API 1.13): modules, catalog keys,
+# dependencies, run/test tasks (run on selection) and mainClass candidates.
+# Independent tab; never merged into All.
+[[contributes.searchCategories]]
+id = "kotlin-toolchain"
+title = "Kotlin Toolchain"
+
 [[contributes.providers]]
 # Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
 kinds = ["definition"]

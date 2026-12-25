@@ -87,6 +87,19 @@ pub fn set_expanded(key: &str, expanded: bool) {
 /// 官方别名归一语义）。引用原样做 label；catalog 里查不到 GAV 时 detail
 /// 只标来源，不猜坐标。
 pub fn dep_refs(yaml_text: &str, module_rel: &str, gav: &[(String, String)]) -> Vec<DepRef> {
+    dep_refs_with_lines(yaml_text, module_rel, gav)
+        .into_iter()
+        .map(|(dep, _)| dep)
+        .collect()
+}
+
+/// [`dep_refs`] 的同源版本，附带每条引用在 `yaml_text` 中的 0-based 行号
+/// （Search Everywhere 依赖条目跳 module.yaml 依赖行用）。
+pub fn dep_refs_with_lines(
+    yaml_text: &str,
+    module_rel: &str,
+    gav: &[(String, String)],
+) -> Vec<(DepRef, u32)> {
     let mut out = Vec::new();
     for (idx, (key, offset)) in crate::model::parse_catalog_keys(yaml_text)
         .into_iter()
@@ -98,17 +111,24 @@ pub fn dep_refs(yaml_text: &str, module_rel: &str, gav: &[(String, String)]) -> 
         } else {
             "$catalog."
         };
+        let line = bytes[..offset.min(bytes.len())]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count() as u32;
         // 折叠匹配：catalog 声明键与引用键段相等（ktor-server-core ↔ ktor.server.core）。
         let detail = gav
             .iter()
             .find(|(k, _)| crate::completion::catalog_name_matches(k, &key))
             .map(|(_, g)| g.clone())
             .unwrap_or_else(|| "catalog entry".to_string());
-        out.push(DepRef {
-            key: format!("{DEPS_PREFIX}{module_rel}:{idx}"),
-            label: format!("{prefix}{key}"),
-            detail,
-        });
+        out.push((
+            DepRef {
+                key: format!("{DEPS_PREFIX}{module_rel}:{idx}"),
+                label: format!("{prefix}{key}"),
+                detail,
+            },
+            line,
+        ));
     }
     out
 }

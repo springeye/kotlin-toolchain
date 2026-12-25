@@ -92,6 +92,8 @@ mod catalogrefs;
 mod inlays;
 mod lsinstall;
 mod rename;
+// Batch 3：Search Everywhere 自定义类目（模块 / catalog / 依赖 / 任务 / mainClass）。
+mod search;
 
 // Plugin settings inline code lenses（官方 AmperPluginSettingsCodeVisionProvider
 // parity，gap-report §3.7 row 29）：module.yaml / 模板文件顶层 `plugins:` 每个
@@ -1303,6 +1305,47 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
     }
 }
 
+/// Search Everywhere 自定义类目接线（API 1.13 `searchCategories`）：全部读取
+/// 走本工程 `Project::read_file` / `Project::find_files` 与 catalogrefs 的
+/// `search_text`；查询阶段只读文件，绝不启动任务/进程（Command 目标只在
+/// 用户选中后由宿主执行）。
+impl openidea_plugin::search::SearchProvider for Main {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        ctx: &Invocation,
+    ) -> Result<openidea_plugin::search::SearchPage, Error> {
+        let project = ctx.project();
+        let root = project
+            .as_ref()
+            .and_then(|p| p.root().ok())
+            .map(|r| norm_root(&r))
+            .unwrap_or_default();
+        let read_project = project;
+        let read: search::ReadFn = std::rc::Rc::new(move |p: &str| {
+            let p = p.replace('\\', "/");
+            read_project.as_ref().and_then(|pj| pj.read_file(&p).ok())
+        });
+        let find_project = ctx.project();
+        let find: search::FindFn = std::rc::Rc::new(move |glob: &str, cap: u32| {
+            find_project
+                .as_ref()
+                .and_then(|pj| pj.find_files(glob, cap).ok())
+                .unwrap_or_default()
+        });
+        let source = search::ProjectSearchSources::new(root, read, find);
+        openidea_plugin::search::SearchProvider::search(
+            &mut search::CatalogSearch { source },
+            category,
+            query,
+            limit,
+            ctx,
+        )
+    }
+}
+
 /// Task-action type folding for `plugin.yaml`
 /// (`AmperTaskActionTypeFoldingBuilder` parity, verdict §2 row 28 可做):
 /// `action: !<qualified.Name>` tag lines fold; the host renders the
@@ -1921,7 +1964,9 @@ register_plugin!(
     indexing,
     // 编辑器页签标题（API 1.26）：module.yaml 页签 `module.yaml (<模块名>)`。
     editor_tab_title,
-    views
+    views,
+    // Batch 3：Search Everywhere 自定义类目（`searchCategories`）。
+    search
 );
 
 // ---- Task 14: Run/Test Kotlin (current module) ----
@@ -1935,6 +1980,53 @@ fn run_kotlin(ctx: &Invocation, test: bool, arg: Option<&str>) -> Result<Option<
         .project()
         .ok_or("run/test needs an open project window")?;
     let root = project.root().ok().unwrap_or_default();
+    let read = |p: &str| project.read_file(p).ok();
+    // Search Everywhere task items pass the exported configuration id as `arg`
+    // (host executes the declared command with its arg after selection).
+    // Gutter markers pass the marker's own module.yaml path instead, which
+    // still resolves through the current-module path below.
+    if let Some(arg) = arg
+        .map(str::trim)
+        .filter(|s| runconfigs::looks_like_config_id(s))
+    {
+        let configs = runconfigs::configurations_for(&root, &read);
+        let found = configs
+            .into_iter()
+            .find(|c| c.launch.config.id == arg)
+            .map(|c| c.launch.config);
+        match found {
+            Some(cfg) if cfg.test == test => match host::start_run(&cfg.id, &[], false) {
+                Ok(run_id) => return Ok(Some(format!("started {} ({run_id})", cfg.id))),
+                Err(e) => {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Kotlin Toolchain",
+                        &format!("Failed to start {}: {e}", cfg.id),
+                    );
+                    return Ok(None);
+                }
+            },
+            Some(_) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!(
+                        "Configuration '{arg}' is a {} configuration; use the matching run/test command",
+                        if test { "run" } else { "test" }
+                    ),
+                );
+                return Ok(None);
+            }
+            None => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!("No Kotlin Toolchain configuration '{arg}' in this project"),
+                );
+                return Ok(None);
+            }
+        }
+    }
     // Gutter markers pass the marker's own module.yaml path as the argument;
     // it pins the module independently of the current selection.
     let path = arg
@@ -1942,7 +2034,6 @@ fn run_kotlin(ctx: &Invocation, test: bool, arg: Option<&str>) -> Result<Option<
         .or_else(|| ctx.selected_paths().first().cloned())
         .or_else(|| ctx.editor().map(|e| e.path()))
         .unwrap_or_default();
-    let read = |p: &str| project.read_file(p).ok();
     match runconfigs::config_id_for_file(&root, &path, &read, test) {
         Some((_, config_id)) => match host::start_run(&config_id, &[], false) {
             Ok(run_id) => Ok(Some(format!("started {config_id} ({run_id})"))),
@@ -6252,6 +6343,204 @@ mod tests {
         assert!(
             m.inlay_hints(&other, Range::new(Position::new(0, 0), Position::new(1, 0)))
                 .is_empty()
+        );
+    }
+
+    /// Batch 3 search 接线：五类实体真源（模块 / catalog / 依赖 / 任务 /
+    /// mainClass）经 mock 工程汇出，Location 锚点与 Command arg 编码符合契约。
+    #[test]
+    fn search_provider_wires_five_real_sources() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-se"));
+        mock.add_file("/ktc-se/project.yaml", "modules:\n  - //app\n  - //lib\n");
+        mock.add_file(
+            "/ktc-se/app/module.yaml",
+            "product: jvm/app\ndependencies:\n  - $catalog.ktor\nsettings:\n  jvm:\n    mainClass: com.example.MainKt\n",
+        );
+        mock.add_file("/ktc-se/lib/module.yaml", "product: kmp/lib\n");
+        mock.add_file(
+            "/ktc-se/catalog.yaml",
+            "catalog:\n  ktor: io.ktor:ktor-core:1.0\n  orphan: x:y:1.0\n",
+        );
+        // Old fallback target for an unreferenced catalog key.
+        mock.add_file("/ktc-se/module.yaml", "product: jvm/app\n");
+        mock.add_file(
+            "/ktc-se/app/src/main.kt",
+            "package com.example\nfun main() {}\n",
+        );
+        mock.on_search(|q, _limit| {
+            if q.pattern == "$catalog.ktor" {
+                Ok(openidea_plugin::TextSearch {
+                    matches: vec![openidea_plugin::TextMatch {
+                        location: Location {
+                            path: "app/module.yaml".into(),
+                            range: Range::new(Position::new(2, 4), Position::new(2, 17)),
+                        },
+                        line: "  - $catalog.ktor".into(),
+                    }],
+                    limit_hit: false,
+                })
+            } else {
+                Ok(openidea_plugin::TextSearch::default())
+            }
+        });
+        let mut m = Main::default();
+        use openidea_plugin::search::{SearchProvider as _, SearchTarget as ST};
+        let ctx = mock.invocation();
+
+        // 模块 + 任务：模块锚在 product 行；任务 Command 用已声明命令与配置 id。
+        let page = m
+            .search(search::CATEGORY, "app", 100, &ctx)
+            .expect("search ok");
+        let module_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "module:app@/ktc-se/app/module.yaml")
+            .expect("module item");
+        match &module_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start, Position::new(0, 0));
+            }
+            other => panic!("module target should be Location: {other:?}"),
+        }
+        let task_items: Vec<_> = page
+            .items
+            .iter()
+            .filter(|i| i.id.starts_with("task:"))
+            .collect();
+        assert_eq!(
+            task_items.len(),
+            2,
+            "app test + run configs: {:?}",
+            page.items
+        );
+        let run_cfg = task_items
+            .iter()
+            .find(|i| i.id == "task:kt-jvm.app.run@/ktc-se/app/module.yaml")
+            .expect("run task item");
+        match &run_cfg.target {
+            ST::Command { id, arg } => {
+                assert_eq!(id, search::RUN_COMMAND);
+                assert_eq!(arg.as_deref(), Some("kt-jvm.app.run"));
+            }
+            other => panic!("task target should be Command: {other:?}"),
+        }
+        assert_eq!(
+            run_cfg.description.as_deref(),
+            Some("kotlin run -m app"),
+            "teamcity flag hidden from the description"
+        );
+        let test_cfg = task_items
+            .iter()
+            .find(|i| i.id == "task:kt-jvm.app.test@/ktc-se/app/module.yaml")
+            .expect("test task item");
+        match &test_cfg.target {
+            ST::Command { id, arg } => {
+                assert_eq!(id, search::TEST_COMMAND);
+                assert_eq!(arg.as_deref(), Some("kt-jvm.app.test"));
+            }
+            other => panic!("task target should be Command: {other:?}"),
+        }
+        assert_eq!(test_cfg.description.as_deref(), Some("kotlin test -m app"));
+
+        // catalog key + 依赖：都跳真实引用行（catalog 在第一引用，依赖在依赖行）。
+        let page = m
+            .search(search::CATEGORY, "ktor", 100, &ctx)
+            .expect("search ok");
+        let catalog_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "catalog:ktor@/ktc-se/app/module.yaml")
+            .expect("catalog item");
+        match &catalog_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start.line, 2);
+            }
+            other => panic!("catalog target should be Location: {other:?}"),
+        }
+        let dep_item = page
+            .items
+            .iter()
+            .find(|i| i.id.starts_with("dependency:"))
+            .expect("dependency item");
+        assert_eq!(
+            dep_item.id,
+            "dependency:$catalog.ktor@/ktc-se/app/module.yaml"
+        );
+        match &dep_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start.line, 2);
+            }
+            other => panic!("dependency target should be Location: {other:?}"),
+        }
+
+        // 无引用 catalog 键回退旧版 {root}/module.yaml line 0。
+        let page = m
+            .search(search::CATEGORY, "orphan", 100, &ctx)
+            .expect("search ok");
+        let orphan = page
+            .items
+            .iter()
+            .find(|i| i.id == "catalog:orphan@/ktc-se/module.yaml")
+            .expect("orphan catalog item");
+        match &orphan.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/module.yaml");
+                assert_eq!(loc.range.start.line, 0);
+            }
+            other => panic!("orphan target should be Location: {other:?}"),
+        }
+
+        // mainClass 候选：跳源文件 fun main 行（0-based line 1）。
+        let page = m
+            .search(search::CATEGORY, "MainKt", 100, &ctx)
+            .expect("search ok");
+        let main_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "mainclass:com.example.MainKt@/ktc-se/app/src/main.kt")
+            .expect("mainClass item");
+        match &main_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/src/main.kt");
+                assert_eq!(loc.range.start.line, 1);
+            }
+            other => panic!("mainClass target should be Location: {other:?}"),
+        }
+
+        // 未知类目由 provider 拒绝。
+        assert!(m.search("other-category", "", 10, &ctx).is_err());
+    }
+
+    /// Command 目标 arg 链：search 的配置 id 经 run-kotlin / test-kotlin 的
+    /// arg 直接启动对应已导出配置（不当作文件路径解析）。
+    #[test]
+    fn run_commands_accept_search_config_id_argument() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        let out = m
+            .run_command("run-kotlin", &mock.invocation(), Some("kt-jvm.app.run"))
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.run (mock-run-0)"));
+        let out = m
+            .run_command("test-kotlin", &mock.invocation(), Some("kt-jvm.app.test"))
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.test (mock-run-1)"));
+        // 命令与配置类型不匹配时拒绝，不启动第二个同名配置。
+        let out = m
+            .run_command("run-kotlin", &mock.invocation(), Some("kt-jvm.app.test"))
+            .unwrap();
+        assert!(out.is_none());
+        assert_eq!(mock.configuration_runs().len(), 2);
+        assert!(
+            mock.notifications()
+                .iter()
+                .any(|n| n.body.contains("is a test configuration")),
+            "{:?}",
+            mock.notifications()
         );
     }
 }

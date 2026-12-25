@@ -111,6 +111,20 @@ pub fn config_id_for(m: &ToolchainModule, kind: &str) -> String {
     config_id_typed(config_type(m), &m.id, kind)
 }
 
+/// Durable config-id shape check used by Search Everywhere command targets:
+/// `<type>.<slug>.<kind>` starts with one of [`RUN_CONFIG_TYPES`], carries no
+/// path separator and is not a file name (`module.yaml`). Lets `run-kotlin` /
+/// `test-kotlin` tell a config id apart from the gutter marker's file path.
+pub fn looks_like_config_id(arg: &str) -> bool {
+    let s = arg.trim();
+    if s.is_empty() || s.contains('/') || s.contains('\\') || s.ends_with(".yaml") {
+        return false;
+    }
+    RUN_CONFIG_TYPES
+        .iter()
+        .any(|ty| s.strip_prefix(ty).is_some_and(|rest| rest.starts_with('.')))
+}
+
 /// 构造一条配置：`subcommand` 起头的 args + `extra` 透传（计划二 Task 2 的
 /// `-p <platform>` / `--compose-hot-reload` 等）。`kind` 同时决定 id 后缀与
 /// 展示名。program 固定为裸 `kotlin`（`process:kotlin` 声明名）：宿主 run
