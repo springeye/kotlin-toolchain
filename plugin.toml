@@ -262,11 +262,10 @@ inlay 提示与重命名，每模块运行/测试配置，以及 Kotlin Toolchai
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
 categories = ["languages", "tools"]
-# 2026-12-18: the stable host release moved to 1.24 (OpenIDEA v0.1.61), so the
-# SDK pin and engines follow (SDK rev = the v0.1.61 tag; see Cargo.toml).
-# Note the plugin itself only calls 1.23-era SDK APIs; the ^1.24 floor is
-# required by the projectGenerators contribution below (a 1.24-only host
-# feature), not by the wasm component.
+# 2026-12-25: the stable host release moved to 1.26 (OpenIDEA v0.1.63), so the
+# SDK pin follows (SDK rev = the v0.1.63 tag; see Cargo.toml). The plugin
+# itself still only calls 1.24-era SDK APIs; the ^1.24 floor remains valid —
+# engines stay at ^1.24 unless a 1.26-only contribution lands (see below).
 engines.openidea = "^1.24"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
