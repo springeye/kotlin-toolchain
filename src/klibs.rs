@@ -1692,9 +1692,11 @@ fn take_pending_insert() -> Option<InsertTarget> {
 /// Resolve the lazy "Add library from klibs.io…" code action as a launcher:
 /// stash the write target in host storage and arm a 250 ms `klibs-insert`
 /// timer, then return no edits. The timer fires in the plugin's event context,
-/// which carries the resolving window and is interactive, so `ui.pick-search`
-/// is allowed there (unlike code-action resolution, and a forwarded command
-/// needs a window invocation that resolution cannot make).
+/// which is interactive, so `ui.pick-search` is allowed there (unlike
+/// code-action resolution, and a forwarded command needs a window invocation
+/// that resolution cannot make). The host may deliver the timer event without
+/// a project binding, so the handler resolves the project from the stashed
+/// target path via `host::project_of`.
 pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAction, Error> {
     let data = action.data.as_deref().unwrap_or("");
     let is_module = data.starts_with(DATA_MODULE_PREFIX);
@@ -2013,17 +2015,48 @@ fn run_pending_insert(
     ctx: &Invocation,
     choose: impl FnOnce(&dyn HttpClient, &TargetGroupFilters, &host::Task) -> KResult<LibraryChoice>,
 ) -> Option<String> {
-    let insert = take_pending_insert()?;
+    let Some(insert) = take_pending_insert() else {
+        eprintln!("[kc-klibs] insert timer fired without a pending target");
+        return None;
+    };
     let arg = encode_insert_arg(&insert.path, insert.line);
     let path = insert.path.clone();
-    let Some(project) = ctx.project() else {
-        eprintln!("[kc-klibs] insert timer fired without a project window");
-        return None;
+    eprintln!("[kc-klibs] insert timer fired for {path}");
+    // Real hosts deliver timer events without a project binding: fall back to
+    // looking the project up from the stashed absolute target path (read/write
+    // still go through project.read / project.write, already required).
+    let event_project = ctx.project();
+    let project = match event_project {
+        Some(project) => {
+            eprintln!("[kc-klibs] insert timer: using the event project");
+            project
+        }
+        None => {
+            eprintln!("[kc-klibs] insert timer: event carries no project");
+            match host::project_of(&path) {
+                Some(project) => {
+                    eprintln!("[kc-klibs] insert timer: project_of({path}) found a project");
+                    project
+                }
+                None => {
+                    eprintln!(
+                        "[kc-klibs] insert timer: project_of({path}) found no open project; \
+                         falling back to the notification button"
+                    );
+                    notify_launch_fallback(&path, &arg);
+                    return None;
+                }
+            }
+        }
     };
     let target = match resolve_command_target(&project, ctx, Some(insert)) {
         Ok(Some(target)) => target,
-        Ok(None) => return None,
+        Ok(None) => {
+            eprintln!("[kc-klibs] insert timer: could not resolve the target for {path}");
+            return None;
+        }
         Err(e) => {
+            eprintln!("[kc-klibs] insert timer failed to resolve the target for {path}: {e}");
             notify_failure(&KlibsError::Invalid(format!(
                 "could not start klibs.io search: {e}"
             )));
@@ -2037,18 +2070,34 @@ fn run_pending_insert(
     let filters = platform_filter_entries(&module_platforms);
     let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     if task.is_cancelled() {
+        eprintln!("[kc-klibs] insert timer: task cancelled before searching {path}");
         return None;
     }
     match search_and_write(&project, &target, &filters, &task, choose) {
-        Ok(result) => result,
+        Ok(Some(result)) => {
+            eprintln!("[kc-klibs] insert timer wrote {path}");
+            Some(result)
+        }
+        Ok(None) => {
+            eprintln!("[kc-klibs] insert timer finished without writing {path}");
+            None
+        }
         Err(FlowFailure::Gate(_)) => {
             // The host refused the picker in the timer event context: fall back
             // to a notification whose button runs the command with the same
             // write target in the window's command context.
+            eprintln!(
+                "[kc-klibs] insert timer: picker rejected in the timer context; \
+                 falling back to the notification button"
+            );
             notify_launch_fallback(&path, &arg);
             None
         }
         Err(FlowFailure::Klibs(e)) => {
+            eprintln!(
+                "[kc-klibs] insert timer failed for {path} ({})",
+                error_category(&e)
+            );
             notify_failure(&e);
             None
         }
@@ -2056,7 +2105,9 @@ fn run_pending_insert(
 }
 
 /// `klibs-insert` timer handler: opens the search picker directly from the
-/// event context armed by [`resolve_klibs_action`].
+/// event context armed by [`resolve_klibs_action`]. The event may carry no
+/// project binding; [`run_pending_insert`] then resolves the project from the
+/// stashed target path.
 pub fn handle_insert_timer(ctx: &Invocation) {
     let _ = run_pending_insert(ctx, |client, filters, task| {
         choose_library(client, filters, Some(task))
@@ -2952,6 +3003,146 @@ mod tests {
                 .any(|r| r.url == "https://api.klibs.io/search/projects?page=1&limit=20"),
             "first search page uses limit 20"
         );
+    }
+
+    #[test]
+    fn insert_timer_without_an_event_project_resolves_the_project_from_the_target_path() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        // Real hosts deliver timer events without a project binding: the
+        // event invocation has no project, but the stashed path belongs to an
+        // open project that `host::project_of` finds.
+        mock.set_project_root(None);
+        mock.add_project("/proj");
+        assert!(
+            mock.invocation().project().is_none(),
+            "event has no project"
+        );
+        assert!(
+            mock.invocation().editor().is_none(),
+            "event has no focused editor"
+        );
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        mock.add_file("/proj/module.yaml", text);
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            let body = if req.method == "POST" && req.url.contains("/search/projects") {
+                PROJECT_SEARCH_JSON.as_bytes().to_vec()
+            } else if req.url.ends_with("/project/ktorio/ktor/packages") {
+                PACKAGES_JSON.as_bytes().to_vec()
+            } else if req
+                .url
+                .ends_with("/package/io.ktor/ktor-client-core/versions")
+            {
+                VERSIONS_JSON.as_bytes().to_vec()
+            } else {
+                return Err(Error::Invalid(format!("unexpected request {}", req.url)));
+            };
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            })
+        });
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        mock.answer_next_prompt(Some(&["pkg:0"]));
+        mock.answer_next_prompt(Some(&["3.2.5"]));
+
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert!(resolved.edits.is_empty());
+
+        let ev = mock
+            .fire_timer(INSERT_TIMER_ID)
+            .expect("insert timer armed");
+        let mut plugin = crate::Main::default();
+        plugin.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+
+        assert!(
+            !mock.storage().contains_key(PENDING_INSERT_KEY),
+            "pending marker is cleared after the flow"
+        );
+        let project =
+            host::project_of("/proj/module.yaml").expect("project_of resolves the target");
+        assert_eq!(
+            project.read_file("/proj/module.yaml").expect("read"),
+            "product: jvm/app\ndependencies:\n  - a:b:1\n  - io.ktor:ktor-client-core:3.2.5\n",
+            "the timer flow writes through the project found by project_of"
+        );
+        assert!(mock.notifications().iter().any(|n| {
+            n.body
+                .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
+        }));
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1, "timer flow has its own task");
+        assert!(tasks[0].ended, "task ends with the timer handler");
+        assert!(mock.status_items().is_empty());
+    }
+
+    #[test]
+    fn insert_timer_without_a_project_falls_back_to_the_notification_button() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        mock.set_project_root(None);
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        resolve_klibs_action(&doc, action).expect("resolves");
+
+        let ev = mock
+            .fire_timer(INSERT_TIMER_ID)
+            .expect("insert timer armed");
+        let mut plugin = crate::Main::default();
+        plugin.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+
+        assert!(
+            !mock.storage().contains_key(PENDING_INSERT_KEY),
+            "the fallback clears the pending marker"
+        );
+        assert!(
+            mock.project_notifications().is_empty(),
+            "no project notification when project_of finds no open project"
+        );
+        let action_notes = mock.notifications_with_actions();
+        assert_eq!(action_notes.len(), 1);
+        assert_eq!(action_notes[0].actions[0].command, COMMAND_ID);
+        assert_eq!(
+            action_notes[0].actions[0].argument.as_deref(),
+            Some("insert:/proj/module.yaml:2")
+        );
+        assert!(mock.tasks().is_empty(), "the search flow never starts");
+        assert!(mock.requests().is_empty(), "no network request is made");
+        assert!(mock.timers().is_empty());
     }
 
     #[test]
