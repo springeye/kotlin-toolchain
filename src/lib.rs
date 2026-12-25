@@ -80,6 +80,9 @@ mod wrappernet;
 // 插件自有增强：klibs.io Kotlin Multiplatform 库检索与依赖插入（官方插件/CLI 无此功能）。
 mod klibs;
 
+// 插件自有增强：依赖版本过期检测（行内提示 + 一键升级）与状态栏计数。
+mod outdated;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -146,6 +149,8 @@ use std::collections::HashMap;
 pub struct Main {
     /// One incremental parser per test-run configuration id.
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+    /// Config file waiting for the debounced automatic outdated-dependency check.
+    pending_update_check: Option<String>,
 }
 
 /// Editor tab titles (API 1.26): the host asks only for files matching the
@@ -399,7 +404,7 @@ const DIAG_DEBOUNCE_MS: u32 = 2000;
 /// document-changed (events.wit:82-87, crates/ide-host/src/plugins/
 /// event_paths.rs:35-39), so that event is subscribed unfiltered and filtered
 /// in the handler by `touches_structure`.
-const STRUCT_SAVE_GLOBS: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
+const FILE_OPEN_GLOBS: [&str; 3] = ["**/module.yaml", "**/project.yaml", "**/libs.versions.toml"];
 /// Timer id: save-debounced structure re-apply (re-armed per save burst).
 pub const STRUCT_SAVE_TIMER_ID: &str = "kt-structure-save";
 /// Timer id: one-time structure apply on the first config-file open/focus.
@@ -592,7 +597,11 @@ impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
         if klibs::is_libs_versions_toml(&doc.path) {
-            return klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let mut out = klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+            out.extend(outdated::code_actions_for_toml(
+                &doc.path, &doc.text, selection,
+            ));
+            return out;
         }
         if !is_amper_file(doc) {
             return Vec::new();
@@ -600,6 +609,9 @@ impl Providers for Main {
         let mut out = quickfix::code_actions_for(&doc.path, &doc.text, selection);
         // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
         out.extend(klibs::code_actions_for_module(
+            &doc.path, &doc.text, selection,
+        ));
+        out.extend(outdated::code_actions_for_module(
             &doc.path, &doc.text, selection,
         ));
         // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
@@ -1185,12 +1197,19 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         doc: &Document,
         _range: Range,
     ) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
+        if outdated::config_kind(&doc.path) == Some(outdated::ConfigKind::LibsToml) {
+            return outdated::cached_toml_hints(&doc.text);
+        }
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
         let handle = host::project_of(&doc.path);
         let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        inlays::hints_for(doc, Box::new(read))
+        let mut hints = inlays::hints_for(doc, Box::new(read));
+        if is_module_yaml(doc) {
+            hints.extend(outdated::cached_module_hints(&doc.text));
+        }
+        hints
     }
 }
 
@@ -1978,6 +1997,32 @@ fn touches_run_config(path: &str, root: &str) -> bool {
         && (root.is_empty() || path.starts_with(&format!("{root}/")))
 }
 
+impl Main {
+    /// Schedules the debounced automatic outdated-dependency check for `path`
+    /// when the file actually declares dependency versions (keeps unrelated
+    /// config-file events timer-free).
+    fn arm_outdated_check(&mut self, path: &str) {
+        let path = path.replace('\\', "/");
+        let Some(kind) = outdated::config_kind(&path) else {
+            return;
+        };
+        let Some(project) = host::project_of(&path) else {
+            return;
+        };
+        let Ok(text) = project.read_file(&path) else {
+            return;
+        };
+        if outdated::extract_refs(kind, &text).is_empty() {
+            return;
+        }
+        self.pending_update_check = Some(path);
+        if let Err(e) = host::schedule(outdated::OUTDATED_TIMER_ID, outdated::OUTDATED_DEBOUNCE_MS)
+        {
+            eprintln!("[kc-outdated] schedule failed: {e}");
+        }
+    }
+}
+
 impl Plugin for Main {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         // File-change events drive the status refresh; requires `events`.
@@ -1989,7 +2034,8 @@ impl Plugin for Main {
         // Project Structure auto-sync: the first config-file open per project
         // applies the contribution once (wit events has no project-opened
         // kind; file-opened supports path globs, wit events.subscribe-paths).
-        let _ = host::subscribe_paths("file-opened", &STRUCT_SAVE_GLOBS);
+        // libs.versions.toml is included for the outdated-dependency check.
+        let _ = host::subscribe_paths("file-opened", &FILE_OPEN_GLOBS);
         // Restored-session open trigger: the host restores tabs without firing
         // `file-opened`, but the workbench reports the active editor path at
         // startup and on every active-editor change (frontend trackActiveFile,
@@ -2061,26 +2107,41 @@ impl Plugin for Main {
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
                     }
+                    self.arm_outdated_check(path);
                 }
-                Event::FileSaved(_) => {
+                Event::FileSaved(path) => {
                     // F6: coalesce save bursts by re-arming the same timer id.
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
                     }
+                    self.arm_outdated_check(path);
                 }
-                Event::FileOpened(path) if touches_structure(path) => {
+                Event::FileOpened(path) => {
                     // Open-time apply (Q1): once per project session, armed by
                     // the first project.yaml/module.yaml open. wit events has
                     // no project-opened kind, so config-file opens stand in
                     // for it.
-                    arm_structure_open_sync(path);
+                    if touches_structure(path) {
+                        arm_structure_open_sync(path);
+                    }
+                    self.arm_outdated_check(path);
                 }
-                Event::EditorFocused(Some(path)) if touches_structure(path) => {
+                Event::EditorFocused(Some(path)) => {
                     // Restored-session open trigger: the host restores tabs
                     // without firing `file-opened`; focusing a restored
                     // project.yaml/module.yaml (active editor at startup)
                     // still delivers `editor-focused` with that path.
-                    arm_structure_open_sync(path);
+                    if touches_structure(path) {
+                        arm_structure_open_sync(path);
+                    }
+                    self.arm_outdated_check(path);
+                }
+                Event::Timer(id) if id == outdated::OUTDATED_TIMER_ID => {
+                    if let Some(path) = self.pending_update_check.take()
+                        && let Some(project) = host::project_of(&path)
+                    {
+                        outdated::auto_check_file(&project, &path);
+                    }
                 }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
                     // One-time apply per project (roots not yet synced).
@@ -2275,6 +2336,13 @@ impl Plugin for Main {
             "kt-generate-module-skeleton" => skeleton::generate_skeleton_command(ctx, arg),
             "kt-sync-structure" => projectstructure::sync_command(ctx),
             klibs::COMMAND_ID => klibs::klibs_search_command(ctx, arg),
+            outdated::COMMAND_CHECK_ID => {
+                outdated::check_updates_command(ctx, arg, false, true, false)
+            }
+            outdated::COMMAND_CHECK_ALL_ID => {
+                outdated::check_updates_command(ctx, arg, true, false, true)
+            }
+            outdated::COMMAND_UPGRADE_ID => outdated::upgrade_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }

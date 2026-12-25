@@ -1,0 +1,1937 @@
+//! Outdated dependency detection and one-click upgrade (plugin-only feature).
+//!
+//! The official plugin and the Kotlin Toolchain CLI do not check for newer
+//! library releases. This module adds that feature on top of the klibs.io
+//! versions endpoint already used by [`crate::klibs`]:
+//!
+//! - literal GAVs in `module.yaml` dependency lists;
+//! - `[versions]` entries in `libs.versions.toml` (resolved to their
+//!   `[libraries]` module coordinates);
+//! - read-only inline hints (`↑ x.y.z`) and an Alt+Enter quick fix on the
+//!   cursor line (`Upgrade to x.y.z`);
+//! - a batch command + editor context-menu entry to upgrade every outdated
+//!   entry in the current file;
+//! - a status bar item whose click scans the whole project and shows the
+//!   outdated count.
+//!
+//! Network discipline:
+//! - Comparison results are cached in host storage (`UpdateCache`) with a
+//!   24 h TTL. Hints, code actions and batch upgrades only read that cache;
+//!   they never touch the network.
+//! - Automatic checks (open/focus/save of `module.yaml` /
+//!   `libs.versions.toml`) ask the API only for uncached or expired modules,
+//!   one request at a time (the versions endpoint takes ~6 s per package), in
+//!   a background task.
+//! - Manual and status-bar checks force a refresh (bypass the TTL).
+//! - Every request is bounded by the shared 10 s klibs timeout. Failures are
+//!   logged to the plugin stderr, never notified and never cached.
+
+use crate::klibs::{self, HttpClient, PackageOverview, REQUEST_TIMEOUT_MS};
+use openidea_plugin::host;
+use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
+use openidea_plugin::providers::CodeAction;
+use openidea_plugin::{
+    Error, Invocation, NotificationLevel, Position, Project, Range, StatusItem, TextEdit,
+};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ------------------------------------------------------------- constants ---
+
+/// Manual command: forced refresh, focused config file or whole project.
+pub const COMMAND_CHECK_ID: &str = "kt-check-updates";
+/// Status bar command: forced refresh of the whole project.
+pub const COMMAND_CHECK_ALL_ID: &str = "kt-check-updates-all";
+/// Batch upgrade command for the focused config file.
+pub const COMMAND_UPGRADE_ID: &str = "kt-upgrade-dependencies";
+
+/// Status bar item id (must match `[[contributes.statusBar]]` in plugin.toml).
+pub const STATUS_ITEM_ID: &str = "kotlin-toolchain.dependencies";
+/// Neutral status bar text when the last project scan found nothing outdated.
+pub const STATUS_NEUTRAL_TEXT: &str = "Dependencies";
+const STATUS_NEUTRAL_TOOLTIP: &str =
+    "Kotlin Toolchain: all dependencies are up to date — click to scan again";
+
+/// Storage key of the `group:artifact -> UpdateInfo` JSON map.
+pub const CACHE_KEY: &str = "kotlin-toolchain/outdated-cache";
+/// Cache lifetime: 24 hours.
+pub const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Timer id used to debounce automatic checks triggered by file events.
+pub const OUTDATED_TIMER_ID: &str = "kt-outdated-check";
+/// Debounce for automatic checks (above the host's 250 ms minimum).
+pub const OUTDATED_DEBOUNCE_MS: u32 = 500;
+/// Task title shown while a network check runs.
+const TASK_TITLE: &str = "Kotlin Toolchain: checking dependency updates";
+
+// ------------------------------------------------------------ data types ---
+
+/// Cached answer for one Maven module (`group:artifact`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateInfo {
+    /// Latest stable release found in the API order, `None` when the package
+    /// has no stable release (a valid answer, cached to stop retrying).
+    #[serde(default)]
+    pub latest_stable: Option<String>,
+    /// Release timestamp of `latest_stable`, when the API reported one.
+    #[serde(default)]
+    pub released_at_millis: Option<i64>,
+    /// When the check ran (Unix milliseconds), used for the TTL.
+    #[serde(default)]
+    pub checked_at_ms: u64,
+}
+
+/// `group:artifact -> UpdateInfo`.
+pub type UpdateCache = BTreeMap<String, UpdateInfo>;
+
+/// Config file kinds this feature edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigKind {
+    ModuleYaml,
+    LibsToml,
+}
+
+/// File kind for a `module.yaml` or `libs.versions.toml` path (case-insensitive).
+pub fn config_kind(path: &str) -> Option<ConfigKind> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    if name.eq_ignore_ascii_case("module.yaml") {
+        Some(ConfigKind::ModuleYaml)
+    } else if name.eq_ignore_ascii_case("libs.versions.toml") {
+        Some(ConfigKind::LibsToml)
+    } else {
+        None
+    }
+}
+
+/// One detected version occurrence in a config file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionRef {
+    /// Catalog version key (TOML) or coordinate (YAML); for diagnostics.
+    pub label: String,
+    /// Resolved `group:artifact`; `None` for a `[versions]` entry that no
+    /// `[libraries]` entry references (cannot be checked).
+    pub module: Option<String>,
+    /// Version text currently written in the file.
+    pub current: String,
+    /// 0-based line.
+    pub line: u32,
+    /// UTF-16 column range of the editable version text (inside quotes in
+    /// TOML, the version segment of the GAV in YAML).
+    pub version_start: u32,
+    pub version_end: u32,
+    /// UTF-16 column where the inlay hint is anchored.
+    pub hint_col: u32,
+}
+
+/// Summary of one update check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    /// Number of outdated occurrences in the scanned files.
+    pub outdated: usize,
+    /// Number of dependency config files scanned.
+    pub files_scanned: usize,
+    /// Number of modules that needed a network lookup (fresh or forced).
+    pub modules_checked: usize,
+    /// Number of modules whose lookup succeeded and updated the cache.
+    pub modules_updated: usize,
+}
+
+pub type KResult<T> = klibs::KResult<T>;
+
+// -------------------------------------------------------------- time/TTL ---
+
+fn unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+/// Pure TTL check: a cache entry is fresh while `now - checked_at <= ttl`.
+/// Future timestamps (clock skew) count as fresh.
+pub fn cache_is_fresh(info: &UpdateInfo, now_ms: u64) -> bool {
+    now_ms.saturating_sub(info.checked_at_ms) <= CACHE_TTL_MS
+}
+
+// --------------------------------------------------------------- storage ---
+
+/// Reads the whole update cache; storage denied / malformed JSON -> empty.
+pub fn load_cache() -> UpdateCache {
+    host::storage::get(CACHE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<UpdateCache>(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Persists the cache. Best effort: storage unavailable / serialization
+/// failure stays silent (nothing is written).
+pub fn save_cache(cache: &UpdateCache) -> bool {
+    match serde_json::to_string(cache) {
+        Ok(json) => host::storage::set(CACHE_KEY, &json).is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ------------------------------------------------------------ version rule ---
+
+/// Latest stable version from a klibs.io versions response, in API order
+/// (same "first stable entry" rule as the picker in `klibs.rs`). Unlike the
+/// picker's default fallback, a list without any stable release returns
+/// `None`: an update prompt never points at a pre-release.
+pub fn latest_stable_of(versions: &[PackageOverview]) -> Option<(String, Option<i64>)> {
+    for item in versions {
+        let Some(version) = item
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| klibs::is_stable_version(v))
+        else {
+            continue;
+        };
+        return Some((version.to_string(), item.released_at_millis));
+    }
+    None
+}
+
+/// Latest stable version for `current`, or `None` when no hint should show:
+/// current is a pre-release / non-stable string, current equals the latest
+/// stable, or current is newer than the latest stable.
+pub fn outdated_latest(info: &UpdateInfo, current: &str) -> Option<String> {
+    let latest = info.latest_stable.as_deref()?;
+    if !klibs::is_stable_version(current) || !klibs::is_stable_version(latest) {
+        return None;
+    }
+    (crate::wrappernet::compare_versions(current, latest) == Ordering::Less)
+        .then(|| latest.to_string())
+}
+
+// ------------------------------------------------------- module.yaml parse ---
+
+fn utf16_col(line: &str, byte_idx: usize) -> u32 {
+    line[..byte_idx.min(line.len())].encode_utf16().count() as u32
+}
+
+fn valid_part(s: &str, allow_plus: bool) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') || (allow_plus && c == '+')
+        })
+}
+
+/// Parse one dependency coordinate (`group:artifact:version`) starting at
+/// `start_byte` in `line`; trailing comments and mapping suffixes
+/// (`- GAV:`, `- GAV: {exported: true}`) are stripped.
+fn parse_dep_coordinate(
+    line: &str,
+    line_idx: u32,
+    start_byte: usize,
+    raw: &str,
+) -> Option<VersionRef> {
+    let raw = crate::diagnostics_check::strip_comment(raw).trim_end();
+    let raw = if let Some((head, _)) = raw.strip_suffix('}').and_then(|b| b.split_once(": {")) {
+        head.trim_end()
+    } else if let Some(head) = raw.strip_suffix(':') {
+        head.trim_end()
+    } else {
+        raw
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (lead_quote, coord) = if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        (1usize, &raw[1..raw.len() - 1])
+    } else {
+        (0usize, raw)
+    };
+    let segs: Vec<&str> = coord.split(':').collect();
+    if segs.len() != 3 {
+        return None;
+    }
+    if !valid_part(segs[0], false) || !valid_part(segs[1], false) || !valid_part(segs[2], true) {
+        return None;
+    }
+    let version_rel = coord.rfind(':')? + 1;
+    let base = start_byte + lead_quote;
+    let version_start = utf16_col(line, base + version_rel);
+    let version_end = utf16_col(line, base + version_rel + segs[2].len());
+    Some(VersionRef {
+        label: format!("{}:{}:{}", segs[0], segs[1], segs[2]),
+        module: Some(format!("{}:{}", segs[0], segs[1])),
+        current: segs[2].to_string(),
+        line: line_idx,
+        version_start,
+        version_end,
+        hint_col: version_end,
+    })
+}
+
+/// Top-level `key: rest` split (column 0 only). Returns key and the value
+/// slice with its byte offset in the line.
+fn top_level_kv(line: &str) -> Option<(&str, &str, usize)> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+        return None;
+    }
+    let colon = line.find(':')?;
+    let key = line[..colon].trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, &line[colon + 1..], colon + 1))
+}
+
+fn parse_flow_dep_list(line: &str, line_idx: u32, value_start: usize) -> Vec<VersionRef> {
+    let mut out = Vec::new();
+    let Some(open_rel) = line[value_start..].find('[') else {
+        return out;
+    };
+    let open = value_start + open_rel;
+    let Some(close_rel) = line[open + 1..].find(']') else {
+        return out;
+    };
+    let close = open + 1 + close_rel;
+    let inner = &line[open + 1..close];
+    let mut offset = open + 1;
+    for part in inner.split(',') {
+        let lead = part.len() - part.trim_start().len();
+        let content = part.trim();
+        if !content.is_empty()
+            && let Some(r) = parse_dep_coordinate(line, line_idx, offset + lead, content)
+        {
+            out.push(r);
+        }
+        offset += part.len() + 1;
+    }
+    out
+}
+
+/// Extracts literal `group:artifact:version` dependency entries from
+/// `module.yaml` (block lists under `dependencies` / `test-dependencies`
+/// and their `@platform` variants, plus inline flow lists).
+pub fn module_refs(text: &str) -> Vec<VersionRef> {
+    let mut out = Vec::new();
+    let mut in_dep = false;
+    for (i, line) in text.lines().enumerate() {
+        if let Some((key, rest, value_start)) = top_level_kv(line) {
+            let bare = key
+                .trim_matches(['"', '\''])
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .trim();
+            in_dep = bare == "dependencies" || bare == "test-dependencies";
+            if in_dep && rest.trim_start().starts_with('[') {
+                out.extend(parse_flow_dep_list(line, i as u32, value_start));
+            }
+            continue;
+        }
+        if !in_dep {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let Some(after_dash) = trimmed.strip_prefix("- ") else {
+            // A new top-level-ish scalar line ends the block; indented
+            // nested options stay part of the current list item.
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                in_dep = false;
+            }
+            continue;
+        };
+        let dash_indent = line.len() - trimmed.len();
+        let lead = after_dash.len() - after_dash.trim_start().len();
+        let content = after_dash.trim_start();
+        if let Some(r) = parse_dep_coordinate(line, i as u32, dash_indent + 2 + lead, content) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------- libs.versions.toml ---
+
+struct RawTomlVersion {
+    key: String,
+    current: String,
+    line: u32,
+    version_start: u32,
+    version_end: u32,
+    hint_col: u32,
+}
+
+/// Value slice at `value` must start with a quote or a bare token. Returns
+/// `(decoded, inner_start, inner_end, after_quote)` byte offsets relative to
+/// `value`.
+fn parse_toml_string_span(value: &str) -> Option<(String, usize, usize, usize)> {
+    if let Some(rest) = value.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    let content = rest[..i].replace("\\\"", "\"").replace("\\\\", "\\");
+                    return Some((content, 1, 1 + i, 1 + i + 1));
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    } else if let Some(rest) = value.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some((rest[..end].to_string(), 1, 1 + end, 1 + end + 1))
+    } else {
+        let end = value
+            .find(|c: char| c.is_whitespace() || c == '#')
+            .unwrap_or(value.len());
+        if end == 0 {
+            None
+        } else {
+            Some((value[..end].to_string(), 0, end, end))
+        }
+    }
+}
+
+fn toml_string_value(raw: &str) -> Option<String> {
+    parse_toml_string_span(raw.trim()).map(|(s, _, _, _)| s)
+}
+
+fn version_ref_value(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('{') {
+        let inner = inner.strip_suffix('}')?;
+        for part in inner.split(',') {
+            if let Some((k, v)) = part.split_once('=')
+                && k.trim() == "ref"
+            {
+                return toml_string_value(v);
+            }
+        }
+        None
+    } else {
+        toml_string_value(raw)
+    }
+}
+
+fn toml_version_entries(text: &str) -> Vec<RawTomlVersion> {
+    let mut out = Vec::new();
+    let mut section = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if let Some(end) = trimmed.find(']') {
+                section = trimmed[1..end].trim().to_string();
+            }
+            continue;
+        }
+        if section != "versions" {
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        let key = line[..eq]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let after = &line[eq + 1..];
+        let lead = after.len() - after.trim_start().len();
+        let value_abs = eq + 1 + lead;
+        let value = after.trim_start();
+        if value.starts_with('{') {
+            continue;
+        }
+        let Some((current, inner_start, inner_end, after_quote)) = parse_toml_string_span(value)
+        else {
+            continue;
+        };
+        out.push(RawTomlVersion {
+            key,
+            current,
+            line: i as u32,
+            version_start: utf16_col(line, value_abs + inner_start),
+            version_end: utf16_col(line, value_abs + inner_end),
+            hint_col: utf16_col(line, value_abs + after_quote),
+        });
+    }
+    out
+}
+
+#[derive(Default)]
+struct LibraryFields {
+    module: Option<String>,
+    group: Option<String>,
+    name: Option<String>,
+    version_ref: Option<String>,
+}
+
+impl LibraryFields {
+    fn module(&self) -> Option<String> {
+        if let Some(m) = &self.module {
+            return Some(m.clone());
+        }
+        match (&self.group, &self.name) {
+            (Some(g), Some(n)) => Some(format!("{g}:{n}")),
+            _ => None,
+        }
+    }
+
+    fn apply_inline(&mut self, key: &str, raw: &str) {
+        let key = key.trim();
+        let raw = raw.trim();
+        match key {
+            "module" => self.module = toml_string_value(raw),
+            "group" => self.group = toml_string_value(raw),
+            "name" => self.name = toml_string_value(raw),
+            "version.ref" => self.version_ref = toml_string_value(raw),
+            "version" => {
+                if let Some(r) = version_ref_value(raw) {
+                    self.version_ref = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_library_attrs(inner: &str, fields: &mut LibraryFields) {
+    for part in inner.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            fields.apply_inline(k, v);
+        }
+    }
+}
+
+/// Collects `(version_key, module)` references declared by `[libraries]`
+/// inline entries and `[libraries.<name>]` sub-tables, in file order.
+fn library_version_refs(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut section = String::new();
+    let mut table_fields: Option<LibraryFields> = None;
+    let flush = |fields: Option<LibraryFields>, out: &mut Vec<(String, String)>| {
+        if let Some(f) = fields
+            && let (Some(r), Some(m)) = (f.version_ref.clone(), f.module())
+        {
+            out.push((r, m));
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            flush(table_fields.take(), &mut out);
+            if let Some(end) = trimmed.find(']') {
+                let inner = trimmed[1..end].trim();
+                section = inner.to_string();
+                if inner.starts_with("libraries.") {
+                    table_fields = Some(LibraryFields::default());
+                }
+            }
+            continue;
+        }
+        if section == "libraries" {
+            let Some(eq) = trimmed.find('=') else {
+                continue;
+            };
+            let entry = trimmed[..eq].trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let value = trimmed[eq + 1..].trim();
+            if let Some(inner) = value.strip_prefix('{') {
+                let Some(inner) = inner.strip_suffix('}') else {
+                    continue;
+                };
+                let mut fields = LibraryFields::default();
+                parse_library_attrs(inner, &mut fields);
+                flush(Some(fields), &mut out);
+            }
+        } else if section.starts_with("libraries.") {
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if let Some(fields) = table_fields.as_mut() {
+                fields.apply_inline(k, v);
+            }
+        }
+    }
+    flush(table_fields.take(), &mut out);
+    out
+}
+
+/// Extracts `[versions]` entries from `libs.versions.toml`, resolving each
+/// entry to the first `[libraries]` module that references it.
+pub fn toml_refs(text: &str) -> Vec<VersionRef> {
+    let entries = toml_version_entries(text);
+    let lib_refs = library_version_refs(text);
+    entries
+        .into_iter()
+        .map(|e| {
+            let module = lib_refs
+                .iter()
+                .find(|(version_key, _)| version_key == &e.key)
+                .map(|(_, module)| module.clone());
+            VersionRef {
+                label: e.key,
+                module,
+                current: e.current,
+                line: e.line,
+                version_start: e.version_start,
+                version_end: e.version_end,
+                hint_col: e.hint_col,
+            }
+        })
+        .collect()
+}
+
+/// Extracts version references for a config file kind.
+pub fn extract_refs(kind: ConfigKind, text: &str) -> Vec<VersionRef> {
+    match kind {
+        ConfigKind::ModuleYaml => module_refs(text),
+        ConfigKind::LibsToml => toml_refs(text),
+    }
+}
+
+// ---------------------------------------------------------- outdated view ---
+
+/// Outdated occurrences paired with the latest stable version to upgrade to.
+pub fn outdated_refs(refs: &[VersionRef], cache: &UpdateCache) -> Vec<(VersionRef, String)> {
+    refs.iter()
+        .filter_map(|r| {
+            let module = r.module.as_deref()?;
+            let info = cache.get(module)?;
+            let latest = outdated_latest(info, &r.current)?;
+            Some((r.clone(), latest))
+        })
+        .collect()
+}
+
+// --------------------------------------------------------------- network ---
+
+/// Builds the cache entry from one klibs.io versions response.
+pub fn update_info_from_versions(versions: &[PackageOverview], now_ms: u64) -> UpdateInfo {
+    let latest = latest_stable_of(versions);
+    UpdateInfo {
+        latest_stable: latest.as_ref().map(|(v, _)| v.clone()),
+        released_at_millis: latest.and_then(|(_, released)| released),
+        checked_at_ms: now_ms,
+    }
+}
+
+/// `GET /package/{group}/{artifact}/versions` -> cache entry. Errors stay
+/// errors; callers log them and leave the cache untouched.
+pub fn fetch_update_info(
+    client: &dyn HttpClient,
+    group: &str,
+    artifact: &str,
+    now_ms: u64,
+) -> KResult<UpdateInfo> {
+    let versions = klibs::package_versions(client, group, artifact)?;
+    Ok(update_info_from_versions(&versions, now_ms))
+}
+
+/// Distinct modules that need a network lookup for `refs`. With `force`
+/// every referenced module is checked; otherwise fresh cache entries are
+/// skipped.
+pub fn modules_to_fetch(
+    refs: &[VersionRef],
+    cache: &UpdateCache,
+    force: bool,
+    now_ms: u64,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for r in refs {
+        let Some(module) = r.module.as_deref() else {
+            continue;
+        };
+        let Some((group, artifact)) = module.split_once(':') else {
+            continue;
+        };
+        let stale = cache.get(module).is_none_or(|e| !cache_is_fresh(e, now_ms));
+        if (force || stale) && !out.iter().any(|(g, a)| g == group && a == artifact) {
+            out.push((group.to_string(), artifact.to_string()));
+        }
+    }
+    out
+}
+
+/// Sequentially fetches `modules` (one request at a time: the versions
+/// endpoint takes ~6 s), reporting progress and renewing the task budget.
+/// Individual failures are logged and skipped without caching anything.
+pub fn fetch_modules(
+    cache: &mut UpdateCache,
+    modules: &[(String, String)],
+    client: &dyn HttpClient,
+    now_ms: u64,
+    task: Option<&host::Task>,
+) -> usize {
+    let mut updated = 0usize;
+    for (group, artifact) in modules {
+        if task.is_some_and(|t| t.is_cancelled()) {
+            break;
+        }
+        if let Some(t) = task {
+            t.report(0, None, Some(&format!("Checking {group}:{artifact}…")));
+        }
+        match fetch_update_info(client, group, artifact, now_ms) {
+            Ok(info) => {
+                cache.insert(format!("{group}:{artifact}"), info);
+                updated += 1;
+            }
+            Err(klibs::KlibsError::Cancelled) => break,
+            Err(e) => {
+                eprintln!("[kc-outdated] failed to check {group}:{artifact}: {e}");
+            }
+        }
+        if let Some(t) = task {
+            t.report(0, None, Some(&format!("Checked {group}:{artifact}")));
+        }
+    }
+    updated
+}
+
+// --------------------------------------------------------------- scanning ---
+
+/// Scans `files` with the given texts, refreshing stale (or, with `force`,
+/// all) module versions through `client`, and returns the outdated count.
+/// Starts a cancellable or background non-cancellable task only when at
+/// least one module needs a network lookup.
+pub fn check_files(
+    files: &[(String, String)],
+    client: &dyn HttpClient,
+    force: bool,
+    cancellable: bool,
+    now_ms: u64,
+) -> ScanSummary {
+    let mut cache = load_cache();
+    let mut all_refs = Vec::new();
+    let mut files_scanned = 0usize;
+    for (path, text) in files {
+        let Some(kind) = config_kind(path) else {
+            continue;
+        };
+        files_scanned += 1;
+        all_refs.extend(extract_refs(kind, text));
+    }
+    let modules = modules_to_fetch(&all_refs, &cache, force, now_ms);
+    let mut modules_updated = 0usize;
+    if !modules.is_empty() {
+        let task = host::begin_task(TASK_TITLE, cancellable);
+        modules_updated = fetch_modules(&mut cache, &modules, client, now_ms, Some(&task));
+        if modules_updated > 0 {
+            save_cache(&cache);
+        }
+    }
+    let outdated = outdated_refs(&all_refs, &cache).len();
+    ScanSummary {
+        outdated,
+        files_scanned,
+        modules_checked: modules.len(),
+        modules_updated,
+    }
+}
+
+/// Automatic channel: check the uncached/expired modules of one config file
+/// quietly (no notification, no status bar change, failures silent).
+pub fn auto_check_file(project: &Project, path: &str) {
+    let Some(kind) = config_kind(path) else {
+        return;
+    };
+    let Ok(text) = project.read_file(path) else {
+        return;
+    };
+    let refs = extract_refs(kind, &text);
+    if refs.is_empty() {
+        return;
+    }
+    let path = path.replace('\\', "/");
+    let files = vec![(path, text)];
+    let client = klibs::NetClient {
+        timeout_ms: REQUEST_TIMEOUT_MS,
+    };
+    let _summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0));
+}
+
+/// Publishes the project scan result in the status bar (keeping the click
+/// command so the item stays clickable).
+pub fn publish_status(outdated: usize) {
+    let (text, tooltip) = if outdated > 0 {
+        (
+            format!("⚠ {outdated}"),
+            format!("Kotlin Toolchain: {outdated} outdated dependencies — click to scan again"),
+        )
+    } else {
+        (
+            STATUS_NEUTRAL_TEXT.to_string(),
+            STATUS_NEUTRAL_TOOLTIP.to_string(),
+        )
+    };
+    host::set_status_item(
+        STATUS_ITEM_ID,
+        &StatusItem {
+            text,
+            tooltip: Some(tooltip),
+            command: Some(COMMAND_CHECK_ALL_ID.to_string()),
+        },
+    );
+}
+
+fn project_update_files(project: &Project) -> Vec<(String, String)> {
+    let mut paths: Vec<String> = Vec::new();
+    for glob in ["**/module.yaml", "**/libs.versions.toml"] {
+        if let Ok(found) = project.find_files(glob, 500) {
+            for p in found {
+                let p = p.replace('\\', "/");
+                if config_kind(&p).is_some() && !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    if let Ok(root) = project.root() {
+        let root = root.replace('\\', "/");
+        let root = root.trim_end_matches('/');
+        for name in ["module.yaml", "libs.versions.toml"] {
+            let p = format!("{root}/{name}");
+            if !paths.contains(&p) && project.read_file(&p).is_ok() {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| project.read_file(&p).ok().map(|text| (p, text)))
+        .collect()
+}
+
+/// `kt-check-updates` / `kt-check-updates-all` implementation. Forced
+/// refresh (bypasses the TTL):
+/// - `always_project` or arg `project`: scan the whole project;
+/// - an `arg` naming a config file, else the focused config editor: that file;
+/// - otherwise: the whole project.
+pub fn check_updates_command(
+    ctx: &Invocation,
+    arg: Option<&str>,
+    always_project: bool,
+    notify: bool,
+    update_status: bool,
+) -> Result<Option<String>, Error> {
+    let project = ctx
+        .project()
+        .ok_or("kt-check-updates needs an open project window")?;
+    let arg = arg.map(str::trim).filter(|s| !s.is_empty());
+    let mut project_scope = always_project || arg == Some("project");
+    let mut explicit_path: Option<String> = None;
+    if !project_scope {
+        if let Some(a) = arg.filter(|a| config_kind(a).is_some()) {
+            explicit_path = Some(a.replace('\\', "/"));
+        } else if let Some(f) = ctx
+            .editor()
+            .map(|e| e.path().replace('\\', "/"))
+            .filter(|p| config_kind(p).is_some())
+        {
+            explicit_path = Some(f);
+        } else {
+            project_scope = true;
+        }
+    }
+    let files: Vec<(String, String)> = if project_scope {
+        project_update_files(&project)
+    } else {
+        explicit_path
+            .and_then(|p| project.read_file(&p).ok().map(|text| (p, text)))
+            .into_iter()
+            .collect()
+    };
+    let client = klibs::NetClient {
+        timeout_ms: REQUEST_TIMEOUT_MS,
+    };
+    let summary = check_files(&files, &client, true, true, unix_ms().unwrap_or(0));
+    if update_status {
+        publish_status(summary.outdated);
+    }
+    let message = if summary.files_scanned == 0 {
+        "No Kotlin Toolchain dependency files found in this project".to_string()
+    } else if summary.outdated == 0 {
+        "All dependencies are up to date".to_string()
+    } else {
+        format!("{} outdated dependencies found", summary.outdated)
+    };
+    if notify {
+        host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
+    }
+    Ok(Some(message))
+}
+
+// ------------------------------------------------------- upgrade/edit API ---
+
+/// Applies non-overlapping edits from the bottom of the file up so earlier
+/// positions stay valid.
+pub fn apply_version_edits(text: &str, edits: &[TextEdit]) -> String {
+    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+    sorted.sort_by(|a, b| {
+        (b.range.start.line, b.range.start.character)
+            .cmp(&(a.range.start.line, a.range.start.character))
+    });
+    let mut out = text.to_string();
+    for edit in sorted {
+        out = klibs::apply_text_edit(&out, edit);
+    }
+    out
+}
+
+fn upgrade_edit(r: &VersionRef, latest: &str) -> TextEdit {
+    TextEdit {
+        range: Range::new(
+            Position::new(r.line, r.version_start),
+            Position::new(r.line, r.version_end),
+        ),
+        text: latest.to_string(),
+    }
+}
+
+/// `kt-upgrade-dependencies`: rewrites every outdated occurrence in the
+/// target file (arg path or focused `module.yaml` / `libs.versions.toml`)
+/// to its cached latest stable version and writes the file back.
+pub fn upgrade_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    let project = ctx
+        .project()
+        .ok_or("kt-upgrade-dependencies needs an open project window")?;
+    let target = arg
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && config_kind(a).is_some())
+        .map(|a| a.replace('\\', "/"))
+        .or_else(|| {
+            ctx.editor()
+                .map(|e| e.path().replace('\\', "/"))
+                .filter(|p| config_kind(p).is_some())
+        });
+    let Some(path) = target else {
+        let message = "Open module.yaml or libs.versions.toml to upgrade its outdated dependencies";
+        host::notify(NotificationLevel::Info, "Kotlin Toolchain", message);
+        return Ok(None);
+    };
+    let Ok(text) = project.read_file(&path) else {
+        let message = format!("Cannot read {path}");
+        host::notify(NotificationLevel::Warning, "Kotlin Toolchain", &message);
+        return Ok(None);
+    };
+    let Some(kind) = config_kind(&path) else {
+        return Ok(None);
+    };
+    let refs = extract_refs(kind, &text);
+    let cache = load_cache();
+    let outdated = outdated_refs(&refs, &cache);
+    if outdated.is_empty() {
+        let message = format!("No outdated dependencies to upgrade in {path}");
+        host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
+        return Ok(Some(message));
+    }
+    let edits: Vec<TextEdit> = outdated
+        .iter()
+        .map(|(r, latest)| upgrade_edit(r, latest))
+        .collect();
+    let new_text = apply_version_edits(&text, &edits);
+    match project.write_file(&path, &new_text) {
+        Ok(()) => {
+            let message = format!(
+                "Upgraded {} outdated dependencies in {path}",
+                outdated.len()
+            );
+            host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
+            Ok(Some(message))
+        }
+        Err(e) => {
+            let message = format!("Could not write {path}: {e}");
+            host::notify(NotificationLevel::Warning, "Kotlin Toolchain", &message);
+            Ok(None)
+        }
+    }
+}
+
+// ---------------------------------------------------- code actions/hints ---
+
+fn upgrade_action(path: &str, line: u32, start: u32, end: u32, latest: &str) -> CodeAction {
+    CodeAction {
+        title: format!("Upgrade to {latest}"),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: vec![(
+            path.to_string(),
+            vec![TextEdit {
+                range: Range::new(Position::new(line, start), Position::new(line, end)),
+                text: latest.to_string(),
+            }],
+        )],
+        data: None,
+    }
+}
+
+fn upgrade_actions_for(path: &str, refs: &[VersionRef], selection: Range) -> Vec<CodeAction> {
+    let cache = load_cache();
+    let (lo, hi) = if selection.start.line <= selection.end.line {
+        (selection.start.line, selection.end.line)
+    } else {
+        (selection.end.line, selection.start.line)
+    };
+    outdated_refs(refs, &cache)
+        .into_iter()
+        .filter(|(r, _)| r.line >= lo && r.line <= hi)
+        .map(|(r, latest)| upgrade_action(path, r.line, r.version_start, r.version_end, &latest))
+        .collect()
+}
+
+/// Code actions for `module.yaml`: one `Upgrade to x.y.z` per outdated GAV on
+/// the cursor line.
+pub fn code_actions_for_module(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if config_kind(path) != Some(ConfigKind::ModuleYaml) {
+        return Vec::new();
+    }
+    upgrade_actions_for(path, &module_refs(text), selection)
+}
+
+/// Code actions for `libs.versions.toml`: one `Upgrade to x.y.z` per outdated
+/// `[versions]` entry on the cursor line.
+pub fn code_actions_for_toml(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if config_kind(path) != Some(ConfigKind::LibsToml) {
+        return Vec::new();
+    }
+    upgrade_actions_for(path, &toml_refs(text), selection)
+}
+
+fn hints_for_refs(refs: &[VersionRef], cache: &UpdateCache) -> Vec<InlayHint> {
+    outdated_refs(refs, cache)
+        .into_iter()
+        .map(|(r, latest)| {
+            let module = r.module.unwrap_or_else(|| r.label.clone());
+            InlayHint::new(Position::new(r.line, r.hint_col), format!("↑ {latest}"))
+                .kind(InlayKind::Other)
+                .tooltip(format!(
+                    "Latest stable version of {module}: {latest} — Alt+Enter to upgrade"
+                ))
+                .padding_left()
+        })
+        .collect()
+}
+
+/// Cached inline hints for `module.yaml` (never fetches).
+pub fn cached_module_hints(text: &str) -> Vec<InlayHint> {
+    let cache = load_cache();
+    hints_for_refs(&module_refs(text), &cache)
+}
+
+/// Cached inline hints for `libs.versions.toml` (never fetches).
+pub fn cached_toml_hints(text: &str) -> Vec<InlayHint> {
+    let cache = load_cache();
+    hints_for_refs(&toml_refs(text), &cache)
+}
+
+/// Pure hint builder used by tests (the cached entry points share
+/// [`hints_for_refs`]).
+#[cfg(test)]
+pub fn module_hints_with_cache(text: &str, cache: &UpdateCache) -> Vec<InlayHint> {
+    hints_for_refs(&module_refs(text), cache)
+}
+
+/// Pure TOML hint builder used by tests.
+#[cfg(test)]
+pub fn toml_hints_with_cache(text: &str, cache: &UpdateCache) -> Vec<InlayHint> {
+    hints_for_refs(&toml_refs(text), cache)
+}
+
+// ----------------------------------------------------------------- tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::HttpResponse;
+    use openidea_plugin::mock::MockHost;
+    use std::cell::RefCell;
+
+    fn versions_json(entries: &[(&str, Option<i64>)]) -> String {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (v, released))| {
+                serde_json::json!({
+                    "id": i,
+                    "groupId": "g",
+                    "artifactId": "a",
+                    "version": v,
+                    "releasedAtMillis": released,
+                    "targetGroups": {"JVM": ["17"]}
+                })
+            })
+            .collect();
+        serde_json::to_string(&items).expect("serializes")
+    }
+
+    fn info(latest: Option<&str>, checked_at_ms: u64) -> UpdateInfo {
+        UpdateInfo {
+            latest_stable: latest.map(str::to_string),
+            released_at_millis: Some(123),
+            checked_at_ms,
+        }
+    }
+
+    fn cache_with(module: &str, latest: &str) -> UpdateCache {
+        let mut cache = UpdateCache::new();
+        cache.insert(module.to_string(), info(Some(latest), 100));
+        cache
+    }
+
+    fn fresh_cache_with(module: &str, latest: &str) -> UpdateCache {
+        let mut cache = UpdateCache::new();
+        cache.insert(
+            module.to_string(),
+            info(Some(latest), unix_ms().unwrap_or(0)),
+        );
+        cache
+    }
+
+    #[derive(Clone)]
+    enum Recorded {
+        Ok(String),
+        Err(klibs::KlibsError),
+    }
+
+    struct FakeClient {
+        urls: RefCell<Vec<String>>,
+        responses: BTreeMap<String, Recorded>,
+    }
+
+    impl FakeClient {
+        fn new() -> Self {
+            Self {
+                urls: RefCell::new(Vec::new()),
+                responses: BTreeMap::new(),
+            }
+        }
+
+        fn versions(&mut self, group: &str, artifact: &str, body: String) {
+            self.responses.insert(
+                format!("/package/{group}/{artifact}/versions"),
+                Recorded::Ok(body),
+            );
+        }
+
+        fn fail(&mut self, group: &str, artifact: &str, err: klibs::KlibsError) {
+            self.responses.insert(
+                format!("/package/{group}/{artifact}/versions"),
+                Recorded::Err(err),
+            );
+        }
+    }
+
+    impl HttpClient for FakeClient {
+        fn request(
+            &self,
+            _method: &str,
+            url: &str,
+            _body: Option<&str>,
+        ) -> KResult<klibs::RawResponse> {
+            let path = url.strip_prefix(klibs::API_BASE).unwrap_or(url);
+            self.urls.borrow_mut().push(path.to_string());
+            match self.responses.get(path) {
+                Some(Recorded::Ok(body)) => Ok(klibs::RawResponse {
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                }),
+                Some(Recorded::Err(e)) => Err(e.clone()),
+                None => Err(klibs::KlibsError::Http {
+                    status: 404,
+                    detail: "not found".into(),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn cache_ttl_is_fresh_inside_window_and_stale_after() {
+        let entry = info(Some("2.0.0"), 1_000);
+        assert!(cache_is_fresh(&entry, 1_000));
+        assert!(cache_is_fresh(&entry, 1_000 + CACHE_TTL_MS));
+        assert!(!cache_is_fresh(&entry, 1_000 + CACHE_TTL_MS + 1));
+        // Future timestamps (clock skew) count as fresh.
+        assert!(cache_is_fresh(&entry, 500));
+    }
+
+    #[test]
+    fn version_rule_skips_prerelease_equal_and_newer() {
+        let entry = info(Some("1.2.4"), 0);
+        assert_eq!(outdated_latest(&entry, "1.2.3").as_deref(), Some("1.2.4"));
+        assert_eq!(outdated_latest(&entry, "1.2.3"), Some("1.2.4".to_string()));
+        // Equal → no hint.
+        assert_eq!(outdated_latest(&entry, "1.2.4"), None);
+        // Newer than latest stable → no hint.
+        assert_eq!(outdated_latest(&entry, "2.0.0"), None);
+        // Current is a pre-release → no hint.
+        assert_eq!(outdated_latest(&entry, "1.2.5-rc1"), None);
+        assert_eq!(outdated_latest(&entry, "1.2.4-beta1"), None);
+        // Multi-digit comparison.
+        let ten = info(Some("1.10.0"), 0);
+        assert_eq!(outdated_latest(&ten, "1.9.0"), Some("1.10.0".to_string()));
+        // No stable release known → no hint.
+        assert_eq!(outdated_latest(&info(None, 0), "1.0.0"), None);
+        // Latest must also be stable (defensive).
+        let pre_latest = info(Some("2.0.0-rc1"), 0);
+        assert_eq!(outdated_latest(&pre_latest, "1.0.0"), None);
+    }
+
+    #[test]
+    fn latest_stable_of_uses_first_stable_entry_and_release_time() {
+        let versions: Vec<PackageOverview> = vec![
+            PackageOverview {
+                version: Some("3.3.5-rc1".into()),
+                released_at_millis: Some(10),
+                ..Default::default()
+            },
+            PackageOverview {
+                version: Some("3.2.5".into()),
+                released_at_millis: Some(20),
+                ..Default::default()
+            },
+            PackageOverview {
+                version: Some("3.3.5".into()),
+                released_at_millis: Some(30),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            latest_stable_of(&versions),
+            Some(("3.2.5".to_string(), Some(20)))
+        );
+        let only_pre = vec![PackageOverview {
+            version: Some("1.0.0-beta1".into()),
+            released_at_millis: Some(1),
+            ..Default::default()
+        }];
+        assert_eq!(latest_stable_of(&only_pre), None);
+    }
+
+    #[test]
+    fn parses_module_literal_gavs_with_spans_and_skips_other_forms() {
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - \"com.example:quoted:1.0.0\" # note\n  - org.jetbrains.kotlin:kotlin-test:2.0.0:\n    exported: true\n  - com.example:inline:1.1.0: {exported: true}\n  - $libs.ktor\n  - $catalog.other\n  - //shared\n  - io.ktor:no-version\ntest-dependencies:\n  - junit:junit:4.13.2\n";
+        let refs = module_refs(text);
+        assert_eq!(
+            refs.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec![
+                "io.ktor:ktor-client-core:3.2.5",
+                "com.example:quoted:1.0.0",
+                "org.jetbrains.kotlin:kotlin-test:2.0.0",
+                "com.example:inline:1.1.0",
+                "junit:junit:4.13.2",
+            ]
+        );
+        let first = &refs[0];
+        assert_eq!(first.line, 2);
+        assert_eq!(first.module.as_deref(), Some("io.ktor:ktor-client-core"));
+        assert_eq!(first.current, "3.2.5");
+        let line = text.lines().nth(2).unwrap();
+        let vstart = line.find("3.2.5").unwrap();
+        assert_eq!(
+            first.version_start,
+            line[..vstart].encode_utf16().count() as u32
+        );
+        assert_eq!(first.version_end, first.version_start + 5);
+        let quoted = &refs[1];
+        let qline = text.lines().nth(3).unwrap();
+        let qv = qline.find("1.0.0").unwrap();
+        assert_eq!(
+            quoted.version_start,
+            qline[..qv].encode_utf16().count() as u32
+        );
+        assert_eq!(quoted.version_end, quoted.version_start + 5);
+        // Flow list form.
+        let flow = module_refs("dependencies: [g:a:1.0, b:c:2.0]\n");
+        assert_eq!(flow.len(), 2);
+        assert_eq!(flow[1].current, "2.0");
+    }
+
+    #[test]
+    fn parses_toml_versions_and_resolves_library_modules() {
+        let text = "# header\n[versions]\nunused = \"1.0.0\"\nt = \"2.0.0\" # comment\n\n[libraries.table]\nmodule = \"com.example:table\"\nversion.ref = \"t\"\n\n[libraries]\nktor = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
+        let refs = toml_refs(text);
+        let keys: Vec<&str> = refs.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(keys, vec!["unused", "t"]);
+        assert_eq!(refs[0].module, None);
+        assert_eq!(refs[1].module.as_deref(), Some("com.example:table"));
+        assert_eq!(refs[1].current, "2.0.0");
+        let line = text.lines().find(|l| l.starts_with("t = ")).unwrap();
+        let v = line.find("2.0.0").unwrap();
+        assert_eq!(
+            refs[1].version_start,
+            line[..v].encode_utf16().count() as u32
+        );
+        // Hint sits after the closing quote.
+        assert_eq!(refs[1].hint_col, refs[1].version_end + 1);
+        // `[versions]` entries without a `[libraries]` reference resolve to
+        // None; a quoted `[versions]` key parses too.
+        let quoted = toml_refs("[versions]\n\"q\" = '1.0.0'\n");
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].label, "q");
+        assert_eq!(quoted[0].current, "1.0.0");
+        assert_eq!(quoted[0].module, None);
+    }
+
+    #[test]
+    fn toml_refs_resolve_inline_libraries_in_same_file() {
+        let text = "[versions]\nktor = \"3.2.5\"\nq = '1.0.0'\n\n[libraries]\nktor-core = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\nq-lib = { group = \"g\", name = \"n\", version = { ref = \"q\" } }\n\n[libraries.table]\nmodule = \"com.example:table\"\nversion.ref = \"q\"\n";
+        let refs = toml_refs(text);
+        assert_eq!(refs.len(), 2);
+        let ktor = refs.iter().find(|r| r.label == "ktor").unwrap();
+        assert_eq!(ktor.module.as_deref(), Some("io.ktor:ktor-client-core"));
+        let q = refs.iter().find(|r| r.label == "q").unwrap();
+        // First reference in file order wins (`q-lib` group/name form).
+        assert_eq!(q.module.as_deref(), Some("g:n"));
+    }
+
+    #[test]
+    fn upgrade_edits_replace_only_outdated_versions_and_preserve_layout() {
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - com.example:up-to-date:2.0.0\n  - io.ktor:ktor-server-core:3.2.5\n";
+        let refs = module_refs(text);
+        let mut cache = cache_with("io.ktor:ktor-client-core", "3.3.0");
+        cache.insert("com.example:up-to-date".into(), info(Some("2.0.0"), 100));
+        cache.insert("io.ktor:ktor-server-core".into(), info(Some("3.3.0"), 100));
+        let outdated = outdated_refs(&refs, &cache);
+        assert_eq!(outdated.len(), 2);
+        let edits: Vec<TextEdit> = outdated
+            .iter()
+            .map(|(r, latest)| upgrade_edit(r, latest))
+            .collect();
+        let out = apply_version_edits(text, &edits);
+        assert_eq!(
+            out,
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.3.0\n  - com.example:up-to-date:2.0.0\n  - io.ktor:ktor-server-core:3.3.0\n"
+        );
+    }
+
+    #[test]
+    fn toml_upgrade_edits_keep_quotes_and_comments() {
+        let text = "[versions]\nktor = \"3.2.5\" # keep\njunit = '4.13.2'\nunused = \"1.0.0\"\n\n[libraries]\na = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\nb = { module = \"junit:junit\", version.ref = \"junit\" }\n";
+        let refs = toml_refs(text);
+        let mut cache = cache_with("io.ktor:ktor-client-core", "3.3.0");
+        cache.insert("junit:junit".into(), info(Some("4.13.2"), 100));
+        let outdated = outdated_refs(&refs, &cache);
+        assert_eq!(outdated.len(), 1);
+        let edit = upgrade_edit(&outdated[0].0, &outdated[0].1);
+        let out = apply_version_edits(text, &[edit]);
+        assert!(out.contains("ktor = \"3.3.0\" # keep"), "{out}");
+        assert!(out.contains("junit = '4.13.2'"), "{out}");
+        assert!(out.contains("unused = \"1.0.0\""), "{out}");
+    }
+
+    #[test]
+    fn code_actions_carry_direct_edits_and_filter_by_cursor_line() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        save_cache(&cache_with("io.ktor:ktor-client-core", "3.3.0"));
+        let text =
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - g:b:1.0.0\n";
+        let line2 = Range::new(Position::new(2, 0), Position::new(2, 0));
+        let actions = code_actions_for_module("/proj/module.yaml", text, line2);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Upgrade to 3.3.0");
+        assert_eq!(actions[0].kind.as_deref(), Some("quickfix"));
+        assert!(actions[0].data.is_none());
+        assert_eq!(actions[0].edits.len(), 1);
+        assert_eq!(actions[0].edits[0].0, "/proj/module.yaml");
+        let edit = &actions[0].edits[0].1[0];
+        assert_eq!(edit.text, "3.3.0");
+        assert_eq!(edit.range.start.line, 2);
+        // `  - io.ktor:ktor-client-core:` is 29 UTF-16 columns; version starts at 29.
+        assert_eq!(edit.range.start.character, 29);
+        assert_eq!(edit.range.end.character, 34);
+        // Cursor on another line → no action.
+        let line3 = Range::new(Position::new(3, 0), Position::new(3, 0));
+        assert!(code_actions_for_module("/proj/module.yaml", text, line3).is_empty());
+        // Wrong file name → no action.
+        assert!(code_actions_for_module("/proj/other.yaml", text, line2).is_empty());
+
+        let toml = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\na = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
+        let line1 = Range::new(Position::new(1, 0), Position::new(1, 0));
+        let actions = code_actions_for_toml("/proj/libs.versions.toml", toml, line1);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Upgrade to 3.3.0");
+        assert_eq!(actions[0].edits[0].0, "/proj/libs.versions.toml");
+        let edit = &actions[0].edits[0].1[0];
+        // `ktor = "` is 8 columns; the version starts at column 8.
+        assert_eq!(edit.range.start, Position::new(1, 8));
+        assert_eq!(edit.range.end, Position::new(1, 13));
+        assert_eq!(edit.text, "3.3.0");
+        let _ = mock;
+    }
+
+    #[test]
+    fn inlay_hints_show_upgrade_on_outdated_lines_only() {
+        let cache = cache_with("io.ktor:ktor-client-core", "3.3.0");
+        let text = "dependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - g:unknown:1.0.0\n  - io.ktor:ktor-client-core:3.3.0\n  - io.ktor:ktor-client-core:3.4.0\n";
+        let hints = module_hints_with_cache(text, &cache);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].label, "↑ 3.3.0");
+        assert_eq!(hints[0].position.line, 1);
+        assert_eq!(hints[0].position.character, 34);
+        assert!(hints[0].padding_left);
+        assert_eq!(hints[0].kind, InlayKind::Other);
+        assert!(hints[0].tooltip.as_deref().unwrap().contains("3.3.0"));
+
+        let toml = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\na = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
+        let hints = toml_hints_with_cache(toml, &cache);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].label, "↑ 3.3.0");
+        // Hint sits after the closing quote (column 14).
+        assert_eq!(hints[0].position, Position::new(1, 14));
+    }
+
+    #[test]
+    fn cached_hints_read_storage_and_never_fetch() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        save_cache(&cache_with("io.ktor:ktor-client-core", "3.3.0"));
+        let text = "dependencies:\n  - io.ktor:ktor-client-core:3.2.5\n";
+        let hints = cached_module_hints(text);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].label, "↑ 3.3.0");
+        let toml = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\na = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
+        assert_eq!(cached_toml_hints(toml).len(), 1);
+        assert!(mock.requests().is_empty(), "hints never touch the network");
+        assert!(mock.notifications().is_empty());
+        assert!(mock.timers().is_empty());
+        assert!(mock.tasks().is_empty());
+    }
+
+    #[test]
+    fn modules_to_fetch_honors_ttl_and_force_and_dedupes() {
+        let refs = module_refs("dependencies:\n  - g:a:1.0.0\n  - g:a:1.0.1\n  - g:b:1.0.0\n");
+        let mut cache = cache_with("g:a", "2.0.0");
+        cache.insert("g:b".into(), info(Some("2.0.0"), 100));
+        let now = 100 + CACHE_TTL_MS;
+        assert!(modules_to_fetch(&refs, &cache, false, now).is_empty());
+        assert_eq!(
+            modules_to_fetch(&refs, &cache, true, now),
+            vec![
+                ("g".to_string(), "a".to_string()),
+                ("g".to_string(), "b".to_string())
+            ]
+        );
+        // Stale entry (one ms past the TTL) is refetched.
+        let stale_now = 100 + CACHE_TTL_MS + 1;
+        assert_eq!(
+            modules_to_fetch(&refs, &cache, false, stale_now),
+            vec![
+                ("g".to_string(), "a".to_string()),
+                ("g".to_string(), "b".to_string())
+            ]
+        );
+        // A ref without resolved module is ignored.
+        let unresolved = vec![VersionRef {
+            label: "unused".into(),
+            module: None,
+            current: "1.0.0".into(),
+            line: 0,
+            version_start: 0,
+            version_end: 5,
+            hint_col: 7,
+        }];
+        assert!(modules_to_fetch(&unresolved, &cache, true, now).is_empty());
+    }
+
+    #[test]
+    fn fetch_modules_skips_failures_without_writing_cache() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let mut client = FakeClient::new();
+        client.versions(
+            "g",
+            "a",
+            versions_json(&[("2.0.0", Some(2)), ("1.0.0", Some(1))]),
+        );
+        client.fail("g", "bad", klibs::KlibsError::Network("boom".into()));
+        let mut cache = UpdateCache::new();
+        let modules = vec![
+            ("g".to_string(), "a".to_string()),
+            ("g".to_string(), "bad".to_string()),
+        ];
+        let updated = fetch_modules(&mut cache, &modules, &client, 500, None);
+        assert_eq!(updated, 1);
+        assert_eq!(
+            cache.get("g:a"),
+            Some(&UpdateInfo {
+                latest_stable: Some("2.0.0".into()),
+                released_at_millis: Some(2),
+                checked_at_ms: 500,
+            })
+        );
+        assert!(!cache.contains_key("g:bad"), "failure writes nothing");
+        assert_eq!(
+            client.urls.borrow().as_slice(),
+            [
+                "/package/g/a/versions".to_string(),
+                "/package/g/bad/versions".to_string()
+            ],
+            "requests run sequentially"
+        );
+    }
+
+    #[test]
+    fn fetch_update_info_ignores_http_errors() {
+        let mut client = FakeClient::new();
+        client.versions("g", "a", versions_json(&[("2.0.0", None)]));
+        let info = fetch_update_info(&client, "g", "a", 42).expect("ok");
+        assert_eq!(info.latest_stable.as_deref(), Some("2.0.0"));
+        assert_eq!(info.checked_at_ms, 42);
+        let mut client = FakeClient::new();
+        client.fail(
+            "g",
+            "x",
+            klibs::KlibsError::Http {
+                status: 500,
+                detail: "".into(),
+            },
+        );
+        assert!(fetch_update_info(&client, "g", "x", 42).is_err());
+    }
+
+    #[test]
+    fn auto_check_is_quiet_and_only_fetches_missing_modules() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "storage", "net:api.klibs.io"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n  - g:cached:1.0.0\n";
+        mock.add_file("/proj/module.yaml", text);
+        save_cache(&fresh_cache_with("g:cached", "2.0.0"));
+        let calls = std::rc::Rc::new(RefCell::new(0usize));
+        let calls_inner = calls.clone();
+        mock.on_fetch(move |req: &openidea_plugin::HttpRequest| {
+            *calls_inner.borrow_mut() += 1;
+            assert!(req.url.contains("/package/g/a/versions"), "{}", req.url);
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("1.5.0", Some(2)), ("1.0.0", Some(1))]).into_bytes(),
+            })
+        });
+        let project = mock.invocation().project().expect("project");
+        auto_check_file(&project, "/proj/module.yaml");
+        assert_eq!(*calls.borrow(), 1, "fresh cache entry is not refetched");
+        assert!(mock.notifications().is_empty(), "automatic check is silent");
+        assert!(
+            mock.status_items().is_empty(),
+            "no status bar update from auto path"
+        );
+        let cache = load_cache();
+        assert_eq!(
+            cache.get("g:a").and_then(|e| e.latest_stable.as_deref()),
+            Some("1.5.0")
+        );
+        // Second call: all entries fresh → no network at all.
+        auto_check_file(&project, "/proj/module.yaml");
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn auto_check_failure_is_silent_and_leaves_cache_untouched() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "storage", "net:api.klibs.io"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n";
+        mock.add_file("/proj/module.yaml", text);
+        save_cache(&cache_with("g:other", "9.0.0"));
+        let before = load_cache();
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Err(openidea_plugin::Error::Failed("network down".into()))
+        });
+        let project = mock.invocation().project().expect("project");
+        auto_check_file(&project, "/proj/module.yaml");
+        assert!(mock.notifications().is_empty());
+        assert!(mock.notifications_with_actions().is_empty());
+        assert!(mock.status_items().is_empty());
+        assert_eq!(load_cache(), before, "failed fetch must not write garbage");
+        assert!(!load_cache().contains_key("g:a"));
+    }
+
+    #[test]
+    fn auto_check_skips_files_without_dependency_refs() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "storage", "net:api.klibs.io"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/module.yaml", "product: jvm/app\n");
+        let project = mock.invocation().project().expect("project");
+        auto_check_file(&project, "/proj/module.yaml");
+        assert!(mock.requests().is_empty());
+        assert!(mock.tasks().is_empty());
+    }
+
+    #[test]
+    fn file_open_event_arms_debounced_auto_check_and_timer_runs_it() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n";
+        mock.add_file("/proj/module.yaml", text);
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
+            })
+        });
+        let mut m = crate::Main::default();
+        use openidea_plugin::Plugin as _;
+        let open = openidea_plugin::Event::FileOpened("/proj/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(OUTDATED_TIMER_ID),
+            Some(&OUTDATED_DEBOUNCE_MS)
+        );
+        let ev = mock.fire_timer(OUTDATED_TIMER_ID).expect("timer fired");
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        assert!(mock.notifications().is_empty());
+        assert_eq!(
+            load_cache()
+                .get("g:a")
+                .and_then(|e| e.latest_stable.as_deref()),
+            Some("2.0.0")
+        );
+        // A file without dependency references never arms the timer.
+        mock.add_file("/proj/plain/module.yaml", "product: jvm/app\n");
+        let plain = openidea_plugin::Event::FileOpened("/proj/plain/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&plain), &mock.invocation());
+        assert!(!mock.timers().contains_key(OUTDATED_TIMER_ID));
+    }
+
+    #[test]
+    fn check_command_force_refreshes_focused_file_and_notifies() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n";
+        mock.add_file("/proj/module.yaml", text);
+        // Fresh cache would normally skip the network; the manual command forces it.
+        save_cache(&cache_with("g:a", "2.0.0"));
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("1.2.0", Some(2)), ("1.0.0", Some(1))]).into_bytes(),
+            })
+        });
+        mock.open_editor("/proj/module.yaml", "yaml", text, &[(2, 0, 2, 0)]);
+        let result = check_updates_command(&mock.invocation(), None, false, true, false)
+            .expect("command ok");
+        assert_eq!(result.as_deref(), Some("1 outdated dependencies found"));
+        let cache = load_cache();
+        assert_eq!(
+            cache.get("g:a").and_then(|e| e.latest_stable.as_deref()),
+            Some("1.2.0"),
+            "manual command bypasses TTL and rewrites cache"
+        );
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].body.contains("1 outdated"));
+        assert!(
+            mock.status_items().is_empty(),
+            "focused-file scan does not update project status"
+        );
+    }
+
+    #[test]
+    fn check_all_command_scans_whole_project_and_updates_status_bar() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        mock.add_file(
+            "/proj/sub/module.yaml",
+            "product: jvm/lib\ndependencies:\n  - g:c:1.0.0\n",
+        );
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[versions]\nktor = \"3.2.5\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n",
+        );
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            if req.url.contains("/package/io.ktor/ktor-core/versions") {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: versions_json(&[("3.3.0", Some(3))]).into_bytes(),
+                })
+            } else if req.url.contains("/package/g/a/versions") {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
+                })
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: versions_json(&[("1.0.0", Some(1))]).into_bytes(),
+                })
+            }
+        });
+        let result =
+            check_updates_command(&mock.invocation(), None, true, false, true).expect("command ok");
+        assert_eq!(result.as_deref(), Some("2 outdated dependencies found"));
+        let item = mock
+            .status_items()
+            .get(STATUS_ITEM_ID)
+            .expect("status item updated")
+            .clone();
+        assert_eq!(item.text, "⚠ 2");
+        assert_eq!(item.command.as_deref(), Some(COMMAND_CHECK_ALL_ID));
+        assert!(
+            mock.notifications().is_empty(),
+            "status bar click stays quiet"
+        );
+        // Update the project files to the latest versions; a second scan with
+        // all modules now up to date shows the neutral state.
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n",
+        );
+        mock.add_file(
+            "/proj/sub/module.yaml",
+            "product: jvm/lib\ndependencies:\n  - g:c:1.0.0\n",
+        );
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[versions]\nktor = \"3.3.0\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n",
+        );
+        let result =
+            check_updates_command(&mock.invocation(), None, true, false, true).expect("command ok");
+        assert_eq!(result.as_deref(), Some("All dependencies are up to date"));
+        let items = mock.status_items();
+        let item = items.get(STATUS_ITEM_ID).expect("status item updated");
+        assert_eq!(item.text, STATUS_NEUTRAL_TEXT);
+        assert_eq!(item.command.as_deref(), Some(COMMAND_CHECK_ALL_ID));
+    }
+
+    #[test]
+    fn manual_command_without_focused_file_scans_project_and_updates_status() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
+            })
+        });
+        let result =
+            check_updates_command(&mock.invocation(), None, false, true, true).expect("command ok");
+        assert_eq!(result.as_deref(), Some("1 outdated dependencies found"));
+        assert_eq!(
+            mock.status_items()
+                .get(STATUS_ITEM_ID)
+                .map(|i| i.text.as_str()),
+            Some("⚠ 1")
+        );
+        assert_eq!(mock.notifications().len(), 1);
+    }
+
+    #[test]
+    fn upgrade_command_rewrites_module_yaml_and_notifies() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n  - g:b:1.0.0\n";
+        mock.add_file("/proj/module.yaml", text);
+        let mut cache = cache_with("g:a", "2.0.0");
+        cache.insert("g:b".into(), info(Some("1.0.0"), 100));
+        save_cache(&cache);
+        let result = upgrade_command(&mock.invocation(), Some("/proj/module.yaml")).expect("ok");
+        assert!(
+            result
+                .as_deref()
+                .unwrap_or("")
+                .contains("Upgraded 1 outdated dependencies")
+        );
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/module.yaml").expect("read"),
+            "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n  - g:b:1.0.0\n"
+        );
+        assert_eq!(mock.notifications().len(), 1);
+        assert!(
+            mock.requests().is_empty(),
+            "upgrade uses the cached latest stable versions"
+        );
+    }
+
+    #[test]
+    fn upgrade_command_rewrites_toml_versions_entry_and_is_idempotent() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n";
+        mock.add_file("/proj/libs.versions.toml", text);
+        save_cache(&cache_with("io.ktor:ktor-core", "3.3.0"));
+        upgrade_command(&mock.invocation(), Some("/proj/libs.versions.toml")).expect("ok");
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/libs.versions.toml").expect("read"),
+            "[versions]\nktor = \"3.3.0\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n"
+        );
+        // No updates left → second run says nothing to upgrade.
+        let result =
+            upgrade_command(&mock.invocation(), Some("/proj/libs.versions.toml")).expect("ok");
+        assert!(
+            result
+                .as_deref()
+                .unwrap_or("")
+                .contains("No outdated dependencies to upgrade")
+        );
+        assert_eq!(
+            project.read_file("/proj/libs.versions.toml").expect("read"),
+            "[versions]\nktor = \"3.3.0\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n"
+        );
+    }
+
+    #[test]
+    fn upgrade_command_without_target_notifies_and_touches_nothing() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/module.yaml", "product: jvm/app\n");
+        let result = upgrade_command(&mock.invocation(), None).expect("ok");
+        assert!(result.is_none());
+        assert_eq!(mock.notifications().len(), 1);
+        assert!(mock.notifications()[0].body.contains("Open module.yaml"));
+    }
+
+    #[test]
+    fn manifest_declares_status_bar_commands_menus_and_toml_inlay_hints() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(
+            manifest.contains("[[contributes.statusBar]]"),
+            "static status bar item declared"
+        );
+        assert!(manifest.contains("id = \"kotlin-toolchain.dependencies\""));
+        assert!(manifest.contains("command = \"kt-check-updates-all\""));
+        assert!(manifest.contains("id = \"kt-check-updates\""));
+        assert!(manifest.contains("id = \"kt-check-updates-all\""));
+        assert!(manifest.contains("id = \"kt-upgrade-dependencies\""));
+        assert!(manifest.contains("title = \"Kotlin Toolchain: Check Outdated Dependencies\""));
+        assert!(manifest.contains("title = \"Kotlin Toolchain: Upgrade Outdated Dependencies\""));
+        assert_eq!(
+            manifest
+                .matches("command = \"kt-upgrade-dependencies\"")
+                .count(),
+            2,
+            "editor context menu entries for module.yaml and libs.versions.toml"
+        );
+        // The toml provider now offers inlay hints alongside code actions.
+        let toml_provider = manifest
+            .split("[[contributes.providers]]")
+            .find(|block| block.contains("languages = [\"toml\"]"))
+            .expect("toml provider block");
+        assert!(
+            toml_provider.contains("kinds = [\"code-actions\", \"inlay-hints\"]"),
+            "toml provider must declare inlay-hints: {toml_provider}"
+        );
+    }
+
+    #[test]
+    fn providers_wire_code_actions_and_inlay_hints_through_main() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        save_cache(&cache_with("io.ktor:ktor-client-core", "3.3.0"));
+        let mut m = crate::Main::default();
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n";
+        let doc = openidea_plugin::providers::Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        use openidea_plugin::providers::Providers as _;
+        let actions = m.code_actions(&doc, Range::new(Position::new(2, 0), Position::new(2, 0)));
+        assert!(
+            actions.iter().any(|a| a.title == "Upgrade to 3.3.0"),
+            "{actions:?}"
+        );
+        use openidea_plugin::inlay_hints::InlayHints as _;
+        let hints = m.inlay_hints(&doc, Range::new(Position::new(0, 0), Position::new(3, 0)));
+        assert!(hints.iter().any(|h| h.label == "↑ 3.3.0"), "{hints:?}");
+
+        let toml = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
+        let toml_doc = openidea_plugin::providers::Document {
+            path: "/proj/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: toml.into(),
+        };
+        let actions = m.code_actions(
+            &toml_doc,
+            Range::new(Position::new(1, 0), Position::new(1, 0)),
+        );
+        assert!(
+            actions.iter().any(|a| a.title == "Upgrade to 3.3.0"),
+            "{actions:?}"
+        );
+        let hints = m.inlay_hints(
+            &toml_doc,
+            Range::new(Position::new(0, 0), Position::new(5, 0)),
+        );
+        assert!(hints.iter().any(|h| h.label == "↑ 3.3.0"), "{hints:?}");
+        assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn storage_cache_round_trips_json() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let mut cache = UpdateCache::new();
+        cache.insert(
+            "g:a".into(),
+            UpdateInfo {
+                latest_stable: Some("2.0.0".into()),
+                released_at_millis: Some(99),
+                checked_at_ms: 100,
+            },
+        );
+        assert!(save_cache(&cache));
+        assert_eq!(load_cache(), cache);
+    }
+}

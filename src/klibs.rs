@@ -73,7 +73,7 @@ const INSERT_ARG_PREFIX: &str = "insert:";
 /// the command path. Measured slowest klibs.io endpoint (`GET .../versions`)
 /// takes 5.6-6.3 s; 10 s leaves headroom, and three sequential requests stay
 /// inside the 60 s task budget.
-const REQUEST_TIMEOUT_MS: u32 = 10_000;
+pub(crate) const REQUEST_TIMEOUT_MS: u32 = 10_000;
 
 /// Search page size (the searchable picker loads further pages on demand).
 const SEARCH_LIMIT: u32 = 20;

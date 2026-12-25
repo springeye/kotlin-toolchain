@@ -382,12 +382,15 @@ required = ["project.read", "project.write", "project.structure", "process:kotli
 # （该变量仍由生成的 wrapper 脚本本体在 CLI 自举时读取，行为不变）。
 # net:api.klibs.io（插件自有能力，官方插件/CLI 无此功能）：从 klibs.io
 # 检索 Kotlin Multiplatform 库并插入项目依赖（code action "Add library from
-# klibs.io…" 与 kt-klibs-search 命令）。仅三类只读 HTTPS 调用
-# （POST /search/projects、GET /project/{owner}/{name}/packages、
-# GET /package/{group}/{artifact}/versions，单请求 10s 超时），只在用户
-# 主动触发这两条链路时执行，绝不在 completion/diagnostics 等热提供方里
-# 发起。未授权时功能禁用，触发时 notify 提示需在插件权限设置中授权；
-# 搜索结果与写入仅在本机完成，不存缓存、不上传项目内容。
+# klibs.io…" 与 kt-klibs-search 命令），以及依赖版本过期检测与一键升级
+# （打开/聚焦/保存 module.yaml 或 libs.versions.toml 时的后台比对、手动
+# kt-check-updates / 状态栏全项目扫描与 kt-upgrade-dependencies）。仅三类
+# 只读 HTTPS 调用（POST /search/projects、GET /project/{owner}/{name}/packages、
+# GET /package/{group}/{artifact}/versions，单请求 10s 超时）；版本比对结果
+# 按 24h TTL 缓存在宿主 storage，绝不在 completion/diagnostics/inlay-hints
+# 等热提供方里发起网络请求（热提供方只读缓存）。未授权时两项功能禁用，
+# 触发时 notify 提示需在插件权限设置中授权；搜索与写入仅在本机完成，
+# 不上传项目内容。
 optional = ["build.read", "code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com", "net:api.klibs.io"]
 
 # New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
@@ -553,10 +556,11 @@ kinds = ["completion", "definition", "hover", "code-actions", "inlay-hints", "re
 languages = ["yaml"]
 
 # klibs.io dependency insertion code action on libs.versions.toml
-# (plugin-only feature, no official counterpart). The handler filters to
-# libs.versions.toml and offers the action inside the `[libraries]` table.
+# (plugin-only feature, no official counterpart) plus outdated `[versions]`
+# inline hints and one-click upgrade actions (src/outdated.rs). The handlers
+# filter to libs.versions.toml.
 [[contributes.providers]]
-kinds = ["code-actions"]
+kinds = ["code-actions", "inlay-hints"]
 languages = ["toml"]
 
 # Diagnostics for YAML files.
@@ -788,6 +792,33 @@ id = "kt-klibs-search"
 title = "Kotlin Toolchain: Add Library from klibs.io"
 category = "Kotlin Toolchain"
 
+# 依赖版本过期检测（插件自有功能，官方插件/CLI 无对应能力）：
+# kt-check-updates 强制刷新（绕过 24h 缓存 TTL），有焦点配置文件则检查当前
+# 文件，否则扫描全项目；kt-check-updates-all 是状态栏常驻项的点击入口，
+# 始终扫描全项目；kt-upgrade-dependencies 升级当前文件全部过期项。
+[[contributes.commands]]
+id = "kt-check-updates"
+title = "Kotlin Toolchain: Check Outdated Dependencies"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-check-updates-all"
+title = "Kotlin Toolchain: Check Outdated Dependencies (Whole Project)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-upgrade-dependencies"
+title = "Kotlin Toolchain: Upgrade Outdated Dependencies"
+category = "Kotlin Toolchain"
+
+# 状态栏常驻项（API 1.21 文本项）：点击触发全项目过期检查；扫描后由插件
+# 用 host::set_status_item 更新为过期计数（如 `⚠ 3`）或中性状态（无过期）。
+[[contributes.statusBar]]
+id = "kotlin-toolchain.dependencies"
+text = "Dependencies"
+tooltip = "Kotlin Toolchain: check outdated dependencies (click to scan the whole project)"
+command = "kt-check-updates-all"
+
 # Project Structure sync（API 1.24 project.structure，自动）：项目内首次
 # 打开/聚焦 project.yaml/module.yaml（含重启后恢复的编辑器）应用一次，
 # 保存后 2 秒去抖重应用；本命令
@@ -901,6 +932,18 @@ when = "resourceFilename == module.yaml"
 [[contributes.menus]]
 menu = "editor.context"
 command = "kt-klibs-search"
+when = "resourceFilename == libs.versions.toml"
+
+# 依赖版本过期一键升级：当前文件的全部过期项（module.yaml 字面 GAV /
+# libs.versions.toml [versions] 条目）。
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-upgrade-dependencies"
+when = "resourceFilename == module.yaml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-upgrade-dependencies"
 when = "resourceFilename == libs.versions.toml"
 
 # 默认快捷键：SDK 1.26 的 [[contributes.keymaps]] 仅在 key = "Escape" 时接受 when
