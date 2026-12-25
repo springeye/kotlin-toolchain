@@ -31,7 +31,7 @@
 use openidea_plugin::providers::{CodeAction, Document};
 use openidea_plugin::{
     Error, HttpRequest, Invocation, NotificationAction, NotificationLevel, PickItem, Position,
-    Range, TextEdit, host,
+    Range, StatusItem, TextEdit, host,
 };
 use std::collections::BTreeMap;
 
@@ -1066,6 +1066,48 @@ fn task_cancelled(task: Option<&host::Task>) -> bool {
     task.is_some_and(|t| t.is_cancelled())
 }
 
+/// Status bar item id for the klibs.io network phase.
+const STATUS_ITEM_ID: &str = "kotlin-toolchain.klibs";
+
+/// Shows the current klibs.io phase in the status bar and always clears the
+/// item on drop, so every exit path (success, cancellation, error, early
+/// return) removes it.
+struct KlibsStatus {
+    shown: bool,
+}
+
+impl KlibsStatus {
+    fn new() -> Self {
+        Self { shown: false }
+    }
+
+    fn show(&mut self, text: &str) {
+        host::set_status_item(
+            STATUS_ITEM_ID,
+            &StatusItem {
+                text: text.to_string(),
+                tooltip: Some("Kotlin Toolchain: klibs.io library search".into()),
+                command: None,
+            },
+        );
+        self.shown = true;
+    }
+}
+
+impl Drop for KlibsStatus {
+    fn drop(&mut self) {
+        if self.shown {
+            host::remove_status_item(STATUS_ITEM_ID);
+        }
+    }
+}
+
+/// Announces one network phase in the task and status bar.
+fn phase(task: Option<&host::Task>, status: &mut KlibsStatus, message: &str, status_text: &str) {
+    report(task, message);
+    status.show(status_text);
+}
+
 fn project_summary(p: &ProjectSearchResult) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(desc) = p
@@ -1263,7 +1305,13 @@ pub fn choose_library(
     if task_cancelled(task) {
         return Ok(LibraryChoice::Cancelled);
     }
-    report(task, "Searching klibs.io…");
+    let mut status = KlibsStatus::new();
+    phase(
+        task,
+        &mut status,
+        "Searching klibs.io…",
+        "klibs.io: searching…",
+    );
     let projects = search_projects(client, query, filters)?;
     if projects.is_empty() {
         return Err(KlibsError::Empty(format!(
@@ -1298,7 +1346,15 @@ pub fn choose_library(
     if task_cancelled(task) {
         return Ok(LibraryChoice::Cancelled);
     }
-    report(task, "Fetching klibs.io packages…");
+    phase(
+        task,
+        &mut status,
+        &format!(
+            "Fetching packages of {}/{}…",
+            project.owner_login, project.name
+        ),
+        "klibs.io: fetching packages…",
+    );
     let packages = dedupe_packages(project_packages(
         client,
         &project.owner_login,
@@ -1343,7 +1399,15 @@ pub fn choose_library(
     if task_cancelled(task) {
         return Ok(LibraryChoice::Cancelled);
     }
-    report(task, "Fetching klibs.io versions…");
+    phase(
+        task,
+        &mut status,
+        &format!(
+            "Fetching versions of {}:{}…",
+            package.group_id, package.artifact_id
+        ),
+        "klibs.io: fetching versions…",
+    );
     let version_overviews = package_versions(client, &package.group_id, &package.artifact_id)?;
     let versions = distinct_versions(&version_overviews);
     if versions.is_empty() {
@@ -1417,7 +1481,6 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     let module_line = data
         .strip_prefix(DATA_MODULE_PREFIX)
         .and_then(|s| s.parse::<u32>().ok());
-    let _task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     let Some(query) = host::input("Search klibs.io for Kotlin Multiplatform libraries", None)?
     else {
         return Ok(no_edit_action(&action));
@@ -1432,10 +1495,11 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     } else {
         Vec::new()
     };
+    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     let client = NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let selection = match choose_library(&client, &query, &filters, Some(&_task)) {
+    let selection = match choose_library(&client, &query, &filters, Some(&task)) {
         Ok(LibraryChoice::Selected(s)) => *s,
         Ok(LibraryChoice::Cancelled) => return Ok(no_edit_action(&action)),
         Err(e) => {
@@ -1619,7 +1683,6 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
     let project = ctx
         .project()
         .ok_or("kt-klibs-search needs an open project window")?;
-    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     let Some(target) = resolve_command_target(&project, ctx)? else {
         return Ok(None);
     };
@@ -1644,6 +1707,7 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
     if query.is_empty() {
         return Ok(None);
     }
+    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     if task.is_cancelled() {
         return Ok(None);
     }
@@ -2180,7 +2244,105 @@ mod tests {
             n.body
                 .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
         }));
-        assert_eq!(mock.tasks().len(), 1, "full chain stays inside a task");
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1, "full chain stays inside a task");
+        assert_eq!(
+            tasks[0].reports,
+            vec![
+                (0, None, Some("Searching klibs.io…".to_string())),
+                (
+                    0,
+                    None,
+                    Some("Fetching packages of ktorio/ktor…".to_string())
+                ),
+                (
+                    0,
+                    None,
+                    Some("Fetching versions of io.ktor:ktor-client-core…".to_string())
+                ),
+            ]
+        );
+        assert!(tasks[0].ended, "task ends with the call");
+        assert!(
+            mock.status_items().is_empty(),
+            "status bar item is cleared after success"
+        );
+    }
+
+    #[test]
+    fn cancelled_input_starts_no_task_and_leaves_no_status_item() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.answer_next_prompt(None);
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert!(resolved.edits.is_empty());
+        assert!(
+            mock.tasks().is_empty(),
+            "task must start only after the input is confirmed"
+        );
+        assert!(mock.status_items().is_empty());
+    }
+
+    struct CancellingClient<'a> {
+        mock: &'a MockHost,
+    }
+
+    impl HttpClient for CancellingClient<'_> {
+        fn request(&self, method: &str, url: &str, _body: Option<&str>) -> KResult<RawResponse> {
+            assert_eq!(method, "POST");
+            assert!(url.contains("/search/projects"));
+            assert_eq!(
+                self.mock
+                    .status_items()
+                    .get(STATUS_ITEM_ID)
+                    .map(|item| item.text.as_str()),
+                Some("klibs.io: searching…"),
+                "status item is visible during the network phase"
+            );
+            self.mock.cancel_tasks();
+            Ok(RawResponse {
+                status: 200,
+                body: PROJECT_SEARCH_JSON.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn cancelled_task_stops_quietly_and_clears_status_item() {
+        let mock = MockHost::install().with_capabilities(&["net:api.klibs.io"]);
+        let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+        let client = CancellingClient { mock: &mock };
+        let choice = choose_library(&client, "ktor", &Vec::new(), Some(&task))
+            .expect("cancellation is quiet");
+        assert!(matches!(choice, LibraryChoice::Cancelled));
+        assert!(
+            mock.status_items().is_empty(),
+            "status bar item is cleared after cancellation"
+        );
+        assert!(mock.notifications().is_empty());
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].reports,
+            vec![(0, None, Some("Searching klibs.io…".to_string()))],
+            "no later phase runs after cancellation"
+        );
     }
 
     #[test]
