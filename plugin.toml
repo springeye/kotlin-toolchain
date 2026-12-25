@@ -713,9 +713,11 @@ title = "Kotlin Toolchain: Generate Module Skeleton"
 category = "Kotlin Toolchain"
 
 # klibs.io 库检索（插件自有功能，官方插件/CLI 无对应能力）：在可搜索选择器
-# 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入当前焦点的 module.yaml 依赖列表或
-# libs.versions.toml 的 [libraries] 段（无焦点时从项目模型列模块弹选）。
-# 需要可选权限 net:api.klibs.io（未授权时仅提示去权限设置授权）。
+# 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入插入目标
+# （code action 以 insert:<path>[:line] 参数移交目标文件与光标行；直接运行命令时
+# 写入当前焦点的 module.yaml 依赖列表或 libs.versions.toml 的 [libraries] 段，
+# 无焦点时从项目模型列模块弹选）。需要可选权限 net:api.klibs.io（未授权时仅
+# 提示去权限设置授权）。
 [[contributes.commands]]
 id = "kt-klibs-search"
 title = "Kotlin Toolchain: Add Library from klibs.io"
@@ -820,6 +822,21 @@ when = "editorLangId == kotlin"
 menu = "editor.context"
 command = "test-kotlin"
 when = "editorLangId == kotlin"
+
+# klibs.io 库检索：编辑器右键直接以命令上下文启动，零中转打开可搜索选择器
+# （code action 的 resolve 上下文不支持 ui.pick-search，只能经通知按钮兜底）。
+# editor.context 的 when 支持 resourceFilename（SDK docs/en/plugins/guides/commands.mdx
+# 「when clauses」及前端 RESOURCE_MENUS 含 editor），因此按文件名精确匹配，避免其它
+# yaml/toml 文件出现该菜单项。
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-klibs-search"
+when = "resourceFilename == module.yaml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-klibs-search"
+when = "resourceFilename == libs.versions.toml"
 
 # 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
 [[contributes.menus]]

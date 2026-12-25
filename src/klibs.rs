@@ -6,6 +6,8 @@
 //!
 //! 1. a code action ("Add library from klibs.io…") on `module.yaml`
 //!    dependency lists and the `[libraries]` section of `libs.versions.toml`;
+//!    resolve hands the write target to the command as an `insert:<path>[:line]`
+//!    argument so the search picker runs in the command context;
 //! 2. the `kt-klibs-search` command, which also works without a focused
 //!    `module.yaml` (it picks a module from the project model).
 //!
@@ -57,9 +59,17 @@ pub const ACTION_TITLE: &str = "Add library from klibs.io…";
 pub const DATA_MODULE_PREFIX: &str = "klibs:module:";
 pub const DATA_TOML_PREFIX: &str = "klibs:toml:";
 
+/// Plugin id used to build the stable command id for `command-runner.execute`
+/// (`plugin.<plugin-id>.<command-id>`).
+pub const PLUGIN_ID: &str = "springeye.kotlin-toolchain";
+
 /// Command arguments used by notification action buttons.
 const OPEN_SITE_ARG: &str = "open-site";
 const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
+
+/// Prefix of the launcher argument carrying the file to write (and the cursor
+/// line for `module.yaml`): `insert:<path>[:line]`.
+const INSERT_ARG_PREFIX: &str = "insert:";
 
 /// Per-request `net.fetch` timeout, shared by the code-action resolve path and
 /// the command path. Measured slowest klibs.io endpoint (`GET .../versions`)
@@ -99,6 +109,61 @@ const NATIVE_GROUPS: [&str; 7] = [
 
 /// Backend target group names for the website's `other` filter.
 const OTHER_GROUPS: [&str; 5] = ["Linux", "MacOS", "TvOS", "WatchOS", "Windows"];
+
+// ------------------------------------------------------ command argument ---
+
+/// Decoded `insert:<path>[:line]` command argument: the write target handed
+/// over by a code action, independent of the window's focused editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsertTarget {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+/// Encode the write target for the `kt-klibs-search` command.
+pub fn encode_insert_arg(path: &str, line: Option<u32>) -> String {
+    let path = path.replace('\\', "/");
+    match line {
+        Some(line) => format!("{INSERT_ARG_PREFIX}{path}:{line}"),
+        None => format!("{INSERT_ARG_PREFIX}{path}"),
+    }
+}
+
+/// Decode an `insert:<path>[:line]` command argument.
+///
+/// The line suffix is recognized only when it is a run of digits after the
+/// last colon; a drive-letter colon (`C:/...`) is part of the path. Anything
+/// else after a colon is rejected so a malformed line never turns into a bogus
+/// file path.
+pub fn parse_insert_arg(arg: &str) -> Option<InsertTarget> {
+    let rest = arg.strip_prefix(INSERT_ARG_PREFIX)?;
+    if rest.is_empty() || rest.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let (path, line) = if let Some((head, tail)) = rest.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            (head, Some(tail.parse::<u32>().ok()?))
+        } else if tail.is_empty() {
+            return None;
+        } else if head.len() == 1
+            && head.as_bytes()[0].is_ascii_alphabetic()
+            && (tail.starts_with('/') || tail.starts_with('\\'))
+        {
+            (rest, None)
+        } else {
+            return None;
+        }
+    } else {
+        (rest, None)
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some(InsertTarget {
+        path: path.replace('\\', "/"),
+        line,
+    })
+}
 
 // ---------------------------------------------------------------- errors ---
 
@@ -1553,13 +1618,49 @@ pub fn choose_library(
 
 // ------------------------------------------------------ code action path ---
 
-/// Resolve the lazy "Add library from klibs.io…" code action: run the full
-/// interactive flow and return the concrete text edit. SDK check: `tasks.begin`
-/// is accepted inside `resolve-code-action` (no interactive gate) and extends
-/// the call from the 5 s command budget to the 60 s background budget, so the
-/// integrated search picker and the version list are available here too.
-/// `ui.pick` / `ui.pick-search` are allowed in resolve and their waiting time
-/// is excluded from the budget.
+/// Stable command id of the plugin's own `kt-klibs-search` command.
+pub fn command_id() -> String {
+    format!("plugin.{PLUGIN_ID}.{COMMAND_ID}")
+}
+
+fn handoff_unavailable(err: &Error) -> bool {
+    match err {
+        Error::Invalid(message) => {
+            message.contains("can only ask the user from a command or event")
+                || message.contains("requires an invoking window")
+        }
+        _ => false,
+    }
+}
+
+/// Fallback launcher for hosts that refuse `command-runner.execute` while
+/// resolving a code action: show a project notification whose button runs the
+/// command in the window's command context.
+fn notify_launch_fallback(doc: &Document, arg: &str) {
+    let action = NotificationAction::new("Search klibs.io", COMMAND_ID).argument(arg);
+    let title = "Kotlin Toolchain";
+    let body = "Start the klibs.io library search for this file.";
+    if let Some(project) = host::project_of(&doc.path)
+        && project
+            .notify(
+                NotificationLevel::Info,
+                title,
+                body,
+                std::slice::from_ref(&action),
+            )
+            .is_ok()
+    {
+        return;
+    }
+    if host::notify_with_actions(NotificationLevel::Info, title, body, &[action]).is_err() {
+        host::notify(NotificationLevel::Info, title, body);
+    }
+}
+
+/// Resolve the lazy "Add library from klibs.io…" code action as a launcher:
+/// hand the write target to the plugin's own `kt-klibs-search` command and
+/// return no edits. The command runs in the window's command context, where
+/// `ui.pick-search` is allowed (unlike code-action resolution).
 pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAction, Error> {
     let data = action.data.as_deref().unwrap_or("");
     let is_module = data.starts_with(DATA_MODULE_PREFIX);
@@ -1570,64 +1671,20 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     let module_line = data
         .strip_prefix(DATA_MODULE_PREFIX)
         .and_then(|s| s.parse::<u32>().ok());
-    let filters = if is_module {
-        let platforms = crate::module_platforms_of(&doc.text);
-        platform_filter_entries(&platforms)
-    } else {
-        Vec::new()
-    };
-    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
-    let client = NetClient {
-        timeout_ms: REQUEST_TIMEOUT_MS,
-    };
-    let selection = match choose_library(&client, &filters, Some(&task)) {
-        Ok(LibraryChoice::Selected(s)) => *s,
-        Ok(LibraryChoice::Cancelled) => return Ok(no_edit_action(&action)),
-        Err(e) => {
-            notify_failure(&e);
-            return Ok(no_edit_action(&action));
+    let arg = encode_insert_arg(&doc.path, if is_module { module_line } else { None });
+    match host::execute_command(&command_id(), Some(&arg)) {
+        Ok(_) => Ok(no_edit_action(&action)),
+        Err(e) if handoff_unavailable(&e) => {
+            notify_launch_fallback(doc, &arg);
+            Ok(no_edit_action(&action))
         }
-    };
-    let Some(coord) = maven_coordinate(
-        &selection.package.group_id,
-        &selection.package.artifact_id,
-        &selection.version,
-    ) else {
-        notify_failure(&KlibsError::Invalid(
-            "klibs.io returned an invalid Maven coordinate".into(),
-        ));
-        return Ok(no_edit_action(&action));
-    };
-    let mut out = no_edit_action(&action);
-    if is_module {
-        let edit = module_dependency_edit(&doc.text, &coord, module_line);
-        host::notify(
-            NotificationLevel::Info,
-            "Kotlin Toolchain",
-            &format!("Added {coord} to {}", doc.path),
-        );
-        out.edits = vec![(doc.path.clone(), vec![edit])];
-    } else {
-        let existing = catalog_existing_names(&doc.text);
-        let name = catalog_entry_name(&selection.package.artifact_id, &existing);
-        let edit = toml_library_edit(
-            &doc.text,
-            &name,
-            &selection.package.group_id,
-            &selection.package.artifact_id,
-            &selection.version,
-        );
-        let reference = catalog_reference(&name);
-        host::notify(
-            NotificationLevel::Info,
-            "Kotlin Toolchain",
-            &format!(
-                "Added {coord} to libs.versions.toml as '{name}'; reference it as {reference} in module.yaml"
-            ),
-        );
-        out.edits = vec![(doc.path.clone(), vec![edit])];
+        Err(e) => {
+            notify_failure(&KlibsError::Invalid(format!(
+                "could not start klibs.io search: {e}"
+            )));
+            Ok(no_edit_action(&action))
+        }
     }
-    Ok(out)
 }
 
 // --------------------------------------------------------- command path ----
@@ -1656,7 +1713,39 @@ fn product_label(product: &Option<crate::model::ProductKind>) -> &'static str {
 fn resolve_command_target(
     project: &host::Project,
     ctx: &Invocation,
+    insert: Option<InsertTarget>,
 ) -> Result<Option<Target>, Error> {
+    let read = |p: &str| project.read_file(p).ok();
+    if let Some(insert) = insert {
+        let path = insert.path;
+        let file_name = path.rsplit('/').next().unwrap_or("");
+        let Some(text) = read(&path) else {
+            host::notify(
+                NotificationLevel::Warning,
+                "Kotlin Toolchain",
+                &format!("Cannot read {path}"),
+            );
+            return Ok(None);
+        };
+        if file_name.eq_ignore_ascii_case("libs.versions.toml") {
+            return Ok(Some(Target::LibsToml { path, text }));
+        }
+        if file_name.eq_ignore_ascii_case("module.yaml") {
+            return Ok(Some(Target::ModuleYaml {
+                path,
+                text,
+                cursor_line: insert.line,
+            }));
+        }
+        host::notify(
+            NotificationLevel::Warning,
+            "Kotlin Toolchain",
+            &format!(
+                "kt-klibs-search cannot edit {path}: expected module.yaml or libs.versions.toml"
+            ),
+        );
+        return Ok(None);
+    }
     let root = project.root()?.replace('\\', "/");
     let root = root.trim_end_matches('/').to_string();
     let focused = ctx
@@ -1664,7 +1753,6 @@ fn resolve_command_target(
         .map(|e| e.path().replace('\\', "/"))
         .unwrap_or_default();
     let file_name = focused.rsplit('/').next().unwrap_or("");
-    let read = |p: &str| project.read_file(p).ok();
     if file_name.eq_ignore_ascii_case("libs.versions.toml") {
         if let Some(text) = read(&focused) {
             return Ok(Some(Target::LibsToml {
@@ -1748,9 +1836,12 @@ fn resolve_command_target(
 
 /// `kt-klibs-search` command: optional platform filter → shared klibs.io chain
 /// (integrated search picker → package → version) → write the focused
-/// `module.yaml` / `libs.versions.toml` (or a module picked from the project model).
+/// `module.yaml` / `libs.versions.toml` (or a module picked from the project
+/// model). An `insert:<path>[:line]` argument names the write target directly
+/// (used when a code action hands off to this command).
 pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    match arg.map(str::trim) {
+    let trimmed = arg.map(str::trim);
+    match trimmed {
         Some(OPEN_SITE_ARG) => {
             host::open_url(KLIBS_HOME_URL)?;
             return Ok(Some("opened klibs.io".into()));
@@ -1761,10 +1852,18 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
         }
         _ => {}
     }
+    let insert = if let Some(arg) = trimmed.filter(|a| a.starts_with(INSERT_ARG_PREFIX)) {
+        let Some(target) = parse_insert_arg(arg) else {
+            return Err(format!("invalid {COMMAND_ID} argument").into());
+        };
+        Some(target)
+    } else {
+        None
+    };
     let project = ctx
         .project()
         .ok_or("kt-klibs-search needs an open project window")?;
-    let Some(target) = resolve_command_target(&project, ctx)? else {
+    let Some(target) = resolve_command_target(&project, ctx, insert)? else {
         return Ok(None);
     };
     let module_platforms = match &target {
@@ -2293,111 +2392,148 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_command_toml_provider_and_net_permission() {
+    fn manifest_declares_command_toml_provider_menu_and_net_permission() {
         let manifest = include_str!("../plugin.toml");
         assert!(manifest.contains("id = \"kt-klibs-search\""));
         assert!(manifest.contains("title = \"Kotlin Toolchain: Add Library from klibs.io\""));
         assert!(manifest.contains("net:api.klibs.io"));
         assert!(manifest.contains("languages = [\"toml\"]"));
+        assert_eq!(
+            manifest.matches("command = \"kt-klibs-search\"").count(),
+            2,
+            "two editor context menu entries launch the command"
+        );
+        assert!(manifest.contains("when = \"resourceFilename == module.yaml\""));
+        assert!(manifest.contains("when = \"resourceFilename == libs.versions.toml\""));
     }
 
     #[test]
-    fn resolve_module_action_runs_full_chain_through_mock_host() {
-        let mock = MockHost::install().with_capabilities(&[
-            "project.read",
-            "project.write",
-            "net:api.klibs.io",
-        ]);
-        mock.set_project_root(Some("/proj"));
-        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
-            assert!(req.timeout_ms == Some(REQUEST_TIMEOUT_MS));
-            let body = if req.method == "POST" && req.url.contains("/search/projects") {
-                PROJECT_SEARCH_JSON.as_bytes().to_vec()
-            } else if req.url.ends_with("/project/ktorio/ktor/packages") {
-                PACKAGES_JSON.as_bytes().to_vec()
-            } else if req
-                .url
-                .ends_with("/package/io.ktor/ktor-client-core/versions")
-            {
-                VERSIONS_JSON.as_bytes().to_vec()
-            } else {
-                return Err(Error::Invalid(format!("unexpected request {}", req.url)));
-            };
-            Ok(openidea_plugin::HttpResponse {
-                status: 200,
-                headers: Vec::new(),
-                body,
+    fn insert_arg_round_trips_and_rejects_invalid_input() {
+        let arg = encode_insert_arg("C:\\proj\\module.yaml", Some(7));
+        assert_eq!(arg, "insert:C:/proj/module.yaml:7");
+        assert_eq!(
+            parse_insert_arg(&arg),
+            Some(InsertTarget {
+                path: "C:/proj/module.yaml".into(),
+                line: Some(7),
             })
+        );
+        let arg = encode_insert_arg("/proj/libs.versions.toml", None);
+        assert_eq!(arg, "insert:/proj/libs.versions.toml");
+        assert_eq!(
+            parse_insert_arg(&arg),
+            Some(InsertTarget {
+                path: "/proj/libs.versions.toml".into(),
+                line: None,
+            })
+        );
+        assert_eq!(
+            parse_insert_arg("insert:C:/proj/module.yaml:2"),
+            Some(InsertTarget {
+                path: "C:/proj/module.yaml".into(),
+                line: Some(2),
+            })
+        );
+        assert_eq!(
+            parse_insert_arg("insert:C:\\proj\\module.yaml")
+                .expect("drive path without line")
+                .path,
+            "C:/proj/module.yaml"
+        );
+        assert_eq!(
+            parse_insert_arg("insert:/proj/module.yaml:0")
+                .expect("line zero")
+                .line,
+            Some(0)
+        );
+        for bad in [
+            "",
+            "insert:",
+            "insert::2",
+            "insert:/proj/module.yaml:",
+            "insert:/proj/module.yaml:x",
+            "insert:/proj/module.yaml:-1",
+            "insert:/proj/module.yaml:99999999999",
+            "insert:/proj/a\nb",
+            "open-site",
+        ] {
+            assert!(
+                parse_insert_arg(bad).is_none(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_actions_hand_off_to_the_klibs_command_with_the_write_target() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
+        mock.on_command(&command_id(), move |arg| {
+            recorded.borrow_mut().push(arg.map(str::to_owned));
+            Ok(Some("started".into()))
         });
-        // Searchable picker query and project pick, package pick, version pick.
-        mock.queue_pick_query("ktor", None);
-        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
-        mock.answer_next_prompt(Some(&["pkg:0"]));
-        mock.answer_next_prompt(Some(&["3.2.5"]));
-        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
-        let doc = Document {
+
+        let module_text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let module_doc = Document {
             path: "/proj/module.yaml".into(),
             language: "yaml".into(),
             version: 1,
-            text: text.into(),
+            text: module_text.into(),
         };
-        let action = code_actions_for_module(
-            &doc.path,
-            &doc.text,
+        let module_action = code_actions_for_module(
+            &module_doc.path,
+            &module_doc.text,
             Range {
                 start: Position::new(2, 0),
                 end: Position::new(2, 0),
             },
         )
         .remove(0);
-        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
-        assert_eq!(resolved.edits.len(), 1);
-        assert_eq!(resolved.edits[0].0, "/proj/module.yaml");
-        let updated = apply_text_edit(text, &resolved.edits[0].1[0]);
+        let resolved = resolve_klibs_action(&module_doc, module_action).expect("resolves");
+        assert!(resolved.edits.is_empty(), "resolution returns no edits");
+        assert!(resolved.data.is_none());
+
+        let toml_text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        let toml_doc = Document {
+            path: "/proj/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: toml_text.into(),
+        };
+        let toml_action = code_actions_for_toml(
+            &toml_doc.path,
+            &toml_doc.text,
+            Range {
+                start: Position::new(1, 0),
+                end: Position::new(1, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&toml_doc, toml_action).expect("resolves");
+        assert!(resolved.edits.is_empty(), "resolution returns no edits");
+
         assert_eq!(
-            updated,
-            "product: jvm/app\ndependencies:\n  - a:b:1\n  - io.ktor:ktor-client-core:3.2.5\n"
-        );
-        assert!(mock.notifications().iter().any(|n| {
-            n.body
-                .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
-        }));
-        let tasks = mock.tasks();
-        assert_eq!(tasks.len(), 1, "full chain stays inside a task");
-        assert_eq!(
-            tasks[0].reports,
+            *calls.borrow(),
             vec![
-                (0, None, Some("Searching klibs.io…".to_string())),
-                (
-                    0,
-                    None,
-                    Some("Fetching packages of ktorio/ktor…".to_string())
-                ),
-                (
-                    0,
-                    None,
-                    Some("Fetching versions of io.ktor:ktor-client-core…".to_string())
-                ),
+                Some("insert:/proj/module.yaml:2".to_string()),
+                Some("insert:/proj/libs.versions.toml".to_string()),
             ]
         );
-        assert!(tasks[0].ended, "task ends with the call");
-        assert!(
-            mock.status_items().is_empty(),
-            "status bar item is cleared after success"
-        );
-        assert!(
-            mock.requests()
-                .iter()
-                .any(|r| r.url == "https://api.klibs.io/search/projects?page=1&limit=20"),
-            "first search page uses limit 20"
-        );
+        assert!(mock.requests().is_empty(), "no network request in resolve");
+        assert!(mock.tasks().is_empty(), "no task in resolve");
+        assert!(mock.notifications().is_empty());
     }
 
     #[test]
-    fn closing_the_search_picker_cancels_quietly_and_leaves_no_status_item() {
-        let mock = MockHost::install().with_capabilities(&["project.read"]);
+    fn resolve_context_gate_falls_back_to_a_project_launch_notification() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
         mock.set_project_root(Some("/proj"));
-        mock.answer_next_prompt(None);
+        mock.on_command(&command_id(), |_| {
+            Err(Error::Invalid(
+                "can only ask the user from a command or event".into(),
+            ))
+        });
         let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
         let doc = Document {
             path: "/proj/module.yaml".into(),
@@ -2416,6 +2552,64 @@ mod tests {
         .remove(0);
         let resolved = resolve_klibs_action(&doc, action).expect("resolves");
         assert!(resolved.edits.is_empty());
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "/proj");
+        assert_eq!(notes[0].1.actions[0].command, COMMAND_ID);
+        assert_eq!(
+            notes[0].1.actions[0].argument.as_deref(),
+            Some("insert:/proj/module.yaml:2")
+        );
+        assert!(mock.notifications_with_actions().is_empty());
+        assert!(mock.notifications().is_empty());
+    }
+
+    #[test]
+    fn resolve_reports_a_failed_handoff_with_the_open_site_action() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_command(&command_id(), |_| {
+            Err(Error::Failed("command failed".into()))
+        });
+        let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        let doc = Document {
+            path: "/proj/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_toml(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(1, 0),
+                end: Position::new(1, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert!(resolved.edits.is_empty());
+        let note = mock
+            .notifications_with_actions()
+            .into_iter()
+            .find(|n| n.notification.body.contains("command failed"))
+            .expect("failure notification");
+        assert_eq!(note.actions[0].command, COMMAND_ID);
+        assert_eq!(note.actions[0].argument.as_deref(), Some("open-site"));
+    }
+
+    #[test]
+    fn closing_the_search_picker_cancels_quietly_and_leaves_no_status_item() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        mock.add_file("/proj/module.yaml", text);
+        mock.answer_next_prompt(Some(&["auto"]));
+        mock.answer_next_prompt(None);
+        let arg = encode_insert_arg("/proj/module.yaml", Some(2));
+        let result =
+            klibs_search_command(&mock.invocation(), Some(&arg)).expect("cancellation is quiet");
+        assert!(result.is_none());
         let tasks = mock.tasks();
         assert_eq!(tasks.len(), 1, "task starts before the picker opens");
         assert_eq!(
@@ -2425,6 +2619,49 @@ mod tests {
         assert!(tasks[0].ended);
         assert!(mock.notifications().is_empty());
         assert!(mock.status_items().is_empty());
+    }
+
+    #[test]
+    fn command_without_insert_arg_targets_the_focused_module_or_catalog() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let module_text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let toml_text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        mock.add_file("/proj/module.yaml", module_text);
+        mock.add_file("/proj/libs.versions.toml", toml_text);
+        let project = mock.invocation().project().expect("project");
+
+        // Editor context menu: no argument, the focused editor is the target.
+        mock.open_editor("/proj/module.yaml", "yaml", module_text, &[(2, 0, 2, 0)]);
+        match resolve_command_target(&project, &mock.invocation(), None).expect("target") {
+            Some(Target::ModuleYaml {
+                path,
+                text,
+                cursor_line,
+            }) => {
+                assert_eq!(path, "/proj/module.yaml");
+                assert_eq!(text, module_text);
+                assert_eq!(
+                    cursor_line, None,
+                    "menu launches do not carry a cursor line"
+                );
+            }
+            _ => panic!("expected the focused module.yaml target"),
+        }
+
+        mock.open_editor(
+            "/proj/libs.versions.toml",
+            "toml",
+            toml_text,
+            &[(1, 0, 1, 0)],
+        );
+        match resolve_command_target(&project, &mock.invocation(), None).expect("target") {
+            Some(Target::LibsToml { path, text }) => {
+                assert_eq!(path, "/proj/libs.versions.toml");
+                assert_eq!(text, toml_text);
+            }
+            _ => panic!("expected the focused libs.versions.toml target"),
+        }
     }
 
     struct CancellingClient<'a> {
@@ -2476,10 +2713,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_reports_missing_permission_without_touching_the_document() {
-        let mock = MockHost::install().with_capabilities(&["project.read", "net:api.klibs.io"]);
+    fn command_reports_missing_permission_without_touching_the_document() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "net:api.klibs.io",
+        ]);
         mock.set_project_root(Some("/proj"));
+        let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        mock.add_file("/proj/libs.versions.toml", text);
         mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["all"]));
         mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
         mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
             if req.url.contains("/search/projects") {
@@ -2488,24 +2732,10 @@ mod tests {
                 Err(Error::Denied("net:api.klibs.io".into()))
             }
         });
-        let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
-        let doc = Document {
-            path: "/proj/libs.versions.toml".into(),
-            language: "toml".into(),
-            version: 1,
-            text: text.into(),
-        };
-        let action = code_actions_for_toml(
-            &doc.path,
-            &doc.text,
-            Range {
-                start: Position::new(1, 0),
-                end: Position::new(1, 0),
-            },
-        )
-        .remove(0);
-        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
-        assert!(resolved.edits.is_empty());
+        let arg = encode_insert_arg("/proj/libs.versions.toml", None);
+        let result = klibs_search_command(&mock.invocation(), Some(&arg))
+            .expect("failure is reported through a notification");
+        assert!(result.is_none());
         let note = mock
             .notifications_with_actions()
             .into_iter()
@@ -2516,6 +2746,108 @@ mod tests {
         assert_eq!(
             note.actions[0].argument.as_deref(),
             Some("open-permissions")
+        );
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/libs.versions.toml").expect("read"),
+            text,
+            "document is untouched"
+        );
+    }
+
+    #[test]
+    fn code_action_handoff_runs_command_and_writes_the_target_file() {
+        let mock: &'static MockHost =
+            Box::leak(Box::new(MockHost::install().with_capabilities(&[
+                "project.read",
+                "project.write",
+                "ide.commands",
+                "net:api.klibs.io",
+            ])));
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        mock.add_file("/proj/module.yaml", text);
+        mock.on_command(&command_id(), move |arg| {
+            klibs_search_command(&mock.invocation(), arg)
+        });
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            assert!(req.timeout_ms == Some(REQUEST_TIMEOUT_MS));
+            let body = if req.method == "POST" && req.url.contains("/search/projects") {
+                PROJECT_SEARCH_JSON.as_bytes().to_vec()
+            } else if req.url.ends_with("/project/ktorio/ktor/packages") {
+                PACKAGES_JSON.as_bytes().to_vec()
+            } else if req
+                .url
+                .ends_with("/package/io.ktor/ktor-client-core/versions")
+            {
+                VERSIONS_JSON.as_bytes().to_vec()
+            } else {
+                return Err(Error::Invalid(format!("unexpected request {}", req.url)));
+            };
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            })
+        });
+        mock.answer_next_prompt(Some(&["auto"]));
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        mock.answer_next_prompt(Some(&["pkg:0"]));
+        mock.answer_next_prompt(Some(&["3.2.5"]));
+
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert!(resolved.edits.is_empty(), "the command performs the write");
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/module.yaml").expect("read"),
+            "product: jvm/app\ndependencies:\n  - a:b:1\n  - io.ktor:ktor-client-core:3.2.5\n"
+        );
+        assert!(mock.notifications().iter().any(|n| {
+            n.body
+                .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
+        }));
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1, "command runs its own task");
+        assert_eq!(
+            tasks[0].reports,
+            vec![
+                (0, None, Some("Searching klibs.io…".to_string())),
+                (
+                    0,
+                    None,
+                    Some("Fetching packages of ktorio/ktor…".to_string())
+                ),
+                (
+                    0,
+                    None,
+                    Some("Fetching versions of io.ktor:ktor-client-core…".to_string())
+                ),
+                (0, None, Some("Updating dependency file…".to_string())),
+            ]
+        );
+        assert!(tasks[0].ended, "task ends with the command");
+        assert!(mock.status_items().is_empty());
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|r| r.url == "https://api.klibs.io/search/projects?page=1&limit=20"),
+            "first search page uses limit 20"
         );
     }
 

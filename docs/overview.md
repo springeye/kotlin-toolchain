@@ -66,6 +66,13 @@ Kotlin Toolchain CLI has a klibs.io search.
   `[libraries]` section of `libs.versions.toml` (a new
   `name = { module = "group:artifact", version = "x.y.z" }` entry is appended
   and the notification shows the `$libs.…` reference to use in `module.yaml`).
+  If the IDE version cannot start the search command directly from the action,
+  a notification with a **Search klibs.io** button starts the same search for
+  that file.
+- **Editor right-click menu**: in `module.yaml` or `libs.versions.toml`, choose
+  **Kotlin Toolchain: Add Library from klibs.io** from the editor context menu
+  to start the search directly from the command context and write to that file;
+  no notification step is involved.
 - **Command**: **Kotlin Toolchain: Add Library from klibs.io** asks for an
   optional platform filter and a keyword, writes to the focused `module.yaml`
   or `libs.versions.toml`, and otherwise lets you pick a module from the
