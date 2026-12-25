@@ -103,22 +103,33 @@ This feature is added by this plugin: neither the official plugin nor the
 Kotlin Toolchain CLI checks for newer library releases.
 
 - **Inline hints and quick fix**: `module.yaml` literal `group:artifact:version`
-  dependency coordinates and `libs.versions.toml` `[versions]` entries that are
-  older than the latest stable release show `↑ x.y.z` after the version. Put
-  the cursor on that line and choose **Upgrade to x.y.z** from Alt+Enter.
-  Pre-release current versions, entries equal to the latest stable release and
-  entries that are already newer show nothing. Problems stay out of the
-  Problems view.
+  dependency coordinates, `module.yaml` catalog references (`$libs.…` and
+  `$catalog.…`, resolved through the project's `libs.versions.toml`
+  `[libraries]` and `version.ref` entries) and `libs.versions.toml`
+  `[versions]` entries that are older than the latest stable release show
+  `↑ x.y.z` after the version or reference (every reference line of the same
+  key gets its own hint). Put the cursor on that line and choose
+  **Upgrade to x.y.z** from Alt+Enter; for a catalog reference this updates
+  the matching `[versions]` entry in `libs.versions.toml`. References that do
+  not resolve to a versioned TOML library (such as built-in `$compose.…`
+  aliases) are skipped silently. Pre-release current versions, entries equal
+  to the latest stable release and entries that are already newer show
+  nothing. Problems stay out of the Problems view.
 - **Batch upgrade**: right-click in `module.yaml` or `libs.versions.toml` and
   choose **Kotlin Toolchain: Upgrade Outdated Dependencies** (also a command)
-  to upgrade every outdated entry in the current file.
+  to upgrade every outdated entry in the current file. Catalog references in
+  `module.yaml` edit the corresponding `libs.versions.toml` `[versions]`
+  entries; because that affects every module referencing the key, a
+  confirmation dialog lists the version keys (`key → x.y.z`) and notes the
+  shared effect first, and cancelling leaves every file unchanged.
 - **Status bar and manual check**: the **Dependencies** status bar item scans
   the whole project when clicked and then shows `⚠ N` or a neutral state.
   **Kotlin Toolchain: Check Outdated Dependencies** forces a refresh of the
   focused config file (or the whole project when no config file is focused).
   Both manual checks send a short notification with the total and up to three
   outdated modules, or an "all dependencies are up to date" confirmation when
-  nothing is outdated.
+  nothing is outdated. The count includes catalog references in `module.yaml`
+  (deduplicated by module in the notification text).
 - **Cache and network**: comparison results are cached in `storage` for 24
   hours. Opening, focusing or saving a config file checks only missing or
   expired entries, one request at a time, in a background task; it notifies

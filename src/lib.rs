@@ -614,9 +614,13 @@ impl Providers for Main {
         out.extend(klibs::code_actions_for_module(
             &doc.path, &doc.text, selection,
         ));
-        out.extend(outdated::code_actions_for_module(
-            &doc.path, &doc.text, selection,
-        ));
+        if is_module_yaml(doc) {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            out.extend(outdated::code_actions_for_module(
+                &doc.path, &doc.text, selection, &read,
+            ));
+        }
         // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
         // module.yaml, persisted per project in host storage (see
         // resolve_code_action). Pure text plumbing stays in quickfix.rs.
@@ -1205,19 +1209,25 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
                 &doc.path,
                 outdated::ConfigKind::LibsToml,
                 &doc.text,
+                &|_| None,
             );
         }
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
-        let handle = host::project_of(&doc.path);
-        let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        let mut hints = inlays::hints_for(doc, Box::new(read));
+        let mut hints = {
+            let handle = host::project_of(&doc.path);
+            let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            inlays::hints_for(doc, Box::new(read))
+        };
         if is_module_yaml(doc) {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
             hints.extend(outdated::cached_hints_for(
                 &doc.path,
                 outdated::ConfigKind::ModuleYaml,
                 &doc.text,
+                &read,
             ));
         }
         hints
@@ -2014,16 +2024,17 @@ impl Main {
     /// config-file events timer-free).
     fn arm_outdated_check(&mut self, path: &str) {
         let path = path.replace('\\', "/");
-        let Some(kind) = outdated::config_kind(&path) else {
+        if outdated::config_kind(&path).is_none() {
             return;
-        };
+        }
         let Some(project) = host::project_of(&path) else {
             return;
         };
         let Ok(text) = project.read_file(&path) else {
             return;
         };
-        if outdated::extract_refs(kind, &text).is_empty() {
+        let read = |p: &str| project.read_file(p).ok();
+        if outdated::extract_refs_for_path(&path, &text, &read).is_empty() {
             return;
         }
         self.pending_update_check = Some(path);

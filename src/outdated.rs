@@ -5,6 +5,11 @@
 //! versions endpoint already used by [`crate::klibs`]:
 //!
 //! - literal GAVs in `module.yaml` dependency lists;
+//! - catalog references (`$libs.<key>` / `$catalog.<key>`) in `module.yaml`
+//!   dependency lists, resolved through the project's `libs.versions.toml`
+//!   (`[libraries]` -> `version.ref` -> `[versions]`); references that do not
+//!   resolve to a versioned catalog library (for example built-in aliases such
+//!   as `$compose.preview`) are skipped silently;
 //! - `[versions]` entries in `libs.versions.toml` (resolved to their
 //!   `[libraries]` module coordinates);
 //! - read-only inline hints (`↑ x.y.z`) and an Alt+Enter quick fix on the
@@ -108,6 +113,21 @@ pub fn config_kind(path: &str) -> Option<ConfigKind> {
     }
 }
 
+/// Where a catalog reference's version is edited (the TOML `[versions]`
+/// entry of the project's `libs.versions.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogTarget {
+    /// Path of the `libs.versions.toml` that owns the version entry.
+    pub path: String,
+    /// `[versions]` key the library entry refers to (`version.ref`).
+    pub version_key: String,
+    /// 0-based line of the `[versions]` entry in the TOML file.
+    pub line: u32,
+    /// UTF-16 column range of the version text (inside the quotes).
+    pub version_start: u32,
+    pub version_end: u32,
+}
+
 /// One detected version occurrence in a config file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionRef {
@@ -121,11 +141,15 @@ pub struct VersionRef {
     /// 0-based line.
     pub line: u32,
     /// UTF-16 column range of the editable version text (inside quotes in
-    /// TOML, the version segment of the GAV in YAML).
+    /// TOML, the version segment of the GAV in YAML; for a catalog reference
+    /// in `module.yaml` the reference token span).
     pub version_start: u32,
     pub version_end: u32,
     /// UTF-16 column where the inlay hint is anchored.
     pub hint_col: u32,
+    /// Set when this occurrence is a catalog reference in `module.yaml`: the
+    /// editable `[versions]` entry lives in another file (`libs.versions.toml`).
+    pub catalog: Option<CatalogTarget>,
 }
 
 /// Summary of one update check.
@@ -367,6 +391,7 @@ fn parse_dep_coordinate(
         version_start,
         version_end,
         hint_col: version_end,
+        catalog: None,
     })
 }
 
@@ -388,36 +413,19 @@ fn top_level_kv(line: &str) -> Option<(&str, &str, usize)> {
     Some((key, &line[colon + 1..], colon + 1))
 }
 
-fn parse_flow_dep_list(line: &str, line_idx: u32, value_start: usize) -> Vec<VersionRef> {
-    let mut out = Vec::new();
-    let Some(open_rel) = line[value_start..].find('[') else {
-        return out;
-    };
-    let open = value_start + open_rel;
-    let Some(close_rel) = line[open + 1..].find(']') else {
-        return out;
-    };
-    let close = open + 1 + close_rel;
-    let inner = &line[open + 1..close];
-    let mut offset = open + 1;
-    for part in inner.split(',') {
-        let lead = part.len() - part.trim_start().len();
-        let content = part.trim();
-        if !content.is_empty()
-            && let Some(r) = parse_dep_coordinate(line, line_idx, offset + lead, content)
-        {
-            out.push(r);
-        }
-        offset += part.len() + 1;
-    }
-    out
+/// One item of a `module.yaml` dependency list (block list or flow list),
+/// with the item's trimmed content and its byte offset in the line.
+struct DepItem<'a> {
+    line_idx: u32,
+    line: &'a str,
+    start_byte: usize,
+    content: &'a str,
 }
 
-/// Extracts literal `group:artifact:version` dependency entries from
-/// `module.yaml` (block lists under `dependencies` / `test-dependencies`
-/// and their `@platform` variants, plus inline flow lists).
-pub fn module_refs(text: &str) -> Vec<VersionRef> {
-    let mut out = Vec::new();
+/// Visits every dependency-list item under `dependencies` /
+/// `test-dependencies` (and their `@platform` variants), block lists and
+/// inline flow lists alike.
+fn for_each_dep_item<'a>(text: &'a str, mut f: impl FnMut(DepItem<'a>)) {
     let mut in_dep = false;
     for (i, line) in text.lines().enumerate() {
         if let Some((key, rest, value_start)) = top_level_kv(line) {
@@ -428,8 +436,29 @@ pub fn module_refs(text: &str) -> Vec<VersionRef> {
                 .unwrap_or("")
                 .trim();
             in_dep = bare == "dependencies" || bare == "test-dependencies";
-            if in_dep && rest.trim_start().starts_with('[') {
-                out.extend(parse_flow_dep_list(line, i as u32, value_start));
+            if in_dep
+                && rest.trim_start().starts_with('[')
+                && let Some(open_rel) = line[value_start..].find('[')
+            {
+                let open = value_start + open_rel;
+                if let Some(close_rel) = line[open + 1..].find(']') {
+                    let close = open + 1 + close_rel;
+                    let inner = &line[open + 1..close];
+                    let mut offset = open + 1;
+                    for part in inner.split(',') {
+                        let lead = part.len() - part.trim_start().len();
+                        let content = part.trim();
+                        if !content.is_empty() {
+                            f(DepItem {
+                                line_idx: i as u32,
+                                line,
+                                start_byte: offset + lead,
+                                content,
+                            });
+                        }
+                        offset += part.len() + 1;
+                    }
+                }
             }
             continue;
         }
@@ -451,10 +480,96 @@ pub fn module_refs(text: &str) -> Vec<VersionRef> {
         let dash_indent = line.len() - trimmed.len();
         let lead = after_dash.len() - after_dash.trim_start().len();
         let content = after_dash.trim_start();
-        if let Some(r) = parse_dep_coordinate(line, i as u32, dash_indent + 2 + lead, content) {
+        f(DepItem {
+            line_idx: i as u32,
+            line,
+            start_byte: dash_indent + 2 + lead,
+            content,
+        });
+    }
+}
+
+/// Extracts literal `group:artifact:version` dependency entries from
+/// `module.yaml` (block lists under `dependencies` / `test-dependencies`
+/// and their `@platform` variants, plus inline flow lists).
+pub fn module_refs(text: &str) -> Vec<VersionRef> {
+    let mut out = Vec::new();
+    for_each_dep_item(text, |item| {
+        if let Some(r) =
+            parse_dep_coordinate(item.line, item.line_idx, item.start_byte, item.content)
+        {
             out.push(r);
         }
+    });
+    out
+}
+
+/// File-backed catalog reference prefixes (`$libs.<key>` / `$catalog.<key>`).
+/// Built-in catalog aliases (`$compose.`, `$kotlin.`, `$ktor.`, `$spring.`)
+/// are not defined in `libs.versions.toml` and therefore never resolve here.
+const FILE_CATALOG_PREFIXES: [&str; 2] = ["$catalog.", "$libs."];
+
+/// One catalog reference occurrence in a `module.yaml` dependency list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogRefOcc {
+    key: String,
+    line: u32,
+    ref_start: u32,
+    ref_end: u32,
+}
+
+fn parse_catalog_ref_item(
+    line: &str,
+    line_idx: u32,
+    start_byte: usize,
+    raw: &str,
+) -> Option<CatalogRefOcc> {
+    let raw = crate::diagnostics_check::strip_comment(raw).trim_end();
+    let raw = if let Some((head, _)) = raw.strip_suffix('}').and_then(|b| b.split_once(": {")) {
+        head.trim_end()
+    } else if let Some(head) = raw.strip_suffix(':') {
+        head.trim_end()
+    } else {
+        raw
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
     }
+    let (lead_quote, token) = if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        (1usize, &raw[1..raw.len() - 1])
+    } else {
+        (0usize, raw)
+    };
+    let (prefix, key) = FILE_CATALOG_PREFIXES
+        .iter()
+        .find_map(|p| token.strip_prefix(p).map(|k| (*p, k)))?;
+    if key.is_empty() || !key.chars().all(crate::catalogrefs::is_key_char) {
+        return None;
+    }
+    let ref_start = utf16_col(line, start_byte + lead_quote);
+    let ref_end = ref_start + (prefix.len() + key.len()) as u32;
+    Some(CatalogRefOcc {
+        key: key.to_string(),
+        line: line_idx,
+        ref_start,
+        ref_end,
+    })
+}
+
+/// Catalog reference occurrences in the dependency lists of `module.yaml`.
+fn module_catalog_ref_occurrences(text: &str) -> Vec<CatalogRefOcc> {
+    let mut out = Vec::new();
+    for_each_dep_item(text, |item| {
+        if let Some(occ) =
+            parse_catalog_ref_item(item.line, item.line_idx, item.start_byte, item.content)
+        {
+            out.push(occ);
+        }
+    });
     out
 }
 
@@ -594,7 +709,7 @@ impl LibraryFields {
     }
 
     fn apply_inline(&mut self, key: &str, raw: &str) {
-        let key = key.trim();
+        let key = key.trim().trim_matches('"').trim_matches('\'');
         let raw = raw.trim();
         match key {
             "module" => self.module = toml_string_value(raw),
@@ -619,30 +734,54 @@ fn parse_library_attrs(inner: &str, fields: &mut LibraryFields) {
     }
 }
 
-/// Collects `(version_key, module)` references declared by `[libraries]`
-/// inline entries and `[libraries.<name>]` sub-tables, in file order.
-fn library_version_refs(text: &str) -> Vec<(String, String)> {
+/// One `[libraries]` entry of `libs.versions.toml` (alias, module and
+/// optional `version.ref`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TomlLibraryEntry {
+    alias: String,
+    module: Option<String>,
+    version_ref: Option<String>,
+}
+
+fn toml_key_name(raw: &str) -> String {
+    raw.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+/// Collects `[libraries]` entries declared as inline tables
+/// (`name = { module = "g:a", version.ref = "v" }`) or `[libraries.<name>]`
+/// sub-tables, in file order.
+fn toml_library_entries(text: &str) -> Vec<TomlLibraryEntry> {
     let mut out = Vec::new();
     let mut section = String::new();
+    let mut table_alias: Option<String> = None;
     let mut table_fields: Option<LibraryFields> = None;
-    let flush = |fields: Option<LibraryFields>, out: &mut Vec<(String, String)>| {
-        if let Some(f) = fields
-            && let (Some(r), Some(m)) = (f.version_ref.clone(), f.module())
-        {
-            out.push((r, m));
-        }
-    };
+    let flush =
+        |alias: Option<String>, fields: Option<LibraryFields>, out: &mut Vec<TomlLibraryEntry>| {
+            let (Some(alias), Some(f)) = (alias, fields) else {
+                return;
+            };
+            let module = f.module();
+            if module.is_none() && f.version_ref.is_none() {
+                return;
+            }
+            out.push(TomlLibraryEntry {
+                alias,
+                module,
+                version_ref: f.version_ref,
+            });
+        };
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.starts_with('[') {
-            flush(table_fields.take(), &mut out);
+            flush(table_alias.take(), table_fields.take(), &mut out);
             if let Some(end) = trimmed.find(']') {
                 let inner = trimmed[1..end].trim();
                 section = inner.to_string();
-                if inner.starts_with("libraries.") {
+                if let Some(rest) = inner.strip_prefix("libraries.") {
+                    table_alias = Some(toml_key_name(rest));
                     table_fields = Some(LibraryFields::default());
                 }
             }
@@ -663,7 +802,7 @@ fn library_version_refs(text: &str) -> Vec<(String, String)> {
                 };
                 let mut fields = LibraryFields::default();
                 parse_library_attrs(inner, &mut fields);
-                flush(Some(fields), &mut out);
+                flush(Some(toml_key_name(entry)), Some(fields), &mut out);
             }
         } else if section.starts_with("libraries.") {
             let Some((k, v)) = trimmed.split_once('=') else {
@@ -674,8 +813,20 @@ fn library_version_refs(text: &str) -> Vec<(String, String)> {
             }
         }
     }
-    flush(table_fields.take(), &mut out);
+    flush(table_alias.take(), table_fields.take(), &mut out);
     out
+}
+
+/// Collects `(version_key, module)` references declared by `[libraries]`
+/// inline entries and `[libraries.<name>]` sub-tables, in file order.
+fn library_version_refs(text: &str) -> Vec<(String, String)> {
+    toml_library_entries(text)
+        .into_iter()
+        .filter_map(|entry| match (entry.version_ref, entry.module) {
+            (Some(version_ref), Some(module)) => Some((version_ref, module)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Extracts `[versions]` entries from `libs.versions.toml`, resolving each
@@ -698,16 +849,192 @@ pub fn toml_refs(text: &str) -> Vec<VersionRef> {
                 version_start: e.version_start,
                 version_end: e.version_end,
                 hint_col: e.hint_col,
+                catalog: None,
             }
         })
         .collect()
 }
 
-/// Extracts version references for a config file kind.
+/// Extracts version references for a config file kind (literal GAVs only for
+/// `module.yaml`; catalog references need a project context, see
+/// [`extract_refs_for_path`]).
+#[cfg(test)]
 pub fn extract_refs(kind: ConfigKind, text: &str) -> Vec<VersionRef> {
     match kind {
         ConfigKind::ModuleYaml => module_refs(text),
         ConfigKind::LibsToml => toml_refs(text),
+    }
+}
+
+fn parent_dir(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+fn ancestor_dirs(start_dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dir = std::path::PathBuf::from(start_dir);
+    loop {
+        let d = dir.to_string_lossy().replace('\\', "/");
+        if d.is_empty() {
+            break;
+        }
+        out.push(d);
+        match dir.parent() {
+            Some(p) if p != dir => dir = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Project catalog candidates for a module file: the project root's
+/// `libs.versions.toml`, then `gradle/libs.versions.toml` (same two locations
+/// the official Amper frontend resolves). The root is the nearest ancestor
+/// with `project.yaml`, falling back to the nearest `module.yaml`/`catalog.yaml`
+/// holder and finally the nearest directory with a catalog file.
+fn catalog_toml_candidates(path: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let start = parent_dir(path);
+    let dirs = ancestor_dirs(&start);
+    let mut root: Option<String> = None;
+    for d in &dirs {
+        if read(&format!("{d}/project.yaml")).is_some() {
+            root = Some(d.clone());
+            break;
+        }
+    }
+    if root.is_none() {
+        for d in &dirs {
+            if read(&format!("{d}/module.yaml")).is_some()
+                || read(&format!("{d}/catalog.yaml")).is_some()
+            {
+                root = Some(d.clone());
+                break;
+            }
+        }
+    }
+    if root.is_none() {
+        for d in &dirs {
+            if read(&format!("{d}/libs.versions.toml")).is_some()
+                || read(&format!("{d}/gradle/libs.versions.toml")).is_some()
+            {
+                root = Some(d.clone());
+                break;
+            }
+        }
+    }
+    let root = root.unwrap_or(start);
+    let root = root.trim_end_matches('/');
+    vec![
+        format!("{root}/libs.versions.toml"),
+        format!("{root}/gradle/libs.versions.toml"),
+    ]
+}
+
+fn find_catalog_toml(
+    path: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    for candidate in catalog_toml_candidates(path, read) {
+        if let Some(text) = read(&candidate) {
+            return Some((candidate, text));
+        }
+    }
+    None
+}
+
+fn find_library<'a>(libraries: &'a [TomlLibraryEntry], key: &str) -> Option<&'a TomlLibraryEntry> {
+    libraries.iter().find(|l| l.alias == key).or_else(|| {
+        libraries
+            .iter()
+            .find(|l| crate::completion::catalog_name_matches(&l.alias, key))
+    })
+}
+
+fn library_module_gav(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut segs = raw.split(':');
+    let group = segs.next()?;
+    let artifact = segs.next()?;
+    if segs.next().is_some() || group.is_empty() || artifact.is_empty() {
+        return None;
+    }
+    Some(format!("{group}:{artifact}"))
+}
+
+/// Resolves the catalog references (`$libs.<key>` / `$catalog.<key>`) in the
+/// dependency lists of `module.yaml` through the project's
+/// `libs.versions.toml`: reference -> `[libraries]` alias (exact or
+/// Gradle-folded `-`/`_`/`.` segments) -> `version.ref` -> `[versions]`
+/// entry -> module `group:artifact`. References without a resolvable versioned
+/// catalog library (built-in aliases such as `$compose.preview`, template
+/// aliases not in the TOML catalog, literal-version libraries, missing keys)
+/// are skipped silently.
+pub fn module_catalog_refs(
+    path: &str,
+    text: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<VersionRef> {
+    let occurrences = module_catalog_ref_occurrences(text);
+    if occurrences.is_empty() {
+        return Vec::new();
+    }
+    let Some((toml_path, toml_text)) = find_catalog_toml(path, read) else {
+        return Vec::new();
+    };
+    let versions = toml_version_entries(&toml_text);
+    let libraries = toml_library_entries(&toml_text);
+    let mut out = Vec::new();
+    for occ in occurrences {
+        let Some(library) = find_library(&libraries, &occ.key) else {
+            continue;
+        };
+        let Some(module) = library.module.as_deref().and_then(library_module_gav) else {
+            continue;
+        };
+        let Some(version_key) = library.version_ref.as_deref() else {
+            continue;
+        };
+        let Some(version) = versions.iter().find(|v| v.key == version_key) else {
+            continue;
+        };
+        out.push(VersionRef {
+            label: version_key.to_string(),
+            module: Some(module),
+            current: version.current.clone(),
+            line: occ.line,
+            version_start: occ.ref_start,
+            version_end: occ.ref_end,
+            hint_col: occ.ref_end,
+            catalog: Some(CatalogTarget {
+                path: toml_path.clone(),
+                version_key: version_key.to_string(),
+                line: version.line,
+                version_start: version.version_start,
+                version_end: version.version_end,
+            }),
+        });
+    }
+    out
+}
+
+/// Extracts version references for a config file, including catalog
+/// references in `module.yaml` resolved through `read` (project files).
+pub fn extract_refs_for_path(
+    path: &str,
+    text: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<VersionRef> {
+    match config_kind(path) {
+        Some(ConfigKind::ModuleYaml) => {
+            let mut refs = module_refs(text);
+            refs.extend(module_catalog_refs(path, text, read));
+            refs
+        }
+        Some(ConfigKind::LibsToml) => toml_refs(text),
+        None => Vec::new(),
     }
 }
 
@@ -821,16 +1148,37 @@ pub fn check_files(
     force: bool,
     cancellable: bool,
     now_ms: u64,
+    read: &dyn Fn(&str) -> Option<String>,
 ) -> ScanSummary {
     let mut cache = load_cache();
     let mut per_file: Vec<(String, Vec<VersionRef>)> = Vec::new();
     let mut files_scanned = 0usize;
+    // Memoize catalog TOML reads across files so a project scan with many
+    // modules reads each catalog file once (500 ms per-call budget).
+    let memo: std::cell::RefCell<BTreeMap<String, Option<String>>> =
+        std::cell::RefCell::new(BTreeMap::new());
+    let read_cached = |p: &str| -> Option<String> {
+        if let Some(text) = files
+            .iter()
+            .find(|(path, _)| path == p)
+            .map(|(_, text)| text.clone())
+        {
+            return Some(text);
+        }
+        let cached = memo.borrow().get(p).cloned();
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let value = read(p);
+        memo.borrow_mut().insert(p.to_string(), value.clone());
+        value
+    };
     for (path, text) in files {
-        let Some(kind) = config_kind(path) else {
+        if config_kind(path).is_none() {
             continue;
-        };
+        }
         files_scanned += 1;
-        let refs = extract_refs(kind, text);
+        let refs = extract_refs_for_path(path, text, &read_cached);
         per_file.push((path.clone(), refs));
     }
     let all_refs: Vec<VersionRef> = per_file
@@ -884,13 +1232,14 @@ pub fn check_files(
 /// only when the scan has newly outdated modules not yet reminded in this
 /// process; repeated opens of the same outdated file stay quiet.
 pub fn auto_check_file(project: &Project, path: &str, notify_state: &mut NotifyState) {
-    let Some(kind) = config_kind(path) else {
+    if config_kind(path).is_none() {
         return;
-    };
+    }
     let Ok(text) = project.read_file(path) else {
         return;
     };
-    let refs = extract_refs(kind, &text);
+    let read = |p: &str| project.read_file(p).ok();
+    let refs = extract_refs_for_path(path, &text, &read);
     if refs.is_empty() {
         return;
     }
@@ -899,7 +1248,7 @@ pub fn auto_check_file(project: &Project, path: &str, notify_state: &mut NotifyS
     let client = klibs::NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0));
+    let summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0), &read);
     if notify_state.should_notify_auto(&summary.outdated_items) {
         let body = format_outdated_notification(summary.outdated, &summary.outdated_items);
         eprintln!(
@@ -1010,7 +1359,8 @@ pub fn check_updates_command(
     let client = klibs::NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let summary = check_files(&files, &client, true, true, unix_ms().unwrap_or(0));
+    let read = |p: &str| project.read_file(p).ok();
+    let summary = check_files(&files, &client, true, true, unix_ms().unwrap_or(0), &read);
     if update_status {
         publish_status(summary.outdated);
     }
@@ -1061,9 +1411,35 @@ fn upgrade_edit(r: &VersionRef, latest: &str) -> TextEdit {
     }
 }
 
+fn push_edit(edits_by_path: &mut Vec<(String, Vec<TextEdit>)>, path: &str, edit: TextEdit) {
+    match edits_by_path.iter_mut().find(|(p, _)| p == path) {
+        Some((_, edits)) => edits.push(edit),
+        None => edits_by_path.push((path.to_string(), vec![edit])),
+    }
+}
+
+/// Confirmation body for a batch upgrade that edits `libs.versions.toml`
+/// version keys: lists every key with its new version and warns that all
+/// modules referencing a key are affected.
+pub fn catalog_upgrade_confirm_body(upgrades: &[(String, String)], toml_path: &str) -> String {
+    let file_name = toml_path.rsplit('/').next().unwrap_or(toml_path);
+    let mut body = format!(
+        "The following version keys in {file_name} will be updated. All modules that reference a key will use the new version:"
+    );
+    for (key, latest) in upgrades {
+        body.push_str(&format!("\n  {key} → {latest}"));
+    }
+    body.push_str("\n\nCancel leaves every file unchanged.");
+    body
+}
+
 /// `kt-upgrade-dependencies`: rewrites every outdated occurrence in the
 /// target file (arg path or focused `module.yaml` / `libs.versions.toml`)
-/// to its cached latest stable version and writes the file back.
+/// to its cached latest stable version and writes the files back. Catalog
+/// references in `module.yaml` edit the matching `libs.versions.toml`
+/// `[versions]` entries; because such an edit affects every module that
+/// references the key, the command asks for confirmation first and writes
+/// nothing when the dialog is cancelled.
 pub fn upgrade_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let project = ctx
         .project()
@@ -1090,7 +1466,8 @@ pub fn upgrade_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<Str
     let Some(kind) = config_kind(&path) else {
         return Ok(None);
     };
-    let refs = extract_refs(kind, &text);
+    let read = |p: &str| project.read_file(p).ok();
+    let refs = extract_refs_for_path(&path, &text, &read);
     let cache = load_cache();
     let outdated = outdated_refs(&refs, &cache);
     if outdated.is_empty() {
@@ -1098,26 +1475,93 @@ pub fn upgrade_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<Str
         host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
         return Ok(Some(message));
     }
-    let edits: Vec<TextEdit> = outdated
-        .iter()
-        .map(|(r, latest)| upgrade_edit(r, latest))
-        .collect();
-    let new_text = apply_version_edits(&text, &edits);
-    match project.write_file(&path, &new_text) {
-        Ok(()) => {
-            let message = format!(
-                "Upgraded {} outdated dependencies in {path}",
-                outdated.len()
+    // Group edits per target file. Several module.yaml references can share
+    // one `[versions]` entry; emit its edit once.
+    let mut edits_by_path: Vec<(String, Vec<TextEdit>)> = Vec::new();
+    let mut catalog_upgrades: Vec<(String, String)> = Vec::new();
+    let mut seen_catalog_targets: Vec<(String, u32, u32, u32)> = Vec::new();
+    let mut confirm_target = String::new();
+    for (r, latest) in &outdated {
+        if let Some(target) = &r.catalog {
+            let ident = (
+                target.path.clone(),
+                target.line,
+                target.version_start,
+                target.version_end,
             );
-            host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
-            Ok(Some(message))
-        }
-        Err(e) => {
-            let message = format!("Could not write {path}: {e}");
-            host::notify(NotificationLevel::Warning, "Kotlin Toolchain", &message);
-            Ok(None)
+            if seen_catalog_targets.contains(&ident) {
+                continue;
+            }
+            seen_catalog_targets.push(ident);
+            if confirm_target.is_empty() {
+                confirm_target = target.path.clone();
+            }
+            if !catalog_upgrades
+                .iter()
+                .any(|(key, _)| key == &target.version_key)
+            {
+                catalog_upgrades.push((target.version_key.clone(), latest.clone()));
+            }
+            push_edit(
+                &mut edits_by_path,
+                &target.path,
+                TextEdit {
+                    range: Range::new(
+                        Position::new(target.line, target.version_start),
+                        Position::new(target.line, target.version_end),
+                    ),
+                    text: latest.clone(),
+                },
+            );
+        } else {
+            push_edit(&mut edits_by_path, &path, upgrade_edit(r, latest));
         }
     }
+    if kind == ConfigKind::ModuleYaml && !catalog_upgrades.is_empty() {
+        let body = catalog_upgrade_confirm_body(&catalog_upgrades, &confirm_target);
+        match host::confirm("Upgrade outdated dependencies", &body) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("[kc-outdated] upgrade cancelled path={path}");
+                return Ok(None);
+            }
+            Err(e) => {
+                eprintln!("[kc-outdated] upgrade confirm failed path={path}: {e}");
+                return Ok(None);
+            }
+        }
+    }
+    // Read and compute every rewritten text before writing anything, so a
+    // read failure leaves all files unchanged.
+    let mut rewritten: Vec<(String, String)> = Vec::new();
+    for (file_path, edits) in &edits_by_path {
+        let file_text = if file_path == &path {
+            text.clone()
+        } else {
+            match project.read_file(file_path) {
+                Ok(file_text) => file_text,
+                Err(e) => {
+                    let message = format!("Cannot read {file_path}: {e}");
+                    host::notify(NotificationLevel::Warning, "Kotlin Toolchain", &message);
+                    return Ok(None);
+                }
+            }
+        };
+        rewritten.push((file_path.clone(), apply_version_edits(&file_text, edits)));
+    }
+    for (file_path, new_text) in &rewritten {
+        if let Err(e) = project.write_file(file_path, new_text) {
+            let message = format!("Could not write {file_path}: {e}");
+            host::notify(NotificationLevel::Warning, "Kotlin Toolchain", &message);
+            return Ok(None);
+        }
+    }
+    let message = format!(
+        "Upgraded {} outdated dependencies in {path}",
+        outdated.len()
+    );
+    host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
+    Ok(Some(message))
 }
 
 // ---------------------------------------------------- code actions/hints ---
@@ -1145,20 +1589,44 @@ fn upgrade_actions_for(path: &str, refs: &[VersionRef], selection: Range) -> Vec
     } else {
         (selection.end.line, selection.start.line)
     };
-    outdated_refs(refs, &cache)
+    let mut out: Vec<CodeAction> = Vec::new();
+    for (r, latest) in outdated_refs(refs, &cache)
         .into_iter()
         .filter(|(r, _)| r.line >= lo && r.line <= hi)
-        .map(|(r, latest)| upgrade_action(path, r.line, r.version_start, r.version_end, &latest))
-        .collect()
+    {
+        let action = if let Some(target) = &r.catalog {
+            upgrade_action(
+                &target.path,
+                target.line,
+                target.version_start,
+                target.version_end,
+                &latest,
+            )
+        } else {
+            upgrade_action(path, r.line, r.version_start, r.version_end, &latest)
+        };
+        if !out.contains(&action) {
+            out.push(action);
+        }
+    }
+    out
 }
 
-/// Code actions for `module.yaml`: one `Upgrade to x.y.z` per outdated GAV on
-/// the cursor line.
-pub fn code_actions_for_module(path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+/// Code actions for `module.yaml`: one `Upgrade to x.y.z` per outdated GAV or
+/// catalog reference on the cursor line. Catalog references carry a
+/// cross-file edit targeting the `[versions]` entry in `libs.versions.toml`.
+pub fn code_actions_for_module(
+    path: &str,
+    text: &str,
+    selection: Range,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<CodeAction> {
     if config_kind(path) != Some(ConfigKind::ModuleYaml) {
         return Vec::new();
     }
-    upgrade_actions_for(path, &module_refs(text), selection)
+    let mut refs = module_refs(text);
+    refs.extend(module_catalog_refs(path, text, read));
+    upgrade_actions_for(path, &refs, selection)
 }
 
 /// Code actions for `libs.versions.toml`: one `Upgrade to x.y.z` per outdated
@@ -1201,9 +1669,21 @@ pub fn cached_toml_hints(text: &str) -> Vec<InlayHint> {
 
 /// Inlay provider entry with the `[kc-outdated]` diagnostics line: path,
 /// config kind, cached entries, parsed refs and produced hints.
-pub fn cached_hints_for(path: &str, kind: ConfigKind, text: &str) -> Vec<InlayHint> {
+pub fn cached_hints_for(
+    path: &str,
+    kind: ConfigKind,
+    text: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<InlayHint> {
     let cache = load_cache();
-    let refs = extract_refs(kind, text);
+    let refs = match kind {
+        ConfigKind::ModuleYaml => {
+            let mut refs = module_refs(text);
+            refs.extend(module_catalog_refs(path, text, read));
+            refs
+        }
+        ConfigKind::LibsToml => toml_refs(text),
+    };
     let hints = hints_for_refs(&refs, &cache);
     let kind_name = match kind {
         ConfigKind::LibsToml => "libs.versions.toml",
@@ -1281,6 +1761,16 @@ mod tests {
         );
         cache
     }
+
+    fn read_map(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = entries
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect();
+        move |path: &str| map.get(path).cloned()
+    }
+
+    const CATALOG_TOML: &str = "[versions]\nokio = \"3.9.0\"\nandroidx-activity = \"1.9.0\"\nunused = \"1.0.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\nandroidx-activity-compose = { group = \"androidx.activity\", name = \"activity-compose\", version.ref = \"androidx-activity\" }\nliteral = \"com.example:literal:1.0\"\nbad = { module = \"com.example:bad\", version = \"1.0\" }\n\n[libraries.sub]\nmodule = \"com.example:sub\"\nversion.ref = \"okio\"\n";
 
     #[derive(Clone)]
     enum Recorded {
@@ -1578,7 +2068,8 @@ mod tests {
         let text =
             "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - g:b:1.0.0\n";
         let line2 = Range::new(Position::new(2, 0), Position::new(2, 0));
-        let actions = code_actions_for_module("/proj/module.yaml", text, line2);
+        let no_read = |_: &str| None;
+        let actions = code_actions_for_module("/proj/module.yaml", text, line2, &no_read);
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].title, "Upgrade to 3.3.0");
         assert_eq!(actions[0].kind.as_deref(), Some("quickfix"));
@@ -1593,9 +2084,9 @@ mod tests {
         assert_eq!(edit.range.end.character, 34);
         // Cursor on another line → no action.
         let line3 = Range::new(Position::new(3, 0), Position::new(3, 0));
-        assert!(code_actions_for_module("/proj/module.yaml", text, line3).is_empty());
+        assert!(code_actions_for_module("/proj/module.yaml", text, line3, &no_read).is_empty());
         // Wrong file name → no action.
-        assert!(code_actions_for_module("/proj/other.yaml", text, line2).is_empty());
+        assert!(code_actions_for_module("/proj/other.yaml", text, line2, &no_read).is_empty());
 
         let toml = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\na = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n";
         let line1 = Range::new(Position::new(1, 0), Position::new(1, 0));
@@ -1680,6 +2171,7 @@ mod tests {
             version_start: 0,
             version_end: 5,
             hint_col: 7,
+            catalog: None,
         }];
         assert!(modules_to_fetch(&unresolved, &cache, true, now).is_empty());
     }
@@ -2299,6 +2791,326 @@ mod tests {
         );
         assert!(hints.iter().any(|h| h.label == "↑ 3.3.0"), "{hints:?}");
         assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn catalog_refs_resolve_toml_libraries_version_refs_and_skip_unresolved() {
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $catalog.androidx.activity.compose\n  - $libs.literal\n  - $libs.bad\n  - $compose.preview\n  - $libs.missing\n  - $libs.unused\n  - $libs.sub\n  - module:lib\ntest-dependencies:\n  - $libs.okio # keep\n";
+        let read = read_map(&[("/proj/libs.versions.toml", CATALOG_TOML)]);
+        let refs = module_catalog_refs("/proj/module.yaml", text, &read);
+        assert_eq!(refs.len(), 4, "{refs:?}");
+        let okio = &refs[0];
+        assert_eq!(okio.label, "okio");
+        assert_eq!(okio.module.as_deref(), Some("com.squareup.okio:okio"));
+        assert_eq!(okio.current, "3.9.0");
+        assert_eq!(okio.line, 2);
+        // `  - $libs.okio` — `$` at col 4, token ends at col 14.
+        assert_eq!((okio.version_start, okio.version_end), (4, 14));
+        assert_eq!(okio.hint_col, 14);
+        let target = okio.catalog.as_ref().expect("catalog target");
+        assert_eq!(target.path, "/proj/libs.versions.toml");
+        assert_eq!(target.version_key, "okio");
+        assert_eq!(target.line, 1);
+        // `okio = "3.9.0"`: version text starts after the opening quote (col 8).
+        assert_eq!((target.version_start, target.version_end), (8, 13));
+
+        let androidx = &refs[1];
+        assert_eq!(androidx.label, "androidx-activity");
+        assert_eq!(
+            androidx.module.as_deref(),
+            Some("androidx.activity:activity-compose")
+        );
+        assert_eq!(androidx.current, "1.9.0");
+        assert_eq!(androidx.line, 3);
+        assert_eq!(
+            androidx.catalog.as_ref().unwrap().version_key,
+            "androidx-activity"
+        );
+
+        // `[libraries.sub]` sub-table resolves too.
+        let sub = &refs[2];
+        assert_eq!(sub.module.as_deref(), Some("com.example:sub"));
+        assert_eq!(sub.current, "3.9.0");
+        assert_eq!(sub.line, 9);
+        assert_eq!(sub.catalog.as_ref().unwrap().version_key, "okio");
+
+        // Same key referenced from test-dependencies gets its own hint line.
+        let test_ref = &refs[3];
+        assert_eq!(test_ref.line, 12);
+        assert_eq!(test_ref.hint_col, 14);
+        // Trailing comment does not leak into the token span.
+        assert_eq!((test_ref.version_start, test_ref.version_end), (4, 14));
+
+        // No catalog file at all -> silent empty result.
+        let missing = |_: &str| None;
+        assert!(module_catalog_refs("/proj/module.yaml", text, &missing).is_empty());
+    }
+
+    #[test]
+    fn catalog_toml_resolves_from_project_root_and_gradle_subdir() {
+        let text = "dependencies:\n  - $libs.okio\n";
+        // Root found through project.yaml; catalog falls back to gradle/.
+        let read = read_map(&[
+            ("/work/project.yaml", "modules: [app]\n"),
+            ("/work/gradle/libs.versions.toml", CATALOG_TOML),
+        ]);
+        let refs = module_catalog_refs("/work/app/module.yaml", text, &read);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            refs[0].catalog.as_ref().unwrap().path,
+            "/work/gradle/libs.versions.toml"
+        );
+        // Root libs.versions.toml wins over gradle/.
+        let read_root = read_map(&[
+            ("/work/project.yaml", "modules: [app]\n"),
+            ("/work/libs.versions.toml", CATALOG_TOML),
+            (
+                "/work/gradle/libs.versions.toml",
+                "[versions]\nokio = \"1.0.0\"\n",
+            ),
+        ]);
+        let refs = module_catalog_refs("/work/app/module.yaml", text, &read_root);
+        assert_eq!(
+            refs[0].catalog.as_ref().unwrap().path,
+            "/work/libs.versions.toml"
+        );
+    }
+
+    #[test]
+    fn catalog_hints_repeat_per_reference_line_and_merge_with_literal_gavs() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let mut cache = cache_with("com.squareup.okio:okio", "3.19.0");
+        cache.insert("g:a".into(), info(Some("2.0.0"), 100));
+        save_cache(&cache);
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $libs.okio\n  - $compose.preview\n  - g:a:1.0.0\n";
+        let read = read_map(&[("/proj/libs.versions.toml", CATALOG_TOML)]);
+        let hints = cached_hints_for("/proj/module.yaml", ConfigKind::ModuleYaml, text, &read);
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        let okio_hints: Vec<_> = hints.iter().filter(|h| h.label == "↑ 3.19.0").collect();
+        assert_eq!(okio_hints.len(), 2, "same key on two lines hints twice");
+        assert_eq!(okio_hints[0].position, Position::new(2, 14));
+        assert_eq!(okio_hints[1].position, Position::new(3, 14));
+        assert!(okio_hints[0].padding_left);
+        assert!(okio_hints[0].tooltip.as_deref().unwrap().contains("3.19.0"));
+        // Literal GAV path from Batch 1 stays alongside catalog hints.
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.label == "↑ 2.0.0" && h.position.line == 5)
+        );
+    }
+
+    #[test]
+    fn catalog_code_action_edits_the_toml_versions_entry_cross_file() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        save_cache(&cache_with("com.squareup.okio:okio", "3.19.0"));
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n";
+        let read = read_map(&[("/proj/libs.versions.toml", CATALOG_TOML)]);
+        let line2 = Range::new(Position::new(2, 0), Position::new(2, 0));
+        let actions = code_actions_for_module("/proj/module.yaml", text, line2, &read);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0].title, "Upgrade to 3.19.0");
+        assert_eq!(actions[0].edits.len(), 1);
+        assert_eq!(actions[0].edits[0].0, "/proj/libs.versions.toml");
+        let edit = &actions[0].edits[0].1[0];
+        assert_eq!(edit.range.start, Position::new(1, 8));
+        assert_eq!(edit.range.end, Position::new(1, 13));
+        assert_eq!(edit.text, "3.19.0");
+        // Cursor on another line -> no action.
+        let line1 = Range::new(Position::new(1, 0), Position::new(1, 0));
+        assert!(code_actions_for_module("/proj/module.yaml", text, line1, &read).is_empty());
+    }
+
+    #[test]
+    fn catalog_provider_code_actions_and_hints_wire_through_main() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n";
+        mock.add_file("/proj/module.yaml", text);
+        mock.add_file("/proj/libs.versions.toml", CATALOG_TOML);
+        save_cache(&cache_with("com.squareup.okio:okio", "3.19.0"));
+        let mut m = crate::Main::default();
+        let doc = openidea_plugin::providers::Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        use openidea_plugin::providers::Providers as _;
+        let actions = m.code_actions(&doc, Range::new(Position::new(2, 0), Position::new(2, 0)));
+        let upgrade = actions
+            .iter()
+            .find(|a| a.title == "Upgrade to 3.19.0")
+            .expect("catalog quick fix");
+        assert_eq!(upgrade.edits[0].0, "/proj/libs.versions.toml");
+        use openidea_plugin::inlay_hints::InlayHints as _;
+        let hints = m.inlay_hints(&doc, Range::new(Position::new(0, 0), Position::new(3, 0)));
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.label == "↑ 3.19.0" && h.position.line == 2),
+            "{hints:?}"
+        );
+        assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn catalog_upgrade_confirm_body_lists_keys_and_affected_modules_note() {
+        let body = catalog_upgrade_confirm_body(
+            &[
+                ("okio".into(), "3.19.0".into()),
+                ("coil".into(), "3.7.0".into()),
+            ],
+            "/proj/libs.versions.toml",
+        );
+        assert!(body.contains("okio → 3.19.0"), "{body}");
+        assert!(body.contains("coil → 3.7.0"), "{body}");
+        assert!(body.contains("libs.versions.toml"), "{body}");
+        assert!(body.contains("All modules that reference a key"), "{body}");
+    }
+
+    #[test]
+    fn upgrade_command_confirms_catalog_edits_and_cancel_leaves_everything_unchanged() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let module =
+            "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $libs.okio\n  - g:a:1.0.0\n";
+        let toml = "[versions]\nokio = \"3.9.0\"\ng = \"1.0.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\na = { module = \"g:a\", version.ref = \"g\" }\n";
+        mock.add_file("/proj/module.yaml", module);
+        mock.add_file("/proj/libs.versions.toml", toml);
+        let mut cache = cache_with("com.squareup.okio:okio", "3.19.0");
+        cache.insert("g:a".into(), info(Some("2.0.0"), 100));
+        save_cache(&cache);
+        let project = mock.invocation().project().expect("project");
+
+        // Cancel: no file is written, including the literal GAV line.
+        mock.answer_next_prompt(None);
+        let result = upgrade_command(&mock.invocation(), Some("/proj/module.yaml")).expect("ok");
+        assert!(result.is_none());
+        assert_eq!(project.read_file("/proj/module.yaml").unwrap(), module);
+        assert_eq!(project.read_file("/proj/libs.versions.toml").unwrap(), toml);
+        assert!(mock.notifications().is_empty());
+
+        // Confirm: the toml version entries and the literal GAV line update;
+        // two references sharing one version key write the entry once.
+        mock.answer_next_prompt(Some(&["ok"]));
+        let result = upgrade_command(&mock.invocation(), Some("/proj/module.yaml")).expect("ok");
+        let message = result.expect("message");
+        assert_eq!(
+            message,
+            "Upgraded 3 outdated dependencies in /proj/module.yaml"
+        );
+        assert_eq!(
+            project.read_file("/proj/libs.versions.toml").unwrap(),
+            "[versions]\nokio = \"3.19.0\"\ng = \"1.0.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\na = { module = \"g:a\", version.ref = \"g\" }\n",
+            "each [versions] entry is edited exactly once; literal GAVs do not touch unrelated toml keys"
+        );
+        assert_eq!(
+            project.read_file("/proj/module.yaml").unwrap(),
+            "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $libs.okio\n  - g:a:2.0.0\n"
+        );
+        assert_eq!(mock.notifications().len(), 1);
+    }
+
+    #[test]
+    fn auto_check_catalog_only_module_yaml_notifies_with_counts() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $libs.okio\n",
+        );
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n",
+        );
+        save_cache(&fresh_cache_with("com.squareup.okio:okio", "3.19.0"));
+        let project = mock.invocation().project().expect("project");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            notes[0].body,
+            "2 outdated dependencies: com.squareup.okio:okio (↑3.19.0)"
+        );
+        assert!(mock.requests().is_empty(), "fresh cache needs no network");
+    }
+
+    #[test]
+    fn project_scan_status_and_notification_count_include_catalog_refs() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "storage", "net:api.klibs.io"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $libs.okio\n",
+        );
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n",
+        );
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("3.19.0", Some(2)), ("3.9.0", Some(1))]).into_bytes(),
+            })
+        });
+        let mut state = NotifyState::default();
+        let result = check_updates_command(&mock.invocation(), None, true, true, &mut state)
+            .expect("command ok");
+        // Two module.yaml catalog refs + the toml [versions] entry itself.
+        assert_eq!(
+            result.as_deref(),
+            Some("3 outdated dependencies: com.squareup.okio:okio (↑3.19.0)")
+        );
+        assert_eq!(
+            mock.status_items()
+                .get(STATUS_ITEM_ID)
+                .map(|i| i.text.as_str()),
+            Some("⚠ 3"),
+            "status bar count includes catalog references"
+        );
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].body,
+            "3 outdated dependencies: com.squareup.okio:okio (↑3.19.0)"
+        );
+    }
+
+    #[test]
+    fn file_open_event_arms_auto_check_for_catalog_only_module_yaml() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "events"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - $libs.okio\n",
+        );
+        mock.add_file(
+            "/proj/libs.versions.toml",
+            "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n",
+        );
+        save_cache(&fresh_cache_with("com.squareup.okio:okio", "3.19.0"));
+        let mut m = crate::Main::default();
+        use openidea_plugin::Plugin as _;
+        let open = openidea_plugin::Event::FileOpened("/proj/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        assert_eq!(
+            mock.timers().get(OUTDATED_TIMER_ID),
+            Some(&OUTDATED_DEBOUNCE_MS),
+            "catalog-only module.yaml arms the debounced check"
+        );
+        let ev = mock.fire_timer(OUTDATED_TIMER_ID).expect("timer fired");
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            notes[0].body,
+            "1 outdated dependency: com.squareup.okio:okio (↑3.19.0)"
+        );
     }
 
     #[test]
