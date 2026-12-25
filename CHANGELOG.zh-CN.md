@@ -9,6 +9,10 @@
 
 - **依赖版本过期提示与一键升级**——`module.yaml` 的依赖坐标或 catalog 引用（`$libs.…` / `$catalog.…`，经工程 `libs.versions.toml` 解析）以及 `libs.versions.toml` 的 `[versions]` 段里，比最新稳定版旧的版本现在会在版本或引用后显示行内提示 `↑ x.y.z`；同一 catalog key 被多行引用时每行都显示提示，解析不到带版本 TOML 库条目的引用静默跳过。把光标放在该行按 Alt+Enter 可选择 **Upgrade to x.y.z**（catalog 引用会更新 `libs.versions.toml` 中对应的 `[versions]` 条目），也可以从右键菜单或命令面板执行 **Kotlin Toolchain: Upgrade Outdated Dependencies**，一次升级当前文件的全部过期项。从 `module.yaml` 升级 catalog 引用前会先弹出确认框，列出要改的 version keys（`okio → 3.19.0`）并说明会影响所有引用该 key 的模块，取消则所有文件保持不变。状态栏与通知里的过期计数包含 `module.yaml` 中的 catalog 引用（通知文字仍按模块去重）。新增的状态栏常驻项 **Dependencies** 点击后会扫描全项目，并显示过期数量（`⚠ N`）或没有过期时的中性状态。点击状态栏或执行检查命令时还会弹出一条简短通知，列出过期总数和最多三个过期模块，全部为最新时给出确认；打开、聚焦或保存配置文件时，只有出现此前未提醒过的过期模块才会通知，重复打开同一文件保持安静。检查结果缓存 24 小时；打开、聚焦或保存配置文件时只检查缺失或过期的条目，逐条顺序请求，失败时保持安静。这是本插件自己新增的功能，沿用现有的可选权限 `net:api.klibs.io`。
 
+### 修复
+
+- **`module.yaml` 的 Alt+Enter 快速修复稳定显示**——在 `module.yaml` 里按 Alt+Enter 可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）此前可能因为 IDE 丢弃超时的回答而完全不显示；现在插件生成这些操作时读取的文件大幅减少，能够稳定出现。
+
 ## [0.1.9] - 2026-12-25
 
 ### 新增
