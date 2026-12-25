@@ -320,7 +320,7 @@ required = ["project.read", "project.write", "project.structure", "process:kotli
 # 检索 Kotlin Multiplatform 库并插入项目依赖（code action "Add library from
 # klibs.io…" 与 kt-klibs-search 命令）。仅三类只读 HTTPS 调用
 # （POST /search/projects、GET /project/{owner}/{name}/packages、
-# GET /package/{group}/{artifact}/versions，单请求 2-3s 超时），只在用户
+# GET /package/{group}/{artifact}/versions，单请求 10s 超时），只在用户
 # 主动触发这两条链路时执行，绝不在 completion/diagnostics 等热提供方里
 # 发起。未授权时功能禁用，触发时 notify 提示需在插件权限设置中授权；
 # 搜索结果与写入仅在本机完成，不存缓存、不上传项目内容。
@@ -712,8 +712,8 @@ id = "kt-generate-module-skeleton"
 title = "Kotlin Toolchain: Generate Module Skeleton"
 category = "Kotlin Toolchain"
 
-# klibs.io 库检索（插件自有功能，官方插件/CLI 无对应能力）：输入关键词 →
-# 选库/包/版本（默认最新稳定版）→ 写入当前焦点的 module.yaml 依赖列表或
+# klibs.io 库检索（插件自有功能，官方插件/CLI 无对应能力）：在可搜索选择器
+# 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入当前焦点的 module.yaml 依赖列表或
 # libs.versions.toml 的 [libraries] 段（无焦点时从项目模型列模块弹选）。
 # 需要可选权限 net:api.klibs.io（未授权时仅提示去权限设置授权）。
 [[contributes.commands]]

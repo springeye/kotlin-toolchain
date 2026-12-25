@@ -25,7 +25,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ### 管理工程
 
-- **从 klibs.io 添加依赖库**——这是本插件自己新增的功能（官方插件和 CLI 没有）。把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，或运行 **Kotlin Toolchain: Add Library from klibs.io** 命令。在 klibs.io 上搜索 Kotlin Multiplatform 库，依次选择库（列表会显示描述、平台、最新稳定版、许可证和 star 数）、包（只有一个包时自动选中）和版本（最新稳定版排在第一项）。`module.yaml` 会在光标所在的依赖列表（或第一个依赖列表）末尾追加选中的 `group:artifact:version` 行；`libs.versions.toml` 会在 `[libraries]` 段追加一条 `name = { module = "group:artifact", version = "x.y.z" }`，并在通知里提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。module.yaml 场景会自动按当前模块的平台过滤；命令里也可以选择平台筛选或沿用模块平台。该功能需要可选权限 `net:api.klibs.io`：未授权时功能禁用，并提示去插件权限设置中授权；搜索失败会弹出通知（附 **Open klibs.io** 按钮），不会阻塞编辑器。
+- **从 klibs.io 添加依赖库**——这是本插件自己新增的功能（官方插件和 CLI 没有）。把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，或运行 **Kotlin Toolchain: Add Library from klibs.io** 命令。会打开一个可搜索的选择器：输入至少两个字符即可实时搜索 klibs.io，条目会显示描述、平台、最新稳定版、许可证和 star 数，还可以继续加载后面的结果页。依次选择库、包（只有一个包时自动选中）和版本（最新稳定版排在第一项）。`module.yaml` 会在光标所在的依赖列表（或第一个依赖列表）末尾追加选中的 `group:artifact:version` 行；`libs.versions.toml` 会在 `[libraries]` 段追加一条 `name = { module = "group:artifact", version = "x.y.z" }`，并在通知里提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。module.yaml 场景会自动按当前模块的平台过滤；命令里也可以选择平台筛选或沿用模块平台。该功能需要可选权限 `net:api.klibs.io`：搜索失败会留在选择器里提示，方便修改关键词重试（未授权时提示去插件权限设置中授权）；选定库之后的失败会弹出通知（附 **Open klibs.io** 按钮），不会阻塞编辑器。
 - **Kotlin Modules 工具窗**——一览工程的模块树。
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示
   `module.yaml (<模块名>)`（例如 `module.yaml (app)`），一眼区分各模块；
