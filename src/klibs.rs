@@ -20,9 +20,12 @@
 //! HTTP 200 JSON). Only read-only requests run, and only inside the two
 //! user-triggered entry points above — never in completion, diagnostics or any
 //! background path. Requires the optional `net:api.klibs.io` capability; when
-//! it is not granted the feature is disabled and tells the user where to grant
-//! it. Requests are bounded (10 s each; three sequential requests still fit the
-//! 60 s background budget) and a `tasks.begin` task keeps the call inside it.
+//! it is not granted a search error stays retryable inside the picker (with
+//! grant instructions) instead of closing it. Requests are bounded (10 s each)
+//! and a `tasks.begin` task started before the
+//! search picker opens covers the whole interaction; the host excludes the
+//! time waiting for the user. The searchable picker searches while the user
+//! types and pages results with an opaque cursor (`limit=20` per page).
 //!
 //! The pure helpers (JSON parsing, platform mapping, version selection,
 //! dependency/catalog insertion, entry-name derivation) are unit-tested with
@@ -30,8 +33,8 @@
 
 use openidea_plugin::providers::{CodeAction, Document};
 use openidea_plugin::{
-    Error, HttpRequest, Invocation, NotificationAction, NotificationLevel, PickItem, Position,
-    Range, StatusItem, TextEdit, host,
+    Error, HttpRequest, Invocation, NotificationAction, NotificationLevel, PickItem, PickPage,
+    Position, Range, StatusItem, TextEdit, host,
 };
 use std::collections::BTreeMap;
 
@@ -64,8 +67,18 @@ const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
 /// inside the 60 s task budget.
 const REQUEST_TIMEOUT_MS: u32 = 10_000;
 
-/// Search page size (one page is enough for the picker).
+/// Search page size (the searchable picker loads further pages on demand).
 const SEARCH_LIMIT: u32 = 20;
+
+/// Shorter queries (after trimming) return an empty page without a request.
+const SEARCH_MIN_QUERY_CHARS: usize = 2;
+
+/// Title of the integrated search-and-select library picker.
+const SEARCH_TITLE: &str = "klibs.io: search Kotlin Multiplatform libraries";
+
+/// Prefix of the opaque continuation cursor passed back by the picker for
+/// "Load more"; the payload is the 1-based page number of the next page.
+const SEARCH_CURSOR_PREFIX: &str = "page:";
 
 /// Sanity cap for a response body (the API's largest list is well below it).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1222,14 +1235,16 @@ pub fn notify_failure(err: &KlibsError) {
 
 // -------------------------------------------------------- API operations ---
 
-/// `POST /search/projects` for one query page.
+/// `POST /search/projects` for one 1-based query page.
 pub fn search_projects(
     client: &dyn HttpClient,
     query: &str,
     filters: &TargetGroupFilters,
+    page: u32,
 ) -> KResult<Vec<ProjectSearchResult>> {
+    let page = page.max(1);
     let body = search_request_body(query, filters).to_string();
-    let path = format!("/search/projects?page=1&limit={SEARCH_LIMIT}");
+    let path = format!("/search/projects?page={page}&limit={SEARCH_LIMIT}");
     let bytes = api_call(client, "POST", &path, Some(&body))?;
     parse_body(bytes, parse_project_search)
 }
@@ -1280,25 +1295,94 @@ pub enum LibraryChoice {
     Cancelled,
 }
 
-fn find_project<'a>(
-    projects: &'a [ProjectSearchResult],
-    key: &str,
-) -> Option<&'a ProjectSearchResult> {
-    let idx: usize = key.strip_prefix("p:")?.parse().ok()?;
-    projects.get(idx)
-}
-
 fn find_package<'a>(packages: &'a [PackageOverview], key: &str) -> Option<&'a PackageOverview> {
     let idx: usize = key.strip_prefix("pkg:")?.parse().ok()?;
     packages.get(idx)
 }
 
+/// Stable picker key for a project (reused across queries and pages so the
+/// host can merge pages and return the chosen key).
+fn project_key(p: &ProjectSearchResult) -> String {
+    format!("p:{}/{}", p.owner_login, p.name)
+}
+
+fn project_pick_item(p: &ProjectSearchResult) -> PickItem {
+    let label = format!("{} ({})", p.name, p.owner_login);
+    let desc = project_summary(p);
+    let item = PickItem::new(&project_key(p), &label);
+    if desc.is_empty() {
+        item
+    } else {
+        item.description(&desc)
+    }
+}
+
+fn encode_search_cursor(page: u32) -> String {
+    format!("{SEARCH_CURSOR_PREFIX}{page}")
+}
+
+fn decode_search_cursor(cursor: Option<&str>) -> u32 {
+    cursor
+        .and_then(|c| c.strip_prefix(SEARCH_CURSOR_PREFIX))
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|page| *page >= 2)
+        .unwrap_or(1)
+}
+
+/// One searchable-picker lookup: short queries skip the API, a page has at
+/// most [`SEARCH_LIMIT`] items, and its `next` cursor requests the next page.
+fn project_search_page(
+    client: &dyn HttpClient,
+    filters: &TargetGroupFilters,
+    query: &str,
+    cursor: Option<&str>,
+    projects: &mut BTreeMap<String, ProjectSearchResult>,
+) -> KResult<PickPage> {
+    let query = query.trim();
+    if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
+        return Ok(PickPage {
+            items: Vec::new(),
+            next: None,
+        });
+    }
+    let page = decode_search_cursor(cursor);
+    let results = search_projects(client, query, filters, page)?;
+    let has_more = results.len() >= SEARCH_LIMIT as usize;
+    let items = results
+        .iter()
+        .map(|p| {
+            projects.insert(project_key(p), p.clone());
+            project_pick_item(p)
+        })
+        .collect();
+    Ok(PickPage {
+        items,
+        next: has_more.then(|| encode_search_cursor(page.saturating_add(1))),
+    })
+}
+
+/// User-facing retryable message for a failed search picker lookup. The
+/// picker shows it instead of closing so the user can edit the query and
+/// search again.
+fn search_retry_message(err: &KlibsError) -> String {
+    match err {
+        KlibsError::Denied => "klibs.io search needs the optional permission \
+            `net:api.klibs.io`. Grant it in Settings → Plugins → Kotlin Toolchain \
+            (permissions), then search again."
+            .to_string(),
+        other => format!(
+            "klibs.io search failed: {}. Check the text or try again.",
+            clean_text(&other.to_string()).trim_end_matches('.')
+        ),
+    }
+}
+
 /// Shared interactive chain used by both entry points:
-/// search → pick project → fetch packages (auto-select a single package, else
-/// pick) → fetch versions (latest stable first) → pick version.
+/// searchable picker (typing searches klibs.io live, "Load more" pages
+/// through results) → select project → fetch packages (auto-select a single
+/// package, else pick) → fetch versions (latest stable first) → pick version.
 pub fn choose_library(
     client: &dyn HttpClient,
-    query: &str,
     filters: &TargetGroupFilters,
     task: Option<&host::Task>,
 ) -> KResult<LibraryChoice> {
@@ -1312,34 +1396,38 @@ pub fn choose_library(
         "Searching klibs.io…",
         "klibs.io: searching…",
     );
-    let projects = search_projects(client, query, filters)?;
-    if projects.is_empty() {
-        return Err(KlibsError::Empty(format!(
-            "No libraries found on klibs.io for \"{query}\""
-        )));
-    }
-    if task_cancelled(task) {
+    let mut projects: BTreeMap<String, ProjectSearchResult> = BTreeMap::new();
+    let mut cancelled = false;
+    let picked = host::pick_search(SEARCH_TITLE, &[], false, |text, cursor| {
+        if task_cancelled(task) {
+            cancelled = true;
+            return Ok(PickPage {
+                items: Vec::new(),
+                next: None,
+            });
+        }
+        match project_search_page(client, filters, text, cursor, &mut projects) {
+            Ok(page) => Ok(page),
+            Err(KlibsError::Cancelled) => {
+                cancelled = true;
+                Ok(PickPage {
+                    items: Vec::new(),
+                    next: None,
+                })
+            }
+            Err(err) => Err(Error::Failed(search_retry_message(&err))),
+        }
+    })?;
+    if cancelled || task_cancelled(task) {
         return Ok(LibraryChoice::Cancelled);
     }
-    let project_items: Vec<PickItem> = projects
-        .iter()
-        .take(SEARCH_LIMIT as usize)
-        .enumerate()
-        .map(|(i, p)| {
-            let label = format!("{} ({})", p.name, p.owner_login);
-            let desc = project_summary(p);
-            let item = PickItem::new(&format!("p:{i}"), &label);
-            if desc.is_empty() {
-                item
-            } else {
-                item.description(&desc)
-            }
-        })
-        .collect();
-    let Some(project_key) = host::pick("klibs.io: select a library", &project_items)? else {
+    let Some(keys) = picked else {
         return Ok(LibraryChoice::Cancelled);
     };
-    let Some(project) = find_project(&projects, &project_key).cloned() else {
+    let Some(project_key) = keys.into_iter().next() else {
+        return Ok(LibraryChoice::Cancelled);
+    };
+    let Some(project) = projects.get(&project_key).cloned() else {
         return Err(KlibsError::Invalid("unknown library selection".into()));
     };
 
@@ -1469,8 +1557,9 @@ pub fn choose_library(
 /// interactive flow and return the concrete text edit. SDK check: `tasks.begin`
 /// is accepted inside `resolve-code-action` (no interactive gate) and extends
 /// the call from the 5 s command budget to the 60 s background budget, so the
-/// version list is available here too. `ui.pick` / `ui.input` are allowed in
-/// resolve and their waiting time is excluded from the budget.
+/// integrated search picker and the version list are available here too.
+/// `ui.pick` / `ui.pick-search` are allowed in resolve and their waiting time
+/// is excluded from the budget.
 pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAction, Error> {
     let data = action.data.as_deref().unwrap_or("");
     let is_module = data.starts_with(DATA_MODULE_PREFIX);
@@ -1481,14 +1570,6 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     let module_line = data
         .strip_prefix(DATA_MODULE_PREFIX)
         .and_then(|s| s.parse::<u32>().ok());
-    let Some(query) = host::input("Search klibs.io for Kotlin Multiplatform libraries", None)?
-    else {
-        return Ok(no_edit_action(&action));
-    };
-    let query = query.trim().to_string();
-    if query.is_empty() {
-        return Ok(no_edit_action(&action));
-    }
     let filters = if is_module {
         let platforms = crate::module_platforms_of(&doc.text);
         platform_filter_entries(&platforms)
@@ -1499,7 +1580,7 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     let client = NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let selection = match choose_library(&client, &query, &filters, Some(&task)) {
+    let selection = match choose_library(&client, &filters, Some(&task)) {
         Ok(LibraryChoice::Selected(s)) => *s,
         Ok(LibraryChoice::Cancelled) => return Ok(no_edit_action(&action)),
         Err(e) => {
@@ -1665,9 +1746,9 @@ fn resolve_command_target(
     }))
 }
 
-/// `kt-klibs-search` command: optional platform filter → keyword input →
-/// shared klibs.io chain → write the focused `module.yaml` / `libs.versions.toml`
-/// (or a module picked from the project model).
+/// `kt-klibs-search` command: optional platform filter → shared klibs.io chain
+/// (integrated search picker → package → version) → write the focused
+/// `module.yaml` / `libs.versions.toml` (or a module picked from the project model).
 pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match arg.map(str::trim) {
         Some(OPEN_SITE_ARG) => {
@@ -1699,14 +1780,6 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
         "auto" => platform_filter_entries(&module_platforms),
         other => platform_filter_entries(&[other.to_string()]),
     };
-    let Some(query) = host::input("Search klibs.io for Kotlin Multiplatform libraries", None)?
-    else {
-        return Ok(None);
-    };
-    let query = query.trim().to_string();
-    if query.is_empty() {
-        return Ok(None);
-    }
     let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
     if task.is_cancelled() {
         return Ok(None);
@@ -1714,7 +1787,7 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
     let client = NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let selection = match choose_library(&client, &query, &filters, Some(&task)) {
+    let selection = match choose_library(&client, &filters, Some(&task)) {
         Ok(LibraryChoice::Selected(s)) => *s,
         Ok(LibraryChoice::Cancelled) => return Ok(None),
         Err(e) => {
@@ -1859,6 +1932,51 @@ mod tests {
       {"id": 3, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.3.5", "targetGroups": {"JVM": ["1.8"]}},
       {"id": 4, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.2.5", "targetGroups": {"JVM": ["1.8"]}}
     ]"#;
+
+    const PAGE2_SEARCH_JSON: &str = r#"[
+      {
+        "id": 77,
+        "name": "later-lib",
+        "description": "Found on the second page",
+        "scmLink": "https://github.com/later/later-lib",
+        "scmStars": 5,
+        "ownerType": "author",
+        "ownerLogin": "later",
+        "licenseName": "MIT",
+        "latestReleaseVersion": "1.0.0",
+        "targetGroups": {"JVM": []},
+        "tags": []
+      }
+    ]"#;
+
+    const SINGLE_PACKAGE_JSON: &str = r#"[
+      {"id": 1, "groupId": "dev.later", "artifactId": "later-lib", "version": "1.0.0", "targetGroups": {}}
+    ]"#;
+
+    const SINGLE_VERSION_JSON: &str = r#"[
+      {"id": 1, "groupId": "dev.later", "artifactId": "later-lib", "version": "1.0.0", "targetGroups": {}}
+    ]"#;
+
+    fn ok_json(body: &str) -> Result<openidea_plugin::HttpResponse, Error> {
+        Ok(openidea_plugin::HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn search_json(count: usize) -> String {
+        let items: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "name": format!("lib{i}"),
+                    "ownerLogin": format!("owner{i}"),
+                })
+            })
+            .collect();
+        serde_json::to_string(&items).expect("serializes")
+    }
 
     #[test]
     fn parses_project_search_fixture_and_maps_platforms() {
@@ -2211,9 +2329,9 @@ mod tests {
                 body,
             })
         });
-        // input keyword, project pick, package pick, version pick.
-        mock.answer_next_prompt(Some(&["ktor"]));
-        mock.answer_next_prompt(Some(&["p:0"]));
+        // Searchable picker query and project pick, package pick, version pick.
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
         mock.answer_next_prompt(Some(&["pkg:0"]));
         mock.answer_next_prompt(Some(&["3.2.5"]));
         let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
@@ -2267,10 +2385,16 @@ mod tests {
             mock.status_items().is_empty(),
             "status bar item is cleared after success"
         );
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|r| r.url == "https://api.klibs.io/search/projects?page=1&limit=20"),
+            "first search page uses limit 20"
+        );
     }
 
     #[test]
-    fn cancelled_input_starts_no_task_and_leaves_no_status_item() {
+    fn closing_the_search_picker_cancels_quietly_and_leaves_no_status_item() {
         let mock = MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
         mock.answer_next_prompt(None);
@@ -2292,10 +2416,14 @@ mod tests {
         .remove(0);
         let resolved = resolve_klibs_action(&doc, action).expect("resolves");
         assert!(resolved.edits.is_empty());
-        assert!(
-            mock.tasks().is_empty(),
-            "task must start only after the input is confirmed"
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1, "task starts before the picker opens");
+        assert_eq!(
+            tasks[0].reports,
+            vec![(0, None, Some("Searching klibs.io…".to_string()))]
         );
+        assert!(tasks[0].ended);
+        assert!(mock.notifications().is_empty());
         assert!(mock.status_items().is_empty());
     }
 
@@ -2328,8 +2456,10 @@ mod tests {
         let mock = MockHost::install().with_capabilities(&["net:api.klibs.io"]);
         let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
         let client = CancellingClient { mock: &mock };
-        let choice = choose_library(&client, "ktor", &Vec::new(), Some(&task))
-            .expect("cancellation is quiet");
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        let choice =
+            choose_library(&client, &Vec::new(), Some(&task)).expect("cancellation is quiet");
         assert!(matches!(choice, LibraryChoice::Cancelled));
         assert!(
             mock.status_items().is_empty(),
@@ -2347,11 +2477,16 @@ mod tests {
 
     #[test]
     fn resolve_reports_missing_permission_without_touching_the_document() {
-        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        let mock = MockHost::install().with_capabilities(&["project.read", "net:api.klibs.io"]);
         mock.set_project_root(Some("/proj"));
-        mock.answer_next_prompt(Some(&["ktor"]));
-        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
-            Err(Error::Denied("net:api.klibs.io".into()))
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            if req.url.contains("/search/projects") {
+                ok_json(PROJECT_SEARCH_JSON)
+            } else {
+                Err(Error::Denied("net:api.klibs.io".into()))
+            }
         });
         let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
         let doc = Document {
@@ -2381,6 +2516,210 @@ mod tests {
         assert_eq!(
             note.actions[0].argument.as_deref(),
             Some("open-permissions")
+        );
+    }
+
+    struct StaticJsonClient<'a> {
+        urls: &'a std::cell::RefCell<Vec<String>>,
+        body: String,
+    }
+
+    impl HttpClient for StaticJsonClient<'_> {
+        fn request(&self, method: &str, url: &str, _body: Option<&str>) -> KResult<RawResponse> {
+            assert_eq!(method, "POST");
+            self.urls.borrow_mut().push(url.to_string());
+            Ok(RawResponse {
+                status: 200,
+                body: self.body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn search_page_skips_short_queries_and_carries_pagination_cursor() {
+        let urls = std::cell::RefCell::new(Vec::new());
+        let client = StaticJsonClient {
+            urls: &urls,
+            body: search_json(SEARCH_LIMIT as usize),
+        };
+        let filters = Vec::new();
+        let mut projects = BTreeMap::new();
+        for short in ["", " a "] {
+            let page = project_search_page(&client, &filters, short, None, &mut projects)
+                .expect("short query is a local empty page");
+            assert!(page.items.is_empty());
+            assert!(page.next.is_none());
+        }
+        assert!(urls.borrow().is_empty(), "short queries do not hit the API");
+
+        let page = project_search_page(&client, &filters, "ktor", None, &mut projects)
+            .expect("first page");
+        assert_eq!(page.items.len(), SEARCH_LIMIT as usize);
+        assert_eq!(page.next.as_deref(), Some("page:2"));
+        assert_eq!(page.items[0].key, "p:owner0/lib0");
+        assert!(projects.contains_key("p:owner0/lib0"));
+        assert_eq!(
+            urls.borrow().as_slice(),
+            ["https://api.klibs.io/search/projects?page=1&limit=20"]
+        );
+
+        let last_page = StaticJsonClient {
+            urls: &urls,
+            body: PAGE2_SEARCH_JSON.to_string(),
+        };
+        let page = project_search_page(&last_page, &filters, "ktor", Some("page:2"), &mut projects)
+            .expect("second page");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].key, "p:later/later-lib");
+        assert!(page.next.is_none(), "a partial page ends pagination");
+        assert!(projects.contains_key("p:later/later-lib"));
+        assert_eq!(
+            urls.borrow().last().map(String::as_str),
+            Some("https://api.klibs.io/search/projects?page=2&limit=20")
+        );
+        // A malformed cursor falls back to the first page.
+        assert_eq!(decode_search_cursor(Some("bogus")), 1);
+        assert_eq!(decode_search_cursor(Some("page:3")), 3);
+    }
+
+    #[test]
+    fn search_failures_map_to_retryable_messages() {
+        let http = search_retry_message(&KlibsError::Http {
+            status: 503,
+            detail: "busy".into(),
+        });
+        assert!(http.contains("HTTP 503: busy"));
+        assert!(http.ends_with("try again."));
+        let denied = search_retry_message(&KlibsError::Denied);
+        assert!(denied.contains("net:api.klibs.io"));
+        assert!(denied.contains("Grant it"));
+    }
+
+    #[test]
+    fn failed_search_query_is_retryable_and_research_succeeds() {
+        let mock = MockHost::install().with_capabilities(&["net:api.klibs.io"]);
+        let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            assert_eq!(req.timeout_ms, Some(REQUEST_TIMEOUT_MS));
+            if req.url.contains("/search/projects") {
+                let body = req.body.as_deref().unwrap_or_default();
+                if String::from_utf8_lossy(body).contains("\"fail\"") {
+                    return Err(Error::Failed("temporary outage".into()));
+                }
+                return ok_json(PROJECT_SEARCH_JSON);
+            }
+            if req.url.ends_with("/project/ktorio/ktor/packages") {
+                return ok_json(PACKAGES_JSON);
+            }
+            if req
+                .url
+                .ends_with("/package/io.ktor/ktor-client-core/versions")
+            {
+                return ok_json(VERSIONS_JSON);
+            }
+            Err(Error::Invalid(format!("unexpected request {}", req.url)))
+        });
+        // First query fails inside the picker; the user edits it and searches again.
+        mock.queue_pick_query("fail", None);
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        mock.answer_next_prompt(Some(&["pkg:0"]));
+        mock.answer_next_prompt(Some(&["3.2.5"]));
+        let client = NetClient {
+            timeout_ms: REQUEST_TIMEOUT_MS,
+        };
+        let choice = choose_library(&client, &Vec::new(), Some(&task)).expect("retry succeeds");
+        let LibraryChoice::Selected(selection) = choice else {
+            panic!("expected a selected library");
+        };
+        assert_eq!(selection.project.name, "ktor");
+        assert_eq!(selection.package.artifact_id, "ktor-client-core");
+        assert_eq!(selection.version, "3.2.5");
+        let searches: Vec<_> = mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.url.contains("/search/projects"))
+            .collect();
+        assert_eq!(searches.len(), 2, "one failed request and one retry");
+        assert!(
+            String::from_utf8_lossy(searches[0].body.as_deref().unwrap_or_default())
+                .contains("\"fail\"")
+        );
+        assert!(
+            String::from_utf8_lossy(searches[1].body.as_deref().unwrap_or_default())
+                .contains("\"ktor\"")
+        );
+        assert!(
+            mock.notifications().is_empty(),
+            "a picker error stays retryable instead of notifying"
+        );
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].reports,
+            vec![
+                (0, None, Some("Searching klibs.io…".to_string())),
+                (
+                    0,
+                    None,
+                    Some("Fetching packages of ktorio/ktor…".to_string())
+                ),
+                (
+                    0,
+                    None,
+                    Some("Fetching versions of io.ktor:ktor-client-core…".to_string())
+                ),
+            ]
+        );
+        assert!(mock.status_items().is_empty());
+    }
+
+    #[test]
+    fn pagination_cursor_loads_next_page_and_resolves_a_later_page_item() {
+        let mock = MockHost::install().with_capabilities(&["net:api.klibs.io"]);
+        let first_page = search_json(SEARCH_LIMIT as usize);
+        mock.on_fetch(move |req: &openidea_plugin::HttpRequest| {
+            if req.url.contains("/search/projects") {
+                if req.url.contains("page=2") {
+                    return ok_json(PAGE2_SEARCH_JSON);
+                }
+                return ok_json(&first_page);
+            }
+            if req.url.ends_with("/project/later/later-lib/packages") {
+                return ok_json(SINGLE_PACKAGE_JSON);
+            }
+            if req.url.ends_with("/package/dev.later/later-lib/versions") {
+                return ok_json(SINGLE_VERSION_JSON);
+            }
+            Err(Error::Invalid(format!("unexpected request {}", req.url)))
+        });
+        mock.queue_pick_query("ktor", None);
+        mock.queue_pick_query("ktor", Some("page:2"));
+        mock.answer_next_prompt(Some(&["p:later/later-lib"]));
+        let client = NetClient {
+            timeout_ms: REQUEST_TIMEOUT_MS,
+        };
+        let choice =
+            choose_library(&client, &Vec::new(), None).expect("selects a second-page item");
+        let LibraryChoice::Selected(selection) = choice else {
+            panic!("expected a selected library");
+        };
+        assert_eq!(selection.project.name, "later-lib");
+        assert_eq!(selection.project.owner_login, "later");
+        assert_eq!(selection.package.group_id, "dev.later");
+        assert_eq!(selection.version, "1.0.0");
+        let search_urls: Vec<String> = mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.url.contains("/search/projects"))
+            .map(|r| r.url)
+            .collect();
+        assert_eq!(
+            search_urls,
+            vec![
+                "https://api.klibs.io/search/projects?page=1&limit=20".to_string(),
+                "https://api.klibs.io/search/projects?page=2&limit=20".to_string(),
+            ]
         );
     }
 }
