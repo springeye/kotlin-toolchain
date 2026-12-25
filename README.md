@@ -123,8 +123,9 @@ Build or download the plugin package and load it in OpenIDEA
 openidea-plugin link .
 ```
 
-The plugin requires an OpenIDEA host with plugin API `^1.24` (0.1.61+); the
-New Project wizard generator additionally needs the 1.24 host runtime.
+The plugin requires an OpenIDEA host with plugin API `^1.26` (0.1.63+);
+OpenIDEA 0.1.62 and older disables the plugin. The New Project wizard
+generator needs the 1.24 host runtime.
 
 ## Building from source
 

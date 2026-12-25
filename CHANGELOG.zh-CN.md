@@ -5,22 +5,21 @@
 
 ## [未发布]
 
+## [0.1.9] - 2026-12-25
+
 ### 新增
 
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，页签不再是一排相同
   的文件名，而是显示 `module.yaml (<模块名>)`（例如 `module.yaml (app)`），
   一眼区分各模块。标题优先取模块的 `pomSettings.name`，未声明时回退模块
   目录名；保存重命名几秒后页签随之更新。悬停页签会显示简短提示，说明这是
-  Kotlin Toolchain 模块配置文件。需要 OpenIDEA 0.1.63 或更高版本。
-- **从 klibs.io 添加依赖库**——现在可以在 IDE 里搜索 klibs.io 上的 Kotlin Multiplatform 库：把光标放在 `module.yaml` 的依赖列表或 `libs.versions.toml` 的 `[libraries]` 段里，选择 **Add library from klibs.io…**，或运行 **Kotlin Toolchain: Add Library from klibs.io** 命令。会打开一个可搜索的选择器：输入关键词即可实时搜索 klibs.io，需要时还能加载更多结果，然后依次选库、包和版本（最新稳定版排在第一项）；`module.yaml` 会多出一行 `group:artifact:version`，`libs.versions.toml` 会追加一条条目，并提示在 `module.yaml` 里引用它的写法。这是本插件自己新增的功能，官方插件和 CLI 没有，需要在插件权限设置里授予可选的 klibs.io 网络权限后才能使用。
+  Kotlin Toolchain 模块配置文件。
+- **从 klibs.io 添加依赖库**——不离开当前文件就能搜索 klibs.io 上的 Kotlin Multiplatform 库。可以从默认快捷键 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`，可在 Settings › Keymap 重新绑定）、`module.yaml` 或 `libs.versions.toml` 编辑器右键菜单、命令 **Kotlin Toolchain: Add Library from klibs.io** 打开搜索，也可以用 **Add library from klibs.io…** 快速操作（Alt+Enter），再点通知里的 **Search klibs.io** 按钮。打开的是一个可搜索选择器：输入即搜 klibs.io、结果实时刷新、按需分页加载更多、搜索失败可在选择器内重试、关闭时静默取消。依次选库、包和版本（最新稳定版排第一项）后自动写入：`module.yaml` 在光标所在的依赖列表（或第一个依赖列表）插入 `group:artifact:version`，`libs.versions.toml` 追加 catalog 条目，并提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。全程状态栏显示进度，搜索可随时取消。这是本插件自己新增的功能（官方插件和 CLI 没有），需要可选权限 `net:api.klibs.io`，可在插件权限设置里授予：未授权时功能禁用并提示去哪里授权；选定库之后的失败会弹出通知（附 **Open klibs.io** 按钮）。
+- **从项目视图生成模块骨架**——右键已有 `module.yaml` 的模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可补齐该模块运行所需的源码文件。支持 JVM 控制台应用、Ktor 服务、Spring Boot 应用、KMP 库、Android 应用、iOS 应用与 Wasm JS 应用，使用与新建项目向导相同的 CLI 0.15.0 模板文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。Ktor、Spring Boot 与 Android 还会把缺失的 settings 和依赖条目补进 `module.yaml`，不改动你已经写好的内容。未声明平台的库模块会创建占位的源码与测试目录，暂不支持的模块类型会给出简短提示。
 
 ### 改进
 
-- **插件基础更新**——插件内部使用的 SDK 基线更新到当前 IDE 版本（API 1.26）。插件现有功能没有任何变化；这次更新是为后续新功能做准备。
-
-### 新增
-
-- **从项目视图生成模块骨架**——右键已有 `module.yaml` 的模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可补齐该模块运行所需的源码文件。支持 JVM 控制台应用、Ktor 服务、Spring Boot 应用、KMP 库、Android 应用、iOS 应用与 Wasm JS 应用，使用与新建项目向导相同的 CLI 0.15.0 模板文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。Ktor、Spring Boot 与 Android 还会把缺失的 settings 和依赖条目补进 `module.yaml`，不改动你已经写好的内容。未声明平台的库模块会创建占位的源码与测试目录，暂不支持的模块类型会给出简短提示。
+- **插件基础更新**——插件内部使用的 SDK 基线更新到当前 IDE 版本（API 1.26），插件现在需要 OpenIDEA 0.1.63 或更高版本（0.1.62 及以下版本的宿主会禁用本插件）。插件现有功能没有任何变化；这次更新是为后续新功能做准备。
 
 ## [0.1.8] - 2026-12-22
 
