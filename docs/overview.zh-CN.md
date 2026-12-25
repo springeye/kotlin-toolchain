@@ -49,8 +49,8 @@
 
 - **行内提示与快速修复**：`module.yaml` 字面 `group:artifact:version` 依赖坐标和 `libs.versions.toml` `[versions]` 条目若低于最新稳定版，会在版本后显示 `↑ x.y.z`。把光标放在该行，按 Alt+Enter 选择 **Upgrade to x.y.z**。当前版本本身是预发布版、等于最新稳定版或已经更新时不显示任何提示；不会往 Problems 面板添加诊断。
 - **批量升级**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。
-- **状态栏与手动检查**：点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示 `⚠ N` 或中性状态。**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。
-- **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；失败保持安静且不留下状态。补全、诊断、inlay 提示与 quick fix 只读缓存。需要 `net:api.klibs.io`。
+- **状态栏与手动检查**：点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示 `⚠ N` 或中性状态。**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。两种手动检查都会弹出简短通知，列出过期总数和最多三个过期模块，全部为最新时显示确认。
+- **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；仅在出现此前未提醒过的过期模块时通知，重复打开同一文件保持安静；失败保持安静且不留下状态。补全、诊断、inlay 提示与 quick fix 只读缓存。需要 `net:api.klibs.io`。
 
 ## 诊断与 quick fix
 

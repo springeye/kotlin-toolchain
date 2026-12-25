@@ -151,6 +151,9 @@ pub struct Main {
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
     /// Config file waiting for the debounced automatic outdated-dependency check.
     pending_update_check: Option<String>,
+    /// Modules already reminded by outdated-dependency notifications in this
+    /// plugin process (automatic-check dedupe).
+    outdated_notify: outdated::NotifyState,
 }
 
 /// Editor tab titles (API 1.26): the host asks only for files matching the
@@ -2148,7 +2151,7 @@ impl Plugin for Main {
                     if let Some(path) = self.pending_update_check.take()
                         && let Some(project) = host::project_of(&path)
                     {
-                        outdated::auto_check_file(&project, &path);
+                        outdated::auto_check_file(&project, &path, &mut self.outdated_notify);
                     }
                 }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
@@ -2345,10 +2348,10 @@ impl Plugin for Main {
             "kt-sync-structure" => projectstructure::sync_command(ctx),
             klibs::COMMAND_ID => klibs::klibs_search_command(ctx, arg),
             outdated::COMMAND_CHECK_ID => {
-                outdated::check_updates_command(ctx, arg, false, true, false)
+                outdated::check_updates_command(ctx, arg, false, false, &mut self.outdated_notify)
             }
             outdated::COMMAND_CHECK_ALL_ID => {
-                outdated::check_updates_command(ctx, arg, true, false, true)
+                outdated::check_updates_command(ctx, arg, true, true, &mut self.outdated_notify)
             }
             outdated::COMMAND_UPGRADE_ID => outdated::upgrade_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),

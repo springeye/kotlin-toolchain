@@ -12,7 +12,11 @@
 //! - a batch command + editor context-menu entry to upgrade every outdated
 //!   entry in the current file;
 //! - a status bar item whose click scans the whole project and shows the
-//!   outdated count.
+//!   outdated count;
+//! - a lightweight notification after a scan finds outdated entries. Manual
+//!   checks (command / status bar) notify every time and confirm when
+//!   everything is current; automatic checks (file opened/focused/saved) only
+//!   notify for modules not yet reminded in this plugin process.
 //!
 //! Network discipline:
 //! - Comparison results are cached in host storage (`UpdateCache`) with a
@@ -34,7 +38,7 @@ use openidea_plugin::{
     Error, Invocation, NotificationLevel, Position, Project, Range, StatusItem, TextEdit,
 };
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ------------------------------------------------------------- constants ---
@@ -129,6 +133,9 @@ pub struct VersionRef {
 pub struct ScanSummary {
     /// Number of outdated occurrences in the scanned files.
     pub outdated: usize,
+    /// Distinct outdated modules (`group:artifact`, latest stable version) in
+    /// scan order, used for the summary notification.
+    pub outdated_items: Vec<(String, String)>,
     /// Number of dependency config files scanned.
     pub files_scanned: usize,
     /// Number of modules that needed a network lookup (fresh or forced).
@@ -136,6 +143,70 @@ pub struct ScanSummary {
     /// Number of modules whose lookup succeeded and updated the cache.
     pub modules_updated: usize,
 }
+
+/// In-process dedupe for automatic-check notifications: modules already
+/// reminded since the plugin process started. A process restart may remind
+/// once more, which is acceptable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotifyState {
+    notified_modules: BTreeSet<String>,
+}
+
+impl NotifyState {
+    /// Automatic channel: true when the scan has outdated modules and at least
+    /// one of them was never reminded before (covers the first 0 -> N case).
+    /// Remembers the current modules when returning true.
+    pub fn should_notify_auto(&mut self, items: &[(String, String)]) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let has_new = items
+            .iter()
+            .any(|(module, _)| !self.notified_modules.contains(module));
+        if !has_new {
+            return false;
+        }
+        for (module, _) in items {
+            self.notified_modules.insert(module.clone());
+        }
+        true
+    }
+
+    /// Records modules shown by a manual/status-bar notification so a later
+    /// automatic check does not repeat the same reminder.
+    pub fn record_notified(&mut self, items: &[(String, String)]) {
+        for (module, _) in items {
+            self.notified_modules.insert(module.clone());
+        }
+    }
+}
+
+/// Notification body for outdated dependencies: total count plus up to three
+/// modules with their latest stable versions (`…` when truncated).
+pub fn format_outdated_notification(outdated: usize, items: &[(String, String)]) -> String {
+    let noun = if outdated == 1 {
+        "dependency"
+    } else {
+        "dependencies"
+    };
+    let mut message = format!("{outdated} outdated {noun}");
+    if items.is_empty() {
+        return message;
+    }
+    let listed: Vec<String> = items
+        .iter()
+        .take(3)
+        .map(|(module, latest)| format!("{module} (↑{latest})"))
+        .collect();
+    message.push_str(": ");
+    message.push_str(&listed.join(", "));
+    if items.len() > 3 {
+        message.push_str(", …");
+    }
+    message
+}
+
+const NOTIFICATION_TITLE: &str = "Kotlin Toolchain";
 
 pub type KResult<T> = klibs::KResult<T>;
 
@@ -777,9 +848,17 @@ pub fn check_files(
         }
     }
     let mut outdated = 0usize;
+    let mut outdated_items: Vec<(String, String)> = Vec::new();
     for (path, refs) in &per_file {
-        let n = outdated_refs(refs, &cache).len();
+        let found = outdated_refs(refs, &cache);
+        let n = found.len();
         outdated += n;
+        for (r, latest) in found {
+            let module = r.module.unwrap_or_else(|| r.label.clone());
+            if !outdated_items.iter().any(|(m, _)| m == &module) {
+                outdated_items.push((module, latest));
+            }
+        }
         eprintln!(
             "[kc-outdated] scan file={path} refs={} modules={} outdated={n}",
             refs.len(),
@@ -793,6 +872,7 @@ pub fn check_files(
     );
     ScanSummary {
         outdated,
+        outdated_items,
         files_scanned,
         modules_checked: modules.len(),
         modules_updated,
@@ -800,8 +880,10 @@ pub fn check_files(
 }
 
 /// Automatic channel: check the uncached/expired modules of one config file
-/// quietly (no notification, no status bar change, failures silent).
-pub fn auto_check_file(project: &Project, path: &str) {
+/// (no status bar change, failures silent). Sends one summary notification
+/// only when the scan has newly outdated modules not yet reminded in this
+/// process; repeated opens of the same outdated file stay quiet.
+pub fn auto_check_file(project: &Project, path: &str, notify_state: &mut NotifyState) {
     let Some(kind) = config_kind(path) else {
         return;
     };
@@ -817,7 +899,16 @@ pub fn auto_check_file(project: &Project, path: &str) {
     let client = klibs::NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let _summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0));
+    let summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0));
+    if notify_state.should_notify_auto(&summary.outdated_items) {
+        let body = format_outdated_notification(summary.outdated, &summary.outdated_items);
+        eprintln!(
+            "[kc-outdated] notify kind=auto outdated={} modules={}",
+            summary.outdated,
+            summary.outdated_items.len()
+        );
+        host::notify(NotificationLevel::Info, NOTIFICATION_TITLE, &body);
+    }
 }
 
 /// Publishes the project scan result in the status bar (keeping the click
@@ -878,12 +969,16 @@ fn project_update_files(project: &Project) -> Vec<(String, String)> {
 /// - `always_project` or arg `project`: scan the whole project;
 /// - an `arg` naming a config file, else the focused config editor: that file;
 /// - otherwise: the whole project.
+///
+/// Manual/status-bar channel: always notifies once per scan (summary with the
+/// outdated modules, or a confirmation when everything is up to date) and
+/// records shown modules in `notify_state`.
 pub fn check_updates_command(
     ctx: &Invocation,
     arg: Option<&str>,
     always_project: bool,
-    notify: bool,
     update_status: bool,
+    notify_state: &mut NotifyState,
 ) -> Result<Option<String>, Error> {
     let project = ctx
         .project()
@@ -924,11 +1019,18 @@ pub fn check_updates_command(
     } else if summary.outdated == 0 {
         "All dependencies are up to date".to_string()
     } else {
-        format!("{} outdated dependencies found", summary.outdated)
+        format_outdated_notification(summary.outdated, &summary.outdated_items)
     };
-    if notify {
-        host::notify(NotificationLevel::Info, "Kotlin Toolchain", &message);
+    if summary.outdated > 0 {
+        notify_state.record_notified(&summary.outdated_items);
     }
+    host::notify(NotificationLevel::Info, NOTIFICATION_TITLE, &message);
+    eprintln!(
+        "[kc-outdated] notify kind=manual outdated={} modules={} files={}",
+        summary.outdated,
+        summary.outdated_items.len(),
+        summary.files_scanned
+    );
     Ok(Some(message))
 }
 
@@ -1245,6 +1347,63 @@ mod tests {
         assert!(!cache_is_fresh(&entry, 1_000 + CACHE_TTL_MS + 1));
         // Future timestamps (clock skew) count as fresh.
         assert!(cache_is_fresh(&entry, 500));
+    }
+
+    #[test]
+    fn format_outdated_notification_lists_up_to_three_modules() {
+        let items = vec![
+            ("com.squareup.okio:okio".to_string(), "3.19.0".to_string()),
+            (
+                "io.coil-kt.coil3:coil-compose".to_string(),
+                "3.7.0".to_string(),
+            ),
+            (
+                "org.jetbrains.kotlinx:kotlinx-datetime".to_string(),
+                "0.9.1".to_string(),
+            ),
+            ("g:fourth".to_string(), "4.0.0".to_string()),
+        ];
+        assert_eq!(
+            format_outdated_notification(3, &items[..3]),
+            "3 outdated dependencies: com.squareup.okio:okio (↑3.19.0), io.coil-kt.coil3:coil-compose (↑3.7.0), org.jetbrains.kotlinx:kotlinx-datetime (↑0.9.1)"
+        );
+        assert_eq!(
+            format_outdated_notification(4, &items),
+            "4 outdated dependencies: com.squareup.okio:okio (↑3.19.0), io.coil-kt.coil3:coil-compose (↑3.7.0), org.jetbrains.kotlinx:kotlinx-datetime (↑0.9.1), …"
+        );
+        assert_eq!(
+            format_outdated_notification(1, &items[..1]),
+            "1 outdated dependency: com.squareup.okio:okio (↑3.19.0)"
+        );
+        assert_eq!(
+            format_outdated_notification(0, &[]),
+            "0 outdated dependencies"
+        );
+    }
+
+    #[test]
+    fn auto_notify_state_notifies_first_then_only_new_modules() {
+        let mut state = NotifyState::default();
+        assert!(!state.should_notify_auto(&[]));
+        let a = vec![("g:a".to_string(), "2.0.0".to_string())];
+        let ab = vec![
+            ("g:a".to_string(), "2.0.0".to_string()),
+            ("g:b".to_string(), "3.0.0".to_string()),
+        ];
+        assert!(state.should_notify_auto(&a), "first 0 -> N notifies");
+        assert!(!state.should_notify_auto(&a), "repeat stays quiet");
+        assert!(state.should_notify_auto(&ab), "new module notifies");
+        assert!(!state.should_notify_auto(&ab));
+        assert!(
+            !state.should_notify_auto(&a),
+            "already-reminded module stays quiet"
+        );
+        let mut manual_state = NotifyState::default();
+        manual_state.record_notified(&a);
+        assert!(
+            !manual_state.should_notify_auto(&a),
+            "manual reminder suppresses the automatic one"
+        );
     }
 
     #[test]
@@ -1581,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_check_is_quiet_and_only_fetches_missing_modules() {
+    fn auto_check_fetches_missing_modules_and_notifies_once_per_outdated_set() {
         let mock =
             MockHost::install().with_capabilities(&["project.read", "storage", "net:api.klibs.io"]);
         mock.set_project_root(Some("/proj"));
@@ -1600,9 +1759,16 @@ mod tests {
             })
         });
         let project = mock.invocation().project().expect("project");
-        auto_check_file(&project, "/proj/module.yaml");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
         assert_eq!(*calls.borrow(), 1, "fresh cache entry is not refetched");
-        assert!(mock.notifications().is_empty(), "automatic check is silent");
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "first 0 -> N transition notifies once");
+        assert_eq!(notes[0].title, "Kotlin Toolchain");
+        assert_eq!(
+            notes[0].body,
+            "2 outdated dependencies: g:a (↑1.5.0), g:cached (↑2.0.0)"
+        );
         assert!(
             mock.status_items().is_empty(),
             "no status bar update from auto path"
@@ -1612,9 +1778,10 @@ mod tests {
             cache.get("g:a").and_then(|e| e.latest_stable.as_deref()),
             Some("1.5.0")
         );
-        // Second call: all entries fresh → no network at all.
-        auto_check_file(&project, "/proj/module.yaml");
+        // Second call: all entries fresh → no network and no repeated note.
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
         assert_eq!(*calls.borrow(), 1);
+        assert_eq!(mock.notifications().len(), 1);
     }
 
     #[test]
@@ -1630,7 +1797,8 @@ mod tests {
             Err(openidea_plugin::Error::Failed("network down".into()))
         });
         let project = mock.invocation().project().expect("project");
-        auto_check_file(&project, "/proj/module.yaml");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
         assert!(mock.notifications().is_empty());
         assert!(mock.notifications_with_actions().is_empty());
         assert!(mock.status_items().is_empty());
@@ -1645,9 +1813,124 @@ mod tests {
         mock.set_project_root(Some("/proj"));
         mock.add_file("/proj/module.yaml", "product: jvm/app\n");
         let project = mock.invocation().project().expect("project");
-        auto_check_file(&project, "/proj/module.yaml");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
         assert!(mock.requests().is_empty());
         assert!(mock.tasks().is_empty());
+        assert!(mock.notifications().is_empty());
+    }
+
+    #[test]
+    fn auto_check_notifies_again_only_when_a_new_module_is_outdated() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        save_cache(&fresh_cache_with("g:a", "2.0.0"));
+        let project = mock.invocation().project().expect("project");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(mock.notifications().len(), 1);
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(mock.notifications().len(), 1, "same set is not repeated");
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n  - g:b:1.0.0\n",
+        );
+        let mut cache = fresh_cache_with("g:a", "2.0.0");
+        cache.insert("g:b".into(), info(Some("3.0.0"), unix_ms().unwrap_or(0)));
+        save_cache(&cache);
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 2, "new module triggers one summary");
+        assert_eq!(
+            notes[1].body,
+            "2 outdated dependencies: g:a (↑2.0.0), g:b (↑3.0.0)"
+        );
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(mock.notifications().len(), 2);
+    }
+
+    #[test]
+    fn auto_check_does_not_notify_when_nothing_is_outdated() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n",
+        );
+        save_cache(&fresh_cache_with("g:a", "2.0.0"));
+        let project = mock.invocation().project().expect("project");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert!(mock.notifications().is_empty());
+    }
+
+    #[test]
+    fn manual_check_notifies_every_scan_and_confirms_when_up_to_date() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
+            })
+        });
+        let mut state = NotifyState::default();
+        let first = check_updates_command(&mock.invocation(), None, false, false, &mut state)
+            .expect("command ok");
+        assert_eq!(
+            first.as_deref(),
+            Some("1 outdated dependency: g:a (↑2.0.0)")
+        );
+        let second = check_updates_command(&mock.invocation(), None, false, false, &mut state)
+            .expect("command ok");
+        assert_eq!(second, first);
+        assert_eq!(
+            mock.notifications().len(),
+            2,
+            "manual channel notifies on every N > 0 scan"
+        );
+        let project = mock.invocation().project().expect("project");
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(
+            mock.notifications().len(),
+            2,
+            "manual reminder suppresses the automatic one"
+        );
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n",
+        );
+        let up_to_date = check_updates_command(&mock.invocation(), None, false, false, &mut state)
+            .expect("command ok");
+        assert_eq!(
+            up_to_date.as_deref(),
+            Some("All dependencies are up to date")
+        );
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[2].body, "All dependencies are up to date");
+        // A fresh process (empty dedupe state) reminds again on automatic check.
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        let mut fresh = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut fresh);
+        assert_eq!(mock.notifications().len(), 4);
     }
 
     #[test]
@@ -1678,13 +1961,22 @@ mod tests {
         );
         let ev = mock.fire_timer(OUTDATED_TIMER_ID).expect("timer fired");
         m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
-        assert!(mock.notifications().is_empty());
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "timer-driven check notifies once");
+        assert_eq!(notes[0].body, "1 outdated dependency: g:a (↑2.0.0)");
         assert_eq!(
             load_cache()
                 .get("g:a")
                 .and_then(|e| e.latest_stable.as_deref()),
             Some("2.0.0")
         );
+        // Reopening the same outdated file does not repeat the notification.
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        let ev = mock
+            .fire_timer(OUTDATED_TIMER_ID)
+            .expect("timer fired again");
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        assert_eq!(mock.notifications().len(), 1);
         // A file without dependency references never arms the timer.
         mock.add_file("/proj/plain/module.yaml", "product: jvm/app\n");
         let plain = openidea_plugin::Event::FileOpened("/proj/plain/module.yaml".into());
@@ -1713,9 +2005,13 @@ mod tests {
             })
         });
         mock.open_editor("/proj/module.yaml", "yaml", text, &[(2, 0, 2, 0)]);
-        let result = check_updates_command(&mock.invocation(), None, false, true, false)
+        let mut state = NotifyState::default();
+        let result = check_updates_command(&mock.invocation(), None, false, false, &mut state)
             .expect("command ok");
-        assert_eq!(result.as_deref(), Some("1 outdated dependencies found"));
+        assert_eq!(
+            result.as_deref(),
+            Some("1 outdated dependency: g:a (↑1.2.0)")
+        );
         let cache = load_cache();
         assert_eq!(
             cache.get("g:a").and_then(|e| e.latest_stable.as_deref()),
@@ -1724,7 +2020,8 @@ mod tests {
         );
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].body.contains("1 outdated"));
+        assert_eq!(notes[0].title, "Kotlin Toolchain");
+        assert_eq!(notes[0].body, "1 outdated dependency: g:a (↑1.2.0)");
         assert!(
             mock.status_items().is_empty(),
             "focused-file scan does not update project status"
@@ -1773,9 +2070,13 @@ mod tests {
                 })
             }
         });
-        let result =
-            check_updates_command(&mock.invocation(), None, true, false, true).expect("command ok");
-        assert_eq!(result.as_deref(), Some("2 outdated dependencies found"));
+        let mut state = NotifyState::default();
+        let result = check_updates_command(&mock.invocation(), None, true, true, &mut state)
+            .expect("command ok");
+        assert_eq!(
+            result.as_deref(),
+            Some("2 outdated dependencies: io.ktor:ktor-core (↑3.3.0), g:a (↑2.0.0)")
+        );
         let item = mock
             .status_items()
             .get(STATUS_ITEM_ID)
@@ -1783,12 +2084,14 @@ mod tests {
             .clone();
         assert_eq!(item.text, "⚠ 2");
         assert_eq!(item.command.as_deref(), Some(COMMAND_CHECK_ALL_ID));
-        assert!(
-            mock.notifications().is_empty(),
-            "status bar click stays quiet"
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1, "status bar scan sends one summary");
+        assert_eq!(
+            notes[0].body,
+            "2 outdated dependencies: io.ktor:ktor-core (↑3.3.0), g:a (↑2.0.0)"
         );
         // Update the project files to the latest versions; a second scan with
-        // all modules now up to date shows the neutral state.
+        // all modules now up to date shows the neutral state and confirms it.
         mock.add_file(
             "/proj/module.yaml",
             "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n",
@@ -1801,13 +2104,16 @@ mod tests {
             "/proj/libs.versions.toml",
             "[versions]\nktor = \"3.3.0\"\n\n[libraries]\ncore = { module = \"io.ktor:ktor-core\", version.ref = \"ktor\" }\n",
         );
-        let result =
-            check_updates_command(&mock.invocation(), None, true, false, true).expect("command ok");
+        let result = check_updates_command(&mock.invocation(), None, true, true, &mut state)
+            .expect("command ok");
         assert_eq!(result.as_deref(), Some("All dependencies are up to date"));
         let items = mock.status_items();
         let item = items.get(STATUS_ITEM_ID).expect("status item updated");
         assert_eq!(item.text, STATUS_NEUTRAL_TEXT);
         assert_eq!(item.command.as_deref(), Some(COMMAND_CHECK_ALL_ID));
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 2, "manual up-to-date scan confirms");
+        assert_eq!(notes[1].body, "All dependencies are up to date");
     }
 
     #[test]
@@ -1830,16 +2136,22 @@ mod tests {
                 body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
             })
         });
-        let result =
-            check_updates_command(&mock.invocation(), None, false, true, true).expect("command ok");
-        assert_eq!(result.as_deref(), Some("1 outdated dependencies found"));
+        let mut state = NotifyState::default();
+        let result = check_updates_command(&mock.invocation(), None, false, true, &mut state)
+            .expect("command ok");
+        assert_eq!(
+            result.as_deref(),
+            Some("1 outdated dependency: g:a (↑2.0.0)")
+        );
         assert_eq!(
             mock.status_items()
                 .get(STATUS_ITEM_ID)
                 .map(|i| i.text.as_str()),
             Some("⚠ 1")
         );
-        assert_eq!(mock.notifications().len(), 1);
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "1 outdated dependency: g:a (↑2.0.0)");
     }
 
     #[test]

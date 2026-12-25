@@ -116,11 +116,16 @@ Kotlin Toolchain CLI checks for newer library releases.
   the whole project when clicked and then shows `⚠ N` or a neutral state.
   **Kotlin Toolchain: Check Outdated Dependencies** forces a refresh of the
   focused config file (or the whole project when no config file is focused).
+  Both manual checks send a short notification with the total and up to three
+  outdated modules, or an "all dependencies are up to date" confirmation when
+  nothing is outdated.
 - **Cache and network**: comparison results are cached in `storage` for 24
   hours. Opening, focusing or saving a config file checks only missing or
-  expired entries, one request at a time, in a background task; failures are
-  silent and leave no state behind. Completion, diagnostics, inlay hints and
-  quick fixes only read the cache. Needs `net:api.klibs.io`.
+  expired entries, one request at a time, in a background task; it notifies
+  only when a module not yet reminded appears, so reopening the same file
+  stays quiet. Failures are silent and leave no state behind. Completion,
+  diagnostics, inlay hints and quick fixes only read the cache. Needs
+  `net:api.klibs.io`.
 
 ## Diagnostics & quick fixes
 
