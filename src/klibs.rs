@@ -6,8 +6,11 @@
 //!
 //! 1. a code action ("Add library from klibs.io…") on `module.yaml`
 //!    dependency lists and the `[libraries]` section of `libs.versions.toml`;
-//!    resolve hands the write target to the command as an `insert:<path>[:line]`
-//!    argument so the search picker runs in the command context;
+//!    resolve stashes the write target in host storage and arms a 250 ms
+//!    `klibs-insert` timer so the search picker opens directly from the
+//!    timer's event context (where `ui.pick-search` is allowed). If the host
+//!    still refuses the picker there, a notification with a **Search klibs.io**
+//!    button runs the command with an `insert:<path>[:line]` argument;
 //! 2. the `kt-klibs-search` command, which also works without a focused
 //!    `module.yaml` (it picks a module from the project model).
 //!
@@ -59,10 +62,6 @@ pub const ACTION_TITLE: &str = "Add library from klibs.io…";
 pub const DATA_MODULE_PREFIX: &str = "klibs:module:";
 pub const DATA_TOML_PREFIX: &str = "klibs:toml:";
 
-/// Plugin id used to build the stable command id for `command-runner.execute`
-/// (`plugin.<plugin-id>.<command-id>`).
-pub const PLUGIN_ID: &str = "springeye.kotlin-toolchain";
-
 /// Command arguments used by notification action buttons.
 const OPEN_SITE_ARG: &str = "open-site";
 const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
@@ -70,6 +69,16 @@ const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
 /// Prefix of the launcher argument carrying the file to write (and the cursor
 /// line for `module.yaml`): `insert:<path>[:line]`.
 const INSERT_ARG_PREFIX: &str = "insert:";
+
+/// Host-storage key holding the write target stashed by a resolved code action.
+const PENDING_INSERT_KEY: &str = "klibs.pending-insert";
+
+/// Timer id armed by resolve; its event opens the search picker directly.
+pub const INSERT_TIMER_ID: &str = "klibs-insert";
+
+/// Delay between code-action resolution and the picker (`events.schedule`
+/// minimum, wit `MIN_TIMER_MS` = 250 ms).
+const INSERT_DELAY_MS: u32 = 250;
 
 /// Per-request `net.fetch` timeout, shared by the code-action resolve path and
 /// the command path. Measured slowest klibs.io endpoint (`GET .../versions`)
@@ -1618,29 +1627,19 @@ pub fn choose_library(
 
 // ------------------------------------------------------ code action path ---
 
-/// Stable command id of the plugin's own `kt-klibs-search` command.
-pub fn command_id() -> String {
-    format!("plugin.{PLUGIN_ID}.{COMMAND_ID}")
+fn is_ui_gate_message(message: &str) -> bool {
+    message.contains("can only ask the user from a command or event")
+        || message.contains("requires an invoking window")
 }
 
-fn handoff_unavailable(err: &Error) -> bool {
-    match err {
-        Error::Invalid(message) => {
-            message.contains("can only ask the user from a command or event")
-                || message.contains("requires an invoking window")
-        }
-        _ => false,
-    }
-}
-
-/// Fallback launcher for hosts that refuse `command-runner.execute` while
-/// resolving a code action: show a project notification whose button runs the
-/// command in the window's command context.
-fn notify_launch_fallback(doc: &Document, arg: &str) {
+/// Fallback launcher for hosts where the picker cannot open from the timer
+/// event: show a project notification whose button runs the `kt-klibs-search`
+/// command with the same write target in the window's command context.
+fn notify_launch_fallback(path: &str, arg: &str) {
     let action = NotificationAction::new("Search klibs.io", COMMAND_ID).argument(arg);
     let title = "Kotlin Toolchain";
     let body = "Start the klibs.io library search for this file.";
-    if let Some(project) = host::project_of(&doc.path)
+    if let Some(project) = host::project_of(path)
         && project
             .notify(
                 NotificationLevel::Info,
@@ -1657,10 +1656,45 @@ fn notify_launch_fallback(doc: &Document, arg: &str) {
     }
 }
 
+/// Write target stashed in host storage between code-action resolution and the
+/// `klibs-insert` timer event.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingInsert {
+    path: String,
+    line: Option<u32>,
+}
+
+fn stash_pending_insert(target: &InsertTarget) -> Result<(), Error> {
+    let pending = PendingInsert {
+        path: target.path.clone(),
+        line: target.line,
+    };
+    let json = serde_json::to_string(&pending)
+        .map_err(|e| Error::Invalid(format!("could not encode the klibs target: {e}")))?;
+    host::storage::set(PENDING_INSERT_KEY, &json)?;
+    host::schedule(INSERT_TIMER_ID, INSERT_DELAY_MS)
+}
+
+/// Reads and clears the stashed code-action target.
+fn take_pending_insert() -> Option<InsertTarget> {
+    let raw = host::storage::get(PENDING_INSERT_KEY).ok().flatten()?;
+    let _ = host::storage::delete(PENDING_INSERT_KEY);
+    let pending: PendingInsert = serde_json::from_str(&raw).ok()?;
+    if pending.path.is_empty() {
+        return None;
+    }
+    Some(InsertTarget {
+        path: pending.path.replace('\\', "/"),
+        line: pending.line,
+    })
+}
+
 /// Resolve the lazy "Add library from klibs.io…" code action as a launcher:
-/// hand the write target to the plugin's own `kt-klibs-search` command and
-/// return no edits. The command runs in the window's command context, where
-/// `ui.pick-search` is allowed (unlike code-action resolution).
+/// stash the write target in host storage and arm a 250 ms `klibs-insert`
+/// timer, then return no edits. The timer fires in the plugin's event context,
+/// which carries the resolving window and is interactive, so `ui.pick-search`
+/// is allowed there (unlike code-action resolution, and a forwarded command
+/// needs a window invocation that resolution cannot make).
 pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAction, Error> {
     let data = action.data.as_deref().unwrap_or("");
     let is_module = data.starts_with(DATA_MODULE_PREFIX);
@@ -1671,20 +1705,17 @@ pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAc
     let module_line = data
         .strip_prefix(DATA_MODULE_PREFIX)
         .and_then(|s| s.parse::<u32>().ok());
-    let arg = encode_insert_arg(&doc.path, if is_module { module_line } else { None });
-    match host::execute_command(&command_id(), Some(&arg)) {
-        Ok(_) => Ok(no_edit_action(&action)),
-        Err(e) if handoff_unavailable(&e) => {
-            notify_launch_fallback(doc, &arg);
-            Ok(no_edit_action(&action))
-        }
-        Err(e) => {
-            notify_failure(&KlibsError::Invalid(format!(
-                "could not start klibs.io search: {e}"
-            )));
-            Ok(no_edit_action(&action))
-        }
+    let target = InsertTarget {
+        path: doc.path.replace('\\', "/"),
+        line: if is_module { module_line } else { None },
+    };
+    let arg = encode_insert_arg(&target.path, target.line);
+    if let Err(e) = stash_pending_insert(&target) {
+        let _ = host::storage::delete(PENDING_INSERT_KEY);
+        eprintln!("[kc-klibs] scheduling the insert timer failed: {e}");
+        notify_launch_fallback(&target.path, &arg);
     }
+    Ok(no_edit_action(&action))
 }
 
 // --------------------------------------------------------- command path ----
@@ -1838,7 +1869,8 @@ fn resolve_command_target(
 /// (integrated search picker → package → version) → write the focused
 /// `module.yaml` / `libs.versions.toml` (or a module picked from the project
 /// model). An `insert:<path>[:line]` argument names the write target directly
-/// (used when a code action hands off to this command).
+/// (the editor menu passes it; the fallback notification button after a
+/// rejected timer-context picker also carries it).
 pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let trimmed = arg.map(str::trim);
     match trimmed {
@@ -1883,29 +1915,64 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
     if task.is_cancelled() {
         return Ok(None);
     }
+    match search_and_write(
+        &project,
+        &target,
+        &filters,
+        &task,
+        |client, filters, task| choose_library(client, filters, Some(task)),
+    ) {
+        Ok(result) => Ok(result),
+        Err(FlowFailure::Gate(message)) => {
+            notify_failure(&KlibsError::Invalid(message));
+            Ok(None)
+        }
+        Err(FlowFailure::Klibs(e)) => {
+            notify_failure(&e);
+            Ok(None)
+        }
+    }
+}
+
+/// Failure while running the search flow for one resolved target.
+enum FlowFailure {
+    /// The host refused an interactive prompt (picker gate).
+    Gate(String),
+    Klibs(KlibsError),
+}
+
+/// Runs the shared klibs.io selection chain and writes the chosen dependency to
+/// `target`. The chooser is injected so the timer handler's gate-rejection
+/// fallback is testable with the mock host.
+fn search_and_write(
+    project: &host::Project,
+    target: &Target,
+    filters: &TargetGroupFilters,
+    task: &host::Task,
+    choose: impl FnOnce(&dyn HttpClient, &TargetGroupFilters, &host::Task) -> KResult<LibraryChoice>,
+) -> Result<Option<String>, FlowFailure> {
     let client = NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let selection = match choose_library(&client, &filters, Some(&task)) {
+    let selection = match choose(&client, filters, task) {
         Ok(LibraryChoice::Selected(s)) => *s,
         Ok(LibraryChoice::Cancelled) => return Ok(None),
-        Err(e) => {
-            notify_failure(&e);
-            return Ok(None);
+        Err(KlibsError::Invalid(message)) if is_ui_gate_message(&message) => {
+            return Err(FlowFailure::Gate(message));
         }
+        Err(e) => return Err(FlowFailure::Klibs(e)),
     };
     let Some(coord) = maven_coordinate(
         &selection.package.group_id,
         &selection.package.artifact_id,
         &selection.version,
     ) else {
-        notify_failure(&KlibsError::Invalid(
+        return Err(FlowFailure::Klibs(KlibsError::Invalid(
             "klibs.io returned an invalid Maven coordinate".into(),
-        ));
-        return Ok(None);
+        )));
     };
-    report(Some(&task), "Updating dependency file…");
-    match &target {
+    report(Some(task), "Updating dependency file…");
+    let outcome = match target {
         Target::ModuleYaml {
             path,
             text,
@@ -1913,7 +1980,7 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
         } => {
             let new_text = insert_module_dependency(text, &coord, *cursor_line);
             write_and_notify(
-                &project,
+                project,
                 path,
                 &new_text,
                 &format!("Added {coord} to {path}"),
@@ -1933,9 +2000,67 @@ pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Optio
             let message = format!(
                 "Added {coord} to {path} as '{name}'; reference it as {reference} in module.yaml"
             );
-            write_and_notify(&project, path, &new_text, &message)
+            write_and_notify(project, path, &new_text, &message)
+        }
+    };
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(e) => Err(FlowFailure::Klibs(KlibsError::Invalid(e.to_string()))),
+    }
+}
+
+fn run_pending_insert(
+    ctx: &Invocation,
+    choose: impl FnOnce(&dyn HttpClient, &TargetGroupFilters, &host::Task) -> KResult<LibraryChoice>,
+) -> Option<String> {
+    let insert = take_pending_insert()?;
+    let arg = encode_insert_arg(&insert.path, insert.line);
+    let path = insert.path.clone();
+    let Some(project) = ctx.project() else {
+        eprintln!("[kc-klibs] insert timer fired without a project window");
+        return None;
+    };
+    let target = match resolve_command_target(&project, ctx, Some(insert)) {
+        Ok(Some(target)) => target,
+        Ok(None) => return None,
+        Err(e) => {
+            notify_failure(&KlibsError::Invalid(format!(
+                "could not start klibs.io search: {e}"
+            )));
+            return None;
+        }
+    };
+    let module_platforms = match &target {
+        Target::ModuleYaml { text, .. } => crate::module_platforms_of(text),
+        Target::LibsToml { .. } => Vec::new(),
+    };
+    let filters = platform_filter_entries(&module_platforms);
+    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+    if task.is_cancelled() {
+        return None;
+    }
+    match search_and_write(&project, &target, &filters, &task, choose) {
+        Ok(result) => result,
+        Err(FlowFailure::Gate(_)) => {
+            // The host refused the picker in the timer event context: fall back
+            // to a notification whose button runs the command with the same
+            // write target in the window's command context.
+            notify_launch_fallback(&path, &arg);
+            None
+        }
+        Err(FlowFailure::Klibs(e)) => {
+            notify_failure(&e);
+            None
         }
     }
+}
+
+/// `klibs-insert` timer handler: opens the search picker directly from the
+/// event context armed by [`resolve_klibs_action`].
+pub fn handle_insert_timer(ctx: &Invocation) {
+    let _ = run_pending_insert(ctx, |client, filters, task| {
+        choose_library(client, filters, Some(task))
+    });
 }
 
 fn write_and_notify(
@@ -1962,6 +2087,7 @@ fn write_and_notify(
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{Event, Plugin};
 
     const PROJECT_SEARCH_JSON: &str = r#"[
       {
@@ -2465,14 +2591,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_actions_hand_off_to_the_klibs_command_with_the_write_target() {
-        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let recorded = calls.clone();
-        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
-        mock.on_command(&command_id(), move |arg| {
-            recorded.borrow_mut().push(arg.map(str::to_owned));
-            Ok(Some("started".into()))
-        });
+    fn resolve_actions_stash_the_write_target_and_arm_the_insert_timer() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
 
         let module_text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
         let module_doc = Document {
@@ -2493,6 +2613,15 @@ mod tests {
         let resolved = resolve_klibs_action(&module_doc, module_action).expect("resolves");
         assert!(resolved.edits.is_empty(), "resolution returns no edits");
         assert!(resolved.data.is_none());
+        assert_eq!(mock.timers().get(INSERT_TIMER_ID), Some(&INSERT_DELAY_MS));
+        let stored = mock
+            .storage()
+            .get(PENDING_INSERT_KEY)
+            .cloned()
+            .expect("pending target stashed");
+        let pending: PendingInsert = serde_json::from_str(&stored).expect("valid pending JSON");
+        assert_eq!(pending.path, "/proj/module.yaml");
+        assert_eq!(pending.line, Some(2));
 
         let toml_text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
         let toml_doc = Document {
@@ -2512,28 +2641,25 @@ mod tests {
         .remove(0);
         let resolved = resolve_klibs_action(&toml_doc, toml_action).expect("resolves");
         assert!(resolved.edits.is_empty(), "resolution returns no edits");
+        assert_eq!(mock.timers().get(INSERT_TIMER_ID), Some(&INSERT_DELAY_MS));
+        let stored = mock
+            .storage()
+            .get(PENDING_INSERT_KEY)
+            .cloned()
+            .expect("pending target overwritten");
+        let pending: PendingInsert = serde_json::from_str(&stored).expect("valid pending JSON");
+        assert_eq!(pending.path, "/proj/libs.versions.toml");
+        assert_eq!(pending.line, None);
 
-        assert_eq!(
-            *calls.borrow(),
-            vec![
-                Some("insert:/proj/module.yaml:2".to_string()),
-                Some("insert:/proj/libs.versions.toml".to_string()),
-            ]
-        );
         assert!(mock.requests().is_empty(), "no network request in resolve");
         assert!(mock.tasks().is_empty(), "no task in resolve");
         assert!(mock.notifications().is_empty());
     }
 
     #[test]
-    fn resolve_context_gate_falls_back_to_a_project_launch_notification() {
-        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
+    fn resolve_schedule_failure_falls_back_to_a_project_launch_notification() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
         mock.set_project_root(Some("/proj"));
-        mock.on_command(&command_id(), |_| {
-            Err(Error::Invalid(
-                "can only ask the user from a command or event".into(),
-            ))
-        });
         let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
         let doc = Document {
             path: "/proj/module.yaml".into(),
@@ -2562,40 +2688,7 @@ mod tests {
         );
         assert!(mock.notifications_with_actions().is_empty());
         assert!(mock.notifications().is_empty());
-    }
-
-    #[test]
-    fn resolve_reports_a_failed_handoff_with_the_open_site_action() {
-        let mock = MockHost::install().with_capabilities(&["project.read", "ide.commands"]);
-        mock.set_project_root(Some("/proj"));
-        mock.on_command(&command_id(), |_| {
-            Err(Error::Failed("command failed".into()))
-        });
-        let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
-        let doc = Document {
-            path: "/proj/libs.versions.toml".into(),
-            language: "toml".into(),
-            version: 1,
-            text: text.into(),
-        };
-        let action = code_actions_for_toml(
-            &doc.path,
-            &doc.text,
-            Range {
-                start: Position::new(1, 0),
-                end: Position::new(1, 0),
-            },
-        )
-        .remove(0);
-        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
-        assert!(resolved.edits.is_empty());
-        let note = mock
-            .notifications_with_actions()
-            .into_iter()
-            .find(|n| n.notification.body.contains("command failed"))
-            .expect("failure notification");
-        assert_eq!(note.actions[0].command, COMMAND_ID);
-        assert_eq!(note.actions[0].argument.as_deref(), Some("open-site"));
+        assert!(mock.timers().is_empty());
     }
 
     #[test]
@@ -2756,20 +2849,16 @@ mod tests {
     }
 
     #[test]
-    fn code_action_handoff_runs_command_and_writes_the_target_file() {
-        let mock: &'static MockHost =
-            Box::leak(Box::new(MockHost::install().with_capabilities(&[
-                "project.read",
-                "project.write",
-                "ide.commands",
-                "net:api.klibs.io",
-            ])));
+    fn insert_timer_opens_the_picker_directly_and_writes_the_target_file() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
         mock.set_project_root(Some("/proj"));
         let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
         mock.add_file("/proj/module.yaml", text);
-        mock.on_command(&command_id(), move |arg| {
-            klibs_search_command(&mock.invocation(), arg)
-        });
         mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
             assert!(req.timeout_ms == Some(REQUEST_TIMEOUT_MS));
             let body = if req.method == "POST" && req.url.contains("/search/projects") {
@@ -2790,7 +2879,6 @@ mod tests {
                 body,
             })
         });
-        mock.answer_next_prompt(Some(&["auto"]));
         mock.queue_pick_query("ktor", None);
         mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
         mock.answer_next_prompt(Some(&["pkg:0"]));
@@ -2812,7 +2900,22 @@ mod tests {
         )
         .remove(0);
         let resolved = resolve_klibs_action(&doc, action).expect("resolves");
-        assert!(resolved.edits.is_empty(), "the command performs the write");
+        assert!(
+            resolved.edits.is_empty(),
+            "the timer flow performs the write"
+        );
+        assert_eq!(mock.timers().get(INSERT_TIMER_ID), Some(&INSERT_DELAY_MS));
+
+        let ev = mock
+            .fire_timer(INSERT_TIMER_ID)
+            .expect("insert timer armed");
+        let mut plugin = crate::Main::default();
+        plugin.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+
+        assert!(
+            !mock.storage().contains_key(PENDING_INSERT_KEY),
+            "pending marker is cleared after the flow"
+        );
         let project = mock.invocation().project().expect("project");
         assert_eq!(
             project.read_file("/proj/module.yaml").expect("read"),
@@ -2823,7 +2926,7 @@ mod tests {
                 .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
         }));
         let tasks = mock.tasks();
-        assert_eq!(tasks.len(), 1, "command runs its own task");
+        assert_eq!(tasks.len(), 1, "timer flow has its own task");
         assert_eq!(
             tasks[0].reports,
             vec![
@@ -2841,7 +2944,7 @@ mod tests {
                 (0, None, Some("Updating dependency file…".to_string())),
             ]
         );
-        assert!(tasks[0].ended, "task ends with the command");
+        assert!(tasks[0].ended, "task ends with the timer handler");
         assert!(mock.status_items().is_empty());
         assert!(
             mock.requests()
@@ -2849,6 +2952,109 @@ mod tests {
                 .any(|r| r.url == "https://api.klibs.io/search/projects?page=1&limit=20"),
             "first search page uses limit 20"
         );
+    }
+
+    #[test]
+    fn insert_timer_picker_cancel_clears_the_marker_quietly() {
+        let mock =
+            MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        mock.add_file("/proj/module.yaml", text);
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        resolve_klibs_action(&doc, action).expect("resolves");
+
+        let ev = mock
+            .fire_timer(INSERT_TIMER_ID)
+            .expect("insert timer armed");
+        let mut plugin = crate::Main::default();
+        plugin.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+
+        assert!(
+            !mock.storage().contains_key(PENDING_INSERT_KEY),
+            "closing the picker clears the pending marker"
+        );
+        assert!(mock.notifications().is_empty());
+        assert!(mock.notifications_with_actions().is_empty());
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(project.read_file("/proj/module.yaml").expect("read"), text);
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].reports,
+            vec![(0, None, Some("Searching klibs.io…".to_string()))]
+        );
+        assert!(tasks[0].ended);
+        assert!(mock.status_items().is_empty());
+
+        // A repeated timer firing without a stashed target does nothing.
+        let mut plugin = crate::Main::default();
+        plugin.handle_events(&[Event::Timer(INSERT_TIMER_ID.into())], &mock.invocation());
+        assert_eq!(mock.tasks().len(), 1, "stale timer firing is ignored");
+    }
+
+    #[test]
+    fn insert_timer_picker_gate_rejection_falls_back_to_the_notification_button() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        mock.add_file("/proj/module.yaml", text);
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        resolve_klibs_action(&doc, action).expect("resolves");
+
+        let result = run_pending_insert(&mock.invocation(), |_, _, _| {
+            Err(KlibsError::Invalid(
+                "can only ask the user from a command or event".into(),
+            ))
+        });
+        assert!(result.is_none());
+        assert!(
+            !mock.storage().contains_key(PENDING_INSERT_KEY),
+            "gate rejection clears the pending marker"
+        );
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "/proj");
+        assert_eq!(notes[0].1.actions[0].command, COMMAND_ID);
+        assert_eq!(
+            notes[0].1.actions[0].argument.as_deref(),
+            Some("insert:/proj/module.yaml:2")
+        );
+        assert!(mock.notifications_with_actions().is_empty());
+        assert!(mock.notifications().is_empty());
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(project.read_file("/proj/module.yaml").expect("read"), text);
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].ended);
     }
 
     struct StaticJsonClient<'a> {
