@@ -2,7 +2,7 @@
 
 [OpenIDEA](https://github.com/l0ng-ai/openidea) 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件对声明式构建工程（`project.yaml` / `module.yaml` / `libs.versions.toml`）的编辑体验。CLI 薄壳包装：编译、测试与构建诊断来自 Kotlin Toolchain CLI（`kotlin`）子进程。
 
-需要插件 API `^1.24` 的 OpenIDEA 宿主（v0.1.61+）。插件 id 为 `springeye.kotlin-toolchain`。
+需要插件 API `^1.26` 的 OpenIDEA 宿主（v0.1.63+）；v0.1.62 及以下版本的宿主会禁用本插件。插件 id 为 `springeye.kotlin-toolchain`。
 
 ## 亮点
 

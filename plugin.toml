@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.8"
+version = "0.1.9"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,70 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.9
+
+### English
+- Module files now show which module each tab belongs to: when several
+  `module.yaml` tabs are open, each tab reads `module.yaml (<module>)` (for
+  example `module.yaml (app)`) instead of a row of identical file names. The
+  title follows the module's `pomSettings.name` when declared and falls back
+  to the module folder name; saving a rename updates the tab a couple of
+  seconds later.
+- Add libraries from klibs.io without leaving the IDE — a feature added by
+  this plugin; the official plugin and CLI do not have it. Open it from the
+  default shortcut `Ctrl+Alt+G` (`Meta+Alt+G` on macOS, rebindable in
+  Settings › Keymap), from the editor right-click menu in `module.yaml` or
+  `libs.versions.toml`, from the command palette (**Kotlin Toolchain: Add
+  Library from klibs.io**), or from the **Add library from klibs.io…** quick
+  action, whose notification has a **Search klibs.io** button. A single
+  searchable picker searches klibs.io as you type, refreshes results live,
+  loads more pages on demand, lets you retry inside the picker when a search
+  fails, and cancels quietly when you close it. Pick a library, a package
+  and a version (the latest stable version comes first): `module.yaml` gets
+  the `group:artifact:version` line in the dependency list under the cursor
+  (or the first list), while `libs.versions.toml` gets a new entry and a
+  hint showing the `$libs.…` reference to use. The status bar shows each
+  network step and the search can be cancelled. Needs the new optional
+  `net:api.klibs.io` permission: without it the feature is disabled and
+  tells you where to grant it; failures after choosing a library show a
+  notification with an **Open klibs.io** button.
+- Generate a module skeleton from the project view: right-click a module
+  folder that already has a `module.yaml` and choose **Kotlin Toolchain:
+  Generate Module Skeleton** to fill in the source files the module needs
+  to run. Existing files are never overwritten, and a notification lists
+  what was added or skipped.
+- Plugin foundation: the internal SDK baseline now targets IDE API 1.26.
+  Nothing changes in how existing features work; this keeps the plugin
+  ready for newer IDE features.
+
+Requires OpenIDEA 0.1.63 or newer. OpenIDEA 0.1.62 and older disables this
+plugin.
+
+### 中文
+- 模块文件页签现在能看出属于哪个模块：同时打开多个 `module.yaml` 时，每个
+  页签显示 `module.yaml (<模块名>)`（例如 `module.yaml (app)`），不再是一排
+  相同的文件名。标题优先取模块的 `pomSettings.name`，未声明时回退模块目录
+  名；保存重命名几秒后页签随之更新。
+- 在 IDE 里直接搜索 klibs.io 并添加依赖库——这是本插件自己的功能，官方插件
+  和 CLI 没有。可以从默认快捷键 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`，可在
+  Settings › Keymap 重新绑定）、`module.yaml` 或 `libs.versions.toml` 编辑器
+  右键菜单、命令面板（**Kotlin Toolchain: Add Library from klibs.io**）打开，
+  也可以用 **Add library from klibs.io…** 快速操作，再点通知里的 **Search
+  klibs.io** 按钮。打开的是一个可搜索选择器：输入即搜 klibs.io、结果实时
+  刷新、按需加载更多页、搜索失败可在选择器内重试、关闭时静默取消。依次选
+  库、包和版本（最新稳定版排第一项）：`module.yaml` 在光标所在的依赖列表
+  （或第一个依赖列表）插入 `group:artifact:version`；`libs.versions.toml`
+  追加 catalog 条目，并提示要用的 `$libs.…` 引用写法。全程状态栏显示进度，
+  搜索可随时取消。需要新可选权限 `net:api.klibs.io`：未授权时功能禁用并
+  提示去哪里授权；选定库之后的失败会弹出通知（带 **Open klibs.io** 按钮）。
+- 从项目视图生成模块骨架：右键已有 `module.yaml` 的模块目录，选择
+  **Kotlin Toolchain: Generate Module Skeleton**，即可补齐模块运行所需的
+  源码文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。
+- 插件基础更新：内部 SDK 基线升级到 IDE API 1.26。现有功能用法不变，这次
+  更新让插件能跟上后续的 IDE 新功能。
+
+需要 OpenIDEA 0.1.63 或更高版本。0.1.62 及以下版本的宿主会禁用本插件。
+
 ## 0.1.8
 
 ### English
