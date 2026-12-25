@@ -63,12 +63,21 @@ pub fn module_readable_name(path: &str, read: &dyn Fn(&str) -> Option<String>) -
             }
         }
     }
-    // Fallback: the module directory name.
-    let dir = std::path::Path::new(path)
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())?;
-    if dir.is_empty() { None } else { Some(dir) }
+    // Fallback: the module directory name. Hand-rolled separator split (like
+    // `tab_title`'s filename extraction) instead of `std::path::Path`, which
+    // only honors the platform separator: on Linux a Windows-style path would
+    // otherwise parse as a single component and yield no directory name.
+    let segments: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let dir = if segments.len() >= 2 {
+        Some(segments[segments.len() - 2])
+    } else {
+        None
+    }?;
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir.to_owned())
+    }
 }
 
 /// Title for a matching file: `<file name> (<readable name>)`, or `None` for
@@ -168,6 +177,15 @@ mod tests {
         let read = read_of(&[("C:/r/app/module.yaml", "product: jvm/app\n")]);
         assert_eq!(
             tab_title("C:\\r\\app\\module.yaml", &read),
+            Some("module.yaml (app)".to_owned())
+        );
+    }
+
+    #[test]
+    fn mixed_separators_directory_fallback() {
+        let read = read_of(&[("C:/r/app/module.yaml", "product: jvm/app\n")]);
+        assert_eq!(
+            tab_title("C:\\r/app\\module.yaml", &read),
             Some("module.yaml (app)".to_owned())
         );
     }
