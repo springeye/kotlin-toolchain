@@ -823,6 +823,21 @@ menu = "editor.context"
 command = "test-kotlin"
 when = "editorLangId == kotlin"
 
+# klibs.io 库检索：编辑器右键直接以命令上下文启动，零中转打开可搜索选择器
+# （code action 的 resolve 上下文不支持 ui.pick-search，只能经通知按钮兜底）。
+# editor.context 的 when 支持 resourceFilename（SDK docs/en/plugins/guides/commands.mdx
+# 「when clauses」及前端 RESOURCE_MENUS 含 editor），因此按文件名精确匹配，避免其它
+# yaml/toml 文件出现该菜单项。
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-klibs-search"
+when = "resourceFilename == module.yaml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "kt-klibs-search"
+when = "resourceFilename == libs.versions.toml"
+
 # 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
 [[contributes.menus]]
 menu = "projectView.context"

@@ -2392,12 +2392,19 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_command_toml_provider_and_net_permission() {
+    fn manifest_declares_command_toml_provider_menu_and_net_permission() {
         let manifest = include_str!("../plugin.toml");
         assert!(manifest.contains("id = \"kt-klibs-search\""));
         assert!(manifest.contains("title = \"Kotlin Toolchain: Add Library from klibs.io\""));
         assert!(manifest.contains("net:api.klibs.io"));
         assert!(manifest.contains("languages = [\"toml\"]"));
+        assert_eq!(
+            manifest.matches("command = \"kt-klibs-search\"").count(),
+            2,
+            "two editor context menu entries launch the command"
+        );
+        assert!(manifest.contains("when = \"resourceFilename == module.yaml\""));
+        assert!(manifest.contains("when = \"resourceFilename == libs.versions.toml\""));
     }
 
     #[test]
@@ -2612,6 +2619,49 @@ mod tests {
         assert!(tasks[0].ended);
         assert!(mock.notifications().is_empty());
         assert!(mock.status_items().is_empty());
+    }
+
+    #[test]
+    fn command_without_insert_arg_targets_the_focused_module_or_catalog() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        let module_text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let toml_text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        mock.add_file("/proj/module.yaml", module_text);
+        mock.add_file("/proj/libs.versions.toml", toml_text);
+        let project = mock.invocation().project().expect("project");
+
+        // Editor context menu: no argument, the focused editor is the target.
+        mock.open_editor("/proj/module.yaml", "yaml", module_text, &[(2, 0, 2, 0)]);
+        match resolve_command_target(&project, &mock.invocation(), None).expect("target") {
+            Some(Target::ModuleYaml {
+                path,
+                text,
+                cursor_line,
+            }) => {
+                assert_eq!(path, "/proj/module.yaml");
+                assert_eq!(text, module_text);
+                assert_eq!(
+                    cursor_line, None,
+                    "menu launches do not carry a cursor line"
+                );
+            }
+            _ => panic!("expected the focused module.yaml target"),
+        }
+
+        mock.open_editor(
+            "/proj/libs.versions.toml",
+            "toml",
+            toml_text,
+            &[(1, 0, 1, 0)],
+        );
+        match resolve_command_target(&project, &mock.invocation(), None).expect("target") {
+            Some(Target::LibsToml { path, text }) => {
+                assert_eq!(path, "/proj/libs.versions.toml");
+                assert_eq!(text, toml_text);
+            }
+            _ => panic!("expected the focused libs.versions.toml target"),
+        }
     }
 
     struct CancellingClient<'a> {
