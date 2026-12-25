@@ -66,9 +66,8 @@ Kotlin Toolchain CLI has a klibs.io search.
   `[libraries]` section of `libs.versions.toml` (a new
   `name = { module = "group:artifact", version = "x.y.z" }` entry is appended
   and the notification shows the `$libs.…` reference to use in `module.yaml`).
-  If the IDE version cannot start the search command directly from the action,
-  a notification with a **Search klibs.io** button starts the same search for
-  that file.
+  Resolving the action shows a notification with a **Search klibs.io** button
+  that starts the same search for that file.
 - **Editor right-click menu**: in `module.yaml` or `libs.versions.toml`, choose
   **Kotlin Toolchain: Add Library from klibs.io** from the editor context menu
   to start the search directly from the command context and write to that file;
@@ -76,7 +75,8 @@ Kotlin Toolchain CLI has a klibs.io search.
 - **Command**: **Kotlin Toolchain: Add Library from klibs.io** asks for an
   optional platform filter and a keyword, writes to the focused `module.yaml`
   or `libs.versions.toml`, and otherwise lets you pick a module from the
-  project.
+  project. Its default shortcut is `Ctrl+Alt+G` (`Meta+Alt+G` on macOS); you
+  can rebind it in Settings › Keymap.
 - **Flow**: search projects (name, description, platforms, latest stable
   version, license, stars) → pick the library → pick a package when there is
   more than one → pick a version (the latest stable release is listed first) →
@@ -88,8 +88,8 @@ Kotlin Toolchain CLI has a klibs.io search.
   Without it the feature stays disabled and the notification points at the
   plugin permissions settings; network errors, timeouts and empty results show
   a notification with an **Open klibs.io** button and never block the editor.
-  Requests are read-only and only run from these two entry points, never in
-  completion, diagnostics or background paths.
+  Requests are read-only and only run from these user-triggered entry points,
+  never in completion, diagnostics or background paths.
 
 ## Diagnostics & quick fixes
 

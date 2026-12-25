@@ -714,12 +714,11 @@ category = "Kotlin Toolchain"
 
 # klibs.io 库检索（插件自有功能，官方插件/CLI 无对应能力）：在可搜索选择器
 # 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入插入目标
-# （code action 经 storage 暂存目标并挂 250ms klibs-insert 定时器，事件上下文
-# 直接弹选择器；宿主若仍拒绝则退回「通知 + Search klibs.io 按钮」，按钮以
-# insert:<path>[:line] 参数进入命令上下文。直接运行命令时
-# 写入当前焦点的 module.yaml 依赖列表或 libs.versions.toml 的 [libraries] 段，
-# 无焦点时从项目模型列模块弹选）。需要可选权限 net:api.klibs.io（未授权时仅
-# 提示去权限设置授权）。
+# （code action 解析后弹出带 Search klibs.io 按钮的通知——宿主只允许用户主动
+# 调用的命令打开 ui.pick-search；按钮以 insert:<path>[:line] 参数进入命令上下文。
+# 直接运行命令、右键菜单或快捷键时写入当前焦点的 module.yaml 依赖列表或
+# libs.versions.toml 的 [libraries] 段，无焦点时从项目模型列模块弹选）。
+# 需要可选权限 net:api.klibs.io（未授权时仅提示去权限设置授权）。
 [[contributes.commands]]
 id = "kt-klibs-search"
 title = "Kotlin Toolchain: Add Library from klibs.io"
@@ -826,8 +825,7 @@ command = "test-kotlin"
 when = "editorLangId == kotlin"
 
 # klibs.io 库检索：编辑器右键以命令上下文直接启动并打开可搜索选择器
-# （code action 走 klibs-insert 定时器事件上下文；若宿主拒绝事件上下文弹窗，
-# 则退回通知按钮进入命令上下文兜底）。
+# （code action 解析后弹出带 Search klibs.io 按钮的通知，点击后进入命令上下文）。
 # editor.context 的 when 支持 resourceFilename（SDK docs/en/plugins/guides/commands.mdx
 # 「when clauses」及前端 RESOURCE_MENUS 含 editor），因此按文件名精确匹配，避免其它
 # yaml/toml 文件出现该菜单项。
@@ -840,6 +838,16 @@ when = "resourceFilename == module.yaml"
 menu = "editor.context"
 command = "kt-klibs-search"
 when = "resourceFilename == libs.versions.toml"
+
+# 默认快捷键：SDK 1.26 的 [[contributes.keymaps]] 仅在 key = "Escape" 时接受 when
+# （crates/ide-host/src/plugins/ui_points.rs），无法按 resourceFilename 限定，故全局
+# 绑定。Ctrl+Alt+K / Meta+Alt+K 已被默认键位的 vcs.commitAndPush 占用，改用全部
+# 内置键位方案均未占用的 G。命令无参数运行时仍只写聚焦的 module.yaml /
+# libs.versions.toml，否则弹出模块选择；可在 Settings › Keymap 重新绑定。
+[[contributes.keymaps]]
+command = "kt-klibs-search"
+key = "Ctrl+Alt+G"
+mac = "Meta+Alt+G"
 
 # 项目视图右键（选中的文件/目录向上找最近 module.yaml）。
 [[contributes.menus]]
