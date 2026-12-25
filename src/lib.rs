@@ -77,6 +77,9 @@ mod wrapper;
 /// Batch H：runtime wrapper version fetch（官方 ConfigureAmperFix 链路）。
 mod wrappernet;
 
+// 插件自有增强：klibs.io Kotlin Multiplatform 库检索与依赖插入（官方插件/CLI 无此功能）。
+mod klibs;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -588,10 +591,17 @@ fn find_upward(
 impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
+        if klibs::is_libs_versions_toml(&doc.path) {
+            return klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+        }
         if !is_amper_file(doc) {
             return Vec::new();
         }
         let mut out = quickfix::code_actions_for(&doc.path, &doc.text, selection);
+        // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
+        out.extend(klibs::code_actions_for_module(
+            &doc.path, &doc.text, selection,
+        ));
         // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
         // module.yaml, persisted per project in host storage (see
         // resolve_code_action). Pure text plumbing stays in quickfix.rs.
@@ -619,6 +629,9 @@ impl Providers for Main {
         doc: &Document,
         action: CodeAction,
     ) -> Result<CodeAction, Error> {
+        if klibs::is_klibs_action(&action) {
+            return klibs::resolve_klibs_action(doc, action);
+        }
         if let Some(rel) = action
             .data
             .as_deref()
@@ -835,7 +848,7 @@ impl Providers for Main {
 /// and the block form (`product:` followed by an indented
 /// `platforms: [..]` / list items). Empty when absent or unparseable —
 /// unknown platforms keep all keys (completion.rs filter semantics).
-fn module_platforms_of(doc_text: &str) -> Vec<String> {
+pub(crate) fn module_platforms_of(doc_text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_block = false;
     let mut collect_items = false;
@@ -2261,6 +2274,7 @@ impl Plugin for Main {
             "kt-new-module" => newmodule::new_module_command(ctx),
             "kt-generate-module-skeleton" => skeleton::generate_skeleton_command(ctx, arg),
             "kt-sync-structure" => projectstructure::sync_command(ctx),
+            klibs::COMMAND_ID => klibs::klibs_search_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }

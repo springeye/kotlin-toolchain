@@ -1,0 +1,2149 @@
+//! klibs.io Kotlin Multiplatform library search (plugin-only feature).
+//!
+//! Neither the official JetBrains plugin nor the Kotlin Toolchain CLI has a
+//! library browser, so this is an enhancement owned by this plugin (documented
+//! as such in README / CHANGELOG). Two entry points share one flow:
+//!
+//! 1. a code action ("Add library from klibs.io…") on `module.yaml`
+//!    dependency lists and the `[libraries]` section of `libs.versions.toml`;
+//! 2. the `kt-klibs-search` command, which also works without a focused
+//!    `module.yaml` (it picks a module from the project model).
+//!
+//! API contract (read from the official frontend, `JetBrains/klibs-io`
+//! `frontend/src/app/api.ts` + `types.ts`):
+//! - `POST /search/projects?page=N&limit=M` with a JSON body
+//!   `{query?, owner?, sortBy, tags, markers, targetGroupFilters}`;
+//! - `GET /project/{owner}/{name}/packages` → `PackageOverview[]`;
+//! - `GET /package/{group}/{artifact}/versions` → `PackageOverview[]`.
+//!
+//! Verified live against `https://api.klibs.io` (all three endpoints return
+//! HTTP 200 JSON). Only read-only requests run, and only inside the two
+//! user-triggered entry points above — never in completion, diagnostics or any
+//! background path. Requires the optional `net:api.klibs.io` capability; when
+//! it is not granted the feature is disabled and tells the user where to grant
+//! it. Requests are bounded (2 s in code-action resolve, 3 s in the command)
+//! and a `tasks.begin` task keeps the call inside the 60 s background budget.
+//!
+//! The pure helpers (JSON parsing, platform mapping, version selection,
+//! dependency/catalog insertion, entry-name derivation) are unit-tested with
+//! inline fixtures; no test touches the network.
+
+use openidea_plugin::providers::{CodeAction, Document};
+use openidea_plugin::{
+    Error, HttpRequest, Invocation, NotificationAction, NotificationLevel, PickItem, Position,
+    Range, TextEdit, host,
+};
+use std::collections::BTreeMap;
+
+// ------------------------------------------------------------- constants ---
+
+/// klibs.io REST API base (reached through the optional `net:api.klibs.io`).
+pub const API_BASE: &str = "https://api.klibs.io";
+
+/// Website URL used for the fallback "Open klibs.io" guidance.
+pub const KLIBS_HOME_URL: &str = "https://klibs.io/";
+
+/// Command id declared in `plugin.toml`.
+pub const COMMAND_ID: &str = "kt-klibs-search";
+
+/// Code-action title (the trailing ellipsis signals an interactive flow).
+pub const ACTION_TITLE: &str = "Add library from klibs.io…";
+
+/// `CodeAction.data` prefixes; the trailing line pins the dependency block for
+/// module.yaml actions.
+pub const DATA_MODULE_PREFIX: &str = "klibs:module:";
+pub const DATA_TOML_PREFIX: &str = "klibs:toml:";
+
+/// Command arguments used by notification action buttons.
+const OPEN_SITE_ARG: &str = "open-site";
+const OPEN_PERMISSIONS_ARG: &str = "open-permissions";
+
+/// Per-request `net.fetch` timeout: code-action resolve path (2 s) and command
+/// path (3 s). Three sequential requests still fit the 60 s task budget.
+const ACTION_TIMEOUT_MS: u32 = 2000;
+const COMMAND_TIMEOUT_MS: u32 = 3000;
+
+/// Search page size (one page is enough for the picker).
+const SEARCH_LIMIT: u32 = 20;
+
+/// Sanity cap for a response body (the API's largest list is well below it).
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// klibs.io `Platform` enum values (official `types.ts` order used by the UI).
+pub const PLATFORMS: [&str; 6] = ["androidJvm", "common", "js", "jvm", "native", "wasm"];
+
+/// Backend target groups that belong to the `native` platform.
+const NATIVE_GROUPS: [&str; 7] = [
+    "AndroidNative",
+    "IOS",
+    "Linux",
+    "MacOS",
+    "TvOS",
+    "WatchOS",
+    "Windows",
+];
+
+/// Backend target group names for the website's `other` filter.
+const OTHER_GROUPS: [&str; 5] = ["Linux", "MacOS", "TvOS", "WatchOS", "Windows"];
+
+// ---------------------------------------------------------------- errors ---
+
+/// Failure modes of the klibs.io client. Cancellation is quiet; everything
+/// else becomes a notification with no blocking dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KlibsError {
+    /// `net:api.klibs.io` was not granted.
+    Denied,
+    /// The user cancelled a task or the host cancelled the call.
+    Cancelled,
+    /// Transport failure (timeout, DNS, ...).
+    Network(String),
+    /// Non-2xx HTTP status.
+    Http { status: u16, detail: String },
+    /// Unparseable or malformed response.
+    Parse(String),
+    /// Valid response with no result.
+    Empty(String),
+    /// Invalid input or write failure.
+    Invalid(String),
+}
+
+impl std::fmt::Display for KlibsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KlibsError::Denied => f.write_str("net:api.klibs.io permission is not granted"),
+            KlibsError::Cancelled => f.write_str("cancelled"),
+            KlibsError::Network(m) => write!(f, "klibs.io request failed: {m}"),
+            KlibsError::Http { status, detail } if detail.is_empty() => {
+                write!(f, "klibs.io returned HTTP {status}")
+            }
+            KlibsError::Http { status, detail } => {
+                write!(f, "klibs.io returned HTTP {status}: {detail}")
+            }
+            KlibsError::Parse(m) => write!(f, "klibs.io returned an unexpected response: {m}"),
+            KlibsError::Empty(m) => f.write_str(m),
+            KlibsError::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+pub type KResult<T> = std::result::Result<T, KlibsError>;
+
+impl From<Error> for KlibsError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Cancelled => KlibsError::Cancelled,
+            Error::Denied(cap) if cap.contains("net:") => KlibsError::Denied,
+            other => KlibsError::Invalid(other.to_string()),
+        }
+    }
+}
+
+// ------------------------------------------------------------ API types ----
+
+/// One project in a klibs.io search result (official `ProjectSearchResults`;
+/// unknown new fields are ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectSearchResult {
+    pub id: Option<i64>,
+    pub name: String,
+    pub description: Option<String>,
+    pub scm_link: String,
+    pub scm_stars: i64,
+    pub owner_type: Option<String>,
+    pub owner_login: String,
+    pub license_name: Option<String>,
+    pub latest_release_version: Option<String>,
+    pub latest_release_published_at_millis: Option<i64>,
+    pub target_groups: BTreeMap<String, Vec<String>>,
+    pub tags: Vec<String>,
+    pub markers: Vec<String>,
+    pub dependent_count: Option<u32>,
+}
+
+/// One package / package version (official `PackageOverview`). The packages
+/// endpoint and the versions endpoint share this shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PackageOverview {
+    pub id: Option<i64>,
+    pub group_id: String,
+    pub artifact_id: String,
+    pub version: Option<String>,
+    pub released_at_millis: Option<i64>,
+    pub description: Option<String>,
+    pub target_groups: BTreeMap<String, Vec<String>>,
+}
+
+/// `targetGroupFilters` request shape: a list of maps (entries are AND-ed,
+/// groups inside one entry are OR-ed; empty targets = any target in the group).
+pub type TargetGroupFilters = Vec<BTreeMap<String, Vec<String>>>;
+
+// ----------------------------------------------------------- transport -----
+
+/// Raw HTTP response for the injectable client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Minimal HTTP transport so the request/parse logic stays testable.
+pub trait HttpClient {
+    fn request(&self, method: &str, url: &str, body: Option<&str>) -> KResult<RawResponse>;
+}
+
+/// Production transport backed by `host::fetch` (`net:api.klibs.io`).
+pub struct NetClient {
+    pub timeout_ms: u32,
+}
+
+impl HttpClient for NetClient {
+    fn request(&self, method: &str, url: &str, body: Option<&str>) -> KResult<RawResponse> {
+        let mut req = if method.eq_ignore_ascii_case("POST") {
+            HttpRequest::post(url, body.unwrap_or("").as_bytes().to_vec())
+        } else {
+            HttpRequest::get(url)
+        };
+        req.headers
+            .push(("Accept".into(), "application/json".into()));
+        if method.eq_ignore_ascii_case("POST") {
+            req.headers
+                .push(("Content-Type".into(), "application/json".into()));
+        }
+        req.timeout_ms = Some(self.timeout_ms);
+        match host::fetch(&req) {
+            Ok(resp) => Ok(RawResponse {
+                status: resp.status,
+                body: resp.body,
+            }),
+            Err(Error::Denied(_)) => Err(KlibsError::Denied),
+            Err(Error::Cancelled) => Err(KlibsError::Cancelled),
+            Err(Error::Failed(m))
+                if m.to_ascii_lowercase().contains("denied")
+                    || m.to_ascii_lowercase().contains("not granted") =>
+            {
+                Err(KlibsError::Denied)
+            }
+            Err(e) => Err(KlibsError::Network(e.to_string())),
+        }
+    }
+}
+
+fn api_call(
+    client: &dyn HttpClient,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> KResult<Vec<u8>> {
+    let url = format!("{API_BASE}{path}");
+    let resp = client.request(method, &url, body)?;
+    if !(200..300).contains(&resp.status) {
+        let preview: String = String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        return Err(KlibsError::Http {
+            status: resp.status,
+            detail: preview.trim().to_string(),
+        });
+    }
+    if resp.body.len() > MAX_BODY_BYTES {
+        return Err(KlibsError::Parse("response body is too large".into()));
+    }
+    Ok(resp.body)
+}
+
+// ------------------------------------------------------ request building ---
+
+/// URL-encode one path segment (owner / project / group / artifact names).
+pub fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Backend target groups for one Kotlin Toolchain / klibs platform name.
+/// Unknown or unfilterable names (e.g. `common`) yield no groups; the caller
+/// then drops that platform from the server-side filter.
+fn groups_for_platform(platform: &str) -> &'static [&'static str] {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "android" | "androidjvm" => &["AndroidJvm", "AndroidNative"],
+        "jvm" | "desktop" => &["JVM"],
+        "js" | "javascript" => &["JavaScript"],
+        "wasm" | "wasmjs" | "wasmwasi" => &["Wasm"],
+        "ios" => &["IOS"],
+        "apple" => &["IOS", "MacOS", "TvOS", "WatchOS"],
+        "macos" | "macosx64" | "macosarm64" => &["MacOS"],
+        "tvos" | "tvosarm64" | "tvosx64" | "tvossimulatorarm64" => &["TvOS"],
+        "watchos"
+        | "watchosarm32"
+        | "watchosarm64"
+        | "watchosdevicearm64"
+        | "watchossimulatorarm64"
+        | "watchosx64"
+        | "watchosx86" => &["WatchOS"],
+        "linux" | "linuxx64" | "linuxarm64" => &["Linux"],
+        "mingw" | "mingwx64" | "windows" => &["Windows"],
+        "androidnative" | "androidnativearm32" | "androidnativearm64" | "androidnativex64"
+        | "androidnativex86" => &["AndroidNative"],
+        "native" => &NATIVE_GROUPS,
+        "other" => &OTHER_GROUPS,
+        _ => &[],
+    }
+}
+
+/// Map platform names (module `product.platforms` values or klibs platform
+/// enum ids) to the API's `targetGroupFilters` shape. One entry per usable
+/// platform (entries are AND-ed by the backend); a platform without a backend
+/// target group (such as `common`) contributes no filter.
+pub fn platform_filter_entries(platforms: &[String]) -> TargetGroupFilters {
+    let mut out: TargetGroupFilters = Vec::new();
+    for p in platforms {
+        let groups = groups_for_platform(p);
+        if groups.is_empty() {
+            continue;
+        }
+        let map: BTreeMap<String, Vec<String>> = groups
+            .iter()
+            .map(|g| ((*g).to_string(), Vec::new()))
+            .collect();
+        if !out.iter().any(|m| m == &map) {
+            out.push(map);
+        }
+    }
+    out
+}
+
+/// JSON body for `POST /search/projects` (official `toSearchProjectsRequest`).
+pub fn search_request_body(query: &str, filters: &TargetGroupFilters) -> serde_json::Value {
+    let target_group_filters: Vec<serde_json::Value> = filters
+        .iter()
+        .map(|entry| {
+            let mut map = serde_json::Map::new();
+            for (group, targets) in entry {
+                map.insert(
+                    group.clone(),
+                    serde_json::Value::Array(
+                        targets
+                            .iter()
+                            .map(|t| serde_json::Value::String(t.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            serde_json::Value::Object(map)
+        })
+        .collect();
+    serde_json::json!({
+        "query": query,
+        "sortBy": "relevance",
+        "tags": [],
+        "markers": [],
+        "targetGroupFilters": target_group_filters,
+    })
+}
+
+// --------------------------------------------------------------- parsing ---
+
+/// Parse a project search response body.
+pub fn parse_project_search(json: &str) -> KResult<Vec<ProjectSearchResult>> {
+    let mut items: Vec<ProjectSearchResult> = serde_json::from_str(json)
+        .map_err(|e| KlibsError::Parse(format!("invalid project search response: {e}")))?;
+    items.retain(|p| !p.name.trim().is_empty() && !p.owner_login.trim().is_empty());
+    Ok(items)
+}
+
+/// Parse a package list / version list response body.
+pub fn parse_package_overviews(json: &str) -> KResult<Vec<PackageOverview>> {
+    let items: Vec<PackageOverview> = serde_json::from_str(json)
+        .map_err(|e| KlibsError::Parse(format!("invalid package response: {e}")))?;
+    Ok(items)
+}
+
+/// klibs.io platform ids derived from backend `targetGroups` keys, in the
+/// official `Platform` enum order (`PLATFORMS`).
+pub fn platforms_from_target_groups(groups: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut found = [false; 6];
+    for group in groups.keys() {
+        match group.as_str() {
+            "AndroidJvm" => found[0] = true,
+            "Unknown" => found[1] = true,
+            "JavaScript" => found[2] = true,
+            "JVM" => found[3] = true,
+            "AndroidNative" | "IOS" | "Linux" | "MacOS" | "TvOS" | "WatchOS" | "Windows" => {
+                found[4] = true
+            }
+            "Wasm" => found[5] = true,
+            _ => {}
+        }
+    }
+    PLATFORMS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| found[*i])
+        .map(|(_, p)| (*p).to_string())
+        .collect()
+}
+
+/// Human-readable label for a klibs.io platform id.
+pub fn platform_display(platform: &str) -> &str {
+    match platform {
+        "androidJvm" => "Android JVM",
+        "common" => "Common",
+        "js" => "JS",
+        "jvm" => "JVM",
+        "native" => "Kotlin/Native",
+        "wasm" => "Wasm",
+        other => other,
+    }
+}
+
+fn platforms_label(groups: &BTreeMap<String, Vec<String>>) -> String {
+    platforms_from_target_groups(groups)
+        .iter()
+        .map(|p| platform_display(p))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Deduplicate packages by `groupId:artifactId`, keeping the first entry.
+pub fn dedupe_packages(packages: Vec<PackageOverview>) -> Vec<PackageOverview> {
+    let mut out: Vec<PackageOverview> = Vec::new();
+    for pkg in packages {
+        if !out
+            .iter()
+            .any(|p| p.group_id == pkg.group_id && p.artifact_id == pkg.artifact_id)
+        {
+            out.push(pkg);
+        }
+    }
+    out
+}
+
+/// Collect the distinct version strings of a version list in API order.
+pub fn distinct_versions(versions: &[PackageOverview]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in versions {
+        let Some(version) = v
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !out.iter().any(|existing| existing == version) {
+            out.push(version.to_string());
+        }
+    }
+    out
+}
+
+/// Whether a version string looks like a plain stable release (digits and
+/// dots only; pre-releases such as `1.0.0-RC1` / `0.15.0-dev-1` are excluded).
+pub fn is_stable_version(version: &str) -> bool {
+    let v = version.trim();
+    !v.is_empty()
+        && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && v.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Default version for the picker: the preferred stable version when the API
+/// offers one and it appears in the list, else the first stable version, else
+/// the first version at all.
+pub fn latest_stable_version(versions: &[String], preferred: Option<&str>) -> Option<String> {
+    if let Some(p) = preferred.map(str::trim).filter(|p| is_stable_version(p))
+        && versions.iter().any(|v| v == p)
+    {
+        return Some(p.to_string());
+    }
+    versions
+        .iter()
+        .find(|v| is_stable_version(v))
+        .cloned()
+        .or_else(|| versions.first().cloned())
+}
+
+fn clean_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// ----------------------------------------------------------- coordinates ---
+
+/// Validate the three coordinate parts and return `group:artifact:version`.
+/// Rejects empty parts and characters that could break YAML/TOML syntax.
+pub fn maven_coordinate(group: &str, artifact: &str, version: &str) -> Option<String> {
+    let allowed = |s: &str, allow_plus: bool| {
+        !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '.' | '-' | '_')
+                    || (allow_plus && c == '+')
+            })
+    };
+    if !allowed(group, false) || !allowed(artifact, false) || !allowed(version, true) {
+        return None;
+    }
+    Some(format!("{group}:{artifact}:{version}"))
+}
+
+// ------------------------------------------------------- catalog naming ----
+
+/// Derive a TOML catalog entry name from an artifact id, avoiding collisions
+/// with existing entries (`-2`, `-3`, … suffixes).
+pub fn catalog_entry_name(artifact: &str, existing: &[String]) -> String {
+    let mut base: String = artifact
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while base.starts_with(['-', '.', '_']) {
+        base.remove(0);
+    }
+    while base.ends_with(['-', '.', '_']) {
+        base.pop();
+    }
+    if base.is_empty() {
+        base.push_str("library");
+    }
+    if !existing.iter().any(|k| k == &base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|k| k == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// `$libs.` reference for a catalog entry name (Gradle-style separator
+/// folding: `-`, `_` and `.` become dots).
+pub fn catalog_reference(name: &str) -> String {
+    let segments: Vec<&str> = name
+        .split(['-', '_', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    format!("$libs.{}", segments.join("."))
+}
+
+fn catalog_existing_names(text: &str) -> Vec<String> {
+    crate::completion::declared_toml_library_keys(text)
+}
+
+// ----------------------------------------------------------- text edits ----
+
+/// Newline style of a file (CRLF when any `\r\n` occurs, LF otherwise).
+pub fn detect_newline(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+/// Byte offset of a (line, UTF-16 column) position (CRLF aware).
+fn offset_of_position(text: &str, pos: Position) -> usize {
+    let mut line_start = 0usize;
+    let mut current = 0u32;
+    for chunk in text.split_inclusive('\n') {
+        if current == pos.line {
+            break;
+        }
+        line_start += chunk.len();
+        current += 1;
+    }
+    if current < pos.line {
+        return text.len();
+    }
+    let rest = &text[line_start..];
+    let line = rest.split('\n').next().unwrap_or("");
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut u16_off = 0u32;
+    let mut byte = 0usize;
+    for ch in line.chars() {
+        if u16_off >= pos.character {
+            break;
+        }
+        u16_off += ch.len_utf16() as u32;
+        byte += ch.len_utf8();
+    }
+    line_start + byte
+}
+
+/// Apply one non-overlapping edit to `text` (shared by the command path,
+/// which writes complete file texts).
+pub fn apply_text_edit(text: &str, edit: &TextEdit) -> String {
+    let mut start = offset_of_position(text, edit.range.start);
+    let mut end = offset_of_position(text, edit.range.end);
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    let end = end.min(text.len());
+    let start = start.min(end);
+    format!("{}{}{}", &text[..start], edit.text, &text[end..])
+}
+
+/// Insert `content` (no line terminator) as a new line after `line_idx`,
+/// matching the file's newline style. `line_idx` is 0-based and refers to a
+/// line in `text.lines()`.
+fn insert_after_line_edit(text: &str, line_idx: usize, content: &str) -> TextEdit {
+    let eol = detect_newline(text);
+    let line_count = text.lines().count();
+    let pos = Position::new((line_idx + 1) as u32, 0);
+    let at_unterminated_eof =
+        !text.is_empty() && !text.ends_with('\n') && line_idx + 1 >= line_count;
+    let insert = if at_unterminated_eof {
+        format!("{eol}{content}")
+    } else {
+        format!("{content}{eol}")
+    };
+    TextEdit {
+        range: Range {
+            start: pos,
+            end: pos,
+        },
+        text: insert,
+    }
+}
+
+// -------------------------------------------------- module.yaml insertion ---
+
+/// True for top-level dependency-list keys (`dependencies`, `test-dependencies`
+/// and their `@platform` variants).
+pub fn is_dependency_top_key(key: &str) -> bool {
+    let base = key.split('@').next().unwrap_or(key);
+    base == "dependencies" || base == "test-dependencies"
+}
+
+struct TopLine<'a> {
+    idx: usize,
+    key: &'a str,
+    rest: &'a str,
+}
+
+fn top_level_lines<'a>(lines: &'a [&'a str]) -> Vec<TopLine<'a>> {
+    let mut out = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '+'))
+        {
+            continue;
+        }
+        out.push(TopLine {
+            idx,
+            key,
+            rest: rest.trim(),
+        });
+    }
+    out
+}
+
+struct DepBlock<'a> {
+    key_line: usize,
+    end_line: usize,
+    inline_empty: bool,
+    item_lines: Vec<usize>,
+    first_indent: Option<&'a str>,
+}
+
+fn dependency_blocks(text: &str) -> Vec<DepBlock<'_>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let tops = top_level_lines(&lines);
+    let mut out = Vec::new();
+    for (n, top) in tops.iter().enumerate() {
+        if !is_dependency_top_key(top.key) {
+            continue;
+        }
+        let token = top.rest.split_whitespace().next().unwrap_or("");
+        let (inline_empty, block_ok) = if token.is_empty() || token.starts_with('#') {
+            (false, true)
+        } else if top.rest.trim().starts_with("[]") {
+            (true, true)
+        } else {
+            (false, false)
+        };
+        if !block_ok {
+            continue;
+        }
+        let end_line = tops.get(n + 1).map(|t| t.idx).unwrap_or(lines.len());
+        let mut item_lines = Vec::new();
+        let mut first_indent = None;
+        for (idx, line) in lines.iter().enumerate().take(end_line).skip(top.idx + 1) {
+            let t = line.trim_start();
+            if t.starts_with("- ") || t == "-" {
+                if first_indent.is_none() {
+                    let ws = line.len() - line.trim_start().len();
+                    first_indent = Some(&line[..ws]);
+                }
+                item_lines.push(idx);
+            }
+        }
+        out.push(DepBlock {
+            key_line: top.idx,
+            end_line,
+            inline_empty,
+            item_lines,
+            first_indent,
+        });
+    }
+    out
+}
+
+/// Text edit inserting `group:artifact:version` into a dependency list.
+///
+/// The list containing `cursor_line` wins; without one (or when the cursor is
+/// not inside a dependency list) the first dependency list is used. A missing
+/// dependency list is created at the end of the file. Existing line endings
+/// and list-item indentation are preserved.
+pub fn module_dependency_edit(text: &str, coord: &str, cursor_line: Option<u32>) -> TextEdit {
+    let eol = detect_newline(text);
+    let blocks = dependency_blocks(text);
+    let target = cursor_line
+        .and_then(|c| {
+            blocks
+                .iter()
+                .find(|b| (b.key_line as u32) <= c && c < b.end_line as u32)
+        })
+        .or_else(|| blocks.first());
+    if let Some(block) = target {
+        if block.inline_empty {
+            let lines: Vec<&str> = text.lines().collect();
+            let line = lines[block.key_line];
+            let colon = line.find(':').unwrap_or(line.len());
+            let prefix = &line[..=colon.min(line.len().saturating_sub(1))];
+            let start_col = utf16_len(prefix);
+            let end_col = utf16_len(line.trim_end()).max(start_col);
+            return TextEdit {
+                range: Range {
+                    start: Position::new(block.key_line as u32, start_col),
+                    end: Position::new(block.key_line as u32, end_col),
+                },
+                text: format!("{eol}  - {coord}"),
+            };
+        }
+        if let Some(&last) = block.item_lines.last() {
+            let indent = block.first_indent.unwrap_or("  ");
+            return insert_after_line_edit(text, last, &format!("{indent}- {coord}"));
+        }
+        return insert_after_line_edit(text, block.key_line, &format!("  - {coord}"));
+    }
+    // No dependency list at all: append a fresh `dependencies:` block.
+    let pos = Position::new(text.lines().count() as u32, 0);
+    let insertion = if text.is_empty() || text.ends_with('\n') {
+        format!("dependencies:{eol}  - {coord}{eol}")
+    } else {
+        format!("{eol}dependencies:{eol}  - {coord}{eol}")
+    };
+    TextEdit {
+        range: Range {
+            start: pos,
+            end: pos,
+        },
+        text: insertion,
+    }
+}
+
+/// Full new text after inserting a dependency (command path).
+pub fn insert_module_dependency(text: &str, coord: &str, cursor_line: Option<u32>) -> String {
+    apply_text_edit(text, &module_dependency_edit(text, coord, cursor_line))
+}
+
+/// Whether the cursor line sits inside a dependency list block.
+fn selection_in_dependency_area(text: &str, line: u32) -> bool {
+    dependency_blocks(text)
+        .iter()
+        .any(|b| (b.key_line as u32) <= line && line < b.end_line as u32)
+}
+
+// ---------------------------------------------- libs.versions.toml edits ---
+
+/// Whether `line` (0-based) lies in the `[libraries]` table (including its
+/// `[libraries.<name>]` sub-tables).
+pub fn toml_in_libraries_section(text: &str, line: u32) -> bool {
+    let mut in_libraries = false;
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim();
+        if t.starts_with('[') {
+            let inner = t.trim_start_matches('[').trim_end_matches(']').trim();
+            in_libraries = inner == "libraries" || inner.starts_with("libraries.");
+        }
+        if i as u32 == line {
+            return in_libraries;
+        }
+        if i as u32 > line {
+            break;
+        }
+    }
+    false
+}
+
+/// Text edit appending a catalog entry
+/// `name = { module = "group:artifact", version = "x.y.z" }` to the
+/// `[libraries]` table (before the next section header; a missing table is
+/// created at the end of the file).
+pub fn toml_library_edit(
+    text: &str,
+    entry_name: &str,
+    group: &str,
+    artifact: &str,
+    version: &str,
+) -> TextEdit {
+    let eol = detect_newline(text);
+    let entry =
+        format!("{entry_name} = {{ module = \"{group}:{artifact}\", version = \"{version}\" }}");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut header: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            let inner = t.trim_start_matches('[').trim_end_matches(']').trim();
+            if inner == "libraries" && header.is_none() {
+                header = Some(i);
+            }
+        }
+    }
+    if let Some(h) = header {
+        let mut end = lines.len();
+        for (i, line) in lines.iter().enumerate().skip(h + 1) {
+            if line.trim().starts_with('[') {
+                end = i;
+                break;
+            }
+        }
+        let mut anchor = h;
+        for (i, line) in lines.iter().enumerate().take(end).skip(h + 1) {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                anchor = i;
+            }
+        }
+        return insert_after_line_edit(text, anchor, &entry);
+    }
+    let mut add = String::new();
+    if !text.is_empty() {
+        if !text.ends_with('\n') {
+            add.push_str(eol);
+        }
+        add.push_str(eol);
+    }
+    add.push_str("[libraries]");
+    add.push_str(eol);
+    add.push_str(&entry);
+    add.push_str(eol);
+    let pos = Position::new(lines.len() as u32, 0);
+    TextEdit {
+        range: Range {
+            start: pos,
+            end: pos,
+        },
+        text: add,
+    }
+}
+
+/// Full new text after appending a catalog entry (command path).
+pub fn insert_toml_library(
+    text: &str,
+    entry_name: &str,
+    group: &str,
+    artifact: &str,
+    version: &str,
+) -> String {
+    apply_text_edit(
+        text,
+        &toml_library_edit(text, entry_name, group, artifact, version),
+    )
+}
+
+// --------------------------------------------------------- code actions ----
+
+fn make_action(title: &str, data: String) -> CodeAction {
+    CodeAction {
+        title: title.to_string(),
+        kind: Some("quickfix".into()),
+        preferred: false,
+        edits: Vec::new(),
+        data: Some(data),
+    }
+}
+
+/// Code actions for `module.yaml`: offered when the cursor is inside a
+/// dependency list block.
+pub fn code_actions_for_module(_path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !selection_in_dependency_area(text, selection.start.line) {
+        return Vec::new();
+    }
+    vec![make_action(
+        ACTION_TITLE,
+        format!("{DATA_MODULE_PREFIX}{}", selection.start.line),
+    )]
+}
+
+/// Code actions for `libs.versions.toml`: offered inside the `[libraries]`
+/// table. `path` is part of the shared signature; callers gate on the file
+/// name via [`is_libs_versions_toml`].
+pub fn code_actions_for_toml(_path: &str, text: &str, selection: Range) -> Vec<CodeAction> {
+    if !toml_in_libraries_section(text, selection.start.line) {
+        return Vec::new();
+    }
+    vec![make_action(
+        ACTION_TITLE,
+        format!("{DATA_TOML_PREFIX}{}", selection.start.line),
+    )]
+}
+
+/// True when `path` names a `libs.versions.toml` file.
+pub fn is_libs_versions_toml(path: &str) -> bool {
+    path.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|f| f.eq_ignore_ascii_case("libs.versions.toml"))
+}
+
+/// True when the action belongs to this module (needs resolve).
+pub fn is_klibs_action(action: &CodeAction) -> bool {
+    action
+        .data
+        .as_deref()
+        .is_some_and(|d| d.starts_with(DATA_MODULE_PREFIX) || d.starts_with(DATA_TOML_PREFIX))
+}
+
+fn no_edit_action(action: &CodeAction) -> CodeAction {
+    CodeAction {
+        title: action.title.clone(),
+        kind: action.kind.clone(),
+        preferred: action.preferred,
+        edits: Vec::new(),
+        data: None,
+    }
+}
+
+// ---------------------------------------------------------- UI helpers -----
+
+fn report(task: Option<&host::Task>, message: &str) {
+    if let Some(t) = task {
+        t.report(0, None, Some(message));
+    }
+}
+
+fn task_cancelled(task: Option<&host::Task>) -> bool {
+    task.is_some_and(|t| t.is_cancelled())
+}
+
+fn project_summary(p: &ProjectSearchResult) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(desc) = p
+        .description
+        .as_deref()
+        .map(clean_text)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(truncate_chars(&desc, 160));
+    }
+    let platforms = platforms_label(&p.target_groups);
+    if !platforms.is_empty() {
+        parts.push(platforms);
+    }
+    if let Some(v) = p
+        .latest_release_version
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(format!("latest {}", v.trim()));
+    }
+    if let Some(l) = p
+        .license_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(l.to_string());
+    }
+    if p.scm_stars > 0 {
+        parts.push(format!("★ {}", p.scm_stars));
+    }
+    parts.join(" · ")
+}
+
+fn package_summary(pkg: &PackageOverview) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = pkg
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("latest {v}"));
+    }
+    let platforms = platforms_label(&pkg.target_groups);
+    if !platforms.is_empty() {
+        parts.push(platforms);
+    }
+    if let Some(desc) = pkg
+        .description
+        .as_deref()
+        .map(clean_text)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(truncate_chars(&desc, 120));
+    }
+    parts.join(" · ")
+}
+
+fn platform_filter_items(module_platforms: &[String]) -> Vec<PickItem> {
+    let mut items = Vec::new();
+    if !module_platforms.is_empty() {
+        items.push(
+            PickItem::new(
+                "auto",
+                &format!("Module platforms ({})", module_platforms.join(", ")),
+            )
+            .description("Use the platforms this module targets"),
+        );
+    }
+    items.push(PickItem::new("all", "All platforms").description("No platform filter"));
+    for p in PLATFORMS {
+        let desc = match p {
+            "androidJvm" => "Libraries for Android",
+            "common" => "Common code (klibs.io has no common-only filter)",
+            "js" => "Libraries for Kotlin/JS",
+            "jvm" => "Libraries for the JVM",
+            "native" => "Libraries for Kotlin/Native targets",
+            "wasm" => "Libraries for Kotlin/Wasm",
+            other => other,
+        };
+        items.push(PickItem::new(p, platform_display(p)).description(desc));
+    }
+    items
+}
+
+/// Notify the user about a failed klibs.io flow, with an action button for
+/// the permission settings or the klibs.io website. Never blocks the editor.
+pub fn notify_failure(err: &KlibsError) {
+    if matches!(err, KlibsError::Cancelled) {
+        return;
+    }
+    let title = "Kotlin Toolchain";
+    if matches!(err, KlibsError::Denied) {
+        let body = "klibs.io search is disabled because the optional permission \
+                    `net:api.klibs.io` is not granted. Grant it in Settings → Plugins → \
+                    Kotlin Toolchain (permissions), then try again.";
+        let action =
+            NotificationAction::new("Open permissions", COMMAND_ID).argument(OPEN_PERMISSIONS_ARG);
+        if host::notify_with_actions(NotificationLevel::Warning, title, body, &[action]).is_err() {
+            host::notify(NotificationLevel::Warning, title, body);
+        }
+        return;
+    }
+    let body = format!("{err}. You can also search klibs.io in your browser at {KLIBS_HOME_URL}.");
+    let action = NotificationAction::new("Open klibs.io", COMMAND_ID).argument(OPEN_SITE_ARG);
+    if host::notify_with_actions(NotificationLevel::Warning, title, &body, &[action]).is_err() {
+        host::notify(NotificationLevel::Warning, title, &body);
+    }
+}
+
+// -------------------------------------------------------- API operations ---
+
+/// `POST /search/projects` for one query page.
+pub fn search_projects(
+    client: &dyn HttpClient,
+    query: &str,
+    filters: &TargetGroupFilters,
+) -> KResult<Vec<ProjectSearchResult>> {
+    let body = search_request_body(query, filters).to_string();
+    let path = format!("/search/projects?page=1&limit={SEARCH_LIMIT}");
+    let bytes = api_call(client, "POST", &path, Some(&body))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
+    parse_project_search(&text)
+}
+
+/// `GET /project/{owner}/{name}/packages`.
+pub fn project_packages(
+    client: &dyn HttpClient,
+    owner: &str,
+    name: &str,
+) -> KResult<Vec<PackageOverview>> {
+    let path = format!(
+        "/project/{}/{}/packages",
+        encode_segment(owner),
+        encode_segment(name)
+    );
+    let bytes = api_call(client, "GET", &path, None)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
+    parse_package_overviews(&text)
+}
+
+/// `GET /package/{group}/{artifact}/versions`.
+pub fn package_versions(
+    client: &dyn HttpClient,
+    group: &str,
+    artifact: &str,
+) -> KResult<Vec<PackageOverview>> {
+    let path = format!(
+        "/package/{}/{}/versions",
+        encode_segment(group),
+        encode_segment(artifact)
+    );
+    let bytes = api_call(client, "GET", &path, None)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| KlibsError::Parse("response is not valid UTF-8".into()))?;
+    parse_package_overviews(&text)
+}
+
+// ------------------------------------------------------ interactive chain ---
+
+/// What the user picked from klibs.io.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub project: ProjectSearchResult,
+    pub package: PackageOverview,
+    pub version: String,
+}
+
+/// Outcome of the shared selection chain.
+pub enum LibraryChoice {
+    Selected(Box<Selection>),
+    Cancelled,
+}
+
+fn find_project<'a>(
+    projects: &'a [ProjectSearchResult],
+    key: &str,
+) -> Option<&'a ProjectSearchResult> {
+    let idx: usize = key.strip_prefix("p:")?.parse().ok()?;
+    projects.get(idx)
+}
+
+fn find_package<'a>(packages: &'a [PackageOverview], key: &str) -> Option<&'a PackageOverview> {
+    let idx: usize = key.strip_prefix("pkg:")?.parse().ok()?;
+    packages.get(idx)
+}
+
+/// Shared interactive chain used by both entry points:
+/// search → pick project → fetch packages (auto-select a single package, else
+/// pick) → fetch versions (latest stable first) → pick version.
+pub fn choose_library(
+    client: &dyn HttpClient,
+    query: &str,
+    filters: &TargetGroupFilters,
+    task: Option<&host::Task>,
+) -> KResult<LibraryChoice> {
+    if task_cancelled(task) {
+        return Ok(LibraryChoice::Cancelled);
+    }
+    report(task, "Searching klibs.io…");
+    let projects = search_projects(client, query, filters)?;
+    if projects.is_empty() {
+        return Err(KlibsError::Empty(format!(
+            "No libraries found on klibs.io for \"{query}\""
+        )));
+    }
+    if task_cancelled(task) {
+        return Ok(LibraryChoice::Cancelled);
+    }
+    let project_items: Vec<PickItem> = projects
+        .iter()
+        .take(SEARCH_LIMIT as usize)
+        .enumerate()
+        .map(|(i, p)| {
+            let label = format!("{} ({})", p.name, p.owner_login);
+            let desc = project_summary(p);
+            let item = PickItem::new(&format!("p:{i}"), &label);
+            if desc.is_empty() {
+                item
+            } else {
+                item.description(&desc)
+            }
+        })
+        .collect();
+    let Some(project_key) = host::pick("klibs.io: select a library", &project_items)? else {
+        return Ok(LibraryChoice::Cancelled);
+    };
+    let Some(project) = find_project(&projects, &project_key).cloned() else {
+        return Err(KlibsError::Invalid("unknown library selection".into()));
+    };
+
+    if task_cancelled(task) {
+        return Ok(LibraryChoice::Cancelled);
+    }
+    report(task, "Fetching klibs.io packages…");
+    let packages = dedupe_packages(project_packages(
+        client,
+        &project.owner_login,
+        &project.name,
+    )?);
+    if packages.is_empty() {
+        return Err(KlibsError::Empty(format!(
+            "No packages found for {} on klibs.io",
+            project.name
+        )));
+    }
+    let package = if packages.len() == 1 {
+        packages[0].clone()
+    } else {
+        let items: Vec<PickItem> = packages
+            .iter()
+            .enumerate()
+            .map(|(i, pkg)| {
+                let label = format!("{}:{}", pkg.group_id, pkg.artifact_id);
+                let desc = package_summary(pkg);
+                let item = PickItem::new(&format!("pkg:{i}"), &label);
+                if desc.is_empty() {
+                    item
+                } else {
+                    item.description(&desc)
+                }
+            })
+            .collect();
+        let Some(package_key) = host::pick(
+            &format!("klibs.io: select a package for {}", project.name),
+            &items,
+        )?
+        else {
+            return Ok(LibraryChoice::Cancelled);
+        };
+        let Some(package) = find_package(&packages, &package_key).cloned() else {
+            return Err(KlibsError::Invalid("unknown package selection".into()));
+        };
+        package
+    };
+
+    if task_cancelled(task) {
+        return Ok(LibraryChoice::Cancelled);
+    }
+    report(task, "Fetching klibs.io versions…");
+    let version_overviews = package_versions(client, &package.group_id, &package.artifact_id)?;
+    let versions = distinct_versions(&version_overviews);
+    if versions.is_empty() {
+        return Err(KlibsError::Empty(format!(
+            "No versions found for {}:{} on klibs.io",
+            package.group_id, package.artifact_id
+        )));
+    }
+    let preferred = package
+        .version
+        .as_deref()
+        .or(project.latest_release_version.as_deref());
+    let default_version = latest_stable_version(&versions, preferred);
+    let version = if versions.len() == 1 {
+        versions[0].clone()
+    } else {
+        let mut items: Vec<PickItem> = Vec::new();
+        for v in &versions {
+            let is_default = default_version.as_deref() == Some(v.as_str());
+            let label = if is_default {
+                format!("{v} (latest stable)")
+            } else {
+                v.clone()
+            };
+            let item = PickItem::new(v, &label);
+            let item = if is_default {
+                item.description("pre-selected stable release")
+            } else {
+                item
+            };
+            if is_default {
+                items.insert(0, item);
+            } else {
+                items.push(item);
+            }
+        }
+        let Some(version) = host::pick(
+            &format!(
+                "klibs.io: select a version for {}:{}",
+                package.group_id, package.artifact_id
+            ),
+            &items,
+        )?
+        else {
+            return Ok(LibraryChoice::Cancelled);
+        };
+        version
+    };
+    Ok(LibraryChoice::Selected(Box::new(Selection {
+        project,
+        package,
+        version,
+    })))
+}
+
+// ------------------------------------------------------ code action path ---
+
+/// Resolve the lazy "Add library from klibs.io…" code action: run the full
+/// interactive flow and return the concrete text edit. SDK check: `tasks.begin`
+/// is accepted inside `resolve-code-action` (no interactive gate) and extends
+/// the call from the 5 s command budget to the 60 s background budget, so the
+/// version list is available here too. `ui.pick` / `ui.input` are allowed in
+/// resolve and their waiting time is excluded from the budget.
+pub fn resolve_klibs_action(doc: &Document, action: CodeAction) -> Result<CodeAction, Error> {
+    let data = action.data.as_deref().unwrap_or("");
+    let is_module = data.starts_with(DATA_MODULE_PREFIX);
+    let is_toml = data.starts_with(DATA_TOML_PREFIX);
+    if !is_module && !is_toml {
+        return Ok(action);
+    }
+    let module_line = data
+        .strip_prefix(DATA_MODULE_PREFIX)
+        .and_then(|s| s.parse::<u32>().ok());
+    let _task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+    let Some(query) = host::input("Search klibs.io for Kotlin Multiplatform libraries", None)?
+    else {
+        return Ok(no_edit_action(&action));
+    };
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Ok(no_edit_action(&action));
+    }
+    let filters = if is_module {
+        let platforms = crate::module_platforms_of(&doc.text);
+        platform_filter_entries(&platforms)
+    } else {
+        Vec::new()
+    };
+    let client = NetClient {
+        timeout_ms: ACTION_TIMEOUT_MS,
+    };
+    let selection = match choose_library(&client, &query, &filters, Some(&_task)) {
+        Ok(LibraryChoice::Selected(s)) => *s,
+        Ok(LibraryChoice::Cancelled) => return Ok(no_edit_action(&action)),
+        Err(e) => {
+            notify_failure(&e);
+            return Ok(no_edit_action(&action));
+        }
+    };
+    let Some(coord) = maven_coordinate(
+        &selection.package.group_id,
+        &selection.package.artifact_id,
+        &selection.version,
+    ) else {
+        notify_failure(&KlibsError::Invalid(
+            "klibs.io returned an invalid Maven coordinate".into(),
+        ));
+        return Ok(no_edit_action(&action));
+    };
+    let mut out = no_edit_action(&action);
+    if is_module {
+        let edit = module_dependency_edit(&doc.text, &coord, module_line);
+        host::notify(
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            &format!("Added {coord} to {}", doc.path),
+        );
+        out.edits = vec![(doc.path.clone(), vec![edit])];
+    } else {
+        let existing = catalog_existing_names(&doc.text);
+        let name = catalog_entry_name(&selection.package.artifact_id, &existing);
+        let edit = toml_library_edit(
+            &doc.text,
+            &name,
+            &selection.package.group_id,
+            &selection.package.artifact_id,
+            &selection.version,
+        );
+        let reference = catalog_reference(&name);
+        host::notify(
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            &format!(
+                "Added {coord} to libs.versions.toml as '{name}'; reference it as {reference} in module.yaml"
+            ),
+        );
+        out.edits = vec![(doc.path.clone(), vec![edit])];
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------- command path ----
+
+enum Target {
+    ModuleYaml {
+        path: String,
+        text: String,
+        cursor_line: Option<u32>,
+    },
+    LibsToml {
+        path: String,
+        text: String,
+    },
+}
+
+fn product_label(product: &Option<crate::model::ProductKind>) -> &'static str {
+    match product {
+        Some(crate::model::ProductKind::JvmApp) => "jvm/app",
+        Some(crate::model::ProductKind::JvmLib) => "jvm/lib",
+        Some(crate::model::ProductKind::Kmp) => "kmp/lib",
+        _ => "",
+    }
+}
+
+fn resolve_command_target(
+    project: &host::Project,
+    ctx: &Invocation,
+) -> Result<Option<Target>, Error> {
+    let root = project.root()?.replace('\\', "/");
+    let root = root.trim_end_matches('/').to_string();
+    let focused = ctx
+        .editor()
+        .map(|e| e.path().replace('\\', "/"))
+        .unwrap_or_default();
+    let file_name = focused.rsplit('/').next().unwrap_or("");
+    let read = |p: &str| project.read_file(p).ok();
+    if file_name.eq_ignore_ascii_case("libs.versions.toml") {
+        if let Some(text) = read(&focused) {
+            return Ok(Some(Target::LibsToml {
+                path: focused,
+                text,
+            }));
+        }
+        host::notify(
+            NotificationLevel::Warning,
+            "Kotlin Toolchain",
+            &format!("Cannot read {focused}"),
+        );
+        return Ok(None);
+    }
+    if file_name.eq_ignore_ascii_case("module.yaml")
+        && let Some(text) = read(&focused)
+    {
+        return Ok(Some(Target::ModuleYaml {
+            path: focused,
+            text,
+            cursor_line: None,
+        }));
+    }
+    // No focused module.yaml / libs.versions.toml: pick a module from the
+    // project model (project.yaml modules, or the root module.yaml).
+    let model = crate::model::read_project(&root, &read);
+    if model.modules.is_empty() {
+        host::notify(
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            "No Kotlin Toolchain modules found in this project (no module.yaml).",
+        );
+        return Ok(None);
+    }
+    let mut items = Vec::new();
+    for m in &model.modules {
+        let yaml_path = if m.path.is_empty() {
+            format!("{root}/module.yaml")
+        } else {
+            format!("{root}/{}/module.yaml", m.path)
+        };
+        let label = if m.path.is_empty() {
+            "module.yaml (project root)".to_string()
+        } else {
+            format!("module.yaml ({})", m.path)
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let product = product_label(&m.product);
+        if !product.is_empty() {
+            parts.push(product.to_string());
+        }
+        if let Some(platforms) = &m.platforms
+            && !platforms.is_empty()
+        {
+            parts.push(platforms.join(", "));
+        }
+        let item = PickItem::new(&yaml_path, &label);
+        items.push(if parts.is_empty() {
+            item
+        } else {
+            item.description(&parts.join(" · "))
+        });
+    }
+    let Some(chosen) = host::pick("klibs.io: select a module", &items)? else {
+        return Ok(None);
+    };
+    let Some(text) = read(&chosen) else {
+        host::notify(
+            NotificationLevel::Warning,
+            "Kotlin Toolchain",
+            &format!("Cannot read {chosen}"),
+        );
+        return Ok(None);
+    };
+    Ok(Some(Target::ModuleYaml {
+        path: chosen,
+        text,
+        cursor_line: None,
+    }))
+}
+
+/// `kt-klibs-search` command: optional platform filter → keyword input →
+/// shared klibs.io chain → write the focused `module.yaml` / `libs.versions.toml`
+/// (or a module picked from the project model).
+pub fn klibs_search_command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    match arg.map(str::trim) {
+        Some(OPEN_SITE_ARG) => {
+            host::open_url(KLIBS_HOME_URL)?;
+            return Ok(Some("opened klibs.io".into()));
+        }
+        Some(OPEN_PERMISSIONS_ARG) => {
+            host::open_permissions()?;
+            return Ok(Some("opened plugin permissions".into()));
+        }
+        _ => {}
+    }
+    let project = ctx
+        .project()
+        .ok_or("kt-klibs-search needs an open project window")?;
+    let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+    let Some(target) = resolve_command_target(&project, ctx)? else {
+        return Ok(None);
+    };
+    let module_platforms = match &target {
+        Target::ModuleYaml { text, .. } => crate::module_platforms_of(text),
+        Target::LibsToml { .. } => Vec::new(),
+    };
+    let items = platform_filter_items(&module_platforms);
+    let Some(filter_key) = host::pick("klibs.io: filter by platform", &items)? else {
+        return Ok(None);
+    };
+    let filters = match filter_key.as_str() {
+        "all" => Vec::new(),
+        "auto" => platform_filter_entries(&module_platforms),
+        other => platform_filter_entries(&[other.to_string()]),
+    };
+    let Some(query) = host::input("Search klibs.io for Kotlin Multiplatform libraries", None)?
+    else {
+        return Ok(None);
+    };
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Ok(None);
+    }
+    if task.is_cancelled() {
+        return Ok(None);
+    }
+    let client = NetClient {
+        timeout_ms: COMMAND_TIMEOUT_MS,
+    };
+    let selection = match choose_library(&client, &query, &filters, Some(&task)) {
+        Ok(LibraryChoice::Selected(s)) => *s,
+        Ok(LibraryChoice::Cancelled) => return Ok(None),
+        Err(e) => {
+            notify_failure(&e);
+            return Ok(None);
+        }
+    };
+    let Some(coord) = maven_coordinate(
+        &selection.package.group_id,
+        &selection.package.artifact_id,
+        &selection.version,
+    ) else {
+        notify_failure(&KlibsError::Invalid(
+            "klibs.io returned an invalid Maven coordinate".into(),
+        ));
+        return Ok(None);
+    };
+    report(Some(&task), "Updating dependency file…");
+    match &target {
+        Target::ModuleYaml {
+            path,
+            text,
+            cursor_line,
+        } => {
+            let new_text = insert_module_dependency(text, &coord, *cursor_line);
+            write_and_notify(
+                &project,
+                path,
+                &new_text,
+                &format!("Added {coord} to {path}"),
+            )
+        }
+        Target::LibsToml { path, text } => {
+            let existing = catalog_existing_names(text);
+            let name = catalog_entry_name(&selection.package.artifact_id, &existing);
+            let new_text = insert_toml_library(
+                text,
+                &name,
+                &selection.package.group_id,
+                &selection.package.artifact_id,
+                &selection.version,
+            );
+            let reference = catalog_reference(&name);
+            let message = format!(
+                "Added {coord} to {path} as '{name}'; reference it as {reference} in module.yaml"
+            );
+            write_and_notify(&project, path, &new_text, &message)
+        }
+    }
+}
+
+fn write_and_notify(
+    project: &host::Project,
+    path: &str,
+    text: &str,
+    message: &str,
+) -> Result<Option<String>, Error> {
+    match project.write_file(path, text) {
+        Ok(()) => {
+            host::notify(NotificationLevel::Info, "Kotlin Toolchain", message);
+            Ok(Some(message.to_string()))
+        }
+        Err(e) => {
+            notify_failure(&KlibsError::Invalid(format!("could not write {path}: {e}")));
+            Ok(None)
+        }
+    }
+}
+
+// ----------------------------------------------------------------- tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    const PROJECT_SEARCH_JSON: &str = r#"[
+      {
+        "id": 1238,
+        "name": "ktor",
+        "description": "Create asynchronous client and server applications.",
+        "scmLink": "https://github.com/ktorio/ktor",
+        "scmStars": 14623,
+        "ownerType": "organization",
+        "ownerLogin": "ktorio",
+        "licenseName": "Apache License 2.0",
+        "latestReleaseVersion": "3.2.5",
+        "latestReleasePublishedAtMillis": 1797523575000,
+        "targetGroups": {
+          "AndroidJvm": ["1.8"],
+          "JavaScript": [],
+          "JVM": ["11", "17"],
+          "IOS": ["ios_arm64"],
+          "Wasm": []
+        },
+        "tags": ["web", "network"],
+        "markers": ["FEATURED"],
+        "dependentCount": 959,
+        "ossHealthScore": null
+      },
+      {
+        "id": 2,
+        "name": "tiny-lib",
+        "description": null,
+        "scmLink": "",
+        "scmStars": 0,
+        "ownerType": "author",
+        "ownerLogin": "someone",
+        "licenseName": "MIT",
+        "latestReleaseVersion": "",
+        "targetGroups": {},
+        "tags": []
+      },
+      {"id": 3, "name": "", "ownerLogin": "bad"}
+    ]"#;
+
+    const PACKAGES_JSON: &str = r#"[
+      {
+        "id": 709366,
+        "groupId": "io.ktor",
+        "artifactId": "ktor-client-core",
+        "version": "3.2.5",
+        "releasedAtMillis": 1797523564000,
+        "description": "Asynchronous HTTP client core",
+        "targets": [{"platform": "jvm", "target": "1.8"}],
+        "targetGroups": {"JVM": ["1.8"], "Wasm": [], "JavaScript": []}
+      },
+      {
+        "id": 709367,
+        "groupId": "io.ktor",
+        "artifactId": "ktor-server-core",
+        "version": "3.2.5",
+        "releasedAtMillis": 1797523564000,
+        "description": null,
+        "targetGroups": {"JVM": ["1.8"]}
+      }
+    ]"#;
+
+    const VERSIONS_JSON: &str = r#"[
+      {"id": 1, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.2.5", "targetGroups": {"JVM": ["1.8"]}},
+      {"id": 2, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.3.5-rc1", "targetGroups": {"JVM": ["1.8"]}},
+      {"id": 3, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.3.5", "targetGroups": {"JVM": ["1.8"]}},
+      {"id": 4, "groupId": "io.ktor", "artifactId": "ktor-client-core", "version": "3.2.5", "targetGroups": {"JVM": ["1.8"]}}
+    ]"#;
+
+    #[test]
+    fn parses_project_search_fixture_and_maps_platforms() {
+        let projects = parse_project_search(PROJECT_SEARCH_JSON).expect("parses");
+        assert_eq!(projects.len(), 2, "entries without name/owner are dropped");
+        let ktor = &projects[0];
+        assert_eq!(ktor.name, "ktor");
+        assert_eq!(ktor.owner_login, "ktorio");
+        assert_eq!(ktor.scm_stars, 14623);
+        assert_eq!(ktor.latest_release_version.as_deref(), Some("3.2.5"));
+        assert_eq!(ktor.license_name.as_deref(), Some("Apache License 2.0"));
+        assert_eq!(
+            platforms_from_target_groups(&ktor.target_groups),
+            vec!["androidJvm", "js", "jvm", "native", "wasm"]
+        );
+        assert_eq!(projects[1].description, None);
+        assert!(platforms_from_target_groups(&projects[1].target_groups).is_empty());
+        assert!(parse_project_search("not json").is_err());
+    }
+
+    #[test]
+    fn parses_package_and_version_fixtures() {
+        let packages = parse_package_overviews(PACKAGES_JSON).expect("parses");
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].group_id, "io.ktor");
+        assert_eq!(packages[0].artifact_id, "ktor-client-core");
+        assert_eq!(packages[0].version.as_deref(), Some("3.2.5"));
+        assert_eq!(
+            platforms_from_target_groups(&packages[0].target_groups),
+            vec!["js", "jvm", "wasm"]
+        );
+        let versions = parse_package_overviews(VERSIONS_JSON).expect("parses");
+        assert_eq!(
+            distinct_versions(&versions),
+            vec!["3.2.5", "3.3.5-rc1", "3.3.5"],
+            "order kept, duplicates removed"
+        );
+        assert!(parse_package_overviews("{").is_err());
+    }
+
+    #[test]
+    fn search_body_matches_the_official_contract() {
+        let filters = platform_filter_entries(&["android".into(), "jvm".into()]);
+        let body = search_request_body("ktor", &filters);
+        assert_eq!(body["query"], "ktor");
+        assert_eq!(body["sortBy"], "relevance");
+        assert_eq!(body["tags"], serde_json::json!([]));
+        assert_eq!(body["markers"], serde_json::json!([]));
+        assert_eq!(
+            body["targetGroupFilters"],
+            serde_json::json!([
+                {"AndroidJvm": [], "AndroidNative": []},
+                {"JVM": []}
+            ])
+        );
+        // No filters → empty array (still present, the backend rejects null).
+        let empty = search_request_body("x", &Vec::new());
+        assert_eq!(empty["targetGroupFilters"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn platform_mapping_covers_module_platforms_and_klibs_enum() {
+        assert!(platform_filter_entries(&["common".into()]).is_empty());
+        assert!(platform_filter_entries(&["unknown-platform".into()]).is_empty());
+        assert_eq!(
+            platform_filter_entries(&["ios".into()]),
+            vec![BTreeMap::from([("IOS".to_string(), Vec::new())])]
+        );
+        assert_eq!(
+            platform_filter_entries(&["wasmJs".into()]),
+            vec![BTreeMap::from([("Wasm".to_string(), Vec::new())])]
+        );
+        assert_eq!(
+            platform_filter_entries(&["js".into()]),
+            vec![BTreeMap::from([("JavaScript".to_string(), Vec::new())])]
+        );
+        // klibs enum `native` expands to every native target group.
+        let native = platform_filter_entries(&["native".into()]);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].len(), 7);
+        assert!(native[0].contains_key("IOS"));
+        assert!(native[0].contains_key("AndroidNative"));
+        // Apple targets roll up under the apple hierarchy.
+        let apple = platform_filter_entries(&["macosArm64".into()]);
+        assert_eq!(
+            apple,
+            vec![BTreeMap::from([("MacOS".to_string(), Vec::new())])]
+        );
+        // Duplicates are deduplicated.
+        assert_eq!(
+            platform_filter_entries(&["jvm".into(), "jvm".into()]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn version_default_prefers_stable_versions() {
+        let versions: Vec<String> = ["3.2.5", "3.3.5-rc1", "3.3.5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            latest_stable_version(&versions, Some("3.2.5")).as_deref(),
+            Some("3.2.5")
+        );
+        assert_eq!(
+            latest_stable_version(&versions, Some("missing")).as_deref(),
+            Some("3.2.5"),
+            "falls back to the first stable entry in API order"
+        );
+        let pre_only: Vec<String> = ["1.0.0-beta1", "0.9.0-dev-2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            latest_stable_version(&pre_only, None).as_deref(),
+            Some("1.0.0-beta1"),
+            "no stable entry: first version at all"
+        );
+        assert!(is_stable_version("1.2.3"));
+        assert!(is_stable_version("1.2"));
+        assert!(!is_stable_version("1.2.3-RC1"));
+        assert!(!is_stable_version(""));
+    }
+
+    #[test]
+    fn catalog_names_derive_from_artifact_and_dedupe() {
+        assert_eq!(
+            catalog_entry_name("ktor-client-core", &[]),
+            "ktor-client-core"
+        );
+        assert_eq!(
+            catalog_reference("ktor-client-core"),
+            "$libs.ktor.client.core"
+        );
+        let existing = vec!["ktor-client-core".to_string()];
+        assert_eq!(
+            catalog_entry_name("ktor-client-core", &existing),
+            "ktor-client-core-2"
+        );
+        let existing2 = vec![
+            "ktor-client-core".to_string(),
+            "ktor-client-core-2".to_string(),
+        ];
+        assert_eq!(
+            catalog_entry_name("ktor-client-core", &existing2),
+            "ktor-client-core-3"
+        );
+        assert_eq!(
+            catalog_entry_name("Ktor/Client Core", &[]),
+            "Ktor-Client-Core"
+        );
+        assert_eq!(catalog_entry_name("---", &[]), "library");
+        assert_eq!(
+            catalog_reference("my_lib.with-parts"),
+            "$libs.my.lib.with.parts"
+        );
+    }
+
+    #[test]
+    fn maven_coordinate_validation_rejects_unsafe_parts() {
+        assert_eq!(
+            maven_coordinate("io.ktor", "ktor-client-core", "3.2.5").as_deref(),
+            Some("io.ktor:ktor-client-core:3.2.5")
+        );
+        assert_eq!(
+            maven_coordinate("io.ktor", "ktor-client-core", "1.0.0+build.2").as_deref(),
+            Some("io.ktor:ktor-client-core:1.0.0+build.2")
+        );
+        assert!(maven_coordinate("io.ktor", "a\"b", "1.0").is_none());
+        assert!(maven_coordinate("io.ktor", "a\nb", "1.0").is_none());
+        assert!(maven_coordinate("", "a", "1.0").is_none());
+        assert!(maven_coordinate("g", "a", "1.0/2").is_none());
+    }
+
+    #[test]
+    fn module_insertion_targets_cursor_block_and_preserves_style() {
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\ntest-dependencies:\n  - org.jetbrains.kotlin:kotlin-test:2.0.0\n";
+        // Cursor inside `dependencies` (line 2) → inserted at its tail.
+        let out = insert_module_dependency(text, "com.example:lib:1.0.0", Some(2));
+        assert_eq!(
+            out,
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n  - com.example:lib:1.0.0\ntest-dependencies:\n  - org.jetbrains.kotlin:kotlin-test:2.0.0\n"
+        );
+        // Cursor inside `test-dependencies` (line 4) → inserted there instead.
+        let out = insert_module_dependency(text, "com.example:lib:1.0.0", Some(4));
+        assert_eq!(
+            out,
+            "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\ntest-dependencies:\n  - org.jetbrains.kotlin:kotlin-test:2.0.0\n  - com.example:lib:1.0.0\n"
+        );
+        // Cursor outside any dependency list (line 0) → first dependency list.
+        let out = insert_module_dependency(text, "com.example:lib:1.0.0", Some(0));
+        assert!(out.contains(
+            "  - io.ktor:ktor-client-core:3.2.5\n  - com.example:lib:1.0.0\ntest-dependencies"
+        ));
+        // Platform variant form: the block containing the cursor wins.
+        let variant = "dependencies:\n  - a:b:1\ndependencies@android:\n  - c:d:2\n";
+        let out = insert_module_dependency(variant, "e:f:3", Some(3));
+        assert_eq!(
+            out,
+            "dependencies:\n  - a:b:1\ndependencies@android:\n  - c:d:2\n  - e:f:3\n"
+        );
+        // No dependency list → created at the end.
+        assert_eq!(
+            insert_module_dependency("product: jvm/app\n", "g:a:1", None),
+            "product: jvm/app\ndependencies:\n  - g:a:1\n"
+        );
+        assert_eq!(
+            insert_module_dependency("", "g:a:1", None),
+            "dependencies:\n  - g:a:1\n"
+        );
+        // Empty block (`dependencies:` with siblings) → item under the key.
+        assert_eq!(
+            insert_module_dependency("dependencies:\nproduct: jvm/app\n", "g:a:1", None),
+            "dependencies:\n  - g:a:1\nproduct: jvm/app\n"
+        );
+        // Inline empty list `dependencies: []` becomes a block list.
+        assert_eq!(
+            insert_module_dependency("dependencies: []\n", "g:a:1", None),
+            "dependencies:\n  - g:a:1\n"
+        );
+    }
+
+    #[test]
+    fn module_insertion_preserves_crlf_and_indentation() {
+        let text = "product: jvm/app\r\ndependencies:\r\n    - a:b:1\r\n";
+        let out = insert_module_dependency(text, "c:d:2", Some(2));
+        assert_eq!(
+            out,
+            "product: jvm/app\r\ndependencies:\r\n    - a:b:1\r\n    - c:d:2\r\n"
+        );
+        assert!(!out.replace("\r\n", "").contains('\n'), "no lone LF");
+        // Unterminated last line gets its newline before the new item.
+        let text = "dependencies:\n  - a:b:1";
+        assert_eq!(
+            insert_module_dependency(text, "c:d:2", None),
+            "dependencies:\n  - a:b:1\n  - c:d:2"
+        );
+    }
+
+    #[test]
+    fn toml_edit_appends_inside_libraries_and_creates_section() {
+        let text = "[versions]\nktor = \"3.2.5\"\n\n[libraries]\nktor-core = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\n\n[plugins]\nfoo = \"1\"\n";
+        let out = insert_toml_library(
+            text,
+            "ktor-client-cio",
+            "io.ktor",
+            "ktor-client-cio",
+            "3.2.5",
+        );
+        assert_eq!(
+            out,
+            "[versions]\nktor = \"3.2.5\"\n\n[libraries]\nktor-core = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\nktor-client-cio = { module = \"io.ktor:ktor-client-cio\", version = \"3.2.5\" }\n\n[plugins]\nfoo = \"1\"\n"
+        );
+        // Section to EOF, CRLF preserved.
+        let crlf = "[libraries]\r\na = { module = \"x:y\", version = \"1\" }\r\n";
+        let out = insert_toml_library(crlf, "b", "g", "b", "2.0.0");
+        assert_eq!(
+            out,
+            "[libraries]\r\na = { module = \"x:y\", version = \"1\" }\r\nb = { module = \"g:b\", version = \"2.0.0\" }\r\n"
+        );
+        assert!(!out.replace("\r\n", "").contains('\n'));
+        // Missing table: created at the end with a blank separator.
+        let out = insert_toml_library("foo = \"1\"\n", "bar", "g", "bar", "1.0");
+        assert_eq!(
+            out,
+            "foo = \"1\"\n\n[libraries]\nbar = { module = \"g:bar\", version = \"1.0\" }\n"
+        );
+        let out = insert_toml_library("", "bar", "g", "bar", "1.0");
+        assert_eq!(
+            out,
+            "[libraries]\nbar = { module = \"g:bar\", version = \"1.0\" }\n"
+        );
+        // Unterminated last line.
+        let out = insert_toml_library("[libraries]\na = \"x\"", "b", "g", "b", "1.0");
+        assert_eq!(
+            out,
+            "[libraries]\na = \"x\"\nb = { module = \"g:b\", version = \"1.0\" }"
+        );
+    }
+
+    #[test]
+    fn toml_section_gate_checks_libraries_only() {
+        let text =
+            "[versions]\nktor = \"1\"\n\n[libraries]\nfoo = \"a:b:1\"\n\n[plugins]\nx = \"1\"\n";
+        assert!(!toml_in_libraries_section(text, 1));
+        assert!(toml_in_libraries_section(text, 3));
+        assert!(toml_in_libraries_section(text, 4));
+        assert!(!toml_in_libraries_section(text, 6));
+        assert!(is_libs_versions_toml("/p/gradle/libs.versions.toml"));
+        assert!(!is_libs_versions_toml("/p/module.yaml"));
+    }
+
+    #[test]
+    fn code_actions_are_offered_only_in_dependency_and_library_contexts() {
+        let module = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n";
+        let sel = |line: u32| Range {
+            start: Position::new(line, 0),
+            end: Position::new(line, 0),
+        };
+        let actions = code_actions_for_module("/p/module.yaml", module, sel(2));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, ACTION_TITLE);
+        assert_eq!(actions[0].data.as_deref(), Some("klibs:module:2"));
+        assert!(actions[0].edits.is_empty(), "edits are computed on resolve");
+        assert!(code_actions_for_module("/p/module.yaml", module, sel(0)).is_empty());
+
+        let toml = "[versions]\nktor = \"1\"\n\n[libraries]\nfoo = \"a:b:1\"\n";
+        let actions = code_actions_for_toml("/p/libs.versions.toml", toml, sel(4));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, ACTION_TITLE);
+        assert_eq!(actions[0].data.as_deref(), Some("klibs:toml:4"));
+        assert!(code_actions_for_toml("/p/libs.versions.toml", toml, sel(1)).is_empty());
+    }
+
+    #[test]
+    fn manifest_declares_command_toml_provider_and_net_permission() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(manifest.contains("id = \"kt-klibs-search\""));
+        assert!(manifest.contains("title = \"Kotlin Toolchain: Add Library from klibs.io\""));
+        assert!(manifest.contains("net:api.klibs.io"));
+        assert!(manifest.contains("languages = [\"toml\"]"));
+    }
+
+    #[test]
+    fn resolve_module_action_runs_full_chain_through_mock_host() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            assert!(req.timeout_ms == Some(ACTION_TIMEOUT_MS));
+            let body = if req.method == "POST" && req.url.contains("/search/projects") {
+                PROJECT_SEARCH_JSON.as_bytes().to_vec()
+            } else if req.url.ends_with("/project/ktorio/ktor/packages") {
+                PACKAGES_JSON.as_bytes().to_vec()
+            } else if req
+                .url
+                .ends_with("/package/io.ktor/ktor-client-core/versions")
+            {
+                VERSIONS_JSON.as_bytes().to_vec()
+            } else {
+                return Err(Error::Invalid(format!("unexpected request {}", req.url)));
+            };
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            })
+        });
+        // input keyword, project pick, package pick, version pick.
+        mock.answer_next_prompt(Some(&["ktor"]));
+        mock.answer_next_prompt(Some(&["p:0"]));
+        mock.answer_next_prompt(Some(&["pkg:0"]));
+        mock.answer_next_prompt(Some(&["3.2.5"]));
+        let text = "product: jvm/app\ndependencies:\n  - a:b:1\n";
+        let doc = Document {
+            path: "/proj/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_module(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(2, 0),
+                end: Position::new(2, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert_eq!(resolved.edits.len(), 1);
+        assert_eq!(resolved.edits[0].0, "/proj/module.yaml");
+        let updated = apply_text_edit(text, &resolved.edits[0].1[0]);
+        assert_eq!(
+            updated,
+            "product: jvm/app\ndependencies:\n  - a:b:1\n  - io.ktor:ktor-client-core:3.2.5\n"
+        );
+        assert!(mock.notifications().iter().any(|n| {
+            n.body
+                .contains("Added io.ktor:ktor-client-core:3.2.5 to /proj/module.yaml")
+        }));
+        assert_eq!(mock.tasks().len(), 1, "full chain stays inside a task");
+    }
+
+    #[test]
+    fn resolve_reports_missing_permission_without_touching_the_document() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.answer_next_prompt(Some(&["ktor"]));
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Err(Error::Denied("net:api.klibs.io".into()))
+        });
+        let text = "[libraries]\nfoo = { module = \"a:b\", version = \"1\" }\n";
+        let doc = Document {
+            path: "/proj/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let action = code_actions_for_toml(
+            &doc.path,
+            &doc.text,
+            Range {
+                start: Position::new(1, 0),
+                end: Position::new(1, 0),
+            },
+        )
+        .remove(0);
+        let resolved = resolve_klibs_action(&doc, action).expect("resolves");
+        assert!(resolved.edits.is_empty());
+        let note = mock
+            .notifications_with_actions()
+            .into_iter()
+            .find(|n| n.notification.body.contains("net:api.klibs.io"))
+            .expect("permission notification");
+        assert!(note.notification.body.contains("Settings"));
+        assert_eq!(note.actions[0].command, COMMAND_ID);
+        assert_eq!(
+            note.actions[0].argument.as_deref(),
+            Some("open-permissions")
+        );
+    }
+}
