@@ -36,7 +36,7 @@
 
 这项功能由本插件提供，官方插件与 Kotlin Toolchain CLI 都没有 klibs.io 检索。
 
-- **Code action**：在 `module.yaml` 的依赖列表中（使用光标所在的依赖列表，否则取第一个依赖列表；文件中没有依赖列表时在末尾新建）以及 `libs.versions.toml` 的 `[libraries]` 段内提供 **Add library from klibs.io…**（追加 `name = { module = "group:artifact", version = "x.y.z" }` 条目，通知里给出在 `module.yaml` 中引用所需的 `$libs.…` 写法）。
+- **Code action**：在 `module.yaml` 的依赖列表中（使用光标所在的依赖列表，否则取第一个依赖列表；文件中没有依赖列表时在末尾新建）以及 `libs.versions.toml` 的 `[libraries]` 段内提供 **Add library from klibs.io…**（追加 `name = { module = "group:artifact", version = "x.y.z" }` 条目，通知里给出在 `module.yaml` 中引用所需的 `$libs.…` 写法）。如果当前 IDE 版本无法从该操作直接启动检索命令，会弹出带 **Search klibs.io** 按钮的通知，点击后为同一文件启动检索。
 - **命令**：**Kotlin Toolchain: Add Library from klibs.io** 先选择可选的平台筛选、输入关键词，写入当前焦点的 `module.yaml` 或 `libs.versions.toml`；没有焦点文件时从项目模型里选择模块。
 - **流程**：搜索项目（展示名称、描述、平台、最新稳定版、许可证、star 数）→ 选库 → 包不唯一时选包 → 选版本（最新稳定版排在第一项）→ 插入依赖。module.yaml 场景自动使用模块的 `product.platforms` 作为 klibs.io 平台筛选；命令里可以选择平台筛选。写入时保持文件换行风格（CRLF/LF）与现有依赖缩进。
 - **权限与失败处理**：需要可选权限 `net:api.klibs.io`。未授权时功能禁用，并提示去插件权限设置中授权；网络错误、超时或空结果会弹出通知（附 **Open klibs.io** 按钮），绝不阻塞编辑器。请求均为只读，且只在这两个入口中发起，绝不在补全、诊断或后台路径调用。

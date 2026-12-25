@@ -713,9 +713,11 @@ title = "Kotlin Toolchain: Generate Module Skeleton"
 category = "Kotlin Toolchain"
 
 # klibs.io 库检索（插件自有功能，官方插件/CLI 无对应能力）：在可搜索选择器
-# 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入当前焦点的 module.yaml 依赖列表或
-# libs.versions.toml 的 [libraries] 段（无焦点时从项目模型列模块弹选）。
-# 需要可选权限 net:api.klibs.io（未授权时仅提示去权限设置授权）。
+# 中输入关键词实时检索 → 选库/包/版本（默认最新稳定版）→ 写入插入目标
+# （code action 以 insert:<path>[:line] 参数移交目标文件与光标行；直接运行命令时
+# 写入当前焦点的 module.yaml 依赖列表或 libs.versions.toml 的 [libraries] 段，
+# 无焦点时从项目模型列模块弹选）。需要可选权限 net:api.klibs.io（未授权时仅
+# 提示去权限设置授权）。
 [[contributes.commands]]
 id = "kt-klibs-search"
 title = "Kotlin Toolchain: Add Library from klibs.io"
