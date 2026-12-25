@@ -42,6 +42,10 @@ plugin itself does no compiler integration (see
 - **Project icons** — platform icons per module directory, toolchain logos on config files.
 - **CLI commands** — Build (with the official `-m`/`-p`/`-v` option table), Check, Clean, Package, Publish (with `-m` and `--transitive`/`--non-transitive`), Convert Project, Jaeger, Generate Keystore, the hidden `kotlin task`, Run and Test with the full official option tables, the six `kotlin show` reports, and the rest of the `kotlin` CLI, callable from the IDE.
 
+### Search Everywhere
+
+- **Kotlin Toolchain tab** — open Search Everywhere (double Shift) and switch to the **Kotlin Toolchain** tab to find five kinds of items and go straight to them: modules (opens the module's `module.yaml`), catalog keys (jumps to the first reference of the key), dependency lines in `module.yaml`, run and test tasks (selecting one runs it — for example the run configuration `kt-jvm.app.run`), and `mainClass` candidates (jumps to the `main` declaration line in the source file). With an empty query the tab first lists modules only (up to 50); typing filters all five kinds case-insensitively in that order.
+
 ### Creating a project
 
 - **New Project wizard** — the official CLI's five templates (Kotlin Multiplatform application, JVM console application, KMP library, Ktor server application, Spring Boot application), generated file-for-file identically.

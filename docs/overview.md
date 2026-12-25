@@ -165,6 +165,24 @@ Kotlin Toolchain CLI checks for newer library releases.
   get a Compose Hot-Reload entry.
 - **Form editors**: a web-based form editor for each configuration type.
 
+## Search Everywhere
+
+- **Entry**: open Search Everywhere (double Shift) and switch to the
+  **Kotlin Toolchain** tab (category id `kotlin-toolchain`).
+- **Five result kinds**, searched in this order with case-insensitive
+  substring matching, each jumping straight to its target:
+  - **Modules** — the module's `module.yaml` (at the `product:` line when present).
+  - **Catalog keys** — the first place the key is referenced; when nothing
+    references it yet, falls back to the root `module.yaml`.
+  - **Dependency lines** — the dependency line in `module.yaml`.
+  - **Run / test tasks** — every exported run and test configuration;
+    selecting one runs it (for example the run configuration `kt-jvm.app.run`).
+    The query phase only reads files and starts no process.
+  - **mainClass candidates** — the `fun main` / `public static void main`
+    declaration line in the source file.
+- **Empty query** — shows module suggestions only first (up to 50); typing
+  filters all five kinds as you type.
+
 ## Project wizard and project views
 
 ### New Project wizard (OpenIDEA 0.1.61+)

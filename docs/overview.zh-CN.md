@@ -65,6 +65,17 @@
 - **按平台分型**：Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型，带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
 - **表单编辑**：每种配置类型带 web 表单编辑页。
 
+## Search Everywhere
+
+- **入口**：打开 Search Everywhere（双击 Shift），切换到 **Kotlin Toolchain** 标签页（类目 id `kotlin-toolchain`）。
+- **五类结果**：按以下顺序、不区分大小写的子串匹配，每项都直达目标位置：
+  - **模块**——模块的 `module.yaml`（有 `product:` 行时定位到该行）。
+  - **catalog 键**——该键第一处被引用的位置；尚无引用时回退到根 `module.yaml`。
+  - **依赖行**——`module.yaml` 里的依赖行。
+  - **运行/测试任务**——全部导出的 run/test 配置；选中即运行（例如运行配置 `kt-jvm.app.run`）。查询阶段只读文件，不启动任何进程。
+  - **mainClass 候选**——源文件里 `fun main` / `public static void main` 声明所在行。
+- **空查询**：先只给模块建议（最多 50 个）；输入后立即过滤全部五类。
+
 ## 项目向导与项目视图
 
 ### 新建项目向导（OpenIDEA 0.1.61+）
