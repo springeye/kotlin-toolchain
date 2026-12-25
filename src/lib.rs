@@ -1198,7 +1198,11 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         _range: Range,
     ) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
         if outdated::config_kind(&doc.path) == Some(outdated::ConfigKind::LibsToml) {
-            return outdated::cached_toml_hints(&doc.text);
+            return outdated::cached_hints_for(
+                &doc.path,
+                outdated::ConfigKind::LibsToml,
+                &doc.text,
+            );
         }
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
@@ -1207,7 +1211,11 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
         let mut hints = inlays::hints_for(doc, Box::new(read));
         if is_module_yaml(doc) {
-            hints.extend(outdated::cached_module_hints(&doc.text));
+            hints.extend(outdated::cached_hints_for(
+                &doc.path,
+                outdated::ConfigKind::ModuleYaml,
+                &doc.text,
+            ));
         }
         hints
     }

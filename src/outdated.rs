@@ -158,19 +158,47 @@ pub fn cache_is_fresh(info: &UpdateInfo, now_ms: u64) -> bool {
 
 /// Reads the whole update cache; storage denied / malformed JSON -> empty.
 pub fn load_cache() -> UpdateCache {
-    host::storage::get(CACHE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str::<UpdateCache>(&json).ok())
-        .unwrap_or_default()
+    match host::storage::get(CACHE_KEY) {
+        Ok(Some(json)) => match serde_json::from_str::<UpdateCache>(&json) {
+            Ok(cache) => cache,
+            Err(e) => {
+                eprintln!(
+                    "[kc-outdated] load_cache parse failed ({} bytes): {e}",
+                    json.len()
+                );
+                UpdateCache::new()
+            }
+        },
+        Ok(None) => UpdateCache::new(),
+        Err(e) => {
+            eprintln!("[kc-outdated] load_cache storage get failed: {e}");
+            UpdateCache::new()
+        }
+    }
 }
 
 /// Persists the cache. Best effort: storage unavailable / serialization
-/// failure stays silent (nothing is written).
+/// failure stays silent to the UI (nothing is written) but always logged.
 pub fn save_cache(cache: &UpdateCache) -> bool {
+    let entries = cache.len();
     match serde_json::to_string(cache) {
-        Ok(json) => host::storage::set(CACHE_KEY, &json).is_ok(),
-        Err(_) => false,
+        Ok(json) => match host::storage::set(CACHE_KEY, &json) {
+            Ok(()) => {
+                eprintln!(
+                    "[kc-outdated] save_cache ok entries={entries} bytes={}",
+                    json.len()
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("[kc-outdated] save_cache failed entries={entries}: {e}");
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("[kc-outdated] save_cache serialize failed entries={entries}: {e}");
+            false
+        }
     }
 }
 
@@ -724,25 +752,45 @@ pub fn check_files(
     now_ms: u64,
 ) -> ScanSummary {
     let mut cache = load_cache();
-    let mut all_refs = Vec::new();
+    let mut per_file: Vec<(String, Vec<VersionRef>)> = Vec::new();
     let mut files_scanned = 0usize;
     for (path, text) in files {
         let Some(kind) = config_kind(path) else {
             continue;
         };
         files_scanned += 1;
-        all_refs.extend(extract_refs(kind, text));
+        let refs = extract_refs(kind, text);
+        per_file.push((path.clone(), refs));
     }
+    let all_refs: Vec<VersionRef> = per_file
+        .iter()
+        .flat_map(|(_, refs)| refs.iter().cloned())
+        .collect();
     let modules = modules_to_fetch(&all_refs, &cache, force, now_ms);
     let mut modules_updated = 0usize;
+    let mut cache_saved = false;
     if !modules.is_empty() {
         let task = host::begin_task(TASK_TITLE, cancellable);
         modules_updated = fetch_modules(&mut cache, &modules, client, now_ms, Some(&task));
         if modules_updated > 0 {
-            save_cache(&cache);
+            cache_saved = save_cache(&cache);
         }
     }
-    let outdated = outdated_refs(&all_refs, &cache).len();
+    let mut outdated = 0usize;
+    for (path, refs) in &per_file {
+        let n = outdated_refs(refs, &cache).len();
+        outdated += n;
+        eprintln!(
+            "[kc-outdated] scan file={path} refs={} modules={} outdated={n}",
+            refs.len(),
+            refs.iter().filter(|r| r.module.is_some()).count()
+        );
+    }
+    eprintln!(
+        "[kc-outdated] scan done files={files_scanned} refs={} outdated={outdated} modules_checked={} modules_updated={modules_updated} cache_saved={cache_saved}",
+        all_refs.len(),
+        modules.len()
+    );
     ScanSummary {
         outdated,
         files_scanned,
@@ -1036,15 +1084,37 @@ fn hints_for_refs(refs: &[VersionRef], cache: &UpdateCache) -> Vec<InlayHint> {
 }
 
 /// Cached inline hints for `module.yaml` (never fetches).
+#[cfg(test)]
 pub fn cached_module_hints(text: &str) -> Vec<InlayHint> {
     let cache = load_cache();
     hints_for_refs(&module_refs(text), &cache)
 }
 
 /// Cached inline hints for `libs.versions.toml` (never fetches).
+#[cfg(test)]
 pub fn cached_toml_hints(text: &str) -> Vec<InlayHint> {
     let cache = load_cache();
     hints_for_refs(&toml_refs(text), &cache)
+}
+
+/// Inlay provider entry with the `[kc-outdated]` diagnostics line: path,
+/// config kind, cached entries, parsed refs and produced hints.
+pub fn cached_hints_for(path: &str, kind: ConfigKind, text: &str) -> Vec<InlayHint> {
+    let cache = load_cache();
+    let refs = extract_refs(kind, text);
+    let hints = hints_for_refs(&refs, &cache);
+    let kind_name = match kind {
+        ConfigKind::LibsToml => "libs.versions.toml",
+        ConfigKind::ModuleYaml => "module.yaml",
+    };
+    eprintln!(
+        "[kc-outdated] inlay path={path} kind={kind_name} cache={} refs={} modules={} hints={}",
+        cache.len(),
+        refs.len(),
+        refs.iter().filter(|r| r.module.is_some()).count(),
+        hints.len()
+    );
+    hints
 }
 
 /// Pure hint builder used by tests (the cached entry points share
@@ -1933,5 +2003,150 @@ mod tests {
         );
         assert!(save_cache(&cache));
         assert_eq!(load_cache(), cache);
+    }
+
+    /// H1 guard: the cache write and read path also works while a
+    /// `host::begin_task` scope is active (where `check_files` saves).
+    #[test]
+    fn cache_round_trips_inside_task_scope() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let cache = cache_with("g:a", "2.0.0");
+        {
+            let _task = host::begin_task("test task", false);
+            assert!(
+                save_cache(&cache),
+                "storage writes are allowed in task scope"
+            );
+            assert_eq!(load_cache(), cache);
+        }
+        assert_eq!(load_cache(), cache);
+    }
+
+    /// Real-file regression ring (never runs in CI): reads the live
+    /// `dsm_mobile/libs.versions.toml` (CRLF, Chinese comments, inline table
+    /// libraries with quoted module/version.ref and a literal-version entry)
+    /// and checks config kind, parsed ref keys/modules, scan/hint key
+    /// agreement (H4) and hint production for the three outdated keys seen in
+    /// the real host cache. Run with `cargo test real_files_toml_hints -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a real local project file; run with --ignored on a developer machine"]
+    fn real_files_toml_hints() {
+        const PATH: &str = "C:/Users/develop/Desktop/workspaces/dsm_mobile/libs.versions.toml";
+        let Ok(text) = std::fs::read_to_string(PATH) else {
+            eprintln!("[real_files_toml_hints] skipped: {PATH} not present");
+            return;
+        };
+        assert_eq!(config_kind(PATH), Some(ConfigKind::LibsToml));
+        // H4: the scan path and the hint path share one extractor and key rule.
+        let scan_refs = extract_refs(ConfigKind::LibsToml, &text);
+        let hint_refs = toml_refs(&text);
+        assert_eq!(scan_refs, hint_refs, "scan and hint refs must be identical");
+        let keys: Vec<&str> = scan_refs.iter().map(|r| r.label.as_str()).collect();
+        eprintln!(
+            "[real_files_toml_hints] keys ({}): {keys:?}",
+            scan_refs.len()
+        );
+        for r in &scan_refs {
+            eprintln!(
+                "  {} -> module={:?} current={} line={} hint_col={}",
+                r.label, r.module, r.current, r.line, r.hint_col
+            );
+        }
+        let expected = [
+            ("logback", Some("ch.qos.logback:logback-classic")),
+            ("kermit", Some("co.touchlab:kermit")),
+            (
+                "androidx-activity-compose",
+                Some("androidx.activity:activity-compose"),
+            ),
+            (
+                "androidx-core-splashscreen",
+                Some("androidx.core:core-splashscreen"),
+            ),
+            (
+                "androidx-lifecycle",
+                Some("org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose"),
+            ),
+            (
+                "kotlinx-coroutines",
+                Some("org.jetbrains.kotlinx:kotlinx-coroutines-swing"),
+            ),
+            ("koin", Some("io.insert-koin:koin-core")),
+            ("koin-compiler-plugin", None),
+            ("ktor", Some("io.ktor:ktor-client-okhttp")),
+            (
+                "kotlinx-serialization-json",
+                Some("org.jetbrains.kotlinx:kotlinx-serialization-json"),
+            ),
+            (
+                "androidx-datastore",
+                Some("androidx.datastore:datastore-preferences-core"),
+            ),
+            (
+                "multiplatform-settings",
+                Some("com.russhwolf:multiplatform-settings"),
+            ),
+            ("okio", Some("com.squareup.okio:okio")),
+            (
+                "kotlinx-datetime",
+                Some("org.jetbrains.kotlinx:kotlinx-datetime"),
+            ),
+            ("coil", Some("io.coil-kt.coil3:coil-compose")),
+            (
+                "androidx-navigation3",
+                Some("org.jetbrains.androidx.navigation3:navigation3-ui"),
+            ),
+        ];
+        assert_eq!(scan_refs.len(), expected.len(), "keys: {keys:?}");
+        for (key, module) in expected {
+            let r = scan_refs
+                .iter()
+                .find(|r| r.label == key)
+                .unwrap_or_else(|| panic!("missing key {key}"));
+            assert_eq!(r.module.as_deref(), module, "module for {key}");
+        }
+        // Synthetic cache matching the three outdated entries found in the
+        // live host cache (okio 3.19.0, coil 3.7.0, kotlinx-datetime 0.9.1).
+        let mut cache = UpdateCache::new();
+        cache.insert("com.squareup.okio:okio".into(), info(Some("3.19.0"), 100));
+        cache.insert(
+            "io.coil-kt.coil3:coil-compose".into(),
+            info(Some("3.7.0"), 100),
+        );
+        cache.insert(
+            "org.jetbrains.kotlinx:kotlinx-datetime".into(),
+            info(Some("0.9.1"), 100),
+        );
+        let hints = toml_hints_with_cache(&text, &cache);
+        eprintln!(
+            "[real_files_toml_hints] hints ({}): {:?}",
+            hints.len(),
+            hints
+                .iter()
+                .map(|h| (h.position.line, h.position.character, h.label.as_str()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
+        for label in ["↑ 3.19.0", "↑ 3.7.0", "↑ 0.9.1"] {
+            assert!(labels.contains(&label), "missing hint {label}: {labels:?}");
+        }
+        // H4: hint production and the scan counter agree on the same refs.
+        let scan_outdated = outdated_refs(&scan_refs, &cache);
+        assert_eq!(scan_outdated.len(), hints.len());
+        for (r, _) in &scan_outdated {
+            let line = text.lines().nth(r.line as usize).unwrap_or("");
+            assert!(
+                line.trim_start().starts_with(&format!("{} =", r.label)),
+                "hint line {} does not start with {}: {line:?}",
+                r.line,
+                r.label
+            );
+        }
+        let empty = UpdateCache::new();
+        assert!(
+            modules_to_fetch(&scan_refs, &empty, false, 0)
+                .contains(&("com.squareup.okio".into(), "okio".into()))
+        );
     }
 }
