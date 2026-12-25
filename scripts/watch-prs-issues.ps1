@@ -17,6 +17,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# gh writes UTF-8; on Windows pwsh otherwise decodes its stdout with the
+# system ANSI code page, which corrupts non-ASCII JSON bodies (e.g. PR #10).
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+$OutputEncoding = [System.Text.UTF8Encoding]::new()
+
 # Baseline snapshot lives next to this script so restarts keep continuity.
 $SnapshotPath = Join-Path -Path $PSScriptRoot -ChildPath "watch-prs-issues.snapshot.json"
 
