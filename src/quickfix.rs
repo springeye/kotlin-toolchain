@@ -226,6 +226,10 @@ struct CallReadCache {
     files: BTreeMap<String, Option<String>>,
     /// `doc_path -> project_yaml_doc(doc_path)`.
     project_docs: BTreeMap<String, Option<(String, String, String)>>,
+    /// `doc_path -> find_project_root(doc_path)`.
+    roots: BTreeMap<String, String>,
+    /// `path -> host_project_root(path)`.
+    host_roots: BTreeMap<String, Option<String>>,
 }
 
 thread_local! {
@@ -343,36 +347,71 @@ fn selection_has_dep_item(
     false
 }
 
+/// Trim a slash-form absolute path (no trailing separator).
+fn normalize_root_path(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// The host project root for `path` via `host::project_of` + `Project::root()`:
+/// a registry lookup that costs zero file reads. Normalized to `/` form with
+/// no trailing slash; cached per code-action call.
+fn host_project_root(path: &str) -> Option<String> {
+    let active = CALL_READ_CACHE.with(|c| c.borrow().depth > 0);
+    if active && let Some(hit) = CALL_READ_CACHE.with(|c| c.borrow().host_roots.get(path).cloned())
+    {
+        return hit;
+    }
+    let root = openidea_plugin::host::project_of(path)
+        .and_then(|pj| pj.root().ok())
+        .map(|r| normalize_root_path(&r))
+        .filter(|r| !r.is_empty());
+    if active {
+        CALL_READ_CACHE.with(|c| {
+            c.borrow_mut()
+                .host_roots
+                .insert(path.to_string(), root.clone());
+        });
+    }
+    root
+}
+
+/// True once `d` (normalized) is at or above the host project root, so the
+/// upward walks never probe the filesystem above the open project.
+fn reached_host_root(d: &str, host_root: &Option<String>) -> bool {
+    let Some(root) = host_root else { return false };
+    d == root || !d.starts_with(&format!("{root}/"))
+}
+
 /// Catalog vocabulary for the document at `doc_path`: the `$catalog.` /
 /// `$libs.` keys referenced in the document itself plus the keys declared in
-/// the `catalog.yaml` / `libs.versions.toml` catalog files above it (same aggregation the
-/// completion cache uses; here recomputed per call — code actions are rare).
+/// the project root's `catalog.yaml` / `libs.versions.toml` catalog files
+/// (same aggregation the completion cache uses; here recomputed per call —
+/// code actions are rare).
 fn catalog_vocabulary(doc_path: &str, doc_text: &str) -> Vec<String> {
     let mut keys: Vec<String> = model::parse_catalog_keys(doc_text)
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    let mut dir = std::path::Path::new(doc_path)
-        .parent()
-        .map(|p| p.to_path_buf());
-    while let Some(d) = dir {
-        for (name, extract) in [
-            (
-                "catalog.yaml",
-                &declared_catalog_keys as &dyn Fn(&str) -> Vec<String>,
-            ),
-            ("libs.versions.toml", &declared_toml_library_keys),
-        ] {
-            let path = d.join(name).to_string_lossy().replace('\\', "/");
-            if let Some(text) = read_doc_text(&path) {
-                for k in extract(&text) {
-                    if !keys.contains(&k) {
-                        keys.push(k);
-                    }
+    let root = normalize_root_path(&find_project_root(doc_path));
+    for (name, extract) in [
+        (
+            "catalog.yaml",
+            &declared_catalog_keys as &dyn Fn(&str) -> Vec<String>,
+        ),
+        ("libs.versions.toml", &declared_toml_library_keys),
+    ] {
+        let path = format!("{root}/{name}");
+        if let Some(text) = read_doc_text(&path) {
+            for k in extract(&text) {
+                if !keys.contains(&k) {
+                    keys.push(k);
                 }
             }
         }
-        dir = d.parent().map(|p| p.to_path_buf());
     }
     keys
 }
@@ -934,11 +973,44 @@ fn product_type_actions(path: &str, text: &str, selection: Range) -> Vec<CodeAct
 /// 非法依赖项（bad-dependency 形态）与 catalog 词表键归一化全等时，
 /// 建议替换为 `$catalog.<key>`。只做全等命中（非法项形状任意，前缀
 /// 猜测噪声过大；GAV 形态的前缀匹配仍走 ③ 的既有机制）。
+/// Zero-read prefilter for [`is_bad_dependency_item`]: identical shape rules
+/// except built-in `$alias` items are assumed potentially bad (their verdict
+/// needs the apply-chain alias gates, which cost host reads).
+fn is_bad_dependency_candidate(item: &str) -> bool {
+    let item = crate::diagnostics_check::strip_comment(item.trim()).trim();
+    if item.is_empty() || item.starts_with('#') {
+        return false;
+    }
+    if item.starts_with("$catalog.") || item.starts_with("$libs.") || item.starts_with("module:") {
+        return false;
+    }
+    if item.starts_with('$') {
+        return true;
+    }
+    if item.starts_with("//") {
+        return false;
+    }
+    if let Some(base) = item.strip_suffix(':')
+        && crate::diagnostics_check::is_legal_coordinate(base.trim_end())
+    {
+        return false;
+    }
+    if let Some((head, _)) = item.strip_suffix('}').and_then(|b| b.split_once(": {"))
+        && crate::diagnostics_check::is_legal_coordinate(head.trim())
+    {
+        return false;
+    }
+    !crate::diagnostics_check::is_legal_coordinate(item)
+}
+
 fn bad_dependency_catalog_actions(
     doc_path: &str,
     doc_text: &str,
     selection: Range,
 ) -> Vec<CodeAction> {
+    if !selection_has_dep_item(doc_text, selection, is_bad_dependency_candidate) {
+        return Vec::new();
+    }
     let (feature_state, compose_version) = doc_alias_gates(doc_path, doc_text);
     if !selection_has_dep_item(doc_text, selection, |item| {
         is_bad_dependency_item(item, &feature_state, &compose_version)
@@ -1022,16 +1094,42 @@ fn doc_alias_gates<'a>(
 }
 
 /// 向上查找项目根（project.yaml / libs.versions.toml 所在目录）；找不到 → 文档目录。
+/// Bounded by the host project root (via `host::project_of`), cached per call.
 fn find_project_root(doc_path: &str) -> String {
+    let active = CALL_READ_CACHE.with(|c| c.borrow().depth > 0);
+    if active && let Some(hit) = CALL_READ_CACHE.with(|c| c.borrow().roots.get(doc_path).cloned()) {
+        return hit;
+    }
+    let value = find_project_root_uncached(doc_path);
+    if active {
+        CALL_READ_CACHE.with(|c| {
+            c.borrow_mut()
+                .roots
+                .insert(doc_path.to_string(), value.clone());
+        });
+    }
+    value
+}
+
+fn find_project_root_uncached(doc_path: &str) -> String {
+    if let Some((root, _, _)) = project_yaml_doc(doc_path) {
+        return root;
+    }
+    let host_root = host_project_root(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf());
     while let Some(d) = dir {
-        for name in ["project.yaml", "libs.versions.toml"] {
-            let p = d.join(name).to_string_lossy().replace('\\', "/");
-            if read_doc_text(&p).is_some() {
-                return d.to_string_lossy().replace('\\', "/");
-            }
+        let d_str = d.to_string_lossy().replace('\\', "/");
+        let p = d
+            .join("libs.versions.toml")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if read_doc_text(&p).is_some() {
+            return d_str;
+        }
+        if reached_host_root(&normalize_root_path(&d_str), &host_root) {
+            break;
         }
         dir = d.parent().map(|p| p.to_path_buf());
     }
@@ -1158,27 +1256,22 @@ fn collapse_product_actions(
 /// （不猜版本）。
 fn catalog_gav_entries(doc_path: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut dir = std::path::Path::new(doc_path)
-        .parent()
-        .map(|p| p.to_path_buf());
-    while let Some(d) = dir {
-        for (name, extract) in [
-            (
-                "catalog.yaml",
-                &catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
-            ),
-            ("libs.versions.toml", &catalog_gav_toml),
-        ] {
-            let path = d.join(name).to_string_lossy().replace('\\', "/");
-            if let Some(text) = read_doc_text(&path) {
-                for (k, g) in extract(&text) {
-                    if !out.iter().any(|(ek, _)| ek == &k) {
-                        out.push((k, g));
-                    }
+    let root = normalize_root_path(&find_project_root(doc_path));
+    for (name, extract) in [
+        (
+            "catalog.yaml",
+            &catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+        ),
+        ("libs.versions.toml", &catalog_gav_toml),
+    ] {
+        let path = format!("{root}/{name}");
+        if let Some(text) = read_doc_text(&path) {
+            for (k, g) in extract(&text) {
+                if !out.iter().any(|(ek, _)| ek == &k) {
+                    out.push((k, g));
                 }
             }
         }
-        dir = d.parent().map(|p| p.to_path_buf());
     }
     out
 }
@@ -1382,22 +1475,15 @@ fn eof_append_edit(text: &str, addition: &str) -> TextEdit {
     }
 }
 
-/// 自文档目录向上找第一个 catalog.yaml（路径 + 文本）。
+/// 项目根下的 catalog 文件（路径 + 文本）：libs.versions.toml 优先
+/// （官方 AmperCreateCatalogIntention after-template 基准），catalog.yaml 兜底。
 fn find_catalog_file(doc_path: &str) -> Option<(String, String, bool)> {
-    let mut dir = std::path::Path::new(doc_path)
-        .parent()
-        .map(|p| p.to_path_buf());
-    while let Some(d) = dir {
-        // libs.versions.toml first (official AmperCreateCatalogIntention after-template
-        // baseline = Gradle version catalog), catalog.yaml as the Amper-native
-        // fallback with the pre-existing behavior.
-        for (name, is_toml) in [("libs.versions.toml", true), ("catalog.yaml", false)] {
-            let path = d.join(name).to_string_lossy().replace('\\', "/");
-            if let Some(text) = read_doc_text(&path) {
-                return Some((path, text, is_toml));
-            }
+    let root = normalize_root_path(&find_project_root(doc_path));
+    for (name, is_toml) in [("libs.versions.toml", true), ("catalog.yaml", false)] {
+        let path = format!("{root}/{name}");
+        if let Some(text) = read_doc_text(&path) {
+            return Some((path, text, is_toml));
         }
-        dir = d.parent().map(|p| p.to_path_buf());
     }
     None
 }
@@ -1560,6 +1646,12 @@ fn extract_other_version_actions(
     doc_text: &str,
     selection: Range,
 ) -> Vec<CodeAction> {
+    if !selection_has_dep_item(doc_text, selection, |item| {
+        is_maven_coordinate(item)
+            && coordinate_parts_quickfix(item).is_some_and(|(_, _, v)| v.is_some())
+    }) {
+        return Vec::new();
+    }
     let Some((catalog_path, catalog_text, is_toml)) = find_catalog_file(doc_path) else {
         return Vec::new();
     };
@@ -1720,7 +1812,6 @@ fn resolve_apply_path_local(root: &str, dir: &str, entry: &str) -> String {
 /// 推断（AmperMoveToTemplate / AmperInlineTemplateElement 未实现，
 /// 见模块注释）。
 fn inline_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> Vec<CodeAction> {
-    let read = |p: &str| read_doc_text(p);
     let mut root: Option<String> = None;
     let dir = std::path::Path::new(doc_path)
         .parent()
@@ -1752,7 +1843,7 @@ fn inline_template_actions(doc_path: &str, doc_text: &str, selection: Range) -> 
         if entry.is_empty() {
             continue;
         }
-        let root = root.get_or_insert_with(|| crate::project_root_of(doc_path, &read));
+        let root = root.get_or_insert_with(|| find_project_root(doc_path));
         let tpath = resolve_apply_path_local(root.as_str(), &dir, entry);
         if tpath.is_empty() {
             continue;
@@ -1878,11 +1969,20 @@ fn move_to_template_actions(doc_path: &str, doc_text: &str, selection: Range) ->
     if is_template_path(doc_path) {
         return Vec::new(); // 官方语义只从 module.yaml 移出
     }
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let has_movable_section =
+        (selection.start.line..=selection.end.line.min((lines.len().max(1) - 1) as u32)).any(|i| {
+            section_containing(&lines, i as usize)
+                .and_then(|(start, _)| top_key(lines[start]))
+                .is_some_and(|key| key != "product" && key != "apply")
+        });
+    if !has_movable_section {
+        return Vec::new();
+    }
     let templates = applied_templates_of(doc_path, doc_text);
     if templates.is_empty() {
         return Vec::new();
     }
-    let lines: Vec<&str> = doc_text.lines().collect();
     let mut out = Vec::new();
     for i in selection.start.line..=selection.end.line.min((lines.len().max(1) - 1) as u32) {
         let idx_us = i as usize;
@@ -2771,7 +2871,7 @@ fn add_platforms_to_module_actions(path: &str, text: &str, selection: Range) -> 
     if !matches!(file_kind(path), Some(SchemaFile::Module)) {
         return Vec::new();
     }
-    let root = find_project_root(path);
+    let mut root: Option<String> = None;
     let lines: Vec<&str> = text.lines().collect();
     let lo = selection.start.line as usize;
     let hi = (selection.end.line as usize).min(lines.len().saturating_sub(1));
@@ -2812,7 +2912,9 @@ fn add_platforms_to_module_actions(path: &str, text: &str, selection: Range) -> 
         else {
             continue;
         };
-        let Some((dep_path, module_name)) = resolve_module_ref(path, &root, reference) else {
+        let root = root.get_or_insert_with(|| find_project_root(path));
+        let Some((dep_path, module_name)) = resolve_module_ref(path, root.as_str(), reference)
+        else {
             continue;
         };
         let Some(dep_text) = read_doc_text(&dep_path) else {
@@ -3167,7 +3269,9 @@ fn eof_block_edit(text: &str, block: &str) -> TextEdit {
 
 use openidea_plugin::file_actions::{FileAction, FileOperation};
 
-/// 自 doc 目录向上找最近的 `project.yaml`（路径 + 文本）。
+/// 自 doc 目录向上找最近的 `project.yaml`（路径 + 文本）。Walk is bounded
+/// by the host project root (from `host::project_of`, zero reads), so it only
+/// probes the module's own ancestors up to the open project.
 fn project_yaml_doc(doc_path: &str) -> Option<(String, String, String)> {
     let active = CALL_READ_CACHE.with(|c| c.borrow().depth > 0);
     if active
@@ -3175,14 +3279,19 @@ fn project_yaml_doc(doc_path: &str) -> Option<(String, String, String)> {
     {
         return hit;
     }
+    let host_root = host_project_root(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf());
     let mut result = None;
     while let Some(d) = dir {
+        let d_str = d.to_string_lossy().replace('\\', "/");
         let p = d.join("project.yaml").to_string_lossy().replace('\\', "/");
         if let Some(text) = read_doc_text(&p) {
-            result = Some((d.to_string_lossy().replace('\\', "/"), p, text));
+            result = Some((d_str, p, text));
+            break;
+        }
+        if reached_host_root(&normalize_root_path(&d_str), &host_root) {
             break;
         }
         dir = d.parent().map(|p| p.to_path_buf());
@@ -4236,6 +4345,9 @@ fn fix_main_class_actions(path: &str, text: &str, selection: Range) -> Vec<CodeA
     if !matches!(file_kind(path), Some(SchemaFile::Module)) || is_template_path(path) {
         return Vec::new();
     }
+    let Some((line, start, end, value)) = main_class_value_at(text, selection) else {
+        return Vec::new();
+    };
     let find = |glob: &str, limit: u32| {
         openidea_plugin::host::project_of(path)
             .and_then(|pj| pj.find_files(glob, limit).ok())
@@ -4248,9 +4360,6 @@ fn fix_main_class_actions(path: &str, text: &str, selection: Range) -> Vec<CodeA
     if candidates.is_empty() {
         return Vec::new();
     }
-    let Some((line, start, end, value)) = main_class_value_at(text, selection) else {
-        return Vec::new();
-    };
     if candidates.iter().any(|c| c == &value) {
         return Vec::new();
     }

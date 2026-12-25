@@ -515,10 +515,27 @@ fn is_module_yaml(doc: &Document) -> bool {
             .is_some_and(|f| f.eq_ignore_ascii_case("module.yaml"))
 }
 
+/// Host project root for `doc_path` (`host::project_of` + `Project::root()`,
+/// a registry lookup with zero file reads), normalized. Used to bound the
+/// upward root walks so they never probe above the open project.
+fn host_project_root_of(doc_path: &str) -> Option<String> {
+    openidea_plugin::host::project_of(doc_path)
+        .and_then(|pj| pj.root().ok())
+        .map(|r| norm_root(&r))
+        .filter(|r| !r.is_empty())
+}
+
+/// True once `d` (normalized) is at or above `host_root`.
+fn at_or_above_host_root(d: &str, host_root: &Option<String>) -> bool {
+    let Some(root) = host_root else { return false };
+    d == root || !d.starts_with(&format!("{root}/"))
+}
+
 /// Walks up from the document's directory to the nearest directory that
 /// holds a project.yaml / module.yaml / catalog.yaml (the project root);
-/// falls back to the document's own directory.
+/// falls back to the document's own directory. Bounded by the host root.
 fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let host_root = host_project_root_of(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf())
@@ -529,6 +546,9 @@ fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Str
             if read(&format!("{d}/{name}")).is_some() {
                 return d;
             }
+        }
+        if at_or_above_host_root(&norm_root(&d), &host_root) {
+            break;
         }
         match dir.parent() {
             Some(p) => dir = p.to_path_buf(),
@@ -544,8 +564,10 @@ fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Str
 /// 项目根：从文档目录向上找最近的 `project.yaml`。模块目录自带
 /// module.yaml 时不能停（2026-12-17 真机实证：root 停在 androidApp/
 /// 导致 `//templates/...` 解析到模块目录下、apply 链全灭）——
-/// `//path` 相对引用与目录聚合键都以项目根为准。
+/// `//path` 相对引用与目录聚合键都以项目根为准。Walk is bounded by the
+/// host project root.
 fn project_yaml_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let host_root = host_project_root_of(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf())
@@ -554,6 +576,9 @@ fn project_yaml_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -
         let d = dir.to_string_lossy().replace('\\', "/");
         if read(&format!("{d}/project.yaml")).is_some() {
             return d;
+        }
+        if at_or_above_host_root(&norm_root(&d), &host_root) {
+            break;
         }
         match dir.parent() {
             Some(p) => dir = p.to_path_buf(),
@@ -5574,6 +5599,10 @@ mod tests {
 
     #[test]
     fn project_yaml_root_of_skips_module_dir() {
+        // The root walk is bounded by the host project root (`host::project_of`),
+        // so a mock host must be installed.
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
         // dsm_mobile 实测形态：模块目录自带 module.yaml，project.yaml 在上级。
         // root 必须落在项目根，`//templates/...` 才能解析到根下模板。
         let read = |p: &str| -> Option<String> {

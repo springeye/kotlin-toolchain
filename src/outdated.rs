@@ -3035,7 +3035,7 @@ mod tests {
             actions.iter().any(|a| a.title == "Upgrade to 3.19.0"),
             "{actions:?}"
         );
-        assert!(reads <= 14, "too many host reads in code_actions: {reads}");
+        assert!(reads <= 7, "too many host reads in code_actions: {reads}");
         let _ = crate::quickfix::take_read_doc_calls();
         use openidea_plugin::file_actions::FileActions as _;
         let _ = m.file_actions(
@@ -3045,7 +3045,7 @@ mod tests {
         let file_reads = crate::quickfix::take_read_doc_calls();
         eprintln!("[read_budget] file_actions host reads={file_reads}");
         assert!(
-            file_reads <= 8,
+            file_reads <= 6,
             "too many host reads in file_actions: {file_reads}"
         );
     }
