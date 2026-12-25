@@ -599,45 +599,89 @@ fn find_upward(
 impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
+        let started = std::time::Instant::now();
+        let (sel_lo, sel_hi) = if selection.start.line <= selection.end.line {
+            (selection.start.line, selection.end.line)
+        } else {
+            (selection.end.line, selection.start.line)
+        };
         if klibs::is_libs_versions_toml(&doc.path) {
-            let mut out = klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
-            out.extend(outdated::code_actions_for_toml(
-                &doc.path, &doc.text, selection,
-            ));
+            let klibs_actions = klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let n_klibs = klibs_actions.len();
+            let outdated_actions = outdated::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let n_outdated = outdated_actions.len();
+            let mut out = klibs_actions;
+            out.extend(outdated_actions);
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=toml klibs={n_klibs} quickfix=0 outdated={n_outdated} total={} elapsed_us={}",
+                doc.path,
+                out.len(),
+                started.elapsed().as_micros()
+            );
             return out;
         }
         if !is_amper_file(doc) {
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=skip lang={} elapsed_us={}",
+                doc.path,
+                doc.language,
+                started.elapsed().as_micros()
+            );
             return Vec::new();
         }
-        let mut out = quickfix::code_actions_for(&doc.path, &doc.text, selection);
-        // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
-        out.extend(klibs::code_actions_for_module(
-            &doc.path, &doc.text, selection,
-        ));
-        if is_module_yaml(doc) {
-            let handle = host::project_of(&doc.path);
-            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-            out.extend(outdated::code_actions_for_module(
-                &doc.path, &doc.text, selection, &read,
-            ));
-        }
-        // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
-        // module.yaml, persisted per project in host storage (see
-        // resolve_code_action). Pure text plumbing stays in quickfix.rs.
-        let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-        if file.eq_ignore_ascii_case("module.yaml") {
-            let handle = host::project_of(&doc.path);
-            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-            let root = project_yaml_root_of(&doc.path, &read);
-            let ignored = quickfix::parse_ignored_modules(
-                host::storage::get(&ignored_modules_key(&root))
-                    .ok()
-                    .flatten()
-                    .as_deref(),
+        // Everything below runs inside one host read memo: the host drops
+        // code-action answers slower than 50 ms (`Limits::edit_soft`) without
+        // logging, so repeated project reads must not be paid more than once.
+        quickfix::with_read_cache(|| {
+            let qf_started = std::time::Instant::now();
+            let quickfix_actions = quickfix::code_actions_for(&doc.path, &doc.text, selection);
+            let qf_us = qf_started.elapsed().as_micros();
+            let n_quickfix = quickfix_actions.len();
+            let kl_started = std::time::Instant::now();
+            // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
+            let klibs_actions = klibs::code_actions_for_module(&doc.path, &doc.text, selection);
+            let kl_us = kl_started.elapsed().as_micros();
+            let n_klibs = klibs_actions.len();
+            let od_started = std::time::Instant::now();
+            let outdated_actions = if is_module_yaml(doc) {
+                let read = |p: &str| quickfix::cached_host_read(p);
+                outdated::code_actions_for_module(&doc.path, &doc.text, selection, &read)
+            } else {
+                Vec::new()
+            };
+            let od_us = od_started.elapsed().as_micros();
+            let n_outdated = outdated_actions.len();
+            let mut out = quickfix_actions;
+            out.extend(klibs_actions);
+            out.extend(outdated_actions);
+            // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
+            // module.yaml, persisted per project in host storage (see
+            // resolve_code_action). Pure text plumbing stays in quickfix.rs.
+            let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+            let n_ignore = if file.eq_ignore_ascii_case("module.yaml") {
+                let read = |p: &str| quickfix::cached_host_read(p);
+                let root = project_yaml_root_of(&doc.path, &read);
+                let ignored = quickfix::parse_ignored_modules(
+                    host::storage::get(&ignored_modules_key(&root))
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
+                let ignore = quickfix::ignore_module_actions(&doc.path, &ignored);
+                let n = ignore.len();
+                out.extend(ignore);
+                n
+            } else {
+                0
+            };
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=yaml quickfix={n_quickfix}({qf_us}us) klibs={n_klibs}({kl_us}us) outdated={n_outdated}({od_us}us) ignore={n_ignore} total={} elapsed_us={}",
+                doc.path,
+                out.len(),
+                started.elapsed().as_micros()
             );
-            out.extend(quickfix::ignore_module_actions(&doc.path, &ignored));
-        }
-        out
+            out
+        })
     }
 
     // Official IgnoreAllModulesInFix perform step: `ignore-module:<rel>` data
@@ -1627,21 +1671,22 @@ impl openidea_plugin::file_actions::FileActions for Main {
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
-        let handle = host::project_of(&doc.path);
-        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        let root = project_yaml_root_of(&doc.path, &read);
-        let det = wrapper::detect(&root, &read);
-        let mut out = Vec::new();
-        if !det.scripts_to_create().is_empty() {
-            out.push(wrapper::add_wrapper_action());
-        }
-        // Batch E：Create/Rename/Delete 形态的官方 quick fix
-        // （CreateModuleFix / CreateProjectFileWithModule / RenameTemplateFileFix /
-        // InlineAllUsagesAndRemoveTemplate），同通道原子应用。
-        out.extend(quickfix::batch_e_file_actions(
-            &doc.path, &doc.text, _selection,
-        ));
-        out
+        quickfix::with_read_cache(|| {
+            let read = |p: &str| quickfix::cached_host_read(p);
+            let root = project_yaml_root_of(&doc.path, &read);
+            let det = wrapper::detect(&root, &read);
+            let mut out = Vec::new();
+            if !det.scripts_to_create().is_empty() {
+                out.push(wrapper::add_wrapper_action());
+            }
+            // Batch E：Create/Rename/Delete 形态的官方 quick fix
+            // （CreateModuleFix / CreateProjectFileWithModule / RenameTemplateFileFix /
+            // InlineAllUsagesAndRemoveTemplate），同通道原子应用。
+            out.extend(quickfix::batch_e_file_actions(
+                &doc.path, &doc.text, _selection,
+            ));
+            out
+        })
     }
 
     fn resolve_file_action(

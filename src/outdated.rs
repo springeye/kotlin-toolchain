@@ -1582,18 +1582,20 @@ fn upgrade_action(path: &str, line: u32, start: u32, end: u32, latest: &str) -> 
     }
 }
 
-fn upgrade_actions_for(path: &str, refs: &[VersionRef], selection: Range) -> Vec<CodeAction> {
-    let cache = load_cache();
-    let (lo, hi) = if selection.start.line <= selection.end.line {
+fn line_bounds(selection: Range) -> (u32, u32) {
+    if selection.start.line <= selection.end.line {
         (selection.start.line, selection.end.line)
     } else {
         (selection.end.line, selection.start.line)
-    };
+    }
+}
+
+fn actions_for_outdated<I>(path: &str, outdated: I) -> Vec<CodeAction>
+where
+    I: IntoIterator<Item = (VersionRef, String)>,
+{
     let mut out: Vec<CodeAction> = Vec::new();
-    for (r, latest) in outdated_refs(refs, &cache)
-        .into_iter()
-        .filter(|(r, _)| r.line >= lo && r.line <= hi)
-    {
+    for (r, latest) in outdated {
         let action = if let Some(target) = &r.catalog {
             upgrade_action(
                 &target.path,
@@ -1612,6 +1614,15 @@ fn upgrade_actions_for(path: &str, refs: &[VersionRef], selection: Range) -> Vec
     out
 }
 
+fn upgrade_actions_for(path: &str, refs: &[VersionRef], selection: Range) -> Vec<CodeAction> {
+    let cache = load_cache();
+    let (lo, hi) = line_bounds(selection);
+    let matching = outdated_refs(refs, &cache)
+        .into_iter()
+        .filter(|(r, _)| r.line >= lo && r.line <= hi);
+    actions_for_outdated(path, matching)
+}
+
 /// Code actions for `module.yaml`: one `Upgrade to x.y.z` per outdated GAV or
 /// catalog reference on the cursor line. Catalog references carry a
 /// cross-file edit targeting the `[versions]` entry in `libs.versions.toml`.
@@ -1624,9 +1635,28 @@ pub fn code_actions_for_module(
     if config_kind(path) != Some(ConfigKind::ModuleYaml) {
         return Vec::new();
     }
-    let mut refs = module_refs(text);
-    refs.extend(module_catalog_refs(path, text, read));
-    upgrade_actions_for(path, &refs, selection)
+    let literal_refs = module_refs(text);
+    let literal_n = literal_refs.len();
+    let catalog_refs = module_catalog_refs(path, text, read);
+    let catalog_n = catalog_refs.len();
+    let mut refs = literal_refs;
+    refs.extend(catalog_refs);
+    let cache = load_cache();
+    let (lo, hi) = line_bounds(selection);
+    let outdated = outdated_refs(&refs, &cache);
+    let outdated_n = outdated.len();
+    let filtered: Vec<(VersionRef, String)> = outdated
+        .into_iter()
+        .filter(|(r, _)| r.line >= lo && r.line <= hi)
+        .collect();
+    let filtered_n = filtered.len();
+    let actions = actions_for_outdated(path, filtered);
+    eprintln!(
+        "[kc-outdated] code_action path={path} sel={lo}..{hi} refs={} literal={literal_n} catalog={catalog_n} outdated={outdated_n} filtered={filtered_n} actions={}",
+        refs.len(),
+        actions.len()
+    );
+    actions
 }
 
 /// Code actions for `libs.versions.toml`: one `Upgrade to x.y.z` per outdated
@@ -2954,6 +2984,72 @@ mod tests {
         assert!(mock.requests().is_empty());
     }
 
+    /// The host silently drops code-action answers slower than its 50 ms
+    /// edit budget (`Limits::edit_soft`), so the module.yaml code-action path
+    /// must keep host project reads small even on a project with templates,
+    /// a catalog and a project.yaml above the module directory.
+    #[test]
+    fn code_actions_keep_host_reads_small_on_catalog_ref_line() {
+        use openidea_plugin::providers::Providers as _;
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        let root = "C:/mock/proj";
+        mock.set_project_root(Some(root));
+        let module = "product:\n  type: kmp/lib\n  platforms: [android]\napply:\n  - //templates/compose.module-template.yaml\n  - //templates/klibs.module-template.yaml\ndependencies:\n  - $libs.okio\n";
+        mock.add_file(&format!("{root}/project.yaml"), "modules:\n  - shared\n");
+        mock.add_file(
+            &format!("{root}/templates/compose.module-template.yaml"),
+            "settings:\n  compose:\n    enabled: true\n",
+        );
+        mock.add_file(
+            &format!("{root}/templates/klibs.module-template.yaml"),
+            "dependencies:\n  - $compose.runtime\n",
+        );
+        mock.add_file(&format!("{root}/shared/module.yaml"), module);
+        mock.add_file(
+            &format!("{root}/libs.versions.toml"),
+            "[versions]\nokio = \"3.18.2\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n",
+        );
+        mock.add_file(&format!("{root}/kotlin.bat"), "wrapper");
+        mock.add_file(&format!("{root}/kotlin"), "wrapper");
+        save_cache(&cache_with("com.squareup.okio:okio", "3.19.0"));
+        let mut m = crate::Main::default();
+        let path = format!("{root}/shared/module.yaml");
+        let line = module
+            .lines()
+            .position(|l| l.contains("$libs.okio"))
+            .unwrap() as u32;
+        let doc = openidea_plugin::providers::Document {
+            path: path.clone(),
+            language: "yaml".into(),
+            version: 1,
+            text: module.into(),
+        };
+        let _ = crate::quickfix::take_read_doc_calls();
+        let actions = m.code_actions(
+            &doc,
+            Range::new(Position::new(line, 0), Position::new(line, 0)),
+        );
+        let reads = crate::quickfix::take_read_doc_calls();
+        eprintln!("[read_budget] providers.code_actions host reads={reads}");
+        assert!(
+            actions.iter().any(|a| a.title == "Upgrade to 3.19.0"),
+            "{actions:?}"
+        );
+        assert!(reads <= 14, "too many host reads in code_actions: {reads}");
+        let _ = crate::quickfix::take_read_doc_calls();
+        use openidea_plugin::file_actions::FileActions as _;
+        let _ = m.file_actions(
+            &doc,
+            Range::new(Position::new(line, 0), Position::new(line, 0)),
+        );
+        let file_reads = crate::quickfix::take_read_doc_calls();
+        eprintln!("[read_budget] file_actions host reads={file_reads}");
+        assert!(
+            file_reads <= 8,
+            "too many host reads in file_actions: {file_reads}"
+        );
+    }
+
     #[test]
     fn catalog_upgrade_confirm_body_lists_keys_and_affected_modules_note() {
         let body = catalog_upgrade_confirm_body(
@@ -3272,5 +3368,89 @@ mod tests {
             modules_to_fetch(&scan_refs, &empty, false, 0)
                 .contains(&("com.squareup.okio".into(), "okio".into()))
         );
+    }
+
+    /// Real-file regression ring for the catalog code action: reads the live
+    /// `dsm_mobile/shared/module.yaml` and `dsm_mobile/libs.versions.toml`
+    /// through an absolute-path disk read closure (what the host's
+    /// `Project::read_file` returns in production) and asks for the code
+    /// action on the `$libs.okio` line. Run with
+    /// `cargo test real_files_module_catalog_code_action -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a real local project file; run with --ignored on a developer machine"]
+    fn real_files_module_catalog_code_action() {
+        const MODULE: &str = "C:/Users/develop/Desktop/workspaces/dsm_mobile/shared/module.yaml";
+        const TOML: &str = "C:/Users/develop/Desktop/workspaces/dsm_mobile/libs.versions.toml";
+        let (Ok(text), Ok(_toml_text)) = (
+            std::fs::read_to_string(MODULE),
+            std::fs::read_to_string(TOML),
+        ) else {
+            eprintln!("[real_files_module_catalog_code_action] skipped: dsm_mobile not present");
+            return;
+        };
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        // Real host cache had entries for the outdated modules seen in the
+        // module.yaml inlay log (okio 3.19.0 among them).
+        let mut cache = UpdateCache::new();
+        cache.insert("com.squareup.okio:okio".into(), info(Some("3.19.0"), 100));
+        cache.insert(
+            "io.coil-kt.coil3:coil-compose".into(),
+            info(Some("3.7.0"), 100),
+        );
+        cache.insert(
+            "io.coil-kt.coil3:coil-network-ktor3".into(),
+            info(Some("3.7.0"), 100),
+        );
+        cache.insert(
+            "org.jetbrains.kotlinx:kotlinx-datetime".into(),
+            info(Some("0.9.1"), 100),
+        );
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        assert!(save_cache(&cache));
+        let line = text
+            .lines()
+            .position(|l| l.contains("$libs.okio"))
+            .expect("module.yaml must reference $libs.okio") as u32;
+        let refs = module_catalog_refs(MODULE, &text, &read);
+        eprintln!(
+            "[real_files_module_catalog_code_action] module catalog refs={} okio_line={line}",
+            refs.len()
+        );
+        for r in &refs {
+            let c = r.catalog.as_ref().expect("catalog target");
+            eprintln!(
+                "  line={} label={} module={:?} current={} target={}:{}..{} [{}:{}]",
+                r.line,
+                r.label,
+                r.module,
+                r.current,
+                c.path,
+                c.version_start,
+                c.version_end,
+                c.line,
+                c.version_key
+            );
+        }
+        let sel = Range::new(Position::new(line, 0), Position::new(line, 0));
+        let actions = code_actions_for_module(MODULE, &text, sel, &read);
+        eprintln!(
+            "[real_files_module_catalog_code_action] actions on line {line} ({}):",
+            actions.len()
+        );
+        for a in &actions {
+            eprintln!(
+                "  title={:?} kind={:?} edits={:?}",
+                a.title, a.kind, a.edits
+            );
+        }
+        let upgrade = actions
+            .iter()
+            .find(|a| a.title == "Upgrade to 3.19.0")
+            .unwrap_or_else(|| panic!("missing okio upgrade action: {actions:?}"));
+        assert_eq!(upgrade.edits.len(), 1);
+        assert_eq!(upgrade.edits[0].0, TOML);
+        let edit = &upgrade.edits[0].1[0];
+        assert_eq!(edit.text, "3.19.0");
+        assert_eq!(edit.range.start.character, 8);
     }
 }
