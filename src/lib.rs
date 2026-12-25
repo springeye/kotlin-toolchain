@@ -120,11 +120,17 @@ mod newmodule;
 mod skeleton;
 mod skeleton_templates;
 
+// 编辑器页签标题（API 1.26，宿主 l0ng-ai/openidea#12449）：官方
+// AmperEditorTabTitleProvider 对齐——仅 module.yaml 页签显示
+// `module.yaml (<模块可读名>)`，见 src/tabtitle.rs。
+mod tabtitle;
+
 use openidea_plugin::{
     Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
     TestResults, TextEdit,
     diagnostics::DiagnosticsProvider,
+    editor_tab_title::EditorTabPresentation,
     host,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
@@ -137,6 +143,26 @@ use std::collections::HashMap;
 pub struct Main {
     /// One incremental parser per test-run configuration id.
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+}
+
+/// Editor tab titles (API 1.26): the host asks only for files matching the
+/// declared `[[contributes.editorTabTitles]]` patterns and caches the answer
+/// until `refresh_tab_titles`. Reads go through `host::Project::read_file`
+/// (the only in-project reader) via the invoking project.
+impl openidea_plugin::editor_tab_title::EditorTabTitleProvider for Main {
+    fn present_tab(&mut self, _project: &str, path: &str) -> Option<EditorTabPresentation> {
+        // Find the project containing `path` for in-project reads; the host
+        // passes the absolute project root, so try that root first.
+        let read = |p: &str| {
+            for project in host::projects().unwrap_or_default() {
+                if let Ok(text) = project.read_file(p) {
+                    return Some(text);
+                }
+            }
+            None
+        };
+        tabtitle::present(path, &read)
+    }
 }
 
 impl TestResults for Main {
@@ -1770,6 +1796,8 @@ register_plugin!(
     // Batch G：跨文件关联图（Find Usages / Rename 由图谱驱动，无需
     // references export——feasibility-verdict §2 #15/#23 裁定）。
     indexing,
+    // 编辑器页签标题（API 1.26）：module.yaml 页签 `module.yaml (<模块名>)`。
+    editor_tab_title,
     views
 );
 
@@ -2075,6 +2103,15 @@ impl Plugin for Main {
                     // skipped locally (wit set re-applies on every call).
                     let _task =
                         host::begin_task("Kotlin Toolchain: syncing project structure", false);
+                    // Tab titles cache module readable names (pomSettings.name
+                    // / directory name); a saved module.yaml may have renamed
+                    // the module, so drop the host's cached titles for all
+                    // matching open tabs (API 1.26 refresh, host re-asks).
+                    for project in host::projects().unwrap_or_default() {
+                        if let Err(e) = project.refresh_tab_titles(None) {
+                            eprintln!("[kc-tabtitle] refresh failed: {e}");
+                        }
+                    }
                     for (root, summary) in projectstructure::apply_all_projects() {
                         eprintln!("[kc-structure] save-debounced sync {root}: {summary}");
                     }
@@ -3134,6 +3171,42 @@ mod tests {
         });
         m.handle_events(&[toml], &mock.invocation());
         assert_eq!(mock.refreshed_run_configurations().len(), 1);
+    }
+
+    /// Tab titles: the save-debounced structure sync drops the host's cached
+    /// titles (`refresh_tab_titles(None)`) so renamed modules re-render.
+    #[test]
+    fn save_debounce_refreshes_tab_titles() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        mock.set_project_root(Some("/proj"));
+        let mut m = Main::default();
+        let save = Event::FileSaved("/proj/app/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&save), &mock.invocation());
+        m.handle_events(
+            &[Event::Timer(STRUCT_SAVE_TIMER_ID.into())],
+            &mock.invocation(),
+        );
+        assert_eq!(mock.tab_title_refreshes(), vec![("/proj".to_owned(), None)]);
+    }
+
+    /// The provider trait returns the official title shape through the mock
+    /// host's project file reader: `module.yaml (<readable name>)` plus the
+    /// tooltip; non-matching files get `None`.
+    #[test]
+    fn present_tab_serves_title_and_tooltip_via_mock_project() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = Main::default();
+        use openidea_plugin::editor_tab_title::EditorTabTitleProvider as _;
+        let hit = m.present_tab("/proj", "/proj/app/module.yaml");
+        assert_eq!(hit.unwrap().title.as_deref(), Some("module.yaml (app)"));
+        assert_eq!(
+            m.present_tab("/proj", "/proj/project.yaml"),
+            None,
+            "project.yaml keeps the normal tab (official scope)"
+        );
     }
 
     /// F6: saving a config file arms a 2 s debounce timer; a second save

@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Tab titles for module files** — when several `module.yaml` tabs are open, each tab now reads `module.yaml (<module>)` (for example `module.yaml (app)`) instead of a row of identical file names, so you can tell the modules apart at a glance. The title follows the module's `pomSettings.name` when declared and falls back to the module folder name; saving a rename updates the tab a couple of seconds later. Hovering the tab shows a short hint that this is a Kotlin Toolchain module configuration. Requires OpenIDEA 0.1.63 or newer.
+
 ### Improved
 
 - **Updated plugin foundation** — the plugin's internal SDK baseline was updated to the current IDE release (API 1.26). Nothing changes in how the plugin works today; this keeps the plugin ready for upcoming IDE features.

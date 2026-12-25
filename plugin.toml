@@ -263,10 +263,11 @@ inlay 提示与重命名，每模块运行/测试配置，以及 Kotlin Toolchai
 # vcs, ai, frameworks, tools, other.
 categories = ["languages", "tools"]
 # 2026-12-25: the stable host release moved to 1.26 (OpenIDEA v0.1.63), so the
-# SDK pin follows (SDK rev = the v0.1.63 tag; see Cargo.toml). The plugin
-# itself still only calls 1.24-era SDK APIs; the ^1.24 floor remains valid —
-# engines stay at ^1.24 unless a 1.26-only contribution lands (see below).
-engines.openidea = "^1.24"
+# SDK pin follows (SDK rev = the v0.1.63 tag; see Cargo.toml). The ^1.26 floor
+# is required by the editorTabTitles contribution below (a 1.26-only host
+# feature, host needs_api 26); the rest of the wasm still only calls
+# 1.24-era SDK APIs.
+engines.openidea = "^1.26"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
 wasm = "dist/plugin.wasm"
@@ -329,6 +330,18 @@ path = "generators/kotlin-toolchain.toml"
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]
 files = ["project.yaml", "module.yaml"]
+
+# Editor tab titles (API 1.26, host >= 0.1.63 / l0ng-ai/openidea#12449):
+# `module.yaml` tabs show `module.yaml (<module readable name>)` — official
+# AmperEditorTabTitleProvider parity (decompiled source: only module.yaml is
+# titled; project.yaml/plugin.yaml/templates keep the normal tab). The host
+# matches these filename patterns itself, asks the plugin's editor_tab_title
+# export, caches the answer per open tab, and re-asks after
+# Project::refresh_tab_titles (called on the save-debounced structure sync,
+# so a renamed pomSettings.name updates the title). Only matching files are
+# asked; the document identity stays the file path.
+[[contributes.editorTabTitles]]
+patterns = ["module.yaml"]
 
 # Per-platform run configuration types (API 1.20+): each one declares the
 # platform icon shown for the matching configurations in the Run/Debug tool
