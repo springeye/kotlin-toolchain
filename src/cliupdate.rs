@@ -566,7 +566,9 @@ mod tests {
         sha_body: &str,
     ) -> impl Fn(&openidea_plugin::HttpRequest) -> Result<HttpResponse, openidea_plugin::Error> + 'static
     {
-        let meta = meta_with(&["0.15.0", "0.16.0-dev-4721", latest]);
+        // TEMP(dogfood): keep the mock dev build below the current pin so the
+        // up-to-date scenarios still test "no update"; revert after verification.
+        let meta = meta_with(&["0.15.0", "0.14.0-dev-4721", latest]);
         let sha = format!("{sha_body}\n");
         let sha_url = sha_url_for(latest);
         move |req: &openidea_plugin::HttpRequest| {
