@@ -291,6 +291,28 @@ about newer CLI releases or rewrite existing wrapper scripts.
 - **Dependencies** (`$libs.*` / `$catalog.*`) expand lazily and resolve to
   their catalog Maven coordinates.
 
+### Dependency tree view
+
+- **Open from the command palette or a module**: **Kotlin Toolchain: Show
+  Dependency Tree** opens the **Kotlin Dependencies** tool window for the
+  whole project (`kotlin show dependencies --all-modules`). Right-click a
+  module in the **Kotlin Modules** tree and choose the same command to show
+  only that module (`kotlin show dependencies -m <module>`).
+- **Tree layout**: modules come first, then one node per resolution scope
+  (`main` / `test`, `COMPILE` / `RUNTIME`, platforms such as `[jvm]`), and
+  under each scope the dependency levels as printed by the CLI. Warnings and
+  other lines outside the dependency tree stay visible in a **Messages**
+  group, and lines inside a scope that cannot be parsed are kept as child
+  items instead of being dropped.
+- **Refresh, cancellation and errors**: the toolbar refresh button runs
+  `kotlin show dependencies` again; the CLI run shows a progress item you can
+  cancel; a non-zero exit, timeout or missing program shows an error
+  notification with the reason and an error node with the CLI output in the
+  view. Running the command clears the old result and runs the CLI again;
+  reopening the view reuses the last result, and the refresh button reruns it.
+  Saving `project.yaml` or `module.yaml` clears the cached result. No new
+  permission is needed (`process:kotlin` and `storage` already exist).
+
 ### Project tree icons
 
 - **Amper config files** (`module.yaml`, `project.yaml`, `plugin.yaml`,
@@ -323,6 +345,7 @@ about newer CLI releases or rewrite existing wrapper scripts.
 | Run Task | The hidden `kotlin task` command with repeatable task names. |
 | Run / Test | Run or test with the full official option tables (`-m`/`-p`/`-d`/`-v`, `--main-class`, `--jvm-args`, `--port`, `--include-classes`/`--exclude-classes`, `--include-tag`/`--exclude-tag`, `--format`, ...). |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | The six `kotlin show` reports, each opening a log tab with its official option table. |
+| Show Dependency Tree | Open the graphical **Kotlin Dependencies** tree view for the whole project or one module picked from the Kotlin Modules tree (see the dependency tree view section above); runs `kotlin show dependencies`. |
 | Custom commands | Run custom `kotlin do` commands. |
 | Install Kotlin LSP | Semi-automatic JetBrains Kotlin LSP installation. |
 | Quick run/test (editor & project-view menus) | Run or test the current module straight from the right-click menu. |
