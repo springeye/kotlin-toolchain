@@ -15,7 +15,8 @@
 - **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
 - **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
-- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）与手动强制刷新也属于只读请求（配置文件打开/聚焦/保存时的自动检查使用 24 小时缓存，只请求缺失或过期条目）。
+- **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的六个工具——只读的 `structure`、`dependencies`、`versions`，以及确认后才执行的 `build`、`test`、`task`。
+- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）、手动强制刷新以及 MCP 的 `versions` 工具（读取同一份缓存，只请求缺失或过期条目）也属于只读请求。
 
 ## 编辑
 
@@ -83,6 +84,31 @@
 - **逐模块配置**：从 `project.yaml` / `module.yaml` 导出 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
 - **按平台分型**：Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型，带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
 - **表单编辑**：每种配置类型带 web 表单编辑页。
+
+## MCP 工具（面向 AI 代理）
+
+打开 IDE 内置的 MCP 服务器后，本插件会添加六个工具（显示为
+`springeye_kotlin_toolchain__<工具名>`）：
+
+- `structure`（只读）——列出工程的模块：id、目录、产品类型和目标平台。
+- `dependencies`（只读）——返回指定模块（传入 `module`）的依赖树文本，不传时返回全部模块；底层运行 `kotlin show dependencies -m <模块>` 或 `--all-modules`。
+- `build`——运行 `kotlin build`（整个工程，或传入 `module` 只构建该模块），等它结束后返回退出码以及 stdout、stderr 的最后 50 行。
+- `test`——同上，对应 `kotlin test`。
+- `task`——用 `kotlin task <任务名…>` 运行一个或多个任务（任务名来自 `kotlin show tasks`，例如 `:app:compileJvm`），返回退出码和最后 50 行输出。
+- `versions`（只读）——报告工程使用的 CLI 版本（取 wrapper 里的版本 pin，没有时回退到 CLI 版本探测）和渠道上最新的稳定版。24 小时缓存仍新鲜时不发起请求；缓存缺失或过期时复用 CLI 新版本检查的有界查询，失败时给出原因。
+
+调用怎么执行：沿用插件本来就有的权限，MCP 服务器不会追加任何权限，
+插件也没有声明新权限。`build`、`test`、`task` 声明为会写入的工具
+（`readOnly = false`）并需要确认（`destructive = true`）：在受限模式下隐藏并
+拒绝调用，需要受信任的工程，运行前会在工程窗口里向你确认（IDE 设置为无需
+确认即可运行工具时跳过对话框；没有可询问的窗口时调用失败）。
+`structure`、`dependencies`、`versions` 为只读工具，在受限模式下仍可用。
+参数按每个工具的 JSON Schema 校验；输入不合法时错误信息会指出期望的值。
+`build`、`test`、`task` 在可取消的后台任务里运行，持续报告进度，超过 30 分钟
+自动停止，MCP 客户端取消调用时会停掉 CLI 进程。输出为纯文本；出错时写明原因
+（不是 Kotlin Toolchain 工程、未知模块并列出可用模块 id、缺少 CLI 权限、CLI
+退出码与其输出末尾、读不到最新稳定版）。没有任何工具会写源文件或配置文件、
+删除文件、发布或升级 wrapper。
 
 ## Search Everywhere
 
@@ -158,7 +184,7 @@
 
 ## 权限
 
-必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`、`vcs.read`（提交前检查）。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取、带 24 小时缓存的 CLI 新版本检查与手动刷新、wrapper 升级）、`net:artifacts-caching-proxy.aws.intellij.net`（同一批请求的 JetBrains 发行镜像 307 重定向目标）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
+必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`、`vcs.read`（提交前检查）。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取、带 24 小时缓存的 CLI 新版本检查与手动刷新、wrapper 升级）、`net:artifacts-caching-proxy.aws.intellij.net`（同一批请求的 JetBrains 发行镜像 307 重定向目标）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。MCP 工具复用上述权限，不声明新权限；`versions` 工具读取同一份 24 小时 CLI 新版本缓存，缓存缺失或过期时走同一条自动 metadata GET。新建项目生成器不派生任何能力。
 
 ## 截图与演示
 
