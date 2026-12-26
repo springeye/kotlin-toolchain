@@ -27,9 +27,14 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Outdated dependency hints and upgrades** — a plugin-only feature: inline
   `↑ x.y.z` hints, one-click **Upgrade to x.y.z** actions, a batch upgrade
   command, and a status bar item that scans the project and shows the count.
+- **CLI release update check and wrapper upgrade** — a plugin-only feature:
+  a background check on project open (24-hour cache), a notification with
+  **Open release** and **Update wrapper** buttons that rewrite `kotlin.bat` /
+  `kotlin` with the new version pin and sha256, and a **CLI** status bar item.
 - **No telemetry** — network requests are read-only and run only when you
   explicitly trigger the wrapper version fetch, the klibs.io search, or a
-  dependency update check (automatic checks on config-file open/focus/save use
+  dependency update check, plus the CLI update check on project open (24-hour
+  cache) and manual checks (automatic checks on config-file open/focus/save use
   a 24-hour cache and only ask for missing or expired entries).
 
 ## Editing
@@ -137,6 +142,36 @@ Kotlin Toolchain CLI checks for newer library releases.
   stays quiet. Failures are silent and leave no state behind. Completion,
   diagnostics, inlay hints and quick fixes only read the cache. Needs
   `net:api.klibs.io`.
+
+### CLI release update check and wrapper upgrade (plugin-only)
+
+This feature is added by this plugin: the official plugin does not notify
+about newer CLI releases or rewrite existing wrapper scripts.
+
+- **Automatic check**: when a project's config file opens (or a restored tab
+  gains focus), the plugin compares the project's pinned CLI version with the
+  newest stable version on the distribution channel behind the existing
+  optional `net:cache-redirector.jetbrains.com` grant. Results are cached in
+  `storage` for 24 hours; a fresh cache makes no request, and failures stay
+  quiet. Only a strictly newer stable version notifies (once per version per
+  plugin process); equal or older versions stay quiet.
+- **Notification and one-click upgrade**: the notification names the current
+  and latest version and carries **Open release** (opens
+  <https://github.com/JetBrains/kotlin-toolchain/releases>) and **Update
+  wrapper** buttons. **Update wrapper** fetches the new release's dist sha256
+  from the same Maven channel, asks for confirmation listing old → new and the
+  two files (`kotlin.bat`, `kotlin`), and then rewrites both scripts from the
+  plugin-side templates (`.bat` stays CRLF, `kotlin` stays LF) with the new
+  version pin and sha256. Cancelling changes nothing; the files can be reverted
+  with git. Files named `kotlin.bat` / `kotlin` that are not Kotlin Toolchain
+  wrappers are never overwritten.
+- **Status bar and manual check**: the **CLI** status bar item shows the
+  current pinned version (`CLI 0.15.0`) or the available update (`⚠ 0.16.0`)
+  and runs a forced refresh when clicked. **Kotlin Toolchain: Check CLI
+  Update** also forces a refresh (bypassing the 24-hour cache) and always shows
+  a result; **Kotlin Toolchain: Update Wrapper Scripts** runs the upgrade
+  directly. Without the `net:cache-redirector.jetbrains.com` grant the check
+  stays quiet and the upgrade reports that it could not fetch the release.
 
 ## Diagnostics & quick fixes
 
@@ -258,6 +293,8 @@ Kotlin Toolchain CLI checks for newer library releases.
 | Check Outdated Dependencies (plugin-only) | Force-refresh the focused `module.yaml` / `libs.versions.toml` (or the whole project when none is focused) and report outdated dependency versions. Needs `net:api.klibs.io`. |
 | Check Outdated Dependencies (Whole Project, plugin-only) | Status bar click entry: scan the whole project and update the status bar count. Needs `net:api.klibs.io`. |
 | Upgrade Outdated Dependencies (plugin-only) | Upgrade every outdated entry in the current `module.yaml` / `libs.versions.toml` from the cached latest stable versions. |
+| Check CLI Update (plugin-only) | Force-refresh the latest CLI release from the distribution channel (bypasses the 24-hour cache) and report whether the project's wrapper is current. The status bar **CLI** item runs this command. |
+| Update Wrapper Scripts (plugin-only) | Rewrite the project's `kotlin.bat` and `kotlin` with the latest stable CLI version pin and dist sha256 after confirmation. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |
@@ -276,7 +313,8 @@ Required: `project.read`, `project.write`, `project.structure`,
 Project Structure), `code.semantics` (host language server for Kotlin
 sources), `process:powershell` (semi-automatic Kotlin LSP download performed
 by the host on the user's behalf), `net:cache-redirector.jetbrains.com`
-(wrapper version fetch) and `net:api.klibs.io` (klibs.io library search and
+(wrapper version fetch, CLI update checks with a 24-hour cache and manual
+refresh, wrapper upgrade) and `net:api.klibs.io` (klibs.io library search and
 outdated dependency checks, including the background check when config files
 open, focus or save). Network requests are read-only; there is no telemetry.
 The New Project generator derives no capabilities.
