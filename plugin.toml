@@ -413,7 +413,11 @@ activation = ["on-event:editor-focused", "on-event:file-opened", "on-event:file-
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").
 [capabilities]
-required = ["project.read", "project.write", "project.structure", "process:kotlin", "events", "storage"]
+required = ["project.read", "project.write", "project.structure", "process:kotlin", "events", "storage", "vcs.read"]
+# vcs.read（API 1.0，低风险）：宿主对 [[contributes.commitChecks]] 的硬性要求
+# （crates/ide-host/src/plugins/ui_points.rs commit_check 校验声明、
+# mod.rs commit_checks 校验已授权），提交前检查通过它在提交窗口读取待提交内容
+# 并回填问题。0.1.10 之前未声明，升级后的首次启用会请求重新确认权限。
 # project.structure（API 1.24）：Kotlin Toolchain 工程模型经
 # Project::set_structure 贡献到宿主 Project Structure（roots/模块 JDK/模块
 # 依赖）。官方 JetBrains 插件同路线（上游 #12098 裁定）；贡献只存内存、
@@ -480,6 +484,16 @@ path = "generators/kotlin-toolchain.toml"
 # Generate run/test configurations from project.yaml/module.yaml (API 1.4).
 [[contributes.runConfigurations]]
 files = ["project.yaml", "module.yaml"]
+
+# Before-commit check (API 1.3): listed in Commit Options (on by default); runs
+# `kotlin check` for the whole project in a cancellable background task and
+# reports failures back to the commit panel. Problems stop the commit until the
+# user changes it or chooses Commit Anyway. The host requires `vcs.read` for a
+# commitChecks declaration and when running it. The id/title are pinned by a
+# unit test in src/commit_check.rs.
+[[contributes.commitChecks]]
+id = "kotlin-check"
+title = "Kotlin Toolchain: kotlin check"
 
 # Editor tab titles (API 1.26, host >= 0.1.63 / l0ng-ai/openidea#12449):
 # `module.yaml` tabs show `module.yaml (<module readable name>)` — official

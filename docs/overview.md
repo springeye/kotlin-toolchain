@@ -209,6 +209,30 @@ about newer CLI releases or rewrite existing wrapper scripts.
   template; inline a template section or element into every referencing
   module), and dangling `apply` reference repairs.
 
+## Before-commit check
+
+- **Where**: the commit window's **Commit Options** (the gear next to Commit)
+  lists **Kotlin Toolchain: kotlin check**, on by default.
+- **What runs**: when you commit in a Kotlin Toolchain project (a root
+  `project.yaml` or `module.yaml`), the plugin runs `kotlin check` for the
+  whole project in a cancellable background task and streams its output. In
+  other projects the check passes without starting the CLI.
+- **What you see**: a passing check adds nothing. A failing check lists the
+  CLI's errors in the commit panel; boxed diagnostics and `path:line:col`
+  lines become problems with a link that opens the file at the reported line,
+  and output without recognizable locations falls back to the exit code plus
+  the end of the output. A cancelled check or one that runs longer than 10
+  minutes says so; a check that cannot start or whose output cannot be read
+  shows "The check could not run" with the reason.
+- **Commit behavior**: problems stop the commit until you change it or choose
+  **Commit Anyway** (the IDE's rule for plugin before-commit checks). The host
+  has no warning-only mode and no per-file trigger filter for plugin checks;
+  turn the check off in **Commit Options** when you do not want it. The whole
+  project is checked on every commit in a Kotlin Toolchain project.
+- **Permission**: needs the required `vcs.read` permission, which the IDE
+  requires for a `commitChecks` declaration and when running it. Updating
+  from 0.1.10 asks you to review the plugin's permissions once.
+
 ## Run and test
 
 - **Per-module configurations** `kotlin run` / `kotlin test` exported from
@@ -354,7 +378,8 @@ about newer CLI releases or rewrite existing wrapper scripts.
 ## Permissions
 
 Required: `project.read`, `project.write`, `project.structure`,
-`process:kotlin`, `events`, `storage`. Optional: `build.read` (module JDKs in
+`process:kotlin`, `events`, `storage`, `vcs.read` (before-commit check).
+Optional: `build.read` (module JDKs in
 Project Structure), `code.semantics` (host language server for Kotlin
 sources), `process:powershell` (semi-automatic Kotlin LSP download performed
 by the host on the user's behalf), `net:cache-redirector.jetbrains.com`

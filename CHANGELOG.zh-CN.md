@@ -11,6 +11,7 @@
 - **悬停查看依赖信息**——在 `module.yaml` 的依赖坐标（字面 `group:artifact:version` 条目或 `$libs.…` / `$catalog.…` 引用）以及 `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目上悬停，会显示一张小信息卡：已保存的依赖检查结果里的最新稳定版及其发布日期，以及 **Open on klibs.io** 链接。悬停只读取已保存的结果，绝不发起网络请求；还没有保存结果时，卡片只显示 klibs.io 链接。
 - **klibs.io 选择器记住最近搜索**——klibs.io 搜索选择器现在会记住最近 10 个搜索词（最新的排在最前面），打开时就把它们列为 **Recent search: …** 条目。点选其中一条即可立即用该词重新搜索并看到结果；同一个词不会重复出现，刚用过的词会回到最前面。这份列表保存在插件本地存储里，只在搜索成功后更新。这是本插件自己新增的功能，不需要任何新权限。
 - **图形化依赖树视图**——在命令面板运行 **Kotlin Toolchain: Show Dependency Tree**，或在 **Kotlin Modules** 工具窗里右键一个模块并选择 **Kotlin Toolchain: Show Dependency Tree**，只查看这个模块的依赖。新增的 **Kotlin Dependencies** 工具窗把 `kotlin show dependencies` 的结果显示成树：先按模块和解析范围（`main` / `test`、`COMPILE` / `RUNTIME`、平台）分组，再逐级列出每个依赖自己的依赖。点击视图里的刷新按钮可以重新运行 CLI；警告和其他输出保留在 **Messages** 分组里，不会丢行。CLI 在后台任务中运行，可以取消；失败或超时会弹出带原因的错误通知，视图里也会显示错误文字。命令面板默认查看全项目（`--all-modules`），从模块右键进入时只查看该模块（`-m <模块>`）。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
+- **提交前运行 kotlin check**——提交窗口的 **Commit Options** 里新增一项检查 **Kotlin Toolchain: kotlin check**，默认勾选。在 Kotlin Toolchain 工程里提交时，它会在可取消的后台任务中对整个工程运行 `kotlin check`，并把检查出的错误列在提交面板里；带位置的错误会附上能直接打开对应文件与行号的链接。检查失败、超时、被取消或无法启动时，提交面板都会写明原因。此时提交会等待你修复问题或选择 **Commit Anyway**，也可以在 **Commit Options** 里随时关掉这项检查。它需要 `vcs.read` 权限（IDE 要求任何提交前检查都声明该权限），所以从 0.1.10 升级后，IDE 会请你重新确认一次插件权限。
 
 ## [0.1.10] - 2026-12-26
 

@@ -21,6 +21,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **运行/测试配置**——按模块生成，源自你的 YAML；测试运行把 TeamCity 事件流解析进 IDE 测试树，选中测试过滤映射为 `--include-classes`。
 - **构建诊断**——`kotlin build` 的错误按文件落进编辑器：可经 `Show Problems` 按需触发，也会在配置文件保存后经 2 秒防抖自动重跑；诊断携带官方规则 ID 与盒式片段的键值 span（无法映射的消息保留 `cli-forward`）。
+- **提交前检查**——提交窗口的 **Commit Options**（提交按钮旁的齿轮）里列出 **Kotlin Toolchain: kotlin check**，默认勾选。在 Kotlin Toolchain 工程里提交时，它会在可取消的后台任务中对整个工程运行 `kotlin check`，并把错误列在提交面板里；带位置的错误会附上能直接打开对应文件与行号的链接。检查失败、超时、被取消或无法启动时都会写明原因，提交会等待你修复问题或选择 **Commit Anyway**；随时可以在 **Commit Options** 里关掉这项检查。它需要必需权限 `vcs.read`（IDE 要求插件声明该权限才能提供提交前检查）。
 - **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；授予可选网络权限后，快速修复会从 JetBrains 发行镜像获取渠道上最新的稳定 CLI 版本并写入脚本 pin（回退到内嵌模板）。打开工程时插件会在后台检查渠道上是否有更新的稳定 CLI 版本（结果缓存 24 小时；检查失败会提示简短原因，连续失败只在第一次提示，直到某次检查成功后再次失败才会再提醒）。发现新版会弹出通知，显示当前版本与最新版本，并带 **Open release**（打开发布页）和 **Update wrapper** 按钮；点 **Update wrapper** 会先确认，确认后把 `kotlin.bat` 与 `kotlin` 重写为新版本 pin 及其 Maven 发行包 sha256（取消则不改任何文件，改动可用 git 回滚）。状态栏的 **CLI** 项常态显示当前版本（`CLI 0.15.0`），有新版时显示 `⚠ 0.16.0`，点击即强制刷新检查；命令面板的 **Kotlin Toolchain: Check CLI Update** 也可强制刷新，并总会给出结果，失败时同样提示简短原因。run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
 
 ### 管理工程
@@ -135,6 +136,7 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `project.write`（必需） | 在打开的项目内创建/修改文件 |
 | `project.structure`（必需） | 把 Kotlin Toolchain 工程模型（source/test 根目录、模块、模块间依赖，以及授予 `build.read` 时的模块 JDK）贡献到 IDE 的 Project Structure；贡献只存内存，插件停用或卸载后随之消失 |
 | `process:kotlin`（必需） | 运行 Kotlin Toolchain CLI 子进程（`run`、`test`、`build`、`check`、`package` 等） |
+| `vcs.read`（必需） | 提交前检查（`Kotlin Toolchain: kotlin check`）：IDE 要求声明该权限才能提供并运行插件的 `commitChecks` 检查；检查通过它在提交窗口读取待提交内容 |
 | `events`（必需） | 响应配置文件变动与项目生命周期 |
 | `storage`（必需） | 跨运行持久化已发布诊断的状态、24 小时依赖版本更新缓存、最近的 klibs.io 搜索词与依赖树视图的查询范围、上次输出和收起节点 |
 | `build.read`（可选） | 只读探测 IDE 已知的 JDK 列表：授权后 Project Structure 视图中每个模块的 JDK 行会填入宿主真实列出的 JDK；未授权时这些行保持为空（模块声明的 JDK 版本仍会以语言级别的形式呈现），其余功能照常可用 |
