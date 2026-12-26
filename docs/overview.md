@@ -151,7 +151,10 @@ about newer CLI releases or rewrite existing wrapper scripts.
 - **Automatic check**: when a project's config file opens (or a restored tab
   gains focus), the plugin compares the project's pinned CLI version with the
   newest stable version on the distribution channel behind the existing
-  optional `net:cache-redirector.jetbrains.com` grant. Results are cached in
+  optional `net:cache-redirector.jetbrains.com` grant and its 307 redirect
+  target `net:artifacts-caching-proxy.aws.intellij.net` (the request can be
+  redirected to that JetBrains AWS artifact cache proxy; the host checks the
+  redirect target domain separately). Results are cached in
   `storage` for 24 hours; a fresh cache makes no request. If a check fails, a
   warning shows a short reason once, and consecutive failures stay quiet until
   a later check succeeds. Only a strictly newer stable version notifies (once
@@ -172,8 +175,9 @@ about newer CLI releases or rewrite existing wrapper scripts.
   Update** also forces a refresh (bypassing the 24-hour cache) and always shows
   a result, including a failure with a short reason; **Kotlin Toolchain:
   Update Wrapper Scripts** runs the upgrade directly. Without the
-  `net:cache-redirector.jetbrains.com` grant the check reports the failure
-  reason and the upgrade reports that it could not fetch the release.
+  `net:cache-redirector.jetbrains.com` grant (or its redirect target
+  `net:artifacts-caching-proxy.aws.intellij.net`) the check reports the
+  failure reason and the upgrade reports that it could not fetch the release.
 
 ## Diagnostics & quick fixes
 
@@ -316,7 +320,9 @@ Project Structure), `code.semantics` (host language server for Kotlin
 sources), `process:powershell` (semi-automatic Kotlin LSP download performed
 by the host on the user's behalf), `net:cache-redirector.jetbrains.com`
 (wrapper version fetch, CLI update checks with a 24-hour cache and manual
-refresh, wrapper upgrade) and `net:api.klibs.io` (klibs.io library search and
+refresh, wrapper upgrade), `net:artifacts-caching-proxy.aws.intellij.net`
+(307 redirect target of the JetBrains distribution mirror for the same
+requests) and `net:api.klibs.io` (klibs.io library search and
 outdated dependency checks, including the background check when config files
 open, focus or save). Network requests are read-only; there is no telemetry.
 The New Project generator derives no capabilities.

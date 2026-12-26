@@ -448,6 +448,13 @@ required = ["project.read", "project.write", "project.structure", "process:kotli
 # latestKnownVersion 回退语义），检查静默不打扰，其余功能不受影响。沙箱无
 # 宿主环境读取能力，官方的 KOTLIN_CLI_DOWNLOAD_ROOT 覆盖对插件取数不生效
 # （该变量仍由生成的 wrapper 脚本本体在 CLI 自举时读取，行为不变）。
+# net:artifacts-caching-proxy.aws.intellij.net（可选，net:cache-redirector.jetbrains.com
+# 的重定向目标）：cache-redirector.jetbrains.com 对 CLI 版本检查请求返回 307
+# 重定向到同一内容的 JetBrains AWS 制品缓存代理 artifacts-caching-proxy.aws.intellij.net。
+# 宿主按重定向后的目标域单独检查跨域能力（2026-12-26 真机实证拦截并报
+# permission denied: net:artifacts-caching-proxy.aws.intellij.net is not granted），
+# 故按最窄形态（net:<host>）单独声明为可选授权；未授权时的回退与失败语义同上，
+# 其余功能不受影响。
 # net:api.klibs.io（插件自有能力，官方插件/CLI 无此功能）：从 klibs.io
 # 检索 Kotlin Multiplatform 库并插入项目依赖（code action "Add library from
 # klibs.io…" 与 kt-klibs-search 命令），以及依赖版本过期检测与一键升级
@@ -459,7 +466,7 @@ required = ["project.read", "project.write", "project.structure", "process:kotli
 # 等热提供方里发起网络请求（热提供方只读缓存）。未授权时两项功能禁用，
 # 触发时 notify 提示需在插件权限设置中授权；搜索与写入仅在本机完成，
 # 不上传项目内容。
-optional = ["build.read", "code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com", "net:api.klibs.io"]
+optional = ["build.read", "code.semantics", "process:powershell", "net:cache-redirector.jetbrains.com", "net:artifacts-caching-proxy.aws.intellij.net", "net:api.klibs.io"]
 
 # New Project wizard generator (API 1.24, host >= 0.1.61). The TOML follows
 # the host's built-in generators/*.toml schema and mirrors the official

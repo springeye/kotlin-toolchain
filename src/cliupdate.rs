@@ -5,7 +5,8 @@
 //! release exists. This module adds that on top of the existing distribution
 //! channel already used by [`crate::wrappernet`] (Maven metadata + dist
 //! `.sha256` sidecar over the optional `net:cache-redirector.jetbrains.com`
-//! grant):
+//! grant plus its 307 redirect target
+//! `net:artifacts-caching-proxy.aws.intellij.net`):
 //!
 //! - automatic check when a project's config file opens (or a restored tab
 //!   gains focus), backed by the existing 24 h storage TTL cache — a failure
@@ -503,7 +504,8 @@ pub fn update_wrapper_command(
             Err(reason) => {
                 let message = format!(
                     "CLI update check failed: {reason}. Check the network or grant the optional \
-                     net:cache-redirector.jetbrains.com permission, then try again."
+                     net:cache-redirector.jetbrains.com and \
+                     net:artifacts-caching-proxy.aws.intellij.net permissions, then try again."
                 );
                 eprintln!("[kc-cliupdate] update wrapper: {message}");
                 notify_in_project(
@@ -1193,9 +1195,24 @@ mod tests {
             manifest.contains("title = \"Kotlin Toolchain: Update Wrapper Scripts\""),
             "update wrapper command title"
         );
+        let optional_line = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("optional = ["))
+            .expect("manifest declares optional capabilities");
+        for cap in [
+            "net:cache-redirector.jetbrains.com",
+            "net:artifacts-caching-proxy.aws.intellij.net",
+        ] {
+            assert!(
+                optional_line.contains(cap),
+                "optional capabilities must contain {cap}: {optional_line}"
+            );
+        }
         assert!(
-            manifest.contains("net:cache-redirector.jetbrains.com"),
-            "reuses the existing optional distribution-channel grant"
+            optional_line.contains(
+                "net:cache-redirector.jetbrains.com\", \"net:artifacts-caching-proxy.aws.intellij.net\""
+            ),
+            "mirror grant and its redirect target are declared side by side"
         );
         assert!(
             !manifest.contains("net:api.github.com"),

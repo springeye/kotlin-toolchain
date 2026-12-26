@@ -299,7 +299,9 @@ pub fn fetch_text_result(
 }
 
 /// The default `net.fetch` transport (2 s bound), keeping the failure reason.
-/// Requires the `net:cache-redirector.jetbrains.com` capability.
+/// Requires the `net:cache-redirector.jetbrains.com` capability and its 307
+/// redirect target `net:artifacts-caching-proxy.aws.intellij.net` (the host
+/// authorizes redirect targets separately).
 pub fn net_fetch_result(url: &str) -> Result<Vec<u8>, String> {
     let mut req = openidea_plugin::HttpRequest::get(url);
     req.timeout_ms = Some(FETCH_TIMEOUT_MS);
@@ -311,7 +313,8 @@ pub fn net_fetch_result(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The default `net.fetch` transport (2 s bound). Requires the
-/// `net:cache-redirector.jetbrains.com` capability; a denial is just a
+/// `net:cache-redirector.jetbrains.com` capability and its 307 redirect
+/// target `net:artifacts-caching-proxy.aws.intellij.net`; a denial is just a
 /// fallback trigger.
 pub fn net_fetch(url: &str) -> Option<Vec<u8>> {
     net_fetch_result(url).ok()

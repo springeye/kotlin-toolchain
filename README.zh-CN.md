@@ -139,11 +139,14 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
 | `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本），也用于 CLI 新版本检查（比较工程 pin 与渠道最新稳定版，并在确认后重写 wrapper）。仅两个只读 GET，单次 2 秒超时、结果记忆化；在点击该快速修复、打开/聚焦工程配置文件（仅当 24 小时 storage 缓存缺失或过期；失败时会提示一次简短原因）、执行 **Kotlin Toolchain: Check CLI Update** 或点击状态栏 **CLI** 项（强制刷新）以及确认 **Update wrapper** 时执行，绝不在补全、诊断等热提供方里发起。未授权时快速修复回退到内嵌逐字节一致的模板，新版本检查会提示失败原因，其余功能不受影响 |
+| `net:artifacts-caching-proxy.aws.intellij.net`（可选） | JetBrains 发行镜像的重定向目标：对 `cache-redirector.jetbrains.com` 的 wrapper 版本获取与 CLI 新版本检查请求可能返回 307 重定向到这个 JetBrains AWS 制品缓存代理（内容相同）。宿主会单独检查重定向目标域的能力，因此该最窄可选授权与镜像授权并列声明；实际仍是同样的只读 GET，并沿用同样的 24 小时缓存 / 手动刷新入口。未授权时快速修复回退到内嵌模板，新版本检查会提示权限失败原因 |
 | `net:api.klibs.io`（可选） | klibs.io 库检索与依赖版本过期检测（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 10 秒超时，逐条顺序请求）。检索只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行；版本检查在你打开、聚焦或保存 `module.yaml` / `libs.versions.toml` 时（仅缺失或过期条目，结果在 `storage` 中缓存 24 小时）、执行 **Kotlin Toolchain: Check Outdated Dependencies** 时或点击状态栏 **Dependencies** 项时执行。补全、诊断、inlay 提示与 quick fix 只读缓存，绝不发起请求。未授权时两项功能均禁用，并提示去插件权限设置中授权 |
 
-无遥测。插件侧网络流量仅限于上表的两个只读 GET（授权后在你触发 wrapper
-快速修复、CLI 新版本检查或确认更新 wrapper 时发生；打开/聚焦配置文件时的
-自动检查受 24 小时缓存约束，手动检查会强制刷新）以及只读的 klibs.io 请求
+无遥测。插件侧网络流量仅限于上表的两个只读 GET（可能经 307 重定向到
+JetBrains AWS 制品缓存代理 `net:artifacts-caching-proxy.aws.intellij.net`；
+授权后在你触发 wrapper 快速修复、CLI 新版本检查或确认更新 wrapper 时发生；
+打开/聚焦配置文件时的自动检查受 24 小时缓存约束，手动检查会强制刷新）以及
+只读的 klibs.io 请求
 （库检索在授权 `net:api.klibs.io` 后由你触发 klibs.io code action 或命令时
 发生；依赖版本检查在授权后由配置文件打开/聚焦/保存、手动检查命令或点击
 状态栏项触发，结果缓存 24 小时）。
