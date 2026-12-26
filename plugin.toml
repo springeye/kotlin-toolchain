@@ -12,212 +12,121 @@ change-notes = """
 ## 0.1.11
 
 ### English
-- CLI update reminders and one-click wrapper upgrade — a feature added by
-  this plugin; the official plugin does not tell you when a newer Kotlin
-  Toolchain CLI is out. When you open a project, the plugin checks the
-  official distribution channel in the background for a newer stable
-  release (results are cached for 24 hours; a failed automatic check shows
-  a warning with a short reason once, and repeated failures stay quiet
-  until a check succeeds). If a newer stable release exists, a notification
-  shows the current and latest version with two buttons: **Open release**
-  opens the releases page on GitHub, and **Update wrapper** asks for
-  confirmation (old → new and the two files `kotlin.bat` and `kotlin`),
-  then rewrites both scripts with the new version pin and its sha256
-  checksum from the Maven distribution channel; cancelling changes nothing
-  and the files can be reverted with git. A new **CLI** status bar item
-  shows the current pinned version (for example `CLI 0.15.0`) or the
-  available update (`⚠ 0.16.0`); clicking it forces a fresh check, and
-  **Kotlin Toolchain: Check CLI Update** does the same from the command
-  palette. Manual checks always show the result, including failures with a
-  short reason; checks use a 10-second timeout with retries. **New optional
-  permission `net:artifacts-caching-proxy.aws.intellij.net`:** the JetBrains
-  distribution mirror (`net:cache-redirector.jetbrains.com`) can answer
-  with a 307 redirect to this AWS artifact cache proxy, so it is declared
-  as a separate optional permission; without it the update check is
-  disabled and tells you where to grant it.
-- Dependency info on hover — hover a dependency coordinate in
-  `module.yaml` (a literal `group:artifact:version` entry or a `$libs.…` /
-  `$catalog.…` reference) or a `[libraries]` / `[versions]` entry in
-  `libs.versions.toml` to see a small info card with the newest stable
-  version and its release date from the saved dependency check results,
-  plus an **Open on klibs.io** link. Hovering only reads the saved results
-  and never makes a network request; when nothing is saved yet, the card
-  shows just the klibs.io link.
-- Recent searches in the klibs.io picker — the klibs.io search picker now
-  remembers your last 10 search terms, newest first, and lists them as
-  **Recent search: …** entries before you type. Pick one to run that search
-  again right away; the same term is never listed twice, and the term you
-  just used moves back to the top. The list is kept in the plugin's local
-  storage and only updates after a successful search.
+- CLI update reminders and one-click wrapper upgrade — when you open a
+  project, the plugin checks the official distribution mirror for a newer
+  stable CLI release and, if one exists, shows a notification with **Open
+  release** and **Update wrapper** (which asks for confirmation and rewrites
+  `kotlin.bat` and `kotlin`). A **CLI** status bar item shows the current
+  version and runs a fresh check when clicked. The feature uses two optional
+  permissions, `net:cache-redirector.jetbrains.com` and its redirect target
+  `net:artifacts-caching-proxy.aws.intellij.net`; without them it is
+  disabled and tells you where to grant them.
+- Dependency info on hover — hover a dependency coordinate in `module.yaml`
+  or a `[libraries]` / `[versions]` entry in `libs.versions.toml` to see a
+  small info card with the newest stable version, its release date and an
+  **Open on klibs.io** link. Hovering only reads saved results and never
+  makes a network request.
+- Recent searches in the klibs.io picker — the klibs.io search picker
+  remembers your last 10 search terms and lists them when it opens, so you
+  can run one again with a click. The list is kept in local storage and only
+  updates after a successful search.
 - Graphical dependency tree view — run **Kotlin Toolchain: Show Dependency
   Tree** from the command palette, or right-click a module in the **Kotlin
-  Modules** tree to see only that module's dependencies. The result opens
-  in the **Kotlin Dependencies** tab of the same **Kotlin Modules** tool
-  window, so the right sidebar keeps one Kotlin Toolchain icon; click
-  **Kotlin Modules** to go back to the module tree. The tab shows the
-  output of `kotlin show dependencies` as a native tree grouped by module
-  and resolution scope (`main` / `test`, `COMPILE` / `RUNTIME`,
-  platforms), with each dependency's own dependencies underneath. Use the
-  refresh button to run the CLI again; warnings and extra output stay
-  visible in a **Messages** group. The CLI runs in a background task you
-  can cancel, and failures or timeouts show an error notification with the
-  reason. The command palette checks the whole project (`--all-modules`);
-  choosing the command from a module checks just that module
-  (`-m <module>`).
+  Modules** tree to see just that module's dependencies. The result opens in
+  the **Kotlin Dependencies** tab as a tree of `kotlin show dependencies`
+  output, with a refresh button; failures show an error notification with
+  the reason.
 - Check your project before committing — **new required permission
-  `vcs.read`:** after updating from 0.1.10 the IDE asks you to review and
-  confirm the plugin's permissions once. The commit window's **Commit
-  Options** now lists a check named **Kotlin Toolchain: kotlin check**, on
-  by default. When you commit in a Kotlin Toolchain project it runs
-  `kotlin check` for the whole project in a background task you can
-  cancel, and lists the errors it finds in the commit panel; errors with a
-  location come with a clickable `file:line:col` link that opens the file
-  at the reported position. Projects that do not use Kotlin Toolchain skip
-  the check automatically. A failing, timed-out, cancelled or unstartable
-  check says why in the commit panel; problems stop the commit until you
-  fix them or choose **Commit Anyway**, and you can turn the check off in
-  **Commit Options**.
+  `vcs.read`:** after updating from 0.1.10 the IDE asks you to review the
+  plugin's permissions once. The commit window's **Commit Options** now has
+  a **Kotlin Toolchain: kotlin check** check, on by default, which runs
+  `kotlin check` on commit and lists any errors in the commit panel. Errors
+  stop the commit until you fix them or choose **Commit Anyway**; projects
+  that do not use Kotlin Toolchain skip the check, and you can turn it off
+  in **Commit Options**.
 - MCP tools for AI agents — when the IDE's built-in MCP server is on, AI
-  agents can use six Kotlin Toolchain tools: `structure` lists the
-  project's modules (id, folder, product type and target platforms),
-  `dependencies` shows the dependency tree of one module or of the whole
-  project, `versions` reports the CLI version the project uses and the
-  newest stable release, and `build`, `test` and `task` run the matching
-  Kotlin Toolchain CLI commands and return the exit code plus the last 50
-  lines of output. `build`, `test` and `task` ask for your confirmation
-  first (unless the IDE is set to run tools without confirmation), only
-  work in trusted projects, and can be cancelled; the read-only tools stay
-  available in Restricted Mode and never change your files. None of the
-  tools writes source files, deletes anything, publishes, or upgrades the
-  wrapper scripts. No new permission is needed: the tools reuse the
-  permissions the plugin already asks for. This is a feature added by this
-  plugin.
+  agents can use six Kotlin Toolchain tools: `structure`, `dependencies` and
+  `versions` to inspect the project, and `build`, `test` and `task` to run
+  the matching CLI commands. `build`, `test` and `task` ask for your
+  confirmation first and only work in trusted projects; the read-only tools
+  stay available in Restricted Mode, no tool changes your files, and no new
+  permission is needed.
 
 Requires OpenIDEA 0.1.63 or newer. OpenIDEA 0.1.62 and older disables this
 plugin.
 
 ### 中文
-- CLI 新版本提醒与 wrapper 一键升级——这是本插件自己的功能，官方插件不会
-  提醒有新的 Kotlin Toolchain CLI 发布。打开工程时，插件会在后台查看官方
-  发行渠道是否有更新的稳定版（结果缓存 24 小时；自动检查失败会弹出带简短
-  原因的通知提示一次，连续失败保持安静，直到某次检查成功后再次失败才会再
-  提示）。如果有更新的稳定版，通知会写明当前版本和最新版本，并带两个按钮：
-  **Open release** 打开 GitHub 上的发布页，**Update wrapper** 先弹出确认框
-  （列出旧版本 → 新版本以及 `kotlin.bat`、`kotlin` 两个文件），确认后按
-  Maven 发行渠道的 sha256 把两个脚本重写为新版本 pin 及校验和；取消不会
-  改动任何文件，改动也可以用 git 回滚。新增状态栏常驻项 **CLI**，平时显示
-  当前 pin 的版本（例如 `CLI 0.15.0`），有新版时显示 `⚠ 0.16.0`；点击它会
-  强制重新检查，命令面板里的 **Kotlin Toolchain: Check CLI Update** 也能
-  强制检查。手动检查总会给出结果，失败时同样提示简短原因；检查超时 10 秒
-  并带重试。**新增可选权限 `net:artifacts-caching-proxy.aws.intellij.net`：**
-  JetBrains 发行镜像（`net:cache-redirector.jetbrains.com`）会把请求以 307
-  重定向到这个 AWS 制品缓存代理，因此单独声明为可选权限；未授权时该更新
-  检查功能禁用并提示去哪里授权。
-- 悬停查看依赖信息——在 `module.yaml` 的依赖坐标（字面
-  `group:artifact:version` 条目或 `$libs.…` / `$catalog.…` 引用）以及
-  `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目上悬停，会显示
-  一张小信息卡：已保存的依赖检查结果里的最新稳定版及其发布日期，以及
-  **Open on klibs.io** 链接。悬停只读取已保存的结果，绝不发起网络请求；
-  还没有保存结果时，卡片只显示 klibs.io 链接。
-- klibs.io 选择器记住最近搜索——klibs.io 搜索选择器现在会记住最近 10 个
-  搜索词（最新的排在最前面），在输入前就把它们列为 **Recent search: …**
-  条目。点选其中一条即可立即重新搜索该词；同一个词不会重复出现，刚用过的词
-  会回到最前面。这份列表保存在插件本地存储里，只在搜索成功后更新。
+- CLI 新版本提醒与 wrapper 一键升级——打开工程时，插件会在后台检查官方
+  发行镜像是否有更新的稳定版 CLI；有的话弹出通知，带 **Open release** 和
+  **Update wrapper** 两个按钮，后者确认后会把 `kotlin.bat` 和 `kotlin` 重写
+  为新版本。状态栏新增 **CLI** 项，显示当前版本，点击即可重新检查。这项
+  功能使用两项可选权限 `net:cache-redirector.jetbrains.com` 和
+  `net:artifacts-caching-proxy.aws.intellij.net`，未授权时功能禁用并提示去
+  哪里授权。
+- 悬停查看依赖信息——在 `module.yaml` 的依赖坐标或 `libs.versions.toml` 的
+  `[libraries]` / `[versions]` 条目上悬停，会显示一张小信息卡，包含已保存的
+  最新稳定版、发布日期和 **Open on klibs.io** 链接。悬停只读取已保存的
+  结果，不会发起网络请求。
+- klibs.io 选择器记住最近搜索——klibs.io 搜索选择器会记住最近 10 个搜索词，
+  打开时列出来，点一下即可重新搜索。列表保存在插件本地存储里，只在搜索
+  成功后更新。
 - 图形化依赖树视图——在命令面板运行 **Kotlin Toolchain: Show Dependency
-  Tree**，或在 **Kotlin Modules** 树里右键一个模块，只查看这个模块的依赖。
-  结果在同一个 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签里
-  打开，右侧只保留一个 Kotlin Toolchain 图标；点 **Kotlin Modules** 页签
-  即可回到模块树。这个页签把 `kotlin show dependencies` 的输出显示成原生
-  树：先按模块和解析范围（`main` / `test`、`COMPILE` / `RUNTIME`、平台）
-  分组，再逐级列出每个依赖自己的依赖。点击刷新按钮可以重新运行 CLI；警告
-  和其他输出保留在 **Messages** 分组里，不会丢行。CLI 在可取消的后台任务中
-  运行，失败或超时会弹出带原因的错误通知，视图里也会显示错误文字。命令面板
-  查看全项目（`--all-modules`），从模块右键进入时只查看该模块（`-m <模块>`）。
-- 提交前检查——**新增必需权限 `vcs.read`：** 从 0.1.10 升级后，IDE 会请你
-  重新确认一次插件权限。提交窗口的 **Commit Options** 里新增一项检查
-  **Kotlin Toolchain: kotlin check**，默认勾选。在 Kotlin Toolchain 工程里
-  提交时，它会在可取消的后台任务中对整个工程运行 `kotlin check`，并把检查出
-  的错误列在提交面板里；带位置的错误会附上可点击的 `file:line:col` 链接，
-  直接打开对应文件的对应位置。不使用 Kotlin Toolchain 的工程会自动跳过这项
-  检查。检查失败、超时、被取消或无法启动时，提交面板都会写明原因；发现问题
-  会挡住提交，直到你修复问题或选择 **Commit Anyway**，也可以在 **Commit
-  Options** 里随时关掉这项检查。
+  Tree**，或在 **Kotlin Modules** 树里右键一个模块只查看该模块的依赖。结果
+  显示在同一个工具窗的 **Kotlin Dependencies** 页签里，以树形展示
+  `kotlin show dependencies` 的输出并带刷新按钮；失败时会弹出带原因的错误
+  通知。
+- 提交前运行 kotlin check——**新增必需权限 `vcs.read`：** 从 0.1.10 升级后，
+  IDE 会请你重新确认一次插件权限。提交窗口的 **Commit Options** 里新增
+  **Kotlin Toolchain: kotlin check** 检查，默认勾选，提交时运行 `kotlin check`
+  并把发现的问题列在提交面板里。有问题会挡住提交，直到你修复或选择
+  **Commit Anyway**；不使用 Kotlin Toolchain 的工程会自动跳过，也可以在
+  **Commit Options** 里关掉这项检查。
 - 面向 AI 代理的 MCP 工具——打开 IDE 内置的 MCP 服务器后，AI 代理可以使用
-  本插件提供的六个 Kotlin Toolchain 工具：`structure` 列出工程的模块（id、
-  目录、产品类型和目标平台），`dependencies` 显示单个模块或整个工程的依赖
-  树，`versions` 报告工程使用的 CLI 版本和最新稳定版，`build`、`test`、
-  `task` 运行对应的 Kotlin Toolchain CLI 命令并返回退出码和最后 50 行输出。
-  `build`、`test`、`task` 调用前会先向你确认（除非 IDE 设置为无需确认即可
-  运行工具），只在受信任的工程里可用，并且可以取消；只读工具在受限模式下
-  仍然可用，也不会改动你的文件。这些工具都不会写源文件、删除文件、发布或
-  升级 wrapper 脚本。不需要新授权：它们复用插件本来就有的权限。这是本插件
-  自己新增的功能。
+  本插件提供的六个 Kotlin Toolchain 工具：`structure`、`dependencies`、
+  `versions` 用来查看工程信息，`build`、`test`、`task` 用来运行对应的 CLI
+  命令。`build`、`test`、`task` 调用前会先向你确认，只在受信任的工程里
+  可用；只读工具在受限模式下也能用，所有工具都不会改动你的文件，也不需要
+  新权限。
 
 需要 OpenIDEA 0.1.63 或更高版本。0.1.62 及以下版本的宿主会禁用本插件。
 
 ## 0.1.10
 
 ### English
-- Outdated dependency hints and one-click upgrades — a feature added by
-  this plugin; the official plugin and CLI do not have it. Versions in
-  `module.yaml` dependency coordinates, in `$libs.…` / `$catalog.…`
-  references (resolved through the project's `libs.versions.toml`), and in
-  the `[versions]` section of `libs.versions.toml` that are older than the
-  newest stable release now show an inline `↑ x.y.z` hint. Press Alt+Enter
-  on that line and choose **Upgrade to x.y.z** to upgrade one entry (for a
-  catalog reference this updates the matching `[versions]` entry in
-  `libs.versions.toml`), or right-click the file or run **Kotlin Toolchain:
-  Upgrade Outdated Dependencies** to upgrade every outdated entry in the
-  current file; upgrading catalog references from `module.yaml` asks for
-  confirmation first, listing the version keys that will change and
-  warning that every module using them is affected. The new **Dependencies**
-  status bar item scans the whole project when clicked and shows the
-  outdated count (`⚠ N`). Manual checks and status bar scans always show a
-  notification with the total; opening, focusing or saving a config file
-  only notifies when a newly outdated module appears. Results are cached
-  for 24 hours and background checks run one request at a time. Uses the
-  existing optional `net:api.klibs.io` permission: without it the feature
-  is disabled and tells you where to grant it.
+- Outdated dependency hints and one-click upgrades — dependency versions in
+  `module.yaml` (coordinates or catalog references) and in the `[versions]`
+  section of `libs.versions.toml` that are older than the newest stable
+  release show an inline `↑ x.y.z` hint. Press Alt+Enter and choose
+  **Upgrade to x.y.z**, or run **Kotlin Toolchain: Upgrade Outdated
+  Dependencies** to upgrade every outdated entry in the current file; the
+  new **Dependencies** status bar item scans the whole project when clicked.
+  Uses the existing optional `net:api.klibs.io` permission: without it the
+  feature is disabled and tells you where to grant it.
 - Search Everywhere tab — open Search Everywhere (double Shift) and switch
-  to the **Kotlin Toolchain** tab to search five kinds of items: modules
-  (opens the module's `module.yaml`), catalog keys (jumps to the first
-  reference), dependency lines in `module.yaml`, run and test tasks
-  (selecting one runs it), and `mainClass` candidates (jumps to the `main`
-  line in the source file). With an empty query the tab first lists
-  modules.
+  to the **Kotlin Toolchain** tab to search modules, catalog keys,
+  dependency lines in `module.yaml`, run and test tasks (selecting one runs
+  it), and `mainClass` candidates.
 - Quick fixes in `module.yaml` now show up reliably: Alt+Enter actions in
   `module.yaml` (adding a library from klibs.io, all quick fixes and
-  dependency upgrades) could previously fail to appear at all because the
-  IDE drops answers that take too long; the plugin now reads far fewer
-  files to prepare them, so they appear every time.
+  dependency upgrades) could previously fail to appear because the IDE
+  drops answers that take too long; they now appear every time.
 
 Requires OpenIDEA 0.1.63 or newer. OpenIDEA 0.1.62 and older disables this
 plugin.
 
 ### 中文
-- 依赖版本过期提示与一键升级——这是本插件自己的功能，官方插件和 CLI 没有。
-  `module.yaml` 依赖坐标、`$libs.…` / `$catalog.…` 引用（经工程
-  `libs.versions.toml` 解析）以及 `libs.versions.toml` 的 `[versions]` 段
-  里，比最新稳定版旧的版本现在会在行内显示 `↑ x.y.z` 提示。在该行按
-  Alt+Enter 选择 **Upgrade to x.y.z** 单项升级（catalog 引用会同步修改
-  `libs.versions.toml` 中对应的 `[versions]` 条目），也可以在右键菜单或
-  命令面板执行 **Kotlin Toolchain: Upgrade Outdated Dependencies**，一次
-  升级当前文件的全部过期项；从 `module.yaml` 升级 catalog 引用前会先弹出
-  确认框，列出要改的 version key 并说明会影响所有引用它们的模块。新增的
-  状态栏常驻项 **Dependencies** 点击后扫描全项目，并显示过期数量（`⚠ N`）。
-  手动检查和状态栏扫描总会弹出带总数的通知；打开、聚焦或保存配置文件时，
-  只有出现此前未提醒过的过期模块才通知。结果缓存 24 小时，后台检查逐条
-  请求。沿用现有的可选权限 `net:api.klibs.io`：未授权时功能禁用并提示去
-  哪里授权。
+- 依赖版本过期提示与一键升级——`module.yaml` 的依赖坐标和引用以及
+  `libs.versions.toml` 的 `[versions]` 段里，比最新稳定版旧的版本会显示行内
+  提示 `↑ x.y.z`。按 Alt+Enter 选择 **Upgrade to x.y.z** 单项升级，或运行
+  **Kotlin Toolchain: Upgrade Outdated Dependencies** 一次升级当前文件的
+  全部过期项；状态栏新增的 **Dependencies** 项点击后会扫描全项目。沿用现有
+  的可选权限 `net:api.klibs.io`，未授权时功能禁用并提示去哪里授权。
 - Search Everywhere 标签页——双击 Shift 打开 Search Everywhere，切到
-  **Kotlin Toolchain** 标签页即可搜索五类内容：模块（打开对应
-  `module.yaml`）、catalog 引用名（跳到第一处引用）、`module.yaml` 的依赖
-  行、运行/测试任务（选中即运行）、`mainClass` 候选（跳到源文件 `main`
-  所在行）。没有输入时先列出模块。
+  **Kotlin Toolchain** 标签页即可搜索模块、catalog 引用名、`module.yaml`
+  的依赖行、运行/测试任务（选中即运行）和 `mainClass` 候选。
 - `module.yaml` 的快速修复现在稳定显示：此前在 `module.yaml` 按 Alt+Enter
-  可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）可能因为 IDE
-  丢弃超时的回答而完全不显示；现在插件准备这些操作时读取的文件大幅减少，
-  能够稳定出现。
+  可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）可能因 IDE
+  丢弃超时回答而不显示，现在能稳定出现。
 
 需要 OpenIDEA 0.1.63 或更高版本。0.1.62 及以下版本的宿主会禁用本插件。
 
@@ -228,34 +137,20 @@ plugin.
   `module.yaml` tabs are open, each tab reads `module.yaml (<module>)` (for
   example `module.yaml (app)`) instead of a row of identical file names. The
   title follows the module's `pomSettings.name` when declared and falls back
-  to the module folder name; saving a rename updates the tab a couple of
-  seconds later.
-- Add libraries from klibs.io without leaving the IDE — a feature added by
-  this plugin; the official plugin and CLI do not have it. Open it from the
-  default shortcut `Ctrl+Alt+G` (`Meta+Alt+G` on macOS, rebindable in
-  Settings › Keymap), from the editor right-click menu in `module.yaml` or
-  `libs.versions.toml`, from the command palette (**Kotlin Toolchain: Add
-  Library from klibs.io**), or from the **Add library from klibs.io…** quick
-  action, whose notification has a **Search klibs.io** button. A single
-  searchable picker searches klibs.io as you type, refreshes results live,
-  loads more pages on demand, lets you retry inside the picker when a search
-  fails, and cancels quietly when you close it. Pick a library, a package
-  and a version (the latest stable version comes first): `module.yaml` gets
-  the `group:artifact:version` line in the dependency list under the cursor
-  (or the first list), while `libs.versions.toml` gets a new entry and a
-  hint showing the `$libs.…` reference to use. The status bar shows each
-  network step and the search can be cancelled. Needs the new optional
+  to the module folder name.
+- Add libraries from klibs.io without leaving the IDE — default shortcut
+  `Ctrl+Alt+G` (`Meta+Alt+G` on macOS); pick a library, package and version
+  and it is written to `module.yaml` or `libs.versions.toml` for you. This is
+  a feature added by this plugin and needs the new optional
   `net:api.klibs.io` permission: without it the feature is disabled and
-  tells you where to grant it; failures after choosing a library show a
-  notification with an **Open klibs.io** button.
+  tells you where to grant it.
 - Generate a module skeleton from the project view: right-click a module
   folder that already has a `module.yaml` and choose **Kotlin Toolchain:
   Generate Module Skeleton** to fill in the source files the module needs
   to run. Existing files are never overwritten, and a notification lists
   what was added or skipped.
-- Plugin foundation: the internal SDK baseline now targets IDE API 1.26.
-  Nothing changes in how existing features work; this keeps the plugin
-  ready for newer IDE features.
+- Plugin foundation: the plugin now requires OpenIDEA 0.1.63 or newer.
+  Existing features work the same.
 
 Requires OpenIDEA 0.1.63 or newer. OpenIDEA 0.1.62 and older disables this
 plugin.
@@ -264,24 +159,16 @@ plugin.
 - 模块文件页签现在能看出属于哪个模块：同时打开多个 `module.yaml` 时，每个
   页签显示 `module.yaml (<模块名>)`（例如 `module.yaml (app)`），不再是一排
   相同的文件名。标题优先取模块的 `pomSettings.name`，未声明时回退模块目录
-  名；保存重命名几秒后页签随之更新。
-- 在 IDE 里直接搜索 klibs.io 并添加依赖库——这是本插件自己的功能，官方插件
-  和 CLI 没有。可以从默认快捷键 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`，可在
-  Settings › Keymap 重新绑定）、`module.yaml` 或 `libs.versions.toml` 编辑器
-  右键菜单、命令面板（**Kotlin Toolchain: Add Library from klibs.io**）打开，
-  也可以用 **Add library from klibs.io…** 快速操作，再点通知里的 **Search
-  klibs.io** 按钮。打开的是一个可搜索选择器：输入即搜 klibs.io、结果实时
-  刷新、按需加载更多页、搜索失败可在选择器内重试、关闭时静默取消。依次选
-  库、包和版本（最新稳定版排第一项）：`module.yaml` 在光标所在的依赖列表
-  （或第一个依赖列表）插入 `group:artifact:version`；`libs.versions.toml`
-  追加 catalog 条目，并提示要用的 `$libs.…` 引用写法。全程状态栏显示进度，
-  搜索可随时取消。需要新可选权限 `net:api.klibs.io`：未授权时功能禁用并
-  提示去哪里授权；选定库之后的失败会弹出通知（带 **Open klibs.io** 按钮）。
+  名。
+- 在 IDE 里直接搜索 klibs.io 并添加依赖库——默认快捷键 `Ctrl+Alt+G`（macOS
+  为 `Meta+Alt+G`）；选好库、包和版本后会自动写入 `module.yaml` 或
+  `libs.versions.toml`。这是本插件自己的功能，需要新的可选权限
+  `net:api.klibs.io`：未授权时功能禁用并提示去哪里授权。
 - 从项目视图生成模块骨架：右键已有 `module.yaml` 的模块目录，选择
   **Kotlin Toolchain: Generate Module Skeleton**，即可补齐模块运行所需的
   源码文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。
-- 插件基础更新：内部 SDK 基线升级到 IDE API 1.26。现有功能用法不变，这次
-  更新让插件能跟上后续的 IDE 新功能。
+- 插件基础更新：插件现在需要 OpenIDEA 0.1.63 或更高版本。现有功能用法
+  不变。
 
 需要 OpenIDEA 0.1.63 或更高版本。0.1.62 及以下版本的宿主会禁用本插件。
 
@@ -289,29 +176,26 @@ plugin.
 
 ### English
 - Project Structure fills in on its own: when you open, focus or save a
-  configuration file — including a config file tab the IDE restored after a
-  restart — the Project Structure view shows the Kotlin Toolchain model
-  (source and test folders, modules and module dependencies). Every sync that
-  applies changes shows a notification with the counts; the
-  `Kotlin Toolchain: Sync Project Structure` command still works on demand
-  and always shows a result.
+  configuration file, the Project Structure view shows the Kotlin Toolchain
+  model (source and test folders, modules and module dependencies). Every
+  sync that applies changes shows a notification; the **Kotlin Toolchain:
+  Sync Project Structure** command still works on demand.
 - Module JDKs in Project Structure are filled in when you grant the optional
   build-information permission (`build.read`). Without it, those lines stay
   empty and everything else works the same.
-- The plugin wakes up for configuration-file events right after a restart, so
-  background checks and structure refreshes keep working without running a
-  command first.
+- The plugin wakes up for configuration-file events right after a restart,
+  so background checks and structure refreshes keep working without running
+  a command first.
 - Module dependencies written with scope suffixes (`: exported`,
   `: compile-only`, `: runtime-only`) now point at the right module, and a
   failure during the automatic sync when a project opens now shows a warning
   notification with the reason instead of failing silently.
 
 ### 中文
-- Project Structure 视图自动填充：打开、聚焦或保存配置文件时（包括 IDE 重启
-  后恢复的配置文件页签），Project Structure 视图即呈现 Kotlin Toolchain 工程
-  模型（source/test 目录、模块与模块依赖）。每次真正应用了变更的同步都会弹出
-  带统计数字的通知；`Kotlin Toolchain: Sync Project Structure` 命令仍可随时
-  手动执行，并总会显示结果通知。
+- Project Structure 视图自动填充：打开、聚焦或保存配置文件时，Project
+  Structure 视图即呈现 Kotlin Toolchain 工程模型（source/test 目录、模块与
+  模块依赖）。每次真正应用了变更的同步都会弹出通知；**Kotlin Toolchain:
+  Sync Project Structure** 命令仍可随时手动执行。
 - 授予可选的构建信息读取权限（`build.read`）后，Project Structure 中的模块
   JDK 会一并填入；不授予时这些行留空，其余功能不受影响。
 - 插件在重启后也会直接响应配置文件事件，后台检查与结构刷新无需先执行命令。
