@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "module": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Module id or module directory path from the `structure` tool (for example `app`). Omit to show the dependencies of every module."
+    }
+  },
+  "additionalProperties": false
+}

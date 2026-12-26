@@ -507,6 +507,61 @@ title = "Kotlin Toolchain: kotlin check"
 [[contributes.editorTabTitles]]
 patterns = ["module.yaml"]
 
+# Built-in MCP server tools (API 1.4, host >= 0.1.63; exported through
+# `mcp-provider.call` by src/mcp.rs). Safe subset only: read-only structure /
+# dependencies / versions plus build / test / task execution. No tool writes,
+# deletes, publishes, or upgrades files. The host requires no extra capability
+# for mcpTools; the tools reuse the plugin's existing grants. readOnly = false
+# tools are hidden and uncallable in Restricted Mode; destructive = true makes
+# the host ask the project window's confirmation on every call (brave mode
+# skips it, untrusted/background without a window fails closed), the same
+# convention as the built-in build_project / run_command tools (plugin MCP
+# handlers cannot open the modal confirm themselves). Schemas live under
+# mcp/*.schema.json. Registered names are
+# `springeye_kotlin_toolchain__<name>`. Keep this list in sync with
+# src/mcp.rs (unit tests enforce names, flags and schema files).
+[[contributes.mcpTools]]
+name = "structure"
+description = "List the modules of this Kotlin Toolchain project with each module's id, directory path, product type and target platforms. Read-only; takes no arguments."
+inputSchema = "mcp/structure.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "dependencies"
+description = "Show the resolved dependency tree of one module (or every module when `module` is omitted) by running `kotlin show dependencies`. Read-only; takes an optional module id and no other arguments. May take a while on a cold dependency cache."
+inputSchema = "mcp/dependencies.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "build"
+description = "Run `kotlin build` for the whole project or one module, wait for it to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
+inputSchema = "mcp/build.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "test"
+description = "Run `kotlin test` for the whole project or one module, wait for it to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
+inputSchema = "mcp/test.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "task"
+description = "Run one or more tasks from the project's task graph with `kotlin task <tasks...>` (task names come from `kotlin show tasks`, for example `:app:compileJvm`), wait for them to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
+inputSchema = "mcp/task.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "versions"
+description = "Report the Kotlin Toolchain CLI version this project uses and the newest stable release from the official distribution channel. Read-only; takes no arguments, uses the 24-hour update cache, and reports the reason when the newest release cannot be read."
+inputSchema = "mcp/versions.schema.json"
+readOnly = true
+destructive = false
+
 # Per-platform run configuration types (API 1.20+): each one declares the
 # platform icon shown for the matching configurations in the Run/Debug tool
 # window and a web form that replaces the default editor (the raw command
