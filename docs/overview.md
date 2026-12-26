@@ -97,7 +97,11 @@ Kotlin Toolchain CLI has a klibs.io search.
   more than one → pick a version (the latest stable release is listed first) →
   insert the dependency. `module.yaml` scene searches use the module's
   `product.platforms` as the klibs.io platform filter; the command offers a
-  platform picker. Line endings (CRLF/LF) and existing dependency indentation
+  platform picker. Before you type, the picker lists your recent searches (up
+  to 10, newest first, labelled **Recent search: …**); choosing one searches
+  that term again and shows its results right away. Recent searches are kept
+  in plugin storage and updated after a successful search, with no extra
+  permission. Line endings (CRLF/LF) and existing dependency indentation
   are preserved.
 - **Permission and failures**: needs the optional `net:api.klibs.io` grant.
   Without it the feature stays disabled and the notification points at the

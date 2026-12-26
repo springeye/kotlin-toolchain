@@ -42,7 +42,7 @@
 - **Code action**：在 `module.yaml` 的依赖列表中（使用光标所在的依赖列表，否则取第一个依赖列表；文件中没有依赖列表时在末尾新建）以及 `libs.versions.toml` 的 `[libraries]` 段内提供 **Add library from klibs.io…**（追加 `name = { module = "group:artifact", version = "x.y.z" }` 条目，通知里给出在 `module.yaml` 中引用所需的 `$libs.…` 写法）。执行该操作会弹出带 **Search klibs.io** 按钮的通知，点击后为同一文件启动检索。
 - **编辑器右键菜单**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Add Library from klibs.io**，直接从命令上下文启动检索并写入该文件，不经过通知中转。
 - **命令**：**Kotlin Toolchain: Add Library from klibs.io** 先选择可选的平台筛选、输入关键词，写入当前焦点的 `module.yaml` 或 `libs.versions.toml`；没有焦点文件时从项目模型里选择模块。默认快捷键为 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`），可在 Settings › Keymap 重新绑定。
-- **流程**：搜索项目（展示名称、描述、平台、最新稳定版、许可证、star 数）→ 选库 → 包不唯一时选包 → 选版本（最新稳定版排在第一项）→ 插入依赖。module.yaml 场景自动使用模块的 `product.platforms` 作为 klibs.io 平台筛选；命令里可以选择平台筛选。写入时保持文件换行风格（CRLF/LF）与现有依赖缩进。
+- **流程**：搜索项目（展示名称、描述、平台、最新稳定版、许可证、star 数）→ 选库 → 包不唯一时选包 → 选版本（最新稳定版排在第一项）→ 插入依赖。module.yaml 场景自动使用模块的 `product.platforms` 作为 klibs.io 平台筛选；命令里可以选择平台筛选。输入前选择器会先列出最近搜索过的词（最多 10 条，最新的在前，标记为 **Recent search: …**），点选一条会立即用该词重新搜索并显示结果；最近搜索保存在插件本地存储中，搜索成功后更新，不需要额外权限。写入时保持文件换行风格（CRLF/LF）与现有依赖缩进。
 - **权限与失败处理**：需要可选权限 `net:api.klibs.io`。未授权时功能禁用，并提示去插件权限设置中授权；网络错误、超时或空结果会弹出通知（附 **Open klibs.io** 按钮），绝不阻塞编辑器。检索请求均为只读，且只在用户主动触发的这些入口中发起，绝不在补全、诊断或后台路径调用。
 
 ### 依赖版本过期提示与一键升级（插件自有功能）

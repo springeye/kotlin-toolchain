@@ -30,6 +30,9 @@
 //! search picker opens covers the whole interaction; the host excludes the
 //! time waiting for the user. The searchable picker searches while the user
 //! types and pages results with an opaque cursor (`limit=20` per page).
+//! Recent search queries are kept in plugin storage (newest first, at most 10)
+//! and offered as the picker's initial entries before any query is typed; this
+//! is local-only state, no extra permission.
 //!
 //! The pure helpers (JSON parsing, platform mapping, version selection,
 //! dependency/catalog insertion, entry-name derivation) are unit-tested with
@@ -87,6 +90,17 @@ const SEARCH_TITLE: &str = "klibs.io: search Kotlin Multiplatform libraries";
 /// Prefix of the opaque continuation cursor passed back by the picker for
 /// "Load more"; the payload is the 1-based page number of the next page.
 const SEARCH_CURSOR_PREFIX: &str = "page:";
+
+/// Storage key of the recent klibs.io search queries (newest first, JSON
+/// array of strings).
+pub const SEARCH_HISTORY_KEY: &str = "kotlin-toolchain/klibs-search-history";
+
+/// Maximum number of recent search queries remembered.
+pub const SEARCH_HISTORY_LIMIT: usize = 10;
+
+/// Picker key prefix of a recent-search entry (`h:<query>`); project keys
+/// start with `p:`, so the two can never collide.
+const HISTORY_KEY_PREFIX: &str = "h:";
 
 /// Sanity cap for a response body (the API's largest list is well below it).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1342,6 +1356,100 @@ pub fn package_versions(
     parse_body(bytes, parse_package_overviews)
 }
 
+// -------------------------------------------------------- search history ---
+
+/// Keep at most [`SEARCH_HISTORY_LIMIT`] trimmed, non-empty queries without
+/// control characters, dropping duplicates and keeping the first occurrence
+/// of each (so newest stays first).
+pub fn sanitize_search_history(entries: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries {
+        let query = entry.trim();
+        if query.is_empty() || query.chars().any(char::is_control) {
+            continue;
+        }
+        if out.iter().any(|existing| existing == query) {
+            continue;
+        }
+        out.push(query.to_string());
+        if out.len() >= SEARCH_HISTORY_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+/// Put one query at the front of a search history: trimmed, deduplicated,
+/// newest first and capped at [`SEARCH_HISTORY_LIMIT`]. Blank or
+/// control-only input leaves the (sanitized) history unchanged.
+pub fn push_search_history(history: &[String], query: &str) -> Vec<String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().any(char::is_control) {
+        return sanitize_search_history(history.to_vec());
+    }
+    let mut entries = vec![query.to_string()];
+    entries.extend(history.iter().cloned());
+    sanitize_search_history(entries)
+}
+
+/// Reads the recent-search history from plugin storage. Missing, denied or
+/// malformed storage reads as an empty history; the search flow never fails
+/// because history is unavailable.
+pub fn load_search_history() -> Vec<String> {
+    let Ok(Some(raw)) = host::storage::get(SEARCH_HISTORY_KEY) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(entries) => sanitize_search_history(entries),
+        Err(e) => {
+            eprintln!("[kc-klibs] search history ignored: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Persists the recent-search history (best effort: storage denied or
+/// serialization failures are only logged).
+fn save_search_history(history: &[String]) {
+    match serde_json::to_string(history) {
+        Ok(json) => {
+            if let Err(e) = host::storage::set(SEARCH_HISTORY_KEY, &json) {
+                eprintln!("[kc-klibs] search history not saved: {e}");
+            }
+        }
+        Err(e) => eprintln!("[kc-klibs] search history not saved: {e}"),
+    }
+}
+
+/// Records one successful query at the front of the stored history. Writes
+/// only when the history actually changes.
+pub fn record_search_query(query: &str) {
+    let history = load_search_history();
+    let next = push_search_history(&history, query);
+    if next != history {
+        save_search_history(&next);
+    }
+}
+
+fn history_key(query: &str) -> String {
+    format!("{HISTORY_KEY_PREFIX}{query}")
+}
+
+fn history_pick_item(query: &str) -> PickItem {
+    PickItem::new(&history_key(query), &format!("Recent search: {query}"))
+        .description("Select to search again")
+}
+
+/// Initial picker entries shown before any query is typed: recent searches,
+/// newest first. The host picker has no group headers, so every entry names
+/// its group in the label.
+fn search_history_pick_items(history: &[String]) -> Vec<PickItem> {
+    history
+        .iter()
+        .map(|query| history_pick_item(query))
+        .collect()
+}
+
 // ------------------------------------------------------ interactive chain ---
 
 /// What the user picked from klibs.io.
@@ -1442,8 +1550,10 @@ fn search_retry_message(err: &KlibsError) -> String {
 
 /// Shared interactive chain used by both entry points:
 /// searchable picker (typing searches klibs.io live, "Load more" pages
-/// through results) → select project → fetch packages (auto-select a single
-/// package, else pick) → fetch versions (latest stable first) → pick version.
+/// through results; recent searches are offered before typing and selecting
+/// one runs that query again) → select project → fetch packages (auto-select
+/// a single package, else pick) → fetch versions (latest stable first) → pick
+/// version.
 pub fn choose_library(
     client: &dyn HttpClient,
     filters: &TargetGroupFilters,
@@ -1461,37 +1571,74 @@ pub fn choose_library(
     );
     let mut projects: BTreeMap<String, ProjectSearchResult> = BTreeMap::new();
     let mut cancelled = false;
-    let picked = host::pick_search(SEARCH_TITLE, &[], false, |text, cursor| {
+    let mut initial_items = search_history_pick_items(&load_search_history());
+    let project = loop {
         if task_cancelled(task) {
-            cancelled = true;
-            return Ok(PickPage {
-                items: Vec::new(),
-                next: None,
-            });
+            return Ok(LibraryChoice::Cancelled);
         }
-        match project_search_page(client, filters, text, cursor, &mut projects) {
-            Ok(page) => Ok(page),
-            Err(KlibsError::Cancelled) => {
+        let mut last_successful: Option<String> = None;
+        let picked = host::pick_search(SEARCH_TITLE, &initial_items, false, |text, cursor| {
+            if task_cancelled(task) {
                 cancelled = true;
-                Ok(PickPage {
+                return Ok(PickPage {
                     items: Vec::new(),
                     next: None,
-                })
+                });
             }
-            Err(err) => Err(Error::Failed(search_retry_message(&err))),
+            match project_search_page(client, filters, text, cursor, &mut projects) {
+                Ok(page) => {
+                    let query = text.trim();
+                    if cursor.is_none() && query.chars().count() >= SEARCH_MIN_QUERY_CHARS {
+                        last_successful = Some(query.to_string());
+                    }
+                    Ok(page)
+                }
+                Err(KlibsError::Cancelled) => {
+                    cancelled = true;
+                    Ok(PickPage {
+                        items: Vec::new(),
+                        next: None,
+                    })
+                }
+                Err(err) => Err(Error::Failed(search_retry_message(&err))),
+            }
+        });
+        // Store only the last successful query of one picker session, so the
+        // debounced live search does not fill the history with half-typed
+        // prefixes of the same query.
+        if let Some(query) = last_successful.take() {
+            record_search_query(&query);
         }
-    })?;
-    if cancelled || task_cancelled(task) {
-        return Ok(LibraryChoice::Cancelled);
-    }
-    let Some(keys) = picked else {
-        return Ok(LibraryChoice::Cancelled);
-    };
-    let Some(project_key) = keys.into_iter().next() else {
-        return Ok(LibraryChoice::Cancelled);
-    };
-    let Some(project) = projects.get(&project_key).cloned() else {
-        return Err(KlibsError::Invalid("unknown library selection".into()));
+        let picked = picked?;
+        if cancelled || task_cancelled(task) {
+            return Ok(LibraryChoice::Cancelled);
+        }
+        let Some(keys) = picked else {
+            return Ok(LibraryChoice::Cancelled);
+        };
+        let Some(selected) = keys.into_iter().next() else {
+            return Ok(LibraryChoice::Cancelled);
+        };
+        if let Some(query) = selected.strip_prefix(HISTORY_KEY_PREFIX) {
+            let results = match search_projects(client, query, filters, 1) {
+                Ok(results) => results,
+                Err(KlibsError::Cancelled) => return Ok(LibraryChoice::Cancelled),
+                Err(err) => return Err(err),
+            };
+            record_search_query(query);
+            initial_items = results
+                .iter()
+                .map(|p| {
+                    projects.insert(project_key(p), p.clone());
+                    project_pick_item(p)
+                })
+                .collect();
+            continue;
+        }
+        match projects.get(&selected).cloned() {
+            Some(project) => break project,
+            None => return Err(KlibsError::Invalid("unknown library selection".into())),
+        }
     };
 
     if task_cancelled(task) {
@@ -2918,6 +3065,170 @@ mod tests {
                 "https://api.klibs.io/search/projects?page=1&limit=20".to_string(),
                 "https://api.klibs.io/search/projects?page=2&limit=20".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn search_history_keeps_newest_first_without_duplicates_and_caps_entries() {
+        let mut history: Vec<String> = Vec::new();
+        for query in [
+            "ktor",
+            "compose",
+            "ktor",
+            "  serialization  ",
+            "   ",
+            "a\nb",
+        ] {
+            history = push_search_history(&history, query);
+        }
+        assert_eq!(history, vec!["serialization", "ktor", "compose"]);
+        let mut long: Vec<String> = Vec::new();
+        for i in 0..15 {
+            long = push_search_history(&long, &format!("query{i}"));
+        }
+        assert_eq!(long.len(), SEARCH_HISTORY_LIMIT);
+        assert_eq!(long[0], "query14");
+        assert_eq!(long[SEARCH_HISTORY_LIMIT - 1], "query5");
+        // Re-searching an older entry moves it back to the front.
+        let moved = push_search_history(&long, "query8");
+        assert_eq!(moved[0], "query8");
+        assert_eq!(moved.len(), SEARCH_HISTORY_LIMIT);
+        assert_eq!(moved.iter().filter(|q| q.as_str() == "query8").count(), 1);
+        // Blank or control-only queries leave the history unchanged.
+        assert_eq!(push_search_history(&history, "   "), history);
+        assert_eq!(push_search_history(&history, "a\tb"), history);
+        // Load-time sanitizing also removes duplicates, blanks and control text.
+        assert_eq!(
+            sanitize_search_history(vec![
+                " ktor ".into(),
+                "".into(),
+                "ktor".into(),
+                "bad\tquery".into(),
+                "compose".into(),
+            ]),
+            vec!["ktor", "compose"]
+        );
+    }
+
+    #[test]
+    fn search_history_round_trips_in_storage_and_survives_bad_data() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        assert!(load_search_history().is_empty());
+        record_search_query("ktor");
+        record_search_query("compose");
+        record_search_query("ktor");
+        assert_eq!(load_search_history(), vec!["ktor", "compose"]);
+        assert_eq!(
+            mock.storage().get(SEARCH_HISTORY_KEY).map(String::as_str),
+            Some(r#"["ktor","compose"]"#)
+        );
+        // Malformed stored data reads as an empty history instead of failing.
+        host::storage::set(SEARCH_HISTORY_KEY, "{not json").expect("seed");
+        assert!(load_search_history().is_empty());
+
+        // Without the storage capability the flow degrades quietly.
+        let _denied = MockHost::install().with_capabilities(&[]);
+        assert!(load_search_history().is_empty());
+        record_search_query("ktor");
+        assert!(load_search_history().is_empty());
+    }
+
+    #[test]
+    fn recent_searches_are_offered_as_initial_picker_items() {
+        let history = vec!["ktor".to_string(), "compose multiplatform".to_string()];
+        let items = search_history_pick_items(&history);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].key, "h:ktor");
+        assert_eq!(items[0].label, "Recent search: ktor");
+        assert_eq!(
+            items[0].description.as_deref(),
+            Some("Select to search again")
+        );
+        assert_eq!(items[1].key, "h:compose multiplatform");
+        assert_eq!(items[1].label, "Recent search: compose multiplatform");
+        assert!(search_history_pick_items(&[]).is_empty());
+    }
+
+    #[test]
+    fn successful_search_queries_are_recorded_newest_first_after_the_picker_closes() {
+        let mock = MockHost::install().with_capabilities(&["net:api.klibs.io", "storage"]);
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            if req.url.contains("/search/projects") {
+                return ok_json(PROJECT_SEARCH_JSON);
+            }
+            if req.url.ends_with("/project/ktorio/ktor/packages") {
+                return ok_json(SINGLE_PACKAGE_JSON);
+            }
+            if req.url.ends_with("/package/dev.later/later-lib/versions") {
+                return ok_json(SINGLE_VERSION_JSON);
+            }
+            Err(Error::Invalid(format!("unexpected request {}", req.url)))
+        });
+        let task = host::begin_task("Kotlin Toolchain: searching klibs.io", true);
+        // Debounced live search fires for both prefixes before the user picks.
+        mock.queue_pick_query("kt", None);
+        mock.queue_pick_query("ktor", None);
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        let client = NetClient {
+            timeout_ms: REQUEST_TIMEOUT_MS,
+        };
+        let choice = choose_library(&client, &Vec::new(), Some(&task)).expect("selects");
+        assert!(matches!(choice, LibraryChoice::Selected(_)));
+        assert_eq!(
+            load_search_history(),
+            vec!["ktor"],
+            "only the final successful query of one picker session is kept"
+        );
+    }
+
+    #[test]
+    fn selecting_a_recent_search_runs_that_query_and_shows_its_results() {
+        let mock = MockHost::install().with_capabilities(&["net:api.klibs.io", "storage"]);
+        host::storage::set(SEARCH_HISTORY_KEY, r#"["compose","ktor"]"#).expect("seed history");
+        mock.on_fetch(|req: &openidea_plugin::HttpRequest| {
+            if req.url.contains("/search/projects") {
+                let body =
+                    String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).into_owned();
+                assert!(
+                    body.contains("\"query\":\"ktor\""),
+                    "the history term is searched again: {body}"
+                );
+                return ok_json(PROJECT_SEARCH_JSON);
+            }
+            if req.url.ends_with("/project/ktorio/ktor/packages") {
+                return ok_json(SINGLE_PACKAGE_JSON);
+            }
+            if req.url.ends_with("/package/dev.later/later-lib/versions") {
+                return ok_json(SINGLE_VERSION_JSON);
+            }
+            Err(Error::Invalid(format!("unexpected request {}", req.url)))
+        });
+        // The initial picker offers recent searches; pick one without typing.
+        mock.answer_next_prompt(Some(&["h:ktor"]));
+        // The reopened picker already shows the results of that search.
+        mock.answer_next_prompt(Some(&["p:ktorio/ktor"]));
+        let client = NetClient {
+            timeout_ms: REQUEST_TIMEOUT_MS,
+        };
+        let choice = choose_library(&client, &Vec::new(), None).expect("selects from history");
+        let LibraryChoice::Selected(selection) = choice else {
+            panic!("expected a selected library");
+        };
+        assert_eq!(selection.project.name, "ktor");
+        assert_eq!(selection.version, "1.0.0");
+        let searches = mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.url.contains("/search/projects"))
+            .count();
+        assert_eq!(
+            searches, 1,
+            "the history selection runs one search before reopening the picker"
+        );
+        assert_eq!(
+            load_search_history(),
+            vec!["ktor", "compose"],
+            "the re-run query moves to the front"
         );
     }
 }
