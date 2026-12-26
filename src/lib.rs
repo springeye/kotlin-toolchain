@@ -109,6 +109,10 @@ mod codevision;
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
 
+// Batch 7：`kotlin show dependencies` 图形化依赖树视图（原生树视图，
+// [[contributes.views]] + 命令面板 + Kotlin Modules 树右键）。
+mod depview;
+
 // Batch G（P2）：document-indexer 跨文件关联图（$catalog/$libs、//path、
 // product.type 枚举值、project.yaml modules）→ Go to Declaration / Find
 // Usages / Rename（SDK 1.24 indexing export，API 1.3）。
@@ -1876,6 +1880,9 @@ impl views::Views for Main {
         _viewport: Option<Viewport>,
         ctx: &Invocation,
     ) -> Result<View, Error> {
+        if view == depview::VIEW_ID {
+            return Ok(depview::render_view(ctx));
+        }
         if view != moduletree::VIEW_ID {
             return Ok(View::message(&format!("unknown view: {view}")));
         }
@@ -1938,6 +1945,9 @@ impl views::Views for Main {
     /// Select 联动与节点级 run 经核实 SDK 无通道（moduletree.rs 头注释），
     /// 不做。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view == depview::VIEW_ID {
+            return depview::handle(view, event, ctx);
+        }
         if view != moduletree::VIEW_ID {
             return Ok(());
         }
@@ -2317,6 +2327,9 @@ impl Plugin for Main {
                             // Task 3：配置文件变化 → 该项目的 catalog 键表缓存失效，
                             // 下次补全直读新内容。
                             cache::invalidate(&root);
+                            // Batch 7：依赖树视图的 CLI 输出快照失效，下次打开/
+                            // 刷新时重跑 `kotlin show dependencies`。
+                            depview::invalidate_cache(&root);
                             // Kotlin Modules 工具窗：树数据随配置文件变化刷新
                             // （best-effort，视图未打开时宿主忽略）。
                             host::refresh_view(moduletree::VIEW_ID);
@@ -2506,6 +2519,7 @@ impl Plugin for Main {
                 arg,
                 &cli::SHOW_MODULES_OPTIONS,
             ),
+            depview::COMMAND_ID => depview::command(ctx, arg),
             "kt-show-settings" => passthrough_batch(
                 ctx,
                 "kt-show-settings",

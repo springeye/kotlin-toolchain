@@ -435,8 +435,8 @@ mod tests {
         }
         assert_eq!(
             ids,
-            vec![VIEW_ID],
-            "declared views must match moduletree::VIEW_ID"
+            vec![VIEW_ID, crate::depview::VIEW_ID],
+            "declared views must match moduletree::VIEW_ID + depview::VIEW_ID"
         );
     }
 

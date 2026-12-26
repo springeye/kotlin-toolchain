@@ -107,6 +107,12 @@
 - **点击打开**：双击打开模块 `module.yaml` 并停靠 `product` 行。
 - **依赖**（`$libs.*` / `$catalog.*`）懒加载展开并解析为 catalog Maven 坐标。
 
+### 依赖树视图
+
+- **从命令面板或模块打开**：**Kotlin Toolchain: Show Dependency Tree** 打开 **Kotlin Dependencies** 工具窗，显示全项目的依赖（`kotlin show dependencies --all-modules`）；在 **Kotlin Modules** 工具窗里右键一个模块并选择同一命令，则只显示这个模块的依赖（`kotlin show dependencies -m <模块>`）。
+- **树的布局**：先列模块，再列每个解析范围（`main` / `test`、`COMPILE` / `RUNTIME` 以及 `[jvm]` 这样的平台列表），每个范围下面按 CLI 输出逐级显示依赖。依赖树之外的警告和其他行保留在 **Messages** 分组里；解析范围里无法识别的行也会原样作为子节点显示，不会丢弃。
+- **刷新、取消与报错**：工具栏的刷新按钮会重新运行 `kotlin show dependencies`；运行期间会显示可取消的进度项；退出码非零、超时或找不到程序时，会弹出带原因的错误通知，视图里同时显示错误节点和 CLI 输出。执行命令会清掉旧结果并重新运行 CLI；再次打开视图会复用上次结果，点刷新按钮也会重新运行。保存 `project.yaml` 或 `module.yaml` 会清掉缓存。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
+
 ### 项目树图标
 
 - **Amper 配置文件**（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；模块目录显示平台图标；库模块/未知产品目录与 Kotlin Modules 工具窗显示官方品牌三角渐变 logo。
@@ -136,6 +142,7 @@
 | Run Task | 隐藏命令 `kotlin task`，task 名可重复。 |
 | Run / Test | 运行或测试，带完整官方选项表（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）。 |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | 六个 `kotlin show` 报表，各自按官方选项表打开日志 tab。 |
+| Show Dependency Tree | 打开图形化 **Kotlin Dependencies** 依赖树视图，查看全项目或从 Kotlin Modules 树右键选中的单个模块（见上文「依赖树视图」）；运行 `kotlin show dependencies`。 |
 | 自定义命令 | 运行自定义 `kotlin do` 命令。 |
 | Install Kotlin LSP | 半自动安装 JetBrains Kotlin LSP。 |
 | 快速运行/测试（编辑器与项目视图菜单） | 从右键菜单直接运行/测试当前模块。 |

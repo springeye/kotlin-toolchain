@@ -29,6 +29,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 - **依赖版本过期提示与一键升级**——插件自有功能：`module.yaml` 的依赖坐标或 catalog 引用（`$libs.…` / `$catalog.…`，经工程 `libs.versions.toml` 解析）以及 `libs.versions.toml` 的 `[versions]` 段里过期的版本会显示行内提示 `↑ x.y.z`，给出最新稳定版。把光标放在该行选择 **Upgrade to x.y.z**（Alt+Enter；catalog 引用会编辑 `libs.versions.toml` 中对应的 `[versions]` 条目），或在文件内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。从 `module.yaml` 升级 catalog 引用前会先弹出确认框，列出要改的 version keys 并说明会影响所有引用该 key 的模块，取消则不做任何修改。点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示过期数量（例如 `⚠ 3`，包含 `module.yaml` 中的 catalog 引用），没有过期时显示中性状态；**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。两种手动检查都会弹出简短通知，列出过期总数和最多三个过期模块，全部为最新时显示确认；检查结果缓存 24 小时；打开、聚焦或保存配置文件时只检查缺失或过期的条目，逐条顺序请求，仅在出现新的过期模块时通知（重复打开同一文件保持安静），失败时保持安静。需要可选权限 `net:api.klibs.io`。
 - **悬停查看依赖信息**——在 `module.yaml` 的依赖坐标（字面 `group:artifact:version` 条目或 `$libs.…` / `$catalog.…` 引用）以及 `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目上悬停，会显示已保存的依赖检查结果中的最新稳定版和发布日期，以及 **Open on klibs.io** 链接。悬停只读取已保存的结果，绝不发起网络请求；还没有保存结果时，卡片只显示 klibs.io 链接。
 - **Kotlin Modules 工具窗**——一览工程的模块树。
+- **依赖树视图**——在命令面板运行 **Kotlin Toolchain: Show Dependency Tree**，或在 **Kotlin Modules** 工具窗里右键一个模块并选择同一命令，打开 **Kotlin Dependencies** 工具窗：按模块和解析范围分组显示 `kotlin show dependencies` 的依赖树，带刷新按钮，运行进度可取消，CLI 失败或超时会弹出错误通知。命令面板默认查看全项目，模块右键菜单只查看该模块。
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示
   `module.yaml (<模块名>)`（例如 `module.yaml (app)`），一眼区分各模块；
   标题优先取模块的 `pomSettings.name`，未声明时回退模块目录名，保存重命名
@@ -135,7 +136,7 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `project.structure`（必需） | 把 Kotlin Toolchain 工程模型（source/test 根目录、模块、模块间依赖，以及授予 `build.read` 时的模块 JDK）贡献到 IDE 的 Project Structure；贡献只存内存，插件停用或卸载后随之消失 |
 | `process:kotlin`（必需） | 运行 Kotlin Toolchain CLI 子进程（`run`、`test`、`build`、`check`、`package` 等） |
 | `events`（必需） | 响应配置文件变动与项目生命周期 |
-| `storage`（必需） | 跨运行持久化已发布诊断的状态、24 小时依赖版本更新缓存与最近的 klibs.io 搜索词 |
+| `storage`（必需） | 跨运行持久化已发布诊断的状态、24 小时依赖版本更新缓存、最近的 klibs.io 搜索词与依赖树视图的查询范围、上次输出和收起节点 |
 | `build.read`（可选） | 只读探测 IDE 已知的 JDK 列表：授权后 Project Structure 视图中每个模块的 JDK 行会填入宿主真实列出的 JDK；未授权时这些行保持为空（模块声明的 JDK 版本仍会以语言级别的形式呈现），其余功能照常可用 |
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
