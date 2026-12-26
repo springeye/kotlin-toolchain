@@ -1336,13 +1336,22 @@ impl openidea_plugin::search::SearchProvider for Main {
                 .unwrap_or_default()
         });
         let source = search::ProjectSearchSources::new(root, read, find);
-        openidea_plugin::search::SearchProvider::search(
+        let result = openidea_plugin::search::SearchProvider::search(
             &mut search::CatalogSearch { source },
             category,
             query,
             limit,
             ctx,
-        )
+        );
+        match &result {
+            Ok(page) => eprintln!(
+                "[kc-search] category={category} query={query:?} items={} has_more={}",
+                page.items.len(),
+                page.has_more
+            ),
+            Err(e) => eprintln!("[kc-search] category={category} query={query:?} failed: {e:?}"),
+        }
+        result
     }
 }
 
