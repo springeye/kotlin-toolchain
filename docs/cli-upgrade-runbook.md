@@ -177,8 +177,9 @@ Step-by-step, in order. Each numbered step lands as its own logical commit.
 7. **Verify & ship locally** — `cargo test` all green → `sync-install.ps1
    -Install` (two dist/ copies covered by the script) → **pack + check with
    the release CLI** (v0.1.61-era Linux CLI under WSL; see §7 pitfall) →
-   CHANGELOG + `plugin.toml` change-notes (bilingual, user-facing tone per
-   CHANGELOG.md/CHANGELOG.zh-CN.md) → README/docs touch-ups.
+   CHANGELOG (bilingual, user-facing tone per CHANGELOG.md/CHANGELOG.zh-CN.md;
+   `plugin.toml` `change-notes` stays the fixed GitHub pointer, update only its
+   host-requirement line if the host floor changes) → README/docs touch-ups.
 8. **Re-verify this runbook** and record any corrections.
 
 ## 6. Known deviations ledger

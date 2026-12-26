@@ -84,7 +84,7 @@ JetBrains/kotlin-toolchain 发布新版 CLI 时，本插件如何快速适配。
 4. **生成器矩阵重测**——重新生成全部组合并与真实 CLI 产物逐字节比对。基线矩阵（13 组）：9 个 KMP 平台组合（k-android / k-ios / k-desktop / k-web / k-server / k-default3 / k-all / k-ad / k-ws）+ 4 个模板形态（jvm-cli / kmp-library / ktor-server / spring-boot-kotlin）。`scripts/generate_generator_toml.py` 必须保持 byte-identical（幂等校验）。
 5. **newmodule / fileTemplates 对齐**——7 个 UI 模板骨架与官方 `.ft` 模板逐字节一致（§3.2）。
 6. **版本基线更新**——`completion.rs` 回退基线、版本兼容提示基线（自有功能）、以及任何 `Since` 门控的补全行为。
-7. **本地验证与收尾**——`cargo test` 全绿 → `sync-install.ps1 -Install`（两处 dist/ 副本由脚本覆盖）→ **用 release CLI pack + check**（v0.1.61 era Linux CLI 跑在 WSL；见 §7 坑）→ CHANGELOG 与 `plugin.toml` change-notes（双语、用户向文风，参照 CHANGELOG.md/CHANGELOG.zh-CN.md）→ README/docs 微调。
+7. **本地验证与收尾**——`cargo test` 全绿 → `sync-install.ps1 -Install`（两处 dist/ 副本由脚本覆盖）→ **用 release CLI pack + check**（v0.1.61 era Linux CLI 跑在 WSL；见 §7 坑）→ CHANGELOG（双语、用户向文风，参照 CHANGELOG.md/CHANGELOG.zh-CN.md；`plugin.toml` 的 change-notes 保持固定 GitHub 指针，仅当宿主要求版本变化时更新对应行）→ README/docs 微调。
 8. **复核本 runbook**并记录修正。
 
 ## 6. 已知偏差台账
