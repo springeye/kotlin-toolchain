@@ -1,6 +1,6 @@
 id = "springeye.kotlin-toolchain"
 name = "Kotlin Toolchain"
-version = "0.1.9"
+version = "0.1.10"
 license = "Apache-2.0"
 icon = "icon.svg"
 description = "Kotlin Toolchain project support: completion, diagnostics and navigation for module.yaml/project.yaml/catalog, and automatic run/test configurations."
@@ -9,6 +9,72 @@ description = "Kotlin Toolchain project support: completion, diagnostics and nav
 description-file = "docs/overview.md"
 authors = ["springeye"]
 change-notes = """
+## 0.1.10
+
+### English
+- Outdated dependency hints and one-click upgrades — a feature added by
+  this plugin; the official plugin and CLI do not have it. Versions in
+  `module.yaml` dependency coordinates, in `$libs.…` / `$catalog.…`
+  references (resolved through the project's `libs.versions.toml`), and in
+  the `[versions]` section of `libs.versions.toml` that are older than the
+  newest stable release now show an inline `↑ x.y.z` hint. Press Alt+Enter
+  on that line and choose **Upgrade to x.y.z** to upgrade one entry (for a
+  catalog reference this updates the matching `[versions]` entry in
+  `libs.versions.toml`), or right-click the file or run **Kotlin Toolchain:
+  Upgrade Outdated Dependencies** to upgrade every outdated entry in the
+  current file; upgrading catalog references from `module.yaml` asks for
+  confirmation first, listing the version keys that will change and
+  warning that every module using them is affected. The new **Dependencies**
+  status bar item scans the whole project when clicked and shows the
+  outdated count (`⚠ N`). Manual checks and status bar scans always show a
+  notification with the total; opening, focusing or saving a config file
+  only notifies when a newly outdated module appears. Results are cached
+  for 24 hours and background checks run one request at a time. Uses the
+  existing optional `net:api.klibs.io` permission: without it the feature
+  is disabled and tells you where to grant it.
+- Search Everywhere tab — open Search Everywhere (double Shift) and switch
+  to the **Kotlin Toolchain** tab to search five kinds of items: modules
+  (opens the module's `module.yaml`), catalog keys (jumps to the first
+  reference), dependency lines in `module.yaml`, run and test tasks
+  (selecting one runs it), and `mainClass` candidates (jumps to the `main`
+  line in the source file). With an empty query the tab first lists
+  modules.
+- Quick fixes in `module.yaml` now show up reliably: Alt+Enter actions in
+  `module.yaml` (adding a library from klibs.io, all quick fixes and
+  dependency upgrades) could previously fail to appear at all because the
+  IDE drops answers that take too long; the plugin now reads far fewer
+  files to prepare them, so they appear every time.
+
+Requires OpenIDEA 0.1.63 or newer. OpenIDEA 0.1.62 and older disables this
+plugin.
+
+### 中文
+- 依赖版本过期提示与一键升级——这是本插件自己的功能，官方插件和 CLI 没有。
+  `module.yaml` 依赖坐标、`$libs.…` / `$catalog.…` 引用（经工程
+  `libs.versions.toml` 解析）以及 `libs.versions.toml` 的 `[versions]` 段
+  里，比最新稳定版旧的版本现在会在行内显示 `↑ x.y.z` 提示。在该行按
+  Alt+Enter 选择 **Upgrade to x.y.z** 单项升级（catalog 引用会同步修改
+  `libs.versions.toml` 中对应的 `[versions]` 条目），也可以在右键菜单或
+  命令面板执行 **Kotlin Toolchain: Upgrade Outdated Dependencies**，一次
+  升级当前文件的全部过期项；从 `module.yaml` 升级 catalog 引用前会先弹出
+  确认框，列出要改的 version key 并说明会影响所有引用它们的模块。新增的
+  状态栏常驻项 **Dependencies** 点击后扫描全项目，并显示过期数量（`⚠ N`）。
+  手动检查和状态栏扫描总会弹出带总数的通知；打开、聚焦或保存配置文件时，
+  只有出现此前未提醒过的过期模块才通知。结果缓存 24 小时，后台检查逐条
+  请求。沿用现有的可选权限 `net:api.klibs.io`：未授权时功能禁用并提示去
+  哪里授权。
+- Search Everywhere 标签页——双击 Shift 打开 Search Everywhere，切到
+  **Kotlin Toolchain** 标签页即可搜索五类内容：模块（打开对应
+  `module.yaml`）、catalog 引用名（跳到第一处引用）、`module.yaml` 的依赖
+  行、运行/测试任务（选中即运行）、`mainClass` 候选（跳到源文件 `main`
+  所在行）。没有输入时先列出模块。
+- `module.yaml` 的快速修复现在稳定显示：此前在 `module.yaml` 按 Alt+Enter
+  可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）可能因为 IDE
+  丢弃超时的回答而完全不显示；现在插件准备这些操作时读取的文件大幅减少，
+  能够稳定出现。
+
+需要 OpenIDEA 0.1.63 或更高版本。0.1.62 及以下版本的宿主会禁用本插件。
+
 ## 0.1.9
 
 ### English
