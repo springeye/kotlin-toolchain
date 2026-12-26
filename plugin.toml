@@ -837,6 +837,15 @@ id = "kt-show-commands"
 title = "Kotlin Toolchain: Show Custom Commands"
 category = "Kotlin Toolchain"
 
+# Batch 7：`kotlin show dependencies` 图形化依赖树视图。命令面板无参打开
+# 全项目（--all-modules）；Kotlin Modules 树模块节点右键传入
+# `module:<相对路径>` 键，只展示该单模块（-m <id>）。CLI 仍走 process:kotlin
+# （required 已含，零新增权限），视图内刷新按钮重跑 CLI。
+[[contributes.commands]]
+id = "kt-show-dependency-tree"
+title = "Kotlin Toolchain: Show Dependency Tree"
+category = "Kotlin Toolchain"
+
 # kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
 # kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
 # 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
@@ -1086,6 +1095,25 @@ id = "kotlin-modules"
 title = "Kotlin Modules"
 icon = "icons/brand-cutout.svg"
 location = "right"
+
+# Batch 7：依赖树视图（`kotlin show dependencies` 的图形化原生树）。按模块
+# 分组展示解析范围（source set / scope / platforms）与依赖层级，工具栏
+# refresh 重跑 CLI。与 Kotlin Modules 同为右侧工具窗。
+[[contributes.views]]
+id = "kotlin-dependency-tree"
+title = "Kotlin Dependencies"
+icon = "icons/brand-cutout.svg"
+location = "right"
+
+# Kotlin Modules 树节点右键菜单（API 1.2 viewItem.context）：只对模块节点
+# 显示（viewItemKind 是节点 key 第一个冒号前的段，模块节点 key 为
+# `module:<相对路径>` → `module`）。单模块限定：命令收到该节点 key，只展示
+# 这个模块的依赖树；根节点 / Libraries 分组 / 依赖引用子节点不显示。
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "kotlin-modules"
+command = "kt-show-dependency-tree"
+when = "viewItemKind == module"
 
 # Project-tree file icons (API 1.8). Two layers mirroring src/fileicons.rs:
 # 1. `kt-module-yaml` — static filename patterns: every module.yaml and
