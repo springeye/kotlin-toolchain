@@ -440,10 +440,12 @@ required = ["project.read", "project.write", "project.structure", "process:kotli
 # 运行时 wrapper 版本获取——从官方发行镜像只读 GET 两段（kotlin-cli 的
 # maven-metadata.xml 与 dist .sha256 旁车，各 2s 超时），让「Add Kotlin
 # wrapper scripts」钉住渠道最新稳定版；按 SDK 的宿主粒度授权取最窄形态
-# （net:<host>，非 net:ask/net:*）。仅在快速修复 resolve 路径（5s command
-# budget）内按需执行，结果记忆化（会话 + storage TTL 24h），绝不在
-# completion/diagnostics 等热提供方里发起。未授权时回退内嵌逐字节一致的
-# 稳定模板（官方 latestKnownVersion 回退语义），其余功能不受影响。沙箱无
+# （net:<host>，非 net:ask/net:*）。快速修复 resolve 路径（5s command
+# budget）内按需执行；CLI 新版本提醒在打开工程配置文件时后台检查（受
+# storage 24h TTL 约束，新鲜缓存不发请求），手动 kt-check-cli-update 强制
+# 刷新，结果同样写入缓存；绝不在 completion/diagnostics 等热提供方里
+# 发起。未授权或失败时回退内嵌逐字节一致的稳定模板（官方
+# latestKnownVersion 回退语义），检查静默不打扰，其余功能不受影响。沙箱无
 # 宿主环境读取能力，官方的 KOTLIN_CLI_DOWNLOAD_ROOT 覆盖对插件取数不生效
 # （该变量仍由生成的 wrapper 脚本本体在 CLI 自举时读取，行为不变）。
 # net:api.klibs.io（插件自有能力，官方插件/CLI 无此功能）：从 klibs.io
@@ -884,6 +886,21 @@ id = "kt-upgrade-dependencies"
 title = "Kotlin Toolchain: Upgrade Outdated Dependencies"
 category = "Kotlin Toolchain"
 
+# CLI 新版本提醒与一键升级 wrapper（插件自有功能）：kt-check-cli-update
+# 手动强刷（绕过 24h TTL；arg=open-release 时打开官方 releases 页，供通知
+# 的 Open release 按钮调用）；kt-update-wrapper 在确认后把工程根
+# kotlin.bat / kotlin 重写为新版本 pin（版本 + 渠道 dist sha256，arg 携带
+# project:<root> 工程上下文）。
+[[contributes.commands]]
+id = "kt-check-cli-update"
+title = "Kotlin Toolchain: Check CLI Update"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-update-wrapper"
+title = "Kotlin Toolchain: Update Wrapper Scripts"
+category = "Kotlin Toolchain"
+
 # 状态栏常驻项（API 1.21 文本项）：点击触发全项目过期检查；扫描后由插件
 # 用 host::set_status_item 更新为过期计数（如 `⚠ 3`）或中性状态（无过期）。
 [[contributes.statusBar]]
@@ -891,6 +908,14 @@ id = "kotlin-toolchain.dependencies"
 text = "Dependencies"
 tooltip = "Kotlin Toolchain: check outdated dependencies (click to scan the whole project)"
 command = "kt-check-updates-all"
+
+# CLI 状态栏项：常态由插件更新为当前 CLI 版本（如 `CLI 0.15.0`），有新版
+# 显示 `⚠ <新版本号>`；点击触发 kt-check-cli-update 强制刷新。
+[[contributes.statusBar]]
+id = "kotlin-toolchain.cli"
+text = "CLI"
+tooltip = "Kotlin Toolchain: check for a newer CLI release (click to check)"
+command = "kt-check-cli-update"
 
 # Project Structure sync（API 1.24 project.structure，自动）：项目内首次
 # 打开/聚焦 project.yaml/module.yaml（含重启后恢复的编辑器）应用一次，

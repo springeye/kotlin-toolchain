@@ -360,6 +360,49 @@ pub fn reset_session_cache() {
     SESSION_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
+/// Writes a storage cache entry with an explicit timestamp (test hook).
+#[cfg(test)]
+pub fn put_cached_version_for_test(version: &str, ts_ms: u64) {
+    let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{ts_ms}"));
+}
+
+/// The TTL the update check relies on (test hook).
+#[cfg(test)]
+pub fn cache_ttl_for_test() -> u64 {
+    CACHE_TTL_MS
+}
+
+/// Latest stable version for the CLI update check: storage TTL first, then a
+/// metadata-only GET. A fresh storage entry makes no network request at all;
+/// failures are silent and never touch the stored entry. `fetch` is
+/// injectable; pass [`net_fetch`] in production paths.
+pub fn latest_version_cached_or_fetch(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    if let Some(version) = cached_latest_version() {
+        return Some(version);
+    }
+    let version = fetch_latest_version(fetch, distribution_repo_url())?;
+    if let Some(now) = unix_ms() {
+        let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
+    }
+    // A fresh version invalidates the session pair (its sha may differ).
+    SESSION_CACHE.with(|cache| *cache.borrow_mut() = None);
+    Some(version)
+}
+
+/// Forced refresh (bypasses the storage TTL and the session cache): runs the
+/// full metadata + sha chain, and only on success replaces both caches.
+/// Used by the manual CLI update check.
+pub fn refresh_latest_version_and_sha(
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<(String, String)> {
+    let result = fetch_version_and_sha(fetch, distribution_repo_url())?;
+    if let Some(now) = unix_ms() {
+        let _ = host::storage::set(STORAGE_KEY, &format!("{}@{now}", result.0));
+    }
+    SESSION_CACHE.with(|cache| *cache.borrow_mut() = Some(Some(result.clone())));
+    Some(result)
+}
+
 /// Fetch + memoize (session cache first, then storage TTL, then network).
 /// Writes the storage entry only on a fully validated fetch. `fetch` is
 /// injectable; pass [`net_fetch`] in production paths.
@@ -650,5 +693,92 @@ mod tests {
         // the shipped stable pin the templates carry.
         assert!(WRAPPER_BAT_TEXT.contains("set kotlin_cli_version=0.15.0"));
         assert!(WRAPPER_SH_TEXT.contains("\nkotlin_cli_version=0.15.0"));
+    }
+
+    #[test]
+    fn latest_version_cached_or_fetch_respects_the_storage_ttl() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let calls = std::cell::Cell::new(0usize);
+        let fetch = |url: &str| -> Option<Vec<u8>> {
+            calls.set(calls.get() + 1);
+            assert_eq!(url, metadata_url(distribution_repo_url()));
+            Some(META.as_bytes().to_vec())
+        };
+        // First call fetches metadata and stores the version.
+        assert_eq!(
+            latest_version_cached_or_fetch(&fetch),
+            Some("0.15.0".to_string())
+        );
+        assert_eq!(calls.get(), 1);
+        // Second call within the TTL needs no network at all.
+        assert_eq!(
+            latest_version_cached_or_fetch(&fetch),
+            Some("0.15.0".to_string())
+        );
+        assert_eq!(calls.get(), 1, "fresh cache makes no request");
+        // An expired entry (ts = 0) is refetched.
+        put_cached_version_for_test("0.15.0", 0);
+        assert_eq!(
+            latest_version_cached_or_fetch(&fetch),
+            Some("0.15.0".to_string())
+        );
+        assert_eq!(calls.get(), 2, "expired cache refetches");
+        assert!(cache_ttl_for_test() >= 24 * 60 * 60 * 1000);
+    }
+
+    #[test]
+    fn latest_version_cached_or_fetch_failure_is_silent_and_leaves_cache() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let failing = |_: &str| -> Option<Vec<u8>> { None };
+        assert_eq!(latest_version_cached_or_fetch(&failing), None);
+        assert_eq!(cached_latest_version(), None, "failure stores nothing");
+        // A cached version survives a failed refetch attempt.
+        put_cached_version_for_test("0.15.0", 0);
+        assert_eq!(latest_version_cached_or_fetch(&failing), None);
+        assert_eq!(cached_latest_version(), None, "expired cache stays stale");
+    }
+
+    #[test]
+    fn refresh_latest_version_and_sha_bypasses_ttl_and_updates_both_caches() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let now = unix_ms().unwrap_or(1);
+        put_cached_version_for_test("0.14.0", now);
+        let calls = std::cell::Cell::new(0usize);
+        let meta016 = "<metadata><versioning><versions><version>0.16.0</version></versions></versioning></metadata>";
+        let sha016 = "a".repeat(64);
+        let fetch = |url: &str| -> Option<Vec<u8>> {
+            calls.set(calls.get() + 1);
+            if url == metadata_url(distribution_repo_url()) {
+                Some(meta016.as_bytes().to_vec())
+            } else if url == sha_url(distribution_repo_url(), "0.16.0") {
+                Some(format!("{sha016}\n").into_bytes())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            refresh_latest_version_and_sha(&fetch),
+            Some(("0.16.0".to_string(), sha016.clone()))
+        );
+        assert_eq!(calls.get(), 2, "forced refresh runs metadata + sha");
+        assert_eq!(cached_latest_version(), Some("0.16.0".to_string()));
+        // Session cache is refreshed too: latest_version_and_sha returns the
+        // forced pair without any further fetch.
+        assert_eq!(
+            latest_version_and_sha(&fetch),
+            Some(("0.16.0".to_string(), sha016))
+        );
+        assert_eq!(calls.get(), 2);
+        // A failed forced refresh leaves the stored entry untouched.
+        let failing = |_: &str| -> Option<Vec<u8>> { None };
+        assert_eq!(refresh_latest_version_and_sha(&failing), None);
+        assert_eq!(
+            cached_latest_version(),
+            Some("0.16.0".to_string()),
+            "failed force keeps the previous cache"
+        );
     }
 }
