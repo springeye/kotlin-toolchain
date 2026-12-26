@@ -906,10 +906,12 @@ id = "kt-show-commands"
 title = "Kotlin Toolchain: Show Custom Commands"
 category = "Kotlin Toolchain"
 
-# Batch 7：`kotlin show dependencies` 图形化依赖树视图。命令面板无参打开
-# 全项目（--all-modules）；Kotlin Modules 树模块节点右键传入
-# `module:<相对路径>` 键，只展示该单模块（-m <id>）。CLI 仍走 process:kotlin
-# （required 已含，零新增权限），视图内刷新按钮重跑 CLI。
+# Batch 7：`kotlin show dependencies` 图形化依赖树（与模块树同属右侧
+# Kotlin Toolchain 工具窗，见上方 `group = "kotlin-toolchain"` 的
+# Kotlin Dependencies 页签）。命令面板无参打开全项目（--all-modules）并切到
+# 该页签；Kotlin Modules 树模块节点右键传入 `module:<相对路径>` 键，只展示
+# 该单模块（-m <id>）。CLI 仍走 process:kotlin（required 已含，零新增权限），
+# 视图内刷新按钮重跑 CLI。
 [[contributes.commands]]
 id = "kt-show-dependency-tree"
 title = "Kotlin Toolchain: Show Dependency Tree"
@@ -1155,7 +1157,15 @@ menu = "projectView.context"
 command = "kt-generate-module-skeleton"
 when = "resourceIsDir && resourceSelectionCount == 1"
 
-# Kotlin Modules 工具窗（P1，阶段一只读树）：项目 → 模块（product 标注），
+# Kotlin Toolchain 工具窗（P1 模块树 + Batch 7 依赖树，合并为右侧同一个
+# 工具窗的两个页签）：两个 [[contributes.views]] 声明共享 `group`
+# （contributes.views.group，API 1.3；SDK 视图组实现见宿主
+# src/features/plugins/views/viewWindows.tsx）：第一个成员决定工具窗的
+# 标题/图标/停靠位置，右侧只出现一个图标；页签栏替换标题，成员按声明顺序
+# 排列；`views.reveal(<view id>)` 会切到对应页签。先声明 kotlin-modules，
+# 所以打开工具窗默认是模块树页签。
+#
+# 页签 1（kotlin-modules，P1，只读模块树）：项目 → 模块（product 标注），
 # 库模块独立 Libraries 分组。原生树渲染（无 web），双击节点打开对应
 # module.yaml（src/moduletree.rs::module_yaml_of）。location=right 与竞品
 # （jackhb1999/amper 的 [[contributes.views]] 实证形态）一致。
@@ -1164,15 +1174,17 @@ id = "kotlin-modules"
 title = "Kotlin Modules"
 icon = "icons/brand-cutout.svg"
 location = "right"
+group = "kotlin-toolchain"
 
-# Batch 7：依赖树视图（`kotlin show dependencies` 的图形化原生树）。按模块
-# 分组展示解析范围（source set / scope / platforms）与依赖层级，工具栏
-# refresh 重跑 CLI。与 Kotlin Modules 同为右侧工具窗。
+# 页签 2（kotlin-dependency-tree，Batch 7）：`kotlin show dependencies`
+# 的图形化原生树，按模块分组展示解析范围（source set / scope / platforms）
+# 与依赖层级，工具栏 refresh 重跑 CLI。命令 / 模块右键经 reveal 切到此页签。
 [[contributes.views]]
 id = "kotlin-dependency-tree"
 title = "Kotlin Dependencies"
 icon = "icons/brand-cutout.svg"
 location = "right"
+group = "kotlin-toolchain"
 
 # Kotlin Modules 树节点右键菜单（API 1.2 viewItem.context）：只对模块节点
 # 显示（viewItemKind 是节点 key 第一个冒号前的段，模块节点 key 为

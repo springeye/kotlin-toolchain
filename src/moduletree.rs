@@ -1,6 +1,9 @@
-//! Kotlin Modules 工具窗（`[[contributes.views]]` id = `kotlin-modules`），
-//! 阶段一：只读树——项目 → 模块（product 标注）→ 库模块独立分组（官方
-//! JetBrains 插件的模块面板形态；竞品实证 OpenIDEA views 可行）。
+//! Kotlin Modules 页签（`[[contributes.views]]` id = `kotlin-modules`；与
+//! Batch 7 依赖树 `kotlin-dependency-tree` 共享 `group = "kotlin-toolchain"`，
+//! 宿主的视图组把它们合并为右侧同一个工具窗的两个页签，模块树是第一个
+//! 成员即默认页签），阶段一：只读树——项目 → 模块（product 标注）→ 库模块
+//! 独立分组（官方 JetBrains 插件的模块面板形态；竞品实证 OpenIDEA views
+//! 可行）。
 //! 阶段二：节点图标（IDE 内置名）、工具栏 refresh、Activate 定位 product
 //! 行、依赖子节点懒加载（Expand/Collapse 事件驱动，状态存 host storage）。
 //!
@@ -271,6 +274,76 @@ pub fn tree_items_expanded(
     items
 }
 
+/// plugin.toml 中一条 `[[contributes.views]]` 声明的关键字段（测试用）。
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewDecl {
+    pub id: String,
+    pub title: String,
+    pub location: String,
+    pub group: Option<String>,
+}
+
+/// 按行解析 plugin.toml 的 `[[contributes.views]]` 声明块（忽略注释行与
+/// 其它表，避免把注释里提到的表名当成声明）。测试用。
+#[cfg(test)]
+pub(crate) fn view_declarations() -> Vec<ViewDecl> {
+    let toml = include_str!("../plugin.toml");
+    let mut out = Vec::new();
+    let mut cur: Option<ViewDecl> = None;
+    let field = |line: &str, name: &str| -> Option<String> {
+        let rest = line.strip_prefix(name)?;
+        if !rest.starts_with(char::is_whitespace) && !rest.starts_with('=') {
+            return None;
+        }
+        let value = rest.trim_start().strip_prefix('=')?.trim();
+        value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .map(str::to_string)
+    };
+    for raw in toml.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if line == "[[contributes.views]]" {
+            if let Some(decl) = cur.take() {
+                out.push(decl);
+            }
+            cur = Some(ViewDecl {
+                id: String::new(),
+                title: String::new(),
+                location: String::new(),
+                group: None,
+            });
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(decl) = cur.take() {
+                out.push(decl);
+            }
+            continue;
+        }
+        let Some(decl) = cur.as_mut() else {
+            continue;
+        };
+        if let Some(v) = field(line, "id") {
+            decl.id = v;
+        } else if let Some(v) = field(line, "title") {
+            decl.title = v;
+        } else if let Some(v) = field(line, "location") {
+            decl.location = v;
+        } else if let Some(v) = field(line, "group") {
+            decl.group = Some(v);
+        }
+    }
+    if let Some(decl) = cur.take() {
+        out.push(decl);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,30 +486,31 @@ mod tests {
     }
 
     #[test]
-    fn plugin_toml_declares_the_moduletree_view_id() {
+    fn plugin_toml_declares_one_grouped_tool_window_with_two_tabs() {
         // 与 runconfigs 的 plugin.toml 同步测试同思路：声明段的 id 必须等于
-        // render/handle 分派用的常量，否则树永远 message。
-        let toml = include_str!("../plugin.toml");
-        let mut in_views = false;
-        let mut ids = Vec::new();
-        for line in toml.lines() {
-            if line.starts_with("[[contributes.views]]") {
-                in_views = true;
-                continue;
-            }
-            if in_views && line.starts_with("[[") {
-                in_views = false;
-            }
-            if in_views {
-                if let Some(v) = line.trim_start().strip_prefix("id = \"") {
-                    ids.push(v.trim_end_matches('"').to_string());
-                }
-            }
-        }
+        // render/handle 分派用的常量；两个视图共享同一个 group，宿主把它们
+        // 合并成一个右侧工具窗（页签：Kotlin Modules / Kotlin Dependencies），
+        // 第一个成员（模块树）是默认页签、决定工具窗的标题/图标/位置。
+        let views = view_declarations();
         assert_eq!(
-            ids,
+            views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
             vec![VIEW_ID, crate::depview::VIEW_ID],
             "declared views must match moduletree::VIEW_ID + depview::VIEW_ID"
+        );
+        assert_eq!(views[0].title, "Kotlin Modules");
+        assert_eq!(views[1].title, "Kotlin Dependencies");
+        for v in &views {
+            assert_eq!(v.location, "right", "{}", v.id);
+        }
+        let group = views[0]
+            .group
+            .as_deref()
+            .expect("Kotlin Modules view must declare a group");
+        assert!(!group.is_empty());
+        assert_eq!(
+            views[1].group.as_deref(),
+            Some(group),
+            "both views must share one group so the host shows one tool window"
         );
     }
 

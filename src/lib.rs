@@ -1879,7 +1879,9 @@ impl ExecutionConfigurations for Main {
 }
 
 impl views::Views for Main {
-    /// 宿主拉取式渲染：打开/刷新视图时才执行（无后台轮询）。单次 ≈ 一次
+    /// 宿主拉取式渲染：打开/刷新视图时才执行（无后台轮询）。两个视图 id
+    /// （kotlin-modules / kotlin-dependency-tree）在 plugin.toml 里共享同一个
+    /// view group，是右侧同一个工具窗的两个页签。单次 ≈ 一次
     /// read_project 的 IPC 读；有展开的模块节点时附加：catalog 两文件各
     /// 一次读 + 每展开模块一次 module.yaml 读（单趟，毫秒级，守 500ms 预算）。
     fn render(

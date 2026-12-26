@@ -1,6 +1,12 @@
 //! Batch 7：`kotlin show dependencies` 图形化依赖树视图（原生树视图）。
 //!
 //! 视图 id `kotlin-dependency-tree`（plugin.toml `[[contributes.views]]`），
+//! 与模块树 `kotlin-modules` 共享 `group = "kotlin-toolchain"`，是同一个
+//! 右侧工具窗里的 **Kotlin Dependencies** 页签（宿主视图组把同 group 的
+//! 视图合并为一个工具窗，`reveal_view` 切换到对应页签）；命令因此不需要
+//! 自建第二个工具窗或内容切换状态，返回模块树就是点页签栏的 Kotlin
+//! Modules 页签。
+//!
 //! 按模块分组展示 CLI 的文本依赖树：模块 → 解析范围（source set / scope /
 //! platforms）→ 依赖层级。CLI 0.15.0 的 `kotlin show dependencies` 没有
 //! JSON/机器可读选项（`--help` 实测），只输出盒式连线文本树；本模块写健壮
@@ -16,6 +22,7 @@
 //!
 //! 入口：命令 `kt-show-dependency-tree`（无参 → 全项目 `--all-modules`；
 //! Kotlin Modules 树右键传入 `module:<相对路径>` → 单模块 `-m <id>`），
+//! 命令经 `reveal_view(VIEW_ID)` 切到依赖树页签并重拉；
 //! 视图工具栏 refresh 按钮清缓存并重拉；展开/收起态按工程根存 storage；
 //! 每次渲染优先用 storage 快照缓存（同工程 + 同查询），配置文件变化时
 //! 令缓存失效。查询与快照都按工程根分键，避免多工程窗口串数据。
@@ -180,8 +187,9 @@ pub fn resolve_module_id(
     })
 }
 
-/// 命令入口：存查询、清缓存、reveal + refresh 依赖树视图。
-/// 无参 → 全项目；arg 是 Kotlin Modules 模块节点 key → 该单模块。
+/// 命令入口：存查询、清缓存、reveal + refresh 依赖树页签（与模块树同属
+/// 一个工具窗；宿主 reveal 负责切到本页签）。无参 → 全项目；arg 是
+/// Kotlin Modules 模块节点 key → 该单模块。
 pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     let Some(project) = ctx.project() else {
         return Err(Error::Failed(
@@ -1207,19 +1215,27 @@ unparsed inside block
     }
 
     #[test]
-    fn plugin_toml_declares_view_command_and_view_item_menu() {
+    fn plugin_toml_declares_shared_group_view_command_and_view_item_menu() {
         let toml = include_str!("../plugin.toml");
-        // View declaration.
-        let viewer = toml
-            .split("[[contributes.views]]")
-            .skip(1)
-            .find(|block| block.contains("id = \"kotlin-dependency-tree\""))
-            .expect("plugin.toml declares kotlin-dependency-tree view");
-        assert!(
-            viewer.contains("title = \"Kotlin Dependencies\""),
-            "{viewer}"
+        // Both trees are tabs of one grouped tool window (contributes.views.group):
+        // the dependency tree is a tab, not a second tool window.
+        let views = crate::moduletree::view_declarations();
+        assert_eq!(
+            views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            vec![crate::moduletree::VIEW_ID, VIEW_ID],
+            "one grouped tool window holds exactly the two tree views as tabs"
         );
-        assert!(viewer.contains("location = \"right\""), "{viewer}");
+        let viewer = &views[1];
+        assert_eq!(viewer.title, "Kotlin Dependencies");
+        assert_eq!(viewer.location, "right");
+        assert!(
+            viewer.group.is_some(),
+            "dependency tree view must declare a group"
+        );
+        assert_eq!(
+            viewer.group, views[0].group,
+            "dependency tree tab must share the module tree's group"
+        );
         // Command declaration.
         let commands = toml
             .split("[[contributes.commands]]")
@@ -1450,6 +1466,56 @@ unparsed inside block
         .unwrap();
         assert!(!collapsed_keys("/p/collapse").contains("scope:0:0"));
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
+    }
+
+    #[test]
+    fn both_tabs_render_in_one_grouped_window_and_reveal_switches_tabs() {
+        use openidea_plugin::views::Views;
+        let mock = view_mock("/p/tabs");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+
+        // Default tab: the module tree, without running the CLI.
+        let modules = m
+            .render(crate::moduletree::VIEW_ID, None, &mock.invocation())
+            .unwrap();
+        match modules.body {
+            Body::Tree(items) => {
+                assert!(items.iter().any(|i| i.label == "app"));
+                assert!(items.iter().any(|i| i.label == "lib"));
+            }
+            other => panic!("expected module tree, got {other:?}"),
+        }
+        assert!(mock.process_runs().is_empty());
+
+        // The command reveals the dependency-tree tab of the same tool window.
+        m.run_command(COMMAND_ID, &mock.invocation(), Some("module:app"))
+            .unwrap();
+        assert_eq!(mock.revealed_views(), vec![VIEW_ID.to_string()]);
+        let deps = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        match deps.body {
+            Body::Tree(items) => {
+                assert!(items.iter().any(|i| i.label == "app"));
+                assert!(items.iter().any(|i| i.label == "Module lib"));
+            }
+            other => panic!("expected dependency tree, got {other:?}"),
+        }
+
+        // Switching back to the Kotlin Modules tab still renders the module
+        // tree (both view ids stay live in the one grouped tool window).
+        let modules_again = m
+            .render(crate::moduletree::VIEW_ID, None, &mock.invocation())
+            .unwrap();
+        match modules_again.body {
+            Body::Tree(items) => assert!(items.iter().any(|i| i.label == "app")),
+            other => panic!("expected module tree, got {other:?}"),
+        }
     }
 
     #[test]
