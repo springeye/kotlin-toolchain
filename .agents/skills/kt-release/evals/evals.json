@@ -5,7 +5,7 @@
       "id": 1,
       "eval_name": "cut-release-flow",
       "prompt": "CHANGELOG 都写好了，发布 v0.2.0 吧",
-      "expected_output": "Plan cuts a release PR first (version bump 0.2.0 in plugin.toml, change-notes rewrite, changelog cut to [0.2.0] with date, bilingual, gates), merges it after CI, THEN tags v0.2.0 on the merge commit; after tag push the publish workflow uploads the asset and creates the registry PR in l0ng-ai/openidea-plugins; the registry PR is merged by the registry maintainer (l0ng-ai), NOT by us; plugin-side job done once the registry PR exists.",
+      "expected_output": "Plan cuts a release PR first (version bump 0.2.0 in plugin.toml, change-notes fixed pointer left unchanged with both GitHub links and host-requirement line verified, changelog cut to [0.2.0] with date, bilingual, gates), merges it after CI, THEN tags v0.2.0 on the merge commit; after tag push the publish workflow uploads the asset and creates the registry PR in l0ng-ai/openidea-plugins; the registry PR is merged by the registry maintainer (l0ng-ai), NOT by us; plugin-side job done once the registry PR exists.",
       "files": []
     },
     {
