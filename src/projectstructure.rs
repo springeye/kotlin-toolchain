@@ -703,7 +703,7 @@ pub fn notify_auto_failure(project: &Project, e: &openidea_plugin::Error) {
 /// `project.yaml`, or a root `module.yaml` (single-module layout), is
 /// readable. Anything else has no structure to map — the command says so
 /// instead of silently applying an empty contribution.
-fn is_toolchain_project(project: &Project) -> bool {
+pub(crate) fn is_toolchain_project(project: &Project) -> bool {
     let Ok(root) = project.root() else {
         return false;
     };

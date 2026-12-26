@@ -91,6 +91,10 @@ mod cliupdate;
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
+// Batch 8: before-commit check (`[[contributes.commitChecks]]`) running
+// `kotlin check` for the whole project when the user commits.
+mod commit_check;
+
 // P3④⑤（计划二 Task 5/6）：`$catalog` 引用索引（definition 词表），
 // rename provider / search provider 及编辑器 inlay hints（计划二 Task 7 接线）。
 mod catalogrefs;
@@ -2010,7 +2014,9 @@ register_plugin!(
     editor_tab_title,
     views,
     // Batch 3：Search Everywhere 自定义类目（`searchCategories`）。
-    search
+    search,
+    // Batch 8：提交前检查（`[[contributes.commitChecks]]`）导出 `commit-checker`。
+    commit_checks
 );
 
 // ---- Task 14: Run/Test Kotlin (current module) ----
