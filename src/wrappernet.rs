@@ -38,11 +38,15 @@
 //!   distribution repo. The env var still reaches the **generated scripts**:
 //!   the wrapper bodies read `KOTLIN_CLI_DOWNLOAD_ROOT` at CLI-bootstrap
 //!   time (that is upstream CLI behavior, kept byte-identical).
-//! - Every fetch is bounded (`net.fetch` timeout) and memoized. Fetches run
-//!   only inside the add-wrapper file-action resolve path (5 s command
-//!   budget; two GETs at 2 s each stay inside it) — never in completion,
-//!   diagnostics or other 50/500 ms providers. The diagnostics' version
-//!   hints read the storage cache only, never fetch.
+//! - Every fetch is bounded (`net.fetch` timeout) and memoized. The
+//!   add-wrapper file-action resolve path keeps a 2 s per-request bound
+//!   (two GETs stay inside its 5 s command budget). The CLI update check
+//!   paths use a 10 s bound with bounded retries inside a `begin_task`
+//!   budget (60 s): the automatic check fetches metadata only (3 attempts,
+//!   at most 30 s), the manual chain fetches metadata + sha (2 attempts per
+//!   request, at most 40 s). Fetches never run in completion, diagnostics or
+//!   other 50/500 ms providers. The diagnostics' version hints read the
+//!   storage cache only, never fetch.
 //! - On any network/parse/validation failure the embedded stable templates
 //!   are used, so the quick fix never leaves the user without an action.
 //!
@@ -61,9 +65,23 @@ pub const DEFAULT_DIST_REPO_URL: &str =
 /// Maven coordinates of the CLI distribution channel (live-verified).
 pub const ARTIFACT_PATH: &str = "org/jetbrains/kotlin/kotlin-cli";
 
-/// Per-request `net.fetch` timeout. Two sequential GETs (metadata + sha) at
-/// this bound stay inside the 5-second command budget of the resolve path.
+/// Per-request `net.fetch` timeout for the add-wrapper resolve path. Two
+/// sequential GETs (metadata + sha) at this bound stay inside the 5-second
+/// command budget of the resolve path.
 const FETCH_TIMEOUT_MS: u32 = 2000;
+
+/// Per-request `net.fetch` timeout for the CLI update check chain (matches
+/// the klibs request timeout). The automatic check fetches metadata only
+/// (3 attempts × 10 s = 30 s); the manual chain fetches metadata + sha
+/// (2 attempts per request: 2 × 2 × 10 s = 40 s) — both inside the 60 s
+/// `begin_task` budget.
+const UPDATE_CHECK_TIMEOUT_MS: u32 = 10_000;
+
+/// Attempts per request for the automatic CLI update check (30 s worst case).
+const AUTO_CHECK_ATTEMPTS: u32 = 3;
+
+/// Attempts per request for the forced manual update chain (40 s worst case).
+const MANUAL_CHECK_ATTEMPTS: u32 = 2;
 
 /// Sanity cap for the metadata body (the real file is ~10 KiB today; the wit
 /// transport itself caps at 8 MiB).
@@ -298,18 +316,54 @@ pub fn fetch_text_result(
     String::from_utf8(body).map_err(|_| "response is not valid UTF-8".to_string())
 }
 
-/// The default `net.fetch` transport (2 s bound), keeping the failure reason.
+/// [`fetch_text_result`] with up to `attempts` immediate retries. A timeout
+/// already spaces attempts apart, so no sleep is needed. When every attempt
+/// fails, the last reason is kept and the count is appended.
+fn fetch_text_result_attempts(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    url: &str,
+    cap: usize,
+    attempts: u32,
+) -> Result<String, String> {
+    let attempts = attempts.max(1);
+    let mut last_error = String::new();
+    for _ in 0..attempts {
+        match fetch_text_result(fetch, url, cap) {
+            Ok(body) => return Ok(body),
+            Err(reason) => last_error = reason,
+        }
+    }
+    if attempts > 1 {
+        Err(format!("{last_error} (attempted {attempts} times)"))
+    } else {
+        Err(last_error)
+    }
+}
+
+/// One bounded GET with an explicit timeout, keeping the failure reason.
 /// Requires the `net:cache-redirector.jetbrains.com` capability and its 307
 /// redirect target `net:artifacts-caching-proxy.aws.intellij.net` (the host
 /// authorizes redirect targets separately).
-pub fn net_fetch_result(url: &str) -> Result<Vec<u8>, String> {
+fn net_fetch_with_timeout(url: &str, timeout_ms: u32) -> Result<Vec<u8>, String> {
     let mut req = openidea_plugin::HttpRequest::get(url);
-    req.timeout_ms = Some(FETCH_TIMEOUT_MS);
+    req.timeout_ms = Some(timeout_ms);
     match host::fetch(&req) {
         Ok(resp) if resp.status == 200 => Ok(resp.body),
         Ok(resp) => Err(format!("HTTP {}", resp.status)),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The default `net.fetch` transport for the add-wrapper resolve path (2 s
+/// bound), keeping the failure reason.
+pub fn net_fetch_result(url: &str) -> Result<Vec<u8>, String> {
+    net_fetch_with_timeout(url, FETCH_TIMEOUT_MS)
+}
+
+/// The default `net.fetch` transport for the CLI update check chain (10 s
+/// bound, same as the klibs request timeout), keeping the failure reason.
+pub fn update_fetch_result(url: &str) -> Result<Vec<u8>, String> {
+    net_fetch_with_timeout(url, UPDATE_CHECK_TIMEOUT_MS)
 }
 
 /// The default `net.fetch` transport (2 s bound). Requires the
@@ -329,11 +383,21 @@ pub fn fetch_latest_version(fetch: &dyn Fn(&str) -> Option<Vec<u8>>, repo: &str)
 }
 
 /// Fallible variant of [`fetch_latest_version`] keeping the failure reason.
+#[cfg(test)]
 pub fn fetch_latest_version_result(
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     repo: &str,
 ) -> Result<String, String> {
-    let metadata = fetch_text_result(fetch, &metadata_url(repo), MAX_METADATA_BYTES)?;
+    fetch_latest_version_result_attempts(fetch, repo, 1)
+}
+
+fn fetch_latest_version_result_attempts(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    repo: &str,
+    attempts: u32,
+) -> Result<String, String> {
+    let metadata =
+        fetch_text_result_attempts(fetch, &metadata_url(repo), MAX_METADATA_BYTES, attempts)?;
     latest_stable_version(&metadata)
         .map(str::to_string)
         .ok_or_else(|| "no stable version found in release metadata".to_string())
@@ -352,12 +416,26 @@ pub fn fetch_version_and_sha(
 }
 
 /// Fallible variant of [`fetch_version_and_sha`] keeping the failure reason.
+#[cfg(test)]
 pub fn fetch_version_and_sha_result(
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     repo: &str,
 ) -> Result<(String, String), String> {
-    let version = fetch_latest_version_result(fetch, repo)?;
-    let sha = fetch_text_result(fetch, &sha_url(repo, &version), MAX_SHA_BODY_BYTES)?;
+    fetch_version_and_sha_result_attempts(fetch, repo, 1)
+}
+
+fn fetch_version_and_sha_result_attempts(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    repo: &str,
+    attempts: u32,
+) -> Result<(String, String), String> {
+    let version = fetch_latest_version_result_attempts(fetch, repo, attempts)?;
+    let sha = fetch_text_result_attempts(
+        fetch,
+        &sha_url(repo, &version),
+        MAX_SHA_BODY_BYTES,
+        attempts,
+    )?;
     let sha = parse_sha256(&sha)
         .ok_or_else(|| format!("invalid sha256 sidecar for {version}"))?
         .to_string();
@@ -441,7 +519,8 @@ pub fn latest_version_cached_or_fetch_result(
     if let Some(version) = cached_latest_version() {
         return Ok(version);
     }
-    let version = fetch_latest_version_result(fetch, distribution_repo_url())?;
+    let version =
+        fetch_latest_version_result_attempts(fetch, distribution_repo_url(), AUTO_CHECK_ATTEMPTS)?;
     if let Some(now) = unix_ms() {
         let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
     }
@@ -466,7 +545,11 @@ pub fn refresh_latest_version_and_sha(
 pub fn refresh_latest_version_and_sha_result(
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(String, String), String> {
-    let result = fetch_version_and_sha_result(fetch, distribution_repo_url())?;
+    let result = fetch_version_and_sha_result_attempts(
+        fetch,
+        distribution_repo_url(),
+        MANUAL_CHECK_ATTEMPTS,
+    )?;
     if let Some(now) = unix_ms() {
         let _ = host::storage::set(STORAGE_KEY, &format!("{}@{now}", result.0));
     }
@@ -483,8 +566,28 @@ pub fn latest_version_and_sha(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option
 }
 
 /// Fallible variant of [`latest_version_and_sha`] keeping the failure reason.
+/// Used by the add-wrapper resolve path: one attempt per request so the 2 s
+/// bound stays inside the 5 s command budget.
 pub fn latest_version_and_sha_result(
     fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(String, String), String> {
+    latest_version_and_sha_result_with_attempts(fetch, 1)
+}
+
+/// Manual update chain (wrapper upgrade): metadata + sha fetches retry up
+/// to [`MANUAL_CHECK_ATTEMPTS`] times each, staying inside the 60 s
+/// `begin_task` budget (2 requests × 2 attempts × 10 s = 40 s worst case).
+/// When a stale cached-version sha fetch already spent its attempts, the
+/// fallback chain runs one attempt per request (2 × 10 s + 2 × 10 s = 40 s).
+pub fn latest_version_and_sha_for_update(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(String, String), String> {
+    latest_version_and_sha_result_with_attempts(fetch, MANUAL_CHECK_ATTEMPTS)
+}
+
+fn latest_version_and_sha_result_with_attempts(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    attempts: u32,
 ) -> Result<(String, String), String> {
     SESSION_CACHE.with(|cache| {
         if let Some(hit) = cache.borrow().clone() {
@@ -494,23 +597,32 @@ pub fn latest_version_and_sha_result(
         // (64 bytes) whenever the cached version is reused. On a cache miss
         // (or a stale sha), the full official chain runs and repopulates
         // the storage entry.
-        let cached = cached_latest_version().and_then(|version| {
-            let url = sha_url(distribution_repo_url(), &version);
-            fetch_text_result(fetch, &url, MAX_SHA_BODY_BYTES)
+        let cached_version = cached_latest_version();
+        let cached = cached_version.as_deref().and_then(|version| {
+            let url = sha_url(distribution_repo_url(), version);
+            fetch_text_result_attempts(fetch, &url, MAX_SHA_BODY_BYTES, attempts)
                 .ok()
                 .and_then(|b| parse_sha256(&b).map(str::to_string))
-                .map(|sha| (version, sha))
+                .map(|sha| (version.to_string(), sha))
         });
+        let fallback_attempts = if cached_version.is_some() && attempts > 1 {
+            1
+        } else {
+            attempts
+        };
         let result = match cached {
             Some(pair) => Ok(pair),
-            None => fetch_version_and_sha_result(fetch, distribution_repo_url()).map(
-                |(version, sha)| {
-                    if let Some(now) = unix_ms() {
-                        let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
-                    }
-                    (version, sha)
-                },
-            ),
+            None => fetch_version_and_sha_result_attempts(
+                fetch,
+                distribution_repo_url(),
+                fallback_attempts,
+            )
+            .map(|(version, sha)| {
+                if let Some(now) = unix_ms() {
+                    let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
+                }
+                (version, sha)
+            }),
         };
         *cache.borrow_mut() = Some(result.clone());
         result
@@ -864,5 +976,121 @@ mod tests {
             Some("0.16.0".to_string()),
             "failed force keeps the previous cache"
         );
+    }
+
+    const STABLE_META_015: &str = "<metadata><versioning><versions><version>0.15.0</version></versions></versioning></metadata>";
+
+    #[test]
+    fn auto_check_retries_a_failed_metadata_request_and_then_succeeds() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let calls = std::cell::Cell::new(0usize);
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, metadata_url(distribution_repo_url()));
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err("request timed out".to_string())
+            } else {
+                Ok(STABLE_META_015.as_bytes().to_vec())
+            }
+        };
+        assert_eq!(
+            latest_version_cached_or_fetch_result(&fetch),
+            Ok("0.15.0".to_string())
+        );
+        assert_eq!(calls.get(), 2, "first failure retried, second attempt wins");
+    }
+
+    #[test]
+    fn auto_check_failure_reason_reports_all_three_attempts() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let calls = std::cell::Cell::new(0usize);
+        let fetch = |_: &str| -> Result<Vec<u8>, String> {
+            calls.set(calls.get() + 1);
+            Err("request timed out".to_string())
+        };
+        let err = latest_version_cached_or_fetch_result(&fetch).expect_err("all attempts fail");
+        assert_eq!(err, "request timed out (attempted 3 times)");
+        assert_eq!(calls.get(), 3, "three attempts before failing");
+    }
+
+    #[test]
+    fn manual_chain_retries_metadata_and_sha_up_to_two_times_each() {
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        reset_session_cache();
+        let sha = "a".repeat(64);
+        let sha_body = format!("{sha}\n");
+        let calls = std::cell::Cell::new(0usize);
+        let meta_calls = std::cell::Cell::new(0usize);
+        let sha_calls = std::cell::Cell::new(0usize);
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            calls.set(calls.get() + 1);
+            if url == metadata_url(distribution_repo_url()) {
+                meta_calls.set(meta_calls.get() + 1);
+                if meta_calls.get() == 1 {
+                    Err("metadata timeout".to_string())
+                } else {
+                    Ok(STABLE_META_015.as_bytes().to_vec())
+                }
+            } else if url == sha_url(distribution_repo_url(), "0.15.0") {
+                sha_calls.set(sha_calls.get() + 1);
+                if sha_calls.get() == 1 {
+                    Err("sha timeout".to_string())
+                } else {
+                    Ok(sha_body.clone().into_bytes())
+                }
+            } else {
+                Err(format!("unexpected url {url}"))
+            }
+        };
+        assert_eq!(
+            refresh_latest_version_and_sha_result(&fetch),
+            Ok(("0.15.0".to_string(), sha.clone()))
+        );
+        assert_eq!(calls.get(), 4, "metadata + sha each fail once then succeed");
+        assert_eq!(meta_calls.get(), 2);
+        assert_eq!(sha_calls.get(), 2);
+
+        // All attempts fail on the sha side: reason names the count.
+        reset_session_cache();
+        let sha_only_fail = |url: &str| -> Result<Vec<u8>, String> {
+            if url == metadata_url(distribution_repo_url()) {
+                Ok(STABLE_META_015.as_bytes().to_vec())
+            } else {
+                Err("sha timed out".to_string())
+            }
+        };
+        assert_eq!(
+            refresh_latest_version_and_sha_result(&sha_only_fail),
+            Err("sha timed out (attempted 2 times)".to_string())
+        );
+    }
+
+    #[test]
+    fn update_check_transport_uses_ten_second_timeout_and_resolve_keeps_two() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["net:cache-redirector.jetbrains.com"]);
+        mock.on_fetch(|_req| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"ok".to_vec(),
+            })
+        });
+        assert_eq!(
+            net_fetch_result("https://cache-redirector.jetbrains.com/a"),
+            Ok(b"ok".to_vec())
+        );
+        assert_eq!(
+            update_fetch_result("https://cache-redirector.jetbrains.com/b"),
+            Ok(b"ok".to_vec())
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].timeout_ms, Some(FETCH_TIMEOUT_MS));
+        assert_eq!(requests[1].timeout_ms, Some(UPDATE_CHECK_TIMEOUT_MS));
+        assert_eq!(FETCH_TIMEOUT_MS, 2000);
+        assert_eq!(UPDATE_CHECK_TIMEOUT_MS, 10_000);
     }
 }

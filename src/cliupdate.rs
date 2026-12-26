@@ -306,12 +306,12 @@ fn auto_latest() -> Result<String, String> {
         return Ok(version);
     }
     let _task = host::begin_task(TASK_TITLE, false);
-    wrappernet::latest_version_cached_or_fetch_result(&wrappernet::net_fetch_result)
+    wrappernet::latest_version_cached_or_fetch_result(&wrappernet::update_fetch_result)
 }
 
 fn forced_latest() -> Result<String, String> {
     let _task = host::begin_task(TASK_TITLE, true);
-    wrappernet::refresh_latest_version_and_sha_result(&wrappernet::net_fetch_result)
+    wrappernet::refresh_latest_version_and_sha_result(&wrappernet::update_fetch_result)
         .map(|(version, _)| version)
 }
 
@@ -498,26 +498,29 @@ pub fn update_wrapper_command(
         }
     }
     let current = current_version(&root, &read);
-    let (version, sha256) =
-        match wrappernet::latest_version_and_sha_result(&wrappernet::net_fetch_result) {
-            Ok(pair) => pair,
-            Err(reason) => {
-                let message = format!(
-                    "CLI update check failed: {reason}. Check the network or grant the optional \
+    let fetched = {
+        let _task = host::begin_task(TASK_TITLE, true);
+        wrappernet::latest_version_and_sha_for_update(&wrappernet::update_fetch_result)
+    };
+    let (version, sha256) = match fetched {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let message = format!(
+                "CLI update check failed: {reason}. Check the network or grant the optional \
                      net:cache-redirector.jetbrains.com and \
                      net:artifacts-caching-proxy.aws.intellij.net permissions, then try again."
-                );
-                eprintln!("[kc-cliupdate] update wrapper: {message}");
-                notify_in_project(
-                    &project,
-                    NotificationLevel::Warning,
-                    NOTIFICATION_TITLE,
-                    &message,
-                    &[],
-                );
-                return Ok(None);
-            }
-        };
+            );
+            eprintln!("[kc-cliupdate] update wrapper: {message}");
+            notify_in_project(
+                &project,
+                NotificationLevel::Warning,
+                NOTIFICATION_TITLE,
+                &message,
+                &[],
+            );
+            return Ok(None);
+        }
+    };
     if !update_available(&current, &version) {
         publish_status(Some(&current), None);
         let message = up_to_date_body(&current);
