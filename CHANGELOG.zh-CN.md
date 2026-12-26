@@ -9,50 +9,46 @@
 
 ### 新增
 
-- **面向 AI 代理的 MCP 工具**——打开 IDE 内置的 MCP 服务器后，AI 代理可以使用本插件添加的六个 Kotlin Toolchain 工具：`structure` 列出工程的模块（id、目录、产品类型和目标平台），`dependencies` 显示单个模块或整个工程的依赖树，`versions` 报告工程使用的 CLI 版本和最新稳定版，`build`、`test`、`task` 运行对应的 Kotlin Toolchain CLI 命令并返回退出码和最后 50 行输出。`build`、`test`、`task` 调用前会先向你确认（除非 IDE 设置为无需确认即可运行工具），只在受信任的工程里可用，并且可以取消；只读工具在受限模式下仍然可用，也不会改动你的文件。这些工具都不会写源文件、删除文件、发布或升级 wrapper 脚本。不需要新授权：它们复用插件本来就有的权限。这是本插件自己新增的功能。
-- **CLI 新版本提醒与 wrapper 一键升级**——这是本插件自己的功能，官方插件不会提醒有新的 Kotlin Toolchain CLI 发布。打开工程时，插件会在后台查看官方发行镜像（结果缓存 24 小时；检查失败会提示简短原因，连续失败只在第一次提示，直到某次检查成功后再次失败才会再提醒）；如果渠道上有更新的稳定版，会弹出通知写明当前版本和最新版本，并带两个按钮：**Open release** 打开 GitHub 上的发布页，**Update wrapper** 先弹出确认框（列出旧版本 → 新版本以及 `kotlin.bat`、`kotlin` 两个文件），确认后把两个脚本重写为新版本 pin 及其 sha256 校验和；取消不会改动任何文件，改动也可以用 git 回滚。状态栏新增常驻项 **CLI**，平时显示当前 pin 的版本（例如 `CLI 0.15.0`），有新版时显示 `⚠ 0.16.0`；点击它会强制重新检查，命令面板里的 **Kotlin Toolchain: Check CLI Update** 也能强制检查。手动检查总会给出结果，失败时同样提示简短原因和重试方法；检查超时 10 秒并带重试。这项功能使用两项可选权限：`net:cache-redirector.jetbrains.com` 及其 307 重定向目标 `net:artifacts-caching-proxy.aws.intellij.net`（JetBrains 发行镜像与其重定向到的 AWS 制品缓存代理）。
-- **悬停查看依赖信息**——在 `module.yaml` 的依赖坐标（字面 `group:artifact:version` 条目或 `$libs.…` / `$catalog.…` 引用）以及 `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目上悬停，会显示一张小信息卡：已保存的依赖检查结果里的最新稳定版及其发布日期，以及 **Open on klibs.io** 链接。悬停只读取已保存的结果，绝不发起网络请求；还没有保存结果时，卡片只显示 klibs.io 链接。
-- **klibs.io 选择器记住最近搜索**——klibs.io 搜索选择器现在会记住最近 10 个搜索词（最新的排在最前面），打开时就把它们列为 **Recent search: …** 条目。点选其中一条即可立即用该词重新搜索并看到结果；同一个词不会重复出现，刚用过的词会回到最前面。这份列表保存在插件本地存储里，只在搜索成功后更新。这是本插件自己新增的功能，不需要任何新权限。
-- **图形化依赖树视图**——在命令面板运行 **Kotlin Toolchain: Show Dependency Tree**，或在 **Kotlin Modules** 工具窗里右键一个模块并选择 **Kotlin Toolchain: Show Dependency Tree**，只查看这个模块的依赖。结果在同一个 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签里打开，右侧只保留一个 Kotlin Toolchain 工具窗图标；点 **Kotlin Modules** 页签即可回到模块树。这个页签把 `kotlin show dependencies` 的结果显示成原生树：先按模块和解析范围（`main` / `test`、`COMPILE` / `RUNTIME`、平台）分组，再逐级列出每个依赖自己的依赖。点击视图里的刷新按钮可以重新运行 CLI；警告和其他输出保留在 **Messages** 分组里，不会丢行。CLI 在后台任务中运行，可以取消；失败或超时会弹出带原因的错误通知，视图里也会显示错误文字。命令面板默认查看全项目（`--all-modules`），从模块右键进入时只查看该模块（`-m <模块>`）。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
-- **提交前运行 kotlin check**——提交窗口的 **Commit Options** 里新增一项检查 **Kotlin Toolchain: kotlin check**，默认勾选。在 Kotlin Toolchain 工程里提交时，它会在可取消的后台任务中对整个工程运行 `kotlin check`，并把检查出的错误列在提交面板里；带位置的错误会附上可点击的 `file:line:col` 链接，直接打开对应文件的对应位置。不使用 Kotlin Toolchain 的工程会自动跳过这项检查。检查失败、超时、被取消或无法启动时，提交面板都会写明原因。发现问题会挡住提交，直到你修复问题或选择 **Commit Anyway**，也可以在 **Commit Options** 里随时关掉这项检查。它需要新增的必需权限 `vcs.read`（IDE 要求任何提交前检查都声明该权限），所以从 0.1.10 升级后，IDE 会请你重新确认一次插件权限。
+- **面向 AI 代理的 MCP 工具**——打开 IDE 内置的 MCP 服务器后，AI 代理可以使用本插件提供的六个 Kotlin Toolchain 工具：`structure`、`dependencies`、`versions` 用来查看工程信息，`build`、`test`、`task` 用来运行对应的 CLI 命令。`build`、`test`、`task` 调用前会先向你确认，只在受信任的工程里可用；只读工具在受限模式下也能用，所有工具都不会改动你的文件，也不需要新权限。
+- **CLI 新版本提醒与 wrapper 一键升级**——打开工程时，插件会在后台检查官方发行镜像是否有更新的稳定版 CLI；有的话弹出通知，带 **Open release** 和 **Update wrapper** 两个按钮，后者确认后会把 `kotlin.bat` 和 `kotlin` 重写为新版本。状态栏新增 **CLI** 项，显示当前版本，点击即可重新检查。这项功能使用两项可选权限 `net:cache-redirector.jetbrains.com` 和 `net:artifacts-caching-proxy.aws.intellij.net`，未授权时功能禁用并提示去哪里授权。
+- **悬停查看依赖信息**——在 `module.yaml` 的依赖坐标或 `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目上悬停，会显示一张小信息卡，包含已保存的最新稳定版、发布日期和 **Open on klibs.io** 链接。悬停只读取已保存的结果，不会发起网络请求。
+- **klibs.io 选择器记住最近搜索**——klibs.io 搜索选择器会记住最近 10 个搜索词，打开时列出来，点一下即可重新搜索。列表保存在插件本地存储里，只在搜索成功后更新。
+- **图形化依赖树视图**——在命令面板运行 **Kotlin Toolchain: Show Dependency Tree**，或在 **Kotlin Modules** 树里右键一个模块只查看该模块的依赖。结果显示在同一个工具窗的 **Kotlin Dependencies** 页签里，以树形展示 `kotlin show dependencies` 的输出并带刷新按钮；失败时会弹出带原因的错误通知。
+- **提交前运行 kotlin check**——提交窗口的 **Commit Options** 里新增 **Kotlin Toolchain: kotlin check** 检查，默认勾选，提交时运行 `kotlin check` 并把发现的问题列在提交面板里。有问题会挡住提交，直到你修复或选择 **Commit Anyway**；不使用 Kotlin Toolchain 的工程会自动跳过，也可以在 **Commit Options** 里关掉这项检查。它需要新增的必需权限 `vcs.read`，所以从 0.1.10 升级后，IDE 会请你重新确认一次插件权限。
 
 ## [0.1.10] - 2026-12-26
 
 ### 新增
 
-- **Search Everywhere 类目**——IDE 的 Search Everywhere（双击 Shift）里现在有独立的 **Kotlin Toolchain** 标签页，可以搜索五类内容并直达：模块（打开模块的 `module.yaml`）、catalog 引用名（跳到该键第一处真实引用）、`module.yaml` 里的依赖行、运行/测试任务（选中即运行，例如 id 为 `kt-jvm.app.run` 的运行配置）、`mainClass` 候选（跳到源文件里 `main` 声明所在行）。没有输入时先只列出模块（最多 50 个）；输入后立即按这五类的顺序做不区分大小写的子串过滤。
-- **依赖版本过期提示与一键升级**——`module.yaml` 的依赖坐标或 catalog 引用（`$libs.…` / `$catalog.…`，经工程 `libs.versions.toml` 解析）以及 `libs.versions.toml` 的 `[versions]` 段里，比最新稳定版旧的版本现在会在版本或引用后显示行内提示 `↑ x.y.z`；同一 catalog key 被多行引用时每行都显示提示，解析不到带版本 TOML 库条目的引用静默跳过。把光标放在该行按 Alt+Enter 可选择 **Upgrade to x.y.z**（catalog 引用会更新 `libs.versions.toml` 中对应的 `[versions]` 条目），也可以从右键菜单或命令面板执行 **Kotlin Toolchain: Upgrade Outdated Dependencies**，一次升级当前文件的全部过期项。从 `module.yaml` 升级 catalog 引用前会先弹出确认框，列出要改的 version keys（`okio → 3.19.0`）并说明会影响所有引用该 key 的模块，取消则所有文件保持不变。状态栏与通知里的过期计数包含 `module.yaml` 中的 catalog 引用（通知里每个过期模块只列一次）。新增的状态栏常驻项 **Dependencies** 点击后会扫描全项目，并显示过期数量（`⚠ N`）或没有过期时的普通文字。点击状态栏或执行检查命令时还会弹出一条简短通知，列出过期总数和最多三个过期模块，全部为最新时给出确认；打开、聚焦或保存配置文件时，只有出现此前未提醒过的过期模块才会通知，重复打开同一文件保持安静。检查结果缓存 24 小时；打开、聚焦或保存配置文件时只检查缺失或过期的条目，逐条顺序请求，失败时保持安静。这是本插件自己新增的功能，沿用现有的可选权限 `net:api.klibs.io`。
+- **Search Everywhere 类目**——IDE 的 Search Everywhere（双击 Shift）里现在有 **Kotlin Toolchain** 标签页，可以搜索并直达模块、catalog 引用名、`module.yaml` 的依赖行、运行/测试任务（选中即运行）和 `mainClass` 候选。
+- **依赖版本过期提示与一键升级**——`module.yaml` 的依赖坐标和引用以及 `libs.versions.toml` 的 `[versions]` 段里，比最新稳定版旧的版本会显示行内提示 `↑ x.y.z`。按 Alt+Enter 选择 **Upgrade to x.y.z** 单项升级，或运行 **Kotlin Toolchain: Upgrade Outdated Dependencies** 一次升级当前文件的全部过期项；状态栏新增的 **Dependencies** 项点击后会扫描全项目。沿用现有的可选权限 `net:api.klibs.io`，未授权时功能禁用并提示去哪里授权。
 
 ### 修复
 
-- **`module.yaml` 的 Alt+Enter 快速修复稳定显示**——在 `module.yaml` 里按 Alt+Enter 可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）此前可能因为 IDE 丢弃超时的回答而完全不显示；现在插件生成这些操作时读取的文件大幅减少，能够稳定出现。
+- **`module.yaml` 的 Alt+Enter 快速修复稳定显示**——在 `module.yaml` 里按 Alt+Enter 可用的操作（从 klibs.io 添加依赖库、各类快速修复和依赖升级）此前可能因 IDE 丢弃超时回答而不显示，现在能稳定出现。
 
 ## [0.1.9] - 2026-12-25
 
 ### 新增
 
-- **模块文件页签标题**——同时打开多个 `module.yaml` 时，页签不再是一排相同
-  的文件名，而是显示 `module.yaml (<模块名>)`（例如 `module.yaml (app)`），
-  一眼区分各模块。标题优先取模块的 `pomSettings.name`，未声明时回退模块
-  目录名；保存重命名几秒后页签随之更新。悬停页签会显示简短提示，说明这是
-  Kotlin Toolchain 模块配置文件。
-- **从 klibs.io 添加依赖库**——不离开当前文件就能搜索 klibs.io 上的 Kotlin Multiplatform 库。可以从默认快捷键 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`，可在 Settings › Keymap 重新绑定）、`module.yaml` 或 `libs.versions.toml` 编辑器右键菜单、命令 **Kotlin Toolchain: Add Library from klibs.io** 打开搜索，也可以用 **Add library from klibs.io…** 快速操作（Alt+Enter），再点通知里的 **Search klibs.io** 按钮。打开的是一个可搜索选择器：输入即搜 klibs.io、结果实时刷新、按需分页加载更多、搜索失败可在选择器内重试、关闭时静默取消。依次选库、包和版本（最新稳定版排第一项）后自动写入：`module.yaml` 在光标所在的依赖列表（或第一个依赖列表）插入 `group:artifact:version`，`libs.versions.toml` 追加 catalog 条目，并提示在 `module.yaml` 里引用它所用的 `$libs.…` 写法。全程状态栏显示进度，搜索可随时取消。这是本插件自己新增的功能（官方插件和 CLI 没有），需要可选权限 `net:api.klibs.io`，可在插件权限设置里授予：未授权时功能禁用并提示去哪里授权；选定库之后的失败会弹出通知（附 **Open klibs.io** 按钮）。
-- **从项目视图生成模块骨架**——右键已有 `module.yaml` 的模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可补齐该模块运行所需的源码文件。支持 JVM 控制台应用、Ktor 服务、Spring Boot 应用、KMP 库、Android 应用、iOS 应用与 Wasm JS 应用，使用与新建项目向导相同的 CLI 0.15.0 模板文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。Ktor、Spring Boot 与 Android 还会把缺失的 settings 和依赖条目补进 `module.yaml`，不改动你已经写好的内容。未声明平台的库模块会创建占位的源码与测试目录，暂不支持的模块类型会给出简短提示。
+- **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示 `module.yaml (<模块名>)`（例如 `module.yaml (app)`），不再是一排相同的文件名。标题优先取模块的 `pomSettings.name`，未声明时回退模块目录名。
+- **从 klibs.io 添加依赖库**——不离开当前文件就能搜索 klibs.io 并添加依赖库（默认快捷键 `Ctrl+Alt+G`，macOS 为 `Meta+Alt+G`），选好库、包和版本后会自动写入 `module.yaml` 或 `libs.versions.toml`。这是本插件自己新增的功能，需要可选权限 `net:api.klibs.io`，未授权时功能禁用并提示去哪里授权。
+- **从项目视图生成模块骨架**——右键已有 `module.yaml` 的模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可补齐模块运行所需的源码文件。已有的文件不会被覆盖，完成后通知会列出新增与跳过的文件。
 
 ### 改进
 
-- **插件基础更新**——插件内部使用的 SDK 基线更新到当前 IDE 版本（API 1.26），插件现在需要 OpenIDEA 0.1.63 或更高版本（0.1.62 及以下版本的宿主会禁用本插件）。插件现有功能没有任何变化；这次更新是为后续新功能做准备。
+- **插件基础更新**——插件现在需要 OpenIDEA 0.1.63 或更高版本（0.1.62 及以下版本的宿主会禁用本插件）。现有功能用法不变。
 
 ## [0.1.8] - 2026-12-22
 
 ### 新增
 
-- **工程结构自动同步**——IDE 的 Project Structure 视图现在无需任何操作即可呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块间依赖，以及授予可选构建信息权限 `build.read` 时的模块 JDK）：首次打开或聚焦配置文件时应用（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带统计数字（模块数与 source 根目录数）的通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令，都能确认同步已经生效；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出可见的结果通知：成功带统计数字（附"再同步一次"按钮）、没有变化时提示"已是最新"、当前打开的不是 Kotlin Toolchain 工程时明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure 中——它们的 jar 只有构建后才存在。
+- **工程结构自动同步**——IDE 的 Project Structure 视图现在无需任何操作即可显示 Kotlin Toolchain 工程模型（source/test 根目录、模块间依赖，以及授予可选的 `build.read` 权限时的模块 JDK）。打开、聚焦或保存配置文件时都会更新，每次真正应用了变更的同步都会弹出通知，**Kotlin Toolchain: Sync Project Structure** 命令仍可随时手动执行。外部依赖库不会列出，因为它们的 jar 只有构建后才存在。
 
 ### 修复
 
-- **重启后无需重新打开文件即可同步工程结构**——IDE 重启并恢复 `project.yaml` / `module.yaml` 页签后，Project Structure 视图会自动填充，不再需要你重新打开或聚焦配置文件。插件在重启后也会直接响应配置文件事件，后台检查与结构刷新无需先执行一次命令。
-- **结构同步正确处理依赖作用域后缀，并在打开时报告失败**——带有官方作用域后缀的模块依赖（`//dsm-sdk: exported`、`: compile-only`、`: runtime-only`，后缀前有无空格均可）现在会解析到正确的模块目录，不再残留冒号，Project Structure 视图能正常接受该工程。打开项目时自动执行的结构同步若失败，现在会弹出警告通知说明原因，并提示用 `Kotlin Toolchain: Sync Project Structure` 命令重试，而不是静默失败。
+- **重启后无需重新打开文件即可同步工程结构**——IDE 重启并恢复 `project.yaml` / `module.yaml` 页签后，Project Structure 视图会自动填充，后台检查也能直接工作，无需先执行命令。
+- **结构同步正确处理依赖作用域后缀，并在打开时报告失败**——带有官方作用域后缀的模块依赖（`: exported`、`: compile-only`、`: runtime-only`）现在会解析到正确的模块目录，不再残留冒号。打开项目时自动同步若失败，会弹出带原因的警告通知，并提示用 **Kotlin Toolchain: Sync Project Structure** 命令重试。
 
 ## [0.1.7] - 2026-12-21
 
