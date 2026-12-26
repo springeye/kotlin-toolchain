@@ -12,7 +12,8 @@
 - **新建项目向导**：官方 `kotlin` CLI 0.15.0 模板搬进 OpenIDEA。
 - **完整 CLI 面**：从 `Build` 到 `Generate Keystore`，每个 `kotlin` 命令都有 IDE 入口。
 - **从 klibs.io 添加依赖库**：插件自有功能（官方插件和 CLI 没有），在 klibs.io 上检索并把选中的依赖写进 `module.yaml` 或 `libs.versions.toml`。
-- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取或 klibs.io 检索时才会发生。
+- **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
+- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生（配置文件打开/聚焦/保存时的自动检查使用 24 小时缓存，只请求缺失或过期条目）。
 
 ## 编辑
 
@@ -24,7 +25,7 @@
 ### Hover 与 inlay 提示
 
 - **Hover 文档**：键的 schema KDoc、catalog 引用解析出的 `group:artifact:version`。
-- **Inlay 提示**：catalog 引用解析的 `group:artifact:version`、product 平台展开；版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头。
+- **Inlay 提示**：catalog 引用解析的 `group:artifact:version`、product 平台展开；版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头；过期依赖版本后的 `↑ x.y.z` 提示（见下文）。
 
 ### 导航与重命名
 
@@ -40,7 +41,16 @@
 - **编辑器右键菜单**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Add Library from klibs.io**，直接从命令上下文启动检索并写入该文件，不经过通知中转。
 - **命令**：**Kotlin Toolchain: Add Library from klibs.io** 先选择可选的平台筛选、输入关键词，写入当前焦点的 `module.yaml` 或 `libs.versions.toml`；没有焦点文件时从项目模型里选择模块。默认快捷键为 `Ctrl+Alt+G`（macOS 为 `Meta+Alt+G`），可在 Settings › Keymap 重新绑定。
 - **流程**：搜索项目（展示名称、描述、平台、最新稳定版、许可证、star 数）→ 选库 → 包不唯一时选包 → 选版本（最新稳定版排在第一项）→ 插入依赖。module.yaml 场景自动使用模块的 `product.platforms` 作为 klibs.io 平台筛选；命令里可以选择平台筛选。写入时保持文件换行风格（CRLF/LF）与现有依赖缩进。
-- **权限与失败处理**：需要可选权限 `net:api.klibs.io`。未授权时功能禁用，并提示去插件权限设置中授权；网络错误、超时或空结果会弹出通知（附 **Open klibs.io** 按钮），绝不阻塞编辑器。请求均为只读，且只在用户主动触发的这些入口中发起，绝不在补全、诊断或后台路径调用。
+- **权限与失败处理**：需要可选权限 `net:api.klibs.io`。未授权时功能禁用，并提示去插件权限设置中授权；网络错误、超时或空结果会弹出通知（附 **Open klibs.io** 按钮），绝不阻塞编辑器。检索请求均为只读，且只在用户主动触发的这些入口中发起，绝不在补全、诊断或后台路径调用。
+
+### 依赖版本过期提示与一键升级（插件自有功能）
+
+这项功能由本插件提供，官方插件与 Kotlin Toolchain CLI 都不检查依赖库是否有新版本。
+
+- **行内提示与快速修复**：`module.yaml` 字面 `group:artifact:version` 依赖坐标、`module.yaml` 里的 catalog 引用（`$libs.…` 与 `$catalog.…`，经工程的 `libs.versions.toml` `[libraries]` 与 `version.ref` 解析）以及 `libs.versions.toml` `[versions]` 条目若低于最新稳定版，会在版本或引用后显示 `↑ x.y.z`（同一 version key 被多行引用时每行都显示提示）。把光标放在该行，按 Alt+Enter 选择 **Upgrade to x.y.z**；对 catalog 引用会改为更新 `libs.versions.toml` 中对应的 `[versions]` 条目。解析不到带版本 TOML 库条目的引用（如内置 `$compose.…` 别名）静默跳过。当前版本本身是预发布版、等于最新稳定版或已经更新时不显示任何提示；不会往 Problems 面板添加诊断。
+- **批量升级**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。`module.yaml` 中的 catalog 引用会改到 `libs.versions.toml` 的 `[versions]` 条目；因为这会影响所有引用该 key 的模块，执行前会弹出确认框列出本次要改的 version keys（`key → x.y.z`）并说明影响范围，取消则所有文件都保持不变。
+- **状态栏与手动检查**：点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示 `⚠ N` 或中性状态。**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。两种手动检查都会弹出简短通知，列出过期总数和最多三个过期模块，全部为最新时显示确认；计数包含 `module.yaml` 中的 catalog 引用（通知文字按模块去重）。
+- **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；仅在出现此前未提醒过的过期模块时通知，重复打开同一文件保持安静；失败保持安静且不留下状态。补全、诊断、inlay 提示与 quick fix 只读缓存。需要 `net:api.klibs.io`。
 
 ## 诊断与 quick fix
 
@@ -54,6 +64,17 @@
 - **逐模块配置**：从 `project.yaml` / `module.yaml` 导出 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
 - **按平台分型**：Android、iOS、JVM、macOS、Linux、Windows、Wasm JS、JS，以及通用 `Kotlin Module` 类型，带对应平台图标，命令行由插件托管；启用 Compose 的 `jvm/app` 模块额外获得一条 Compose Hot-Reload 配置。
 - **表单编辑**：每种配置类型带 web 表单编辑页。
+
+## Search Everywhere
+
+- **入口**：打开 Search Everywhere（双击 Shift），切换到 **Kotlin Toolchain** 标签页（类目 id `kotlin-toolchain`）。
+- **五类结果**：按以下顺序、不区分大小写的子串匹配，每项都直达目标位置：
+  - **模块**——模块的 `module.yaml`（有 `product:` 行时定位到该行）。
+  - **catalog 键**——该键第一处被引用的位置；尚无引用时回退到根 `module.yaml`。
+  - **依赖行**——`module.yaml` 里的依赖行。
+  - **运行/测试任务**——全部导出的 run/test 配置；选中即运行（例如运行配置 `kt-jvm.app.run`）。查询阶段只读文件，不启动任何进程。
+  - **mainClass 候选**——源文件里 `fun main` / `public static void main` 声明所在行。
+- **空查询**：先只给模块建议（最多 50 个）；输入后立即过滤全部五类。
 
 ## 项目向导与项目视图
 
@@ -93,6 +114,9 @@
 | New Module From Template | 插入 `module.yaml` 骨架，逐字节取自七个官方 New File 模板之一：JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom。 |
 | Generate Module Skeleton | 项目视图右键模块目录：按模块类型补齐 CLI 模板的最小源码文件（不覆盖已有文件），并为 Ktor / Spring Boot / Android 合并缺失的 settings 与依赖段进 `module.yaml`。 |
 | Add Library from klibs.io（插件自有） | 在 klibs.io 上检索库并写入当前焦点的 `module.yaml` 或 `libs.versions.toml`（没有焦点文件时选模块）。需要 `net:api.klibs.io`。 |
+| Check Outdated Dependencies（插件自有） | 强制刷新当前焦点的 `module.yaml` / `libs.versions.toml`（没有焦点文件时扫描全项目）并报告过期依赖版本。需要 `net:api.klibs.io`。 |
+| Check Outdated Dependencies (Whole Project)（插件自有） | 状态栏点击入口：扫描全项目并更新状态栏计数。需要 `net:api.klibs.io`。 |
+| Upgrade Outdated Dependencies（插件自有） | 按缓存的最新稳定版升级当前 `module.yaml` / `libs.versions.toml` 的全部过期项。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |
@@ -106,7 +130,7 @@
 
 ## 权限
 
-必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取）与 `net:api.klibs.io`（klibs.io 库检索）。网络请求均为只读，且只在你主动触发对应功能时发生；无遥测。新建项目生成器不派生任何能力。
+必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
 
 ## 截图与演示
 

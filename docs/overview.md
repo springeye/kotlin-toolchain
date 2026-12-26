@@ -24,8 +24,13 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Add libraries from klibs.io** — a plugin-only feature (not in the official
   plugin or CLI): search klibs.io and add the chosen dependency to `module.yaml`
   or `libs.versions.toml`.
+- **Outdated dependency hints and upgrades** — a plugin-only feature: inline
+  `↑ x.y.z` hints, one-click **Upgrade to x.y.z** actions, a batch upgrade
+  command, and a status bar item that scans the project and shows the count.
 - **No telemetry** — network requests are read-only and run only when you
-  explicitly trigger the wrapper version fetch or the klibs.io search.
+  explicitly trigger the wrapper version fetch, the klibs.io search, or a
+  dependency update check (automatic checks on config-file open/focus/save use
+  a 24-hour cache and only ask for missing or expired entries).
 
 ## Editing
 
@@ -44,7 +49,8 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
   `group:artifact:version` for catalog references.
 - **Inlay hints** — resolved `group:artifact:version` for catalog references
   and product platform expansion; `/* 1.0 → 1.1 */` version-upgrade arrows
-  when the versions catalog declares a newer version of the same artifact.
+  when the versions catalog declares a newer version of the same artifact;
+  `↑ x.y.z` hints after outdated dependency versions (see below).
 
 ### Navigation & rename
 
@@ -88,8 +94,49 @@ Kotlin Toolchain CLI has a klibs.io search.
   Without it the feature stays disabled and the notification points at the
   plugin permissions settings; network errors, timeouts and empty results show
   a notification with an **Open klibs.io** button and never block the editor.
-  Requests are read-only and only run from these user-triggered entry points,
-  never in completion, diagnostics or background paths.
+  Search requests are read-only and only run from these user-triggered entry
+  points, never in completion, diagnostics or background paths.
+
+### Outdated dependency hints and upgrades (plugin-only)
+
+This feature is added by this plugin: neither the official plugin nor the
+Kotlin Toolchain CLI checks for newer library releases.
+
+- **Inline hints and quick fix**: `module.yaml` literal `group:artifact:version`
+  dependency coordinates, `module.yaml` catalog references (`$libs.…` and
+  `$catalog.…`, resolved through the project's `libs.versions.toml`
+  `[libraries]` and `version.ref` entries) and `libs.versions.toml`
+  `[versions]` entries that are older than the latest stable release show
+  `↑ x.y.z` after the version or reference (every reference line of the same
+  key gets its own hint). Put the cursor on that line and choose
+  **Upgrade to x.y.z** from Alt+Enter; for a catalog reference this updates
+  the matching `[versions]` entry in `libs.versions.toml`. References that do
+  not resolve to a versioned TOML library (such as built-in `$compose.…`
+  aliases) are skipped silently. Pre-release current versions, entries equal
+  to the latest stable release and entries that are already newer show
+  nothing. Problems stay out of the Problems view.
+- **Batch upgrade**: right-click in `module.yaml` or `libs.versions.toml` and
+  choose **Kotlin Toolchain: Upgrade Outdated Dependencies** (also a command)
+  to upgrade every outdated entry in the current file. Catalog references in
+  `module.yaml` edit the corresponding `libs.versions.toml` `[versions]`
+  entries; because that affects every module referencing the key, a
+  confirmation dialog lists the version keys (`key → x.y.z`) and notes the
+  shared effect first, and cancelling leaves every file unchanged.
+- **Status bar and manual check**: the **Dependencies** status bar item scans
+  the whole project when clicked and then shows `⚠ N` or a neutral state.
+  **Kotlin Toolchain: Check Outdated Dependencies** forces a refresh of the
+  focused config file (or the whole project when no config file is focused).
+  Both manual checks send a short notification with the total and up to three
+  outdated modules, or an "all dependencies are up to date" confirmation when
+  nothing is outdated. The count includes catalog references in `module.yaml`
+  (deduplicated by module in the notification text).
+- **Cache and network**: comparison results are cached in `storage` for 24
+  hours. Opening, focusing or saving a config file checks only missing or
+  expired entries, one request at a time, in a background task; it notifies
+  only when a module not yet reminded appears, so reopening the same file
+  stays quiet. Failures are silent and leave no state behind. Completion,
+  diagnostics, inlay hints and quick fixes only read the cache. Needs
+  `net:api.klibs.io`.
 
 ## Diagnostics & quick fixes
 
@@ -117,6 +164,24 @@ Kotlin Toolchain CLI has a klibs.io search.
   plugin-managed command line. Compose-enabled `jvm/app` modules additionally
   get a Compose Hot-Reload entry.
 - **Form editors**: a web-based form editor for each configuration type.
+
+## Search Everywhere
+
+- **Entry**: open Search Everywhere (double Shift) and switch to the
+  **Kotlin Toolchain** tab (category id `kotlin-toolchain`).
+- **Five result kinds**, searched in this order with case-insensitive
+  substring matching, each jumping straight to its target:
+  - **Modules** — the module's `module.yaml` (at the `product:` line when present).
+  - **Catalog keys** — the first place the key is referenced; when nothing
+    references it yet, falls back to the root `module.yaml`.
+  - **Dependency lines** — the dependency line in `module.yaml`.
+  - **Run / test tasks** — every exported run and test configuration;
+    selecting one runs it (for example the run configuration `kt-jvm.app.run`).
+    The query phase only reads files and starts no process.
+  - **mainClass candidates** — the `fun main` / `public static void main`
+    declaration line in the source file.
+- **Empty query** — shows module suggestions only first (up to 50); typing
+  filters all five kinds as you type.
 
 ## Project wizard and project views
 
@@ -190,6 +255,9 @@ Kotlin Toolchain CLI has a klibs.io search.
 | New Module From Template | Insert a `module.yaml` skeleton copied byte-for-byte from one of the seven official New File templates: JVM Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom. |
 | Generate Module Skeleton | Project-view right-click on a module directory: fill in the minimal CLI-template source files for its module type without overwriting existing files, and merge missing settings/dependencies into `module.yaml` (Ktor / Spring Boot / Android). |
 | Add Library from klibs.io (plugin-only) | Search klibs.io and add the chosen library to the focused `module.yaml` or `libs.versions.toml` (or a picked module). Needs `net:api.klibs.io`. |
+| Check Outdated Dependencies (plugin-only) | Force-refresh the focused `module.yaml` / `libs.versions.toml` (or the whole project when none is focused) and report outdated dependency versions. Needs `net:api.klibs.io`. |
+| Check Outdated Dependencies (Whole Project, plugin-only) | Status bar click entry: scan the whole project and update the status bar count. Needs `net:api.klibs.io`. |
+| Upgrade Outdated Dependencies (plugin-only) | Upgrade every outdated entry in the current `module.yaml` / `libs.versions.toml` from the cached latest stable versions. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |
@@ -208,10 +276,10 @@ Required: `project.read`, `project.write`, `project.structure`,
 Project Structure), `code.semantics` (host language server for Kotlin
 sources), `process:powershell` (semi-automatic Kotlin LSP download performed
 by the host on the user's behalf), `net:cache-redirector.jetbrains.com`
-(wrapper version fetch) and `net:api.klibs.io` (klibs.io library search).
-Network requests are read-only and run only when you trigger the corresponding
-feature; there is no telemetry. The New Project generator derives no
-capabilities.
+(wrapper version fetch) and `net:api.klibs.io` (klibs.io library search and
+outdated dependency checks, including the background check when config files
+open, focus or save). Network requests are read-only; there is no telemetry.
+The New Project generator derives no capabilities.
 
 ## Screenshots & demo
 

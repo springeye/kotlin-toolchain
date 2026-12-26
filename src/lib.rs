@@ -80,6 +80,9 @@ mod wrappernet;
 // 插件自有增强：klibs.io Kotlin Multiplatform 库检索与依赖插入（官方插件/CLI 无此功能）。
 mod klibs;
 
+// 插件自有增强：依赖版本过期检测（行内提示 + 一键升级）与状态栏计数。
+mod outdated;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -89,6 +92,8 @@ mod catalogrefs;
 mod inlays;
 mod lsinstall;
 mod rename;
+// Batch 3：Search Everywhere 自定义类目（模块 / catalog / 依赖 / 任务 / mainClass）。
+mod search;
 
 // Plugin settings inline code lenses（官方 AmperPluginSettingsCodeVisionProvider
 // parity，gap-report §3.7 row 29）：module.yaml / 模板文件顶层 `plugins:` 每个
@@ -146,6 +151,11 @@ use std::collections::HashMap;
 pub struct Main {
     /// One incremental parser per test-run configuration id.
     parsers: std::cell::RefCell<HashMap<String, testparse::TestOutputParser>>,
+    /// Config file waiting for the debounced automatic outdated-dependency check.
+    pending_update_check: Option<String>,
+    /// Modules already reminded by outdated-dependency notifications in this
+    /// plugin process (automatic-check dedupe).
+    outdated_notify: outdated::NotifyState,
 }
 
 /// Editor tab titles (API 1.26): the host asks only for files matching the
@@ -399,7 +409,7 @@ const DIAG_DEBOUNCE_MS: u32 = 2000;
 /// document-changed (events.wit:82-87, crates/ide-host/src/plugins/
 /// event_paths.rs:35-39), so that event is subscribed unfiltered and filtered
 /// in the handler by `touches_structure`.
-const STRUCT_SAVE_GLOBS: [&str; 2] = ["**/module.yaml", "**/project.yaml"];
+const FILE_OPEN_GLOBS: [&str; 3] = ["**/module.yaml", "**/project.yaml", "**/libs.versions.toml"];
 /// Timer id: save-debounced structure re-apply (re-armed per save burst).
 pub const STRUCT_SAVE_TIMER_ID: &str = "kt-structure-save";
 /// Timer id: one-time structure apply on the first config-file open/focus.
@@ -507,10 +517,27 @@ fn is_module_yaml(doc: &Document) -> bool {
             .is_some_and(|f| f.eq_ignore_ascii_case("module.yaml"))
 }
 
+/// Host project root for `doc_path` (`host::project_of` + `Project::root()`,
+/// a registry lookup with zero file reads), normalized. Used to bound the
+/// upward root walks so they never probe above the open project.
+fn host_project_root_of(doc_path: &str) -> Option<String> {
+    openidea_plugin::host::project_of(doc_path)
+        .and_then(|pj| pj.root().ok())
+        .map(|r| norm_root(&r))
+        .filter(|r| !r.is_empty())
+}
+
+/// True once `d` (normalized) is at or above `host_root`.
+fn at_or_above_host_root(d: &str, host_root: &Option<String>) -> bool {
+    let Some(root) = host_root else { return false };
+    d == root || !d.starts_with(&format!("{root}/"))
+}
+
 /// Walks up from the document's directory to the nearest directory that
 /// holds a project.yaml / module.yaml / catalog.yaml (the project root);
-/// falls back to the document's own directory.
+/// falls back to the document's own directory. Bounded by the host root.
 fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let host_root = host_project_root_of(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf())
@@ -521,6 +548,9 @@ fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Str
             if read(&format!("{d}/{name}")).is_some() {
                 return d;
             }
+        }
+        if at_or_above_host_root(&norm_root(&d), &host_root) {
+            break;
         }
         match dir.parent() {
             Some(p) => dir = p.to_path_buf(),
@@ -536,8 +566,10 @@ fn project_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Str
 /// 项目根：从文档目录向上找最近的 `project.yaml`。模块目录自带
 /// module.yaml 时不能停（2026-12-17 真机实证：root 停在 androidApp/
 /// 导致 `//templates/...` 解析到模块目录下、apply 链全灭）——
-/// `//path` 相对引用与目录聚合键都以项目根为准。
+/// `//path` 相对引用与目录聚合键都以项目根为准。Walk is bounded by the
+/// host project root.
 fn project_yaml_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let host_root = host_project_root_of(doc_path);
     let mut dir = std::path::Path::new(doc_path)
         .parent()
         .map(|p| p.to_path_buf())
@@ -546,6 +578,9 @@ fn project_yaml_root_of(doc_path: &str, read: &dyn Fn(&str) -> Option<String>) -
         let d = dir.to_string_lossy().replace('\\', "/");
         if read(&format!("{d}/project.yaml")).is_some() {
             return d;
+        }
+        if at_or_above_host_root(&norm_root(&d), &host_root) {
+            break;
         }
         match dir.parent() {
             Some(p) => dir = p.to_path_buf(),
@@ -591,34 +626,89 @@ fn find_upward(
 impl Providers for Main {
     // Task 7：quick-fix——unknown-key 最近键 rename + missing-product 插入。
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
+        let started = std::time::Instant::now();
+        let (sel_lo, sel_hi) = if selection.start.line <= selection.end.line {
+            (selection.start.line, selection.end.line)
+        } else {
+            (selection.end.line, selection.start.line)
+        };
         if klibs::is_libs_versions_toml(&doc.path) {
-            return klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let klibs_actions = klibs::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let n_klibs = klibs_actions.len();
+            let outdated_actions = outdated::code_actions_for_toml(&doc.path, &doc.text, selection);
+            let n_outdated = outdated_actions.len();
+            let mut out = klibs_actions;
+            out.extend(outdated_actions);
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=toml klibs={n_klibs} quickfix=0 outdated={n_outdated} total={} elapsed_us={}",
+                doc.path,
+                out.len(),
+                started.elapsed().as_micros()
+            );
+            return out;
         }
         if !is_amper_file(doc) {
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=skip lang={} elapsed_us={}",
+                doc.path,
+                doc.language,
+                started.elapsed().as_micros()
+            );
             return Vec::new();
         }
-        let mut out = quickfix::code_actions_for(&doc.path, &doc.text, selection);
-        // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
-        out.extend(klibs::code_actions_for_module(
-            &doc.path, &doc.text, selection,
-        ));
-        // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
-        // module.yaml, persisted per project in host storage (see
-        // resolve_code_action). Pure text plumbing stays in quickfix.rs.
-        let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
-        if file.eq_ignore_ascii_case("module.yaml") {
-            let handle = host::project_of(&doc.path);
-            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-            let root = project_yaml_root_of(&doc.path, &read);
-            let ignored = quickfix::parse_ignored_modules(
-                host::storage::get(&ignored_modules_key(&root))
-                    .ok()
-                    .flatten()
-                    .as_deref(),
+        // Everything below runs inside one host read memo: the host drops
+        // code-action answers slower than 50 ms (`Limits::edit_soft`) without
+        // logging, so repeated project reads must not be paid more than once.
+        quickfix::with_read_cache(|| {
+            let qf_started = std::time::Instant::now();
+            let quickfix_actions = quickfix::code_actions_for(&doc.path, &doc.text, selection);
+            let qf_us = qf_started.elapsed().as_micros();
+            let n_quickfix = quickfix_actions.len();
+            let kl_started = std::time::Instant::now();
+            // 插件自有增强：module.yaml 依赖列表内的 "Add library from klibs.io…"。
+            let klibs_actions = klibs::code_actions_for_module(&doc.path, &doc.text, selection);
+            let kl_us = kl_started.elapsed().as_micros();
+            let n_klibs = klibs_actions.len();
+            let od_started = std::time::Instant::now();
+            let outdated_actions = if is_module_yaml(doc) {
+                let read = |p: &str| quickfix::cached_host_read(p);
+                outdated::code_actions_for_module(&doc.path, &doc.text, selection, &read)
+            } else {
+                Vec::new()
+            };
+            let od_us = od_started.elapsed().as_micros();
+            let n_outdated = outdated_actions.len();
+            let mut out = quickfix_actions;
+            out.extend(klibs_actions);
+            out.extend(outdated_actions);
+            // Official IgnoreAllModulesInFix: "Ignore modules in <dir>" actions on
+            // module.yaml, persisted per project in host storage (see
+            // resolve_code_action). Pure text plumbing stays in quickfix.rs.
+            let file = doc.path.rsplit(['/', '\\']).next().unwrap_or("");
+            let n_ignore = if file.eq_ignore_ascii_case("module.yaml") {
+                let read = |p: &str| quickfix::cached_host_read(p);
+                let root = project_yaml_root_of(&doc.path, &read);
+                let ignored = quickfix::parse_ignored_modules(
+                    host::storage::get(&ignored_modules_key(&root))
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
+                let ignore = quickfix::ignore_module_actions(&doc.path, &ignored);
+                let n = ignore.len();
+                out.extend(ignore);
+                n
+            } else {
+                0
+            };
+            eprintln!(
+                "[kc-qa] path={} sel={sel_lo}..{sel_hi} kind=yaml quickfix={n_quickfix}({qf_us}us) klibs={n_klibs}({kl_us}us) outdated={n_outdated}({od_us}us) ignore={n_ignore} total={} elapsed_us={}",
+                doc.path,
+                out.len(),
+                started.elapsed().as_micros()
             );
-            out.extend(quickfix::ignore_module_actions(&doc.path, &ignored));
-        }
-        out
+            out
+        })
     }
 
     // Official IgnoreAllModulesInFix perform step: `ignore-module:<rel>` data
@@ -1185,12 +1275,83 @@ impl openidea_plugin::inlay_hints::InlayHints for Main {
         doc: &Document,
         _range: Range,
     ) -> Vec<openidea_plugin::inlay_hints::InlayHint> {
+        if outdated::config_kind(&doc.path) == Some(outdated::ConfigKind::LibsToml) {
+            return outdated::cached_hints_for(
+                &doc.path,
+                outdated::ConfigKind::LibsToml,
+                &doc.text,
+                &|_| None,
+            );
+        }
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
-        let handle = host::project_of(&doc.path);
-        let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        inlays::hints_for(doc, Box::new(read))
+        let mut hints = {
+            let handle = host::project_of(&doc.path);
+            let read = move |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            inlays::hints_for(doc, Box::new(read))
+        };
+        if is_module_yaml(doc) {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            hints.extend(outdated::cached_hints_for(
+                &doc.path,
+                outdated::ConfigKind::ModuleYaml,
+                &doc.text,
+                &read,
+            ));
+        }
+        hints
+    }
+}
+
+/// Search Everywhere 自定义类目接线（API 1.13 `searchCategories`）：全部读取
+/// 走本工程 `Project::read_file` / `Project::find_files` 与 catalogrefs 的
+/// `search_text`；查询阶段只读文件，绝不启动任务/进程（Command 目标只在
+/// 用户选中后由宿主执行）。
+impl openidea_plugin::search::SearchProvider for Main {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        ctx: &Invocation,
+    ) -> Result<openidea_plugin::search::SearchPage, Error> {
+        let project = ctx.project();
+        let root = project
+            .as_ref()
+            .and_then(|p| p.root().ok())
+            .map(|r| norm_root(&r))
+            .unwrap_or_default();
+        let read_project = project;
+        let read: search::ReadFn = std::rc::Rc::new(move |p: &str| {
+            let p = p.replace('\\', "/");
+            read_project.as_ref().and_then(|pj| pj.read_file(&p).ok())
+        });
+        let find_project = ctx.project();
+        let find: search::FindFn = std::rc::Rc::new(move |glob: &str, cap: u32| {
+            find_project
+                .as_ref()
+                .and_then(|pj| pj.find_files(glob, cap).ok())
+                .unwrap_or_default()
+        });
+        let source = search::ProjectSearchSources::new(root, read, find);
+        let result = openidea_plugin::search::SearchProvider::search(
+            &mut search::CatalogSearch { source },
+            category,
+            query,
+            limit,
+            ctx,
+        );
+        match &result {
+            Ok(page) => eprintln!(
+                "[kc-search] category={category} query={query:?} items={} has_more={}",
+                page.items.len(),
+                page.has_more
+            ),
+            Err(e) => eprintln!("[kc-search] category={category} query={query:?} failed: {e:?}"),
+        }
+        result
     }
 }
 
@@ -1587,21 +1748,22 @@ impl openidea_plugin::file_actions::FileActions for Main {
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return Vec::new();
         }
-        let handle = host::project_of(&doc.path);
-        let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
-        let root = project_yaml_root_of(&doc.path, &read);
-        let det = wrapper::detect(&root, &read);
-        let mut out = Vec::new();
-        if !det.scripts_to_create().is_empty() {
-            out.push(wrapper::add_wrapper_action());
-        }
-        // Batch E：Create/Rename/Delete 形态的官方 quick fix
-        // （CreateModuleFix / CreateProjectFileWithModule / RenameTemplateFileFix /
-        // InlineAllUsagesAndRemoveTemplate），同通道原子应用。
-        out.extend(quickfix::batch_e_file_actions(
-            &doc.path, &doc.text, _selection,
-        ));
-        out
+        quickfix::with_read_cache(|| {
+            let read = |p: &str| quickfix::cached_host_read(p);
+            let root = project_yaml_root_of(&doc.path, &read);
+            let det = wrapper::detect(&root, &read);
+            let mut out = Vec::new();
+            if !det.scripts_to_create().is_empty() {
+                out.push(wrapper::add_wrapper_action());
+            }
+            // Batch E：Create/Rename/Delete 形态的官方 quick fix
+            // （CreateModuleFix / CreateProjectFileWithModule / RenameTemplateFileFix /
+            // InlineAllUsagesAndRemoveTemplate），同通道原子应用。
+            out.extend(quickfix::batch_e_file_actions(
+                &doc.path, &doc.text, _selection,
+            ));
+            out
+        })
     }
 
     fn resolve_file_action(
@@ -1811,7 +1973,9 @@ register_plugin!(
     indexing,
     // 编辑器页签标题（API 1.26）：module.yaml 页签 `module.yaml (<模块名>)`。
     editor_tab_title,
-    views
+    views,
+    // Batch 3：Search Everywhere 自定义类目（`searchCategories`）。
+    search
 );
 
 // ---- Task 14: Run/Test Kotlin (current module) ----
@@ -1825,6 +1989,53 @@ fn run_kotlin(ctx: &Invocation, test: bool, arg: Option<&str>) -> Result<Option<
         .project()
         .ok_or("run/test needs an open project window")?;
     let root = project.root().ok().unwrap_or_default();
+    let read = |p: &str| project.read_file(p).ok();
+    // Search Everywhere task items pass the exported configuration id as `arg`
+    // (host executes the declared command with its arg after selection).
+    // Gutter markers pass the marker's own module.yaml path instead, which
+    // still resolves through the current-module path below.
+    if let Some(arg) = arg
+        .map(str::trim)
+        .filter(|s| runconfigs::looks_like_config_id(s))
+    {
+        let configs = runconfigs::configurations_for(&root, &read);
+        let found = configs
+            .into_iter()
+            .find(|c| c.launch.config.id == arg)
+            .map(|c| c.launch.config);
+        match found {
+            Some(cfg) if cfg.test == test => match host::start_run(&cfg.id, &[], false) {
+                Ok(run_id) => return Ok(Some(format!("started {} ({run_id})", cfg.id))),
+                Err(e) => {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Kotlin Toolchain",
+                        &format!("Failed to start {}: {e}", cfg.id),
+                    );
+                    return Ok(None);
+                }
+            },
+            Some(_) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!(
+                        "Configuration '{arg}' is a {} configuration; use the matching run/test command",
+                        if test { "run" } else { "test" }
+                    ),
+                );
+                return Ok(None);
+            }
+            None => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Kotlin Toolchain",
+                    &format!("No Kotlin Toolchain configuration '{arg}' in this project"),
+                );
+                return Ok(None);
+            }
+        }
+    }
     // Gutter markers pass the marker's own module.yaml path as the argument;
     // it pins the module independently of the current selection.
     let path = arg
@@ -1832,7 +2043,6 @@ fn run_kotlin(ctx: &Invocation, test: bool, arg: Option<&str>) -> Result<Option<
         .or_else(|| ctx.selected_paths().first().cloned())
         .or_else(|| ctx.editor().map(|e| e.path()))
         .unwrap_or_default();
-    let read = |p: &str| project.read_file(p).ok();
     match runconfigs::config_id_for_file(&root, &path, &read, test) {
         Some((_, config_id)) => match host::start_run(&config_id, &[], false) {
             Ok(run_id) => Ok(Some(format!("started {config_id} ({run_id})"))),
@@ -1978,6 +2188,33 @@ fn touches_run_config(path: &str, root: &str) -> bool {
         && (root.is_empty() || path.starts_with(&format!("{root}/")))
 }
 
+impl Main {
+    /// Schedules the debounced automatic outdated-dependency check for `path`
+    /// when the file actually declares dependency versions (keeps unrelated
+    /// config-file events timer-free).
+    fn arm_outdated_check(&mut self, path: &str) {
+        let path = path.replace('\\', "/");
+        if outdated::config_kind(&path).is_none() {
+            return;
+        }
+        let Some(project) = host::project_of(&path) else {
+            return;
+        };
+        let Ok(text) = project.read_file(&path) else {
+            return;
+        };
+        let read = |p: &str| project.read_file(p).ok();
+        if outdated::extract_refs_for_path(&path, &text, &read).is_empty() {
+            return;
+        }
+        self.pending_update_check = Some(path);
+        if let Err(e) = host::schedule(outdated::OUTDATED_TIMER_ID, outdated::OUTDATED_DEBOUNCE_MS)
+        {
+            eprintln!("[kc-outdated] schedule failed: {e}");
+        }
+    }
+}
+
 impl Plugin for Main {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         // File-change events drive the status refresh; requires `events`.
@@ -1989,7 +2226,8 @@ impl Plugin for Main {
         // Project Structure auto-sync: the first config-file open per project
         // applies the contribution once (wit events has no project-opened
         // kind; file-opened supports path globs, wit events.subscribe-paths).
-        let _ = host::subscribe_paths("file-opened", &STRUCT_SAVE_GLOBS);
+        // libs.versions.toml is included for the outdated-dependency check.
+        let _ = host::subscribe_paths("file-opened", &FILE_OPEN_GLOBS);
         // Restored-session open trigger: the host restores tabs without firing
         // `file-opened`, but the workbench reports the active editor path at
         // startup and on every active-editor change (frontend trackActiveFile,
@@ -2061,26 +2299,41 @@ impl Plugin for Main {
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
                     }
+                    self.arm_outdated_check(path);
                 }
-                Event::FileSaved(_) => {
+                Event::FileSaved(path) => {
                     // F6: coalesce save bursts by re-arming the same timer id.
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
                     }
+                    self.arm_outdated_check(path);
                 }
-                Event::FileOpened(path) if touches_structure(path) => {
+                Event::FileOpened(path) => {
                     // Open-time apply (Q1): once per project session, armed by
                     // the first project.yaml/module.yaml open. wit events has
                     // no project-opened kind, so config-file opens stand in
                     // for it.
-                    arm_structure_open_sync(path);
+                    if touches_structure(path) {
+                        arm_structure_open_sync(path);
+                    }
+                    self.arm_outdated_check(path);
                 }
-                Event::EditorFocused(Some(path)) if touches_structure(path) => {
+                Event::EditorFocused(Some(path)) => {
                     // Restored-session open trigger: the host restores tabs
                     // without firing `file-opened`; focusing a restored
                     // project.yaml/module.yaml (active editor at startup)
                     // still delivers `editor-focused` with that path.
-                    arm_structure_open_sync(path);
+                    if touches_structure(path) {
+                        arm_structure_open_sync(path);
+                    }
+                    self.arm_outdated_check(path);
+                }
+                Event::Timer(id) if id == outdated::OUTDATED_TIMER_ID => {
+                    if let Some(path) = self.pending_update_check.take()
+                        && let Some(project) = host::project_of(&path)
+                    {
+                        outdated::auto_check_file(&project, &path, &mut self.outdated_notify);
+                    }
                 }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
                     // One-time apply per project (roots not yet synced).
@@ -2275,6 +2528,13 @@ impl Plugin for Main {
             "kt-generate-module-skeleton" => skeleton::generate_skeleton_command(ctx, arg),
             "kt-sync-structure" => projectstructure::sync_command(ctx),
             klibs::COMMAND_ID => klibs::klibs_search_command(ctx, arg),
+            outdated::COMMAND_CHECK_ID => {
+                outdated::check_updates_command(ctx, arg, false, false, &mut self.outdated_notify)
+            }
+            outdated::COMMAND_CHECK_ALL_ID => {
+                outdated::check_updates_command(ctx, arg, true, true, &mut self.outdated_notify)
+            }
+            outdated::COMMAND_UPGRADE_ID => outdated::upgrade_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -5439,6 +5699,10 @@ mod tests {
 
     #[test]
     fn project_yaml_root_of_skips_module_dir() {
+        // The root walk is bounded by the host project root (`host::project_of`),
+        // so a mock host must be installed.
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/proj"));
         // dsm_mobile 实测形态：模块目录自带 module.yaml，project.yaml 在上级。
         // root 必须落在项目根，`//templates/...` 才能解析到根下模板。
         let read = |p: &str| -> Option<String> {
@@ -6088,6 +6352,204 @@ mod tests {
         assert!(
             m.inlay_hints(&other, Range::new(Position::new(0, 0), Position::new(1, 0)))
                 .is_empty()
+        );
+    }
+
+    /// Batch 3 search 接线：五类实体真源（模块 / catalog / 依赖 / 任务 /
+    /// mainClass）经 mock 工程汇出，Location 锚点与 Command arg 编码符合契约。
+    #[test]
+    fn search_provider_wires_five_real_sources() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-se"));
+        mock.add_file("/ktc-se/project.yaml", "modules:\n  - //app\n  - //lib\n");
+        mock.add_file(
+            "/ktc-se/app/module.yaml",
+            "product: jvm/app\ndependencies:\n  - $catalog.ktor\nsettings:\n  jvm:\n    mainClass: com.example.MainKt\n",
+        );
+        mock.add_file("/ktc-se/lib/module.yaml", "product: kmp/lib\n");
+        mock.add_file(
+            "/ktc-se/catalog.yaml",
+            "catalog:\n  ktor: io.ktor:ktor-core:1.0\n  orphan: x:y:1.0\n",
+        );
+        // Old fallback target for an unreferenced catalog key.
+        mock.add_file("/ktc-se/module.yaml", "product: jvm/app\n");
+        mock.add_file(
+            "/ktc-se/app/src/main.kt",
+            "package com.example\nfun main() {}\n",
+        );
+        mock.on_search(|q, _limit| {
+            if q.pattern == "$catalog.ktor" {
+                Ok(openidea_plugin::TextSearch {
+                    matches: vec![openidea_plugin::TextMatch {
+                        location: Location {
+                            path: "app/module.yaml".into(),
+                            range: Range::new(Position::new(2, 4), Position::new(2, 17)),
+                        },
+                        line: "  - $catalog.ktor".into(),
+                    }],
+                    limit_hit: false,
+                })
+            } else {
+                Ok(openidea_plugin::TextSearch::default())
+            }
+        });
+        let mut m = Main::default();
+        use openidea_plugin::search::{SearchProvider as _, SearchTarget as ST};
+        let ctx = mock.invocation();
+
+        // 模块 + 任务：模块锚在 product 行；任务 Command 用已声明命令与配置 id。
+        let page = m
+            .search(search::CATEGORY, "app", 100, &ctx)
+            .expect("search ok");
+        let module_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "module:app@/ktc-se/app/module.yaml")
+            .expect("module item");
+        match &module_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start, Position::new(0, 0));
+            }
+            other => panic!("module target should be Location: {other:?}"),
+        }
+        let task_items: Vec<_> = page
+            .items
+            .iter()
+            .filter(|i| i.id.starts_with("task:"))
+            .collect();
+        assert_eq!(
+            task_items.len(),
+            2,
+            "app test + run configs: {:?}",
+            page.items
+        );
+        let run_cfg = task_items
+            .iter()
+            .find(|i| i.id == "task:kt-jvm.app.run@/ktc-se/app/module.yaml")
+            .expect("run task item");
+        match &run_cfg.target {
+            ST::Command { id, arg } => {
+                assert_eq!(id, search::RUN_COMMAND);
+                assert_eq!(arg.as_deref(), Some("kt-jvm.app.run"));
+            }
+            other => panic!("task target should be Command: {other:?}"),
+        }
+        assert_eq!(
+            run_cfg.description.as_deref(),
+            Some("kotlin run -m app"),
+            "teamcity flag hidden from the description"
+        );
+        let test_cfg = task_items
+            .iter()
+            .find(|i| i.id == "task:kt-jvm.app.test@/ktc-se/app/module.yaml")
+            .expect("test task item");
+        match &test_cfg.target {
+            ST::Command { id, arg } => {
+                assert_eq!(id, search::TEST_COMMAND);
+                assert_eq!(arg.as_deref(), Some("kt-jvm.app.test"));
+            }
+            other => panic!("task target should be Command: {other:?}"),
+        }
+        assert_eq!(test_cfg.description.as_deref(), Some("kotlin test -m app"));
+
+        // catalog key + 依赖：都跳真实引用行（catalog 在第一引用，依赖在依赖行）。
+        let page = m
+            .search(search::CATEGORY, "ktor", 100, &ctx)
+            .expect("search ok");
+        let catalog_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "catalog:ktor@/ktc-se/app/module.yaml")
+            .expect("catalog item");
+        match &catalog_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start.line, 2);
+            }
+            other => panic!("catalog target should be Location: {other:?}"),
+        }
+        let dep_item = page
+            .items
+            .iter()
+            .find(|i| i.id.starts_with("dependency:"))
+            .expect("dependency item");
+        assert_eq!(
+            dep_item.id,
+            "dependency:$catalog.ktor@/ktc-se/app/module.yaml"
+        );
+        match &dep_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/module.yaml");
+                assert_eq!(loc.range.start.line, 2);
+            }
+            other => panic!("dependency target should be Location: {other:?}"),
+        }
+
+        // 无引用 catalog 键回退旧版 {root}/module.yaml line 0。
+        let page = m
+            .search(search::CATEGORY, "orphan", 100, &ctx)
+            .expect("search ok");
+        let orphan = page
+            .items
+            .iter()
+            .find(|i| i.id == "catalog:orphan@/ktc-se/module.yaml")
+            .expect("orphan catalog item");
+        match &orphan.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/module.yaml");
+                assert_eq!(loc.range.start.line, 0);
+            }
+            other => panic!("orphan target should be Location: {other:?}"),
+        }
+
+        // mainClass 候选：跳源文件 fun main 行（0-based line 1）。
+        let page = m
+            .search(search::CATEGORY, "MainKt", 100, &ctx)
+            .expect("search ok");
+        let main_item = page
+            .items
+            .iter()
+            .find(|i| i.id == "mainclass:com.example.MainKt@/ktc-se/app/src/main.kt")
+            .expect("mainClass item");
+        match &main_item.target {
+            ST::Location(loc) => {
+                assert_eq!(loc.path, "/ktc-se/app/src/main.kt");
+                assert_eq!(loc.range.start.line, 1);
+            }
+            other => panic!("mainClass target should be Location: {other:?}"),
+        }
+
+        // 未知类目由 provider 拒绝。
+        assert!(m.search("other-category", "", 10, &ctx).is_err());
+    }
+
+    /// Command 目标 arg 链：search 的配置 id 经 run-kotlin / test-kotlin 的
+    /// arg 直接启动对应已导出配置（不当作文件路径解析）。
+    #[test]
+    fn run_commands_accept_search_config_id_argument() {
+        let mock = mock_toolchain_project();
+        let mut m = Main::default();
+        let out = m
+            .run_command("run-kotlin", &mock.invocation(), Some("kt-jvm.app.run"))
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.run (mock-run-0)"));
+        let out = m
+            .run_command("test-kotlin", &mock.invocation(), Some("kt-jvm.app.test"))
+            .unwrap();
+        assert_eq!(out.as_deref(), Some("started kt-jvm.app.test (mock-run-1)"));
+        // 命令与配置类型不匹配时拒绝，不启动第二个同名配置。
+        let out = m
+            .run_command("run-kotlin", &mock.invocation(), Some("kt-jvm.app.test"))
+            .unwrap();
+        assert!(out.is_none());
+        assert_eq!(mock.configuration_runs().len(), 2);
+        assert!(
+            mock.notifications()
+                .iter()
+                .any(|n| n.body.contains("is a test configuration")),
+            "{:?}",
+            mock.notifications()
         );
     }
 }

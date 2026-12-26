@@ -875,7 +875,7 @@ Evidence: `.superpowers/sdd/2026-12-17-p10-align/report-r2.md`, `brief-r1-result
 | Show family view | `src/showcmd.rs` (11 tests), `kotlin-show` view, `kt-show-modules/tasks/deps` commands (U2) | M–L | Official plugin has no toolwindow; CLI `show` wrappers (§3.1) give parity without it; 0.14.1-format parser needs 0.15.0 regression if restored |
 | Kotlin syntax diagnostics | `kotlinnav::check_kotlin` (unclosed block comment/duplicate top-level decl; 4–6 tests) (U3) | S–M | Official delegates Kotlin syntax to Kotlin support |
 | Test tree | `src/testparse.rs` (8 tests), `src/testing.rs` mocks (2 tests), `impl TestResults`, `test_results` arm (U5) | L | F4: test configs still emit `--format=teamcity` + `framework: "plugin"` |
-| Search provider | `src/search.rs`, `searchCategories` contribution, anchor cache in `cache.rs` (U4) | M | Replaced operationally by `find_files`/`search_text` and rename provider |
+| Search provider | `src/search.rs`, `searchCategories` contribution, anchor cache in `cache.rs` (U4) | M | Restored and expanded (Batch 3, 2026-12-26): `kotlin-toolchain` category searches modules, catalog keys, `module.yaml` dependency lines, run/test tasks (Command targets that run on selection) and `mainClass` candidates; empty query shows module suggestions only |
 | Status item (+ `sync` command) | `STATUS_ID` status item, `refresh_project_status`, `sync` command, ~10 tests (U4) | S–M | Official has no status item; sync command had no real sync backend |
 | (U1 `kotlin-structure` view) | `src/views_tree.rs` removed in R2 | — | Superseded later by `src/moduletree.rs` (`kotlin-modules` view, `plugin.toml:415-419`), which exists in the current tree |
 
