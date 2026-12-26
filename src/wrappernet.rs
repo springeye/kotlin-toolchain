@@ -203,9 +203,9 @@ fn qual(seg: &str) -> &str {
 /// official `fetchLatestVersionFromMetadata` reduction (filter + max). None
 /// when the document has no stable version at all.
 pub fn latest_stable_version(metadata: &str) -> Option<&str> {
-    // TEMP(dogfood): include dev versions to verify the update chain; revert after verification.
     version_elements(metadata)
         .into_iter()
+        .filter(|v| !v.contains("-dev-"))
         .max_by(|a, b| compare_versions(a, b))
 }
 
@@ -713,15 +713,16 @@ mod tests {
 
     #[test]
     fn latest_stable_filters_dev_builds_and_takes_the_max() {
-        // TEMP(dogfood): dev versions are included to verify the update chain; revert after verification.
-        assert_eq!(latest_stable_version(META), Some("0.16.0-dev-4721"));
+        // Official semantics: drop -dev-, max ComparableVersion.
+        assert_eq!(latest_stable_version(META), Some("0.15.0"));
         assert_eq!(
             latest_stable_version("<version>0.14.0</version>"),
             Some("0.14.0")
         );
+        // Only dev builds → None → caller falls back to the embedded pin.
         assert_eq!(
             latest_stable_version("<version>0.16.0-dev-1</version><version>0.16.0-dev-2</version>"),
-            Some("0.16.0-dev-2")
+            None
         );
         assert_eq!(latest_stable_version(""), None);
     }
@@ -818,10 +819,9 @@ mod tests {
             "https://cache-redirector.jetbrains.com/maven/ultimate-public/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
             META,
         )]);
-        // TEMP(dogfood): dev version is now selected; revert after verification.
         assert_eq!(
             fetch_latest_version(&fetch, distribution_repo_url()),
-            Some("0.16.0-dev-4721".to_string())
+            Some("0.15.0".to_string())
         );
     }
 
@@ -832,15 +832,14 @@ mod tests {
                 "https://r.example/org/jetbrains/kotlin/kotlin-cli/maven-metadata.xml",
                 META,
             ),
-            // TEMP(dogfood): dev version is now selected; revert after verification.
             (
-                "https://r.example/org/jetbrains/kotlin/kotlin-cli/0.16.0-dev-4721/kotlin-cli-0.16.0-dev-4721-dist.tgz.sha256",
+                "https://r.example/org/jetbrains/kotlin/kotlin-cli/0.15.0/kotlin-cli-0.15.0-dist.tgz.sha256",
                 SHA_OK,
             ),
         ]);
         assert_eq!(
             fetch_version_and_sha(&both, "https://r.example"),
-            Some(("0.16.0-dev-4721".to_string(), SHA_OK.trim().to_string()))
+            Some(("0.15.0".to_string(), SHA_OK.trim().to_string()))
         );
         // Metadata ok, sha missing → None (a version without its dist sha
         // would produce a wrapper the CLI bootstrap refuses to run).
@@ -900,24 +899,23 @@ mod tests {
             assert_eq!(url, metadata_url(distribution_repo_url()));
             Some(META.as_bytes().to_vec())
         };
-        // TEMP(dogfood): dev version is now selected; revert after verification.
         // First call fetches metadata and stores the version.
         assert_eq!(
             latest_version_cached_or_fetch(&fetch),
-            Some("0.16.0-dev-4721".to_string())
+            Some("0.15.0".to_string())
         );
         assert_eq!(calls.get(), 1);
         // Second call within the TTL needs no network at all.
         assert_eq!(
             latest_version_cached_or_fetch(&fetch),
-            Some("0.16.0-dev-4721".to_string())
+            Some("0.15.0".to_string())
         );
         assert_eq!(calls.get(), 1, "fresh cache makes no request");
         // An expired entry (ts = 0) is refetched.
         put_cached_version_for_test("0.15.0", 0);
         assert_eq!(
             latest_version_cached_or_fetch(&fetch),
-            Some("0.16.0-dev-4721".to_string())
+            Some("0.15.0".to_string())
         );
         assert_eq!(calls.get(), 2, "expired cache refetches");
         assert!(cache_ttl_for_test() >= 24 * 60 * 60 * 1000);
