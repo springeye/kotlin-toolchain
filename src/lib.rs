@@ -1097,6 +1097,10 @@ impl openidea_plugin::hover::HoverProvider for Main {
             return kotlinnav::hover_at_lsp(handle.as_ref(), &doc.path, at)
                 .map(openidea_plugin::hover::Hover::new);
         }
+        // libs.versions.toml：依赖坐标信息卡（Batch 5，仅读更新缓存，零网络）。
+        if outdated::config_kind(&doc.path) == Some(outdated::ConfigKind::LibsToml) {
+            return hover::dep_hover_toml_at(&doc.text, at);
+        }
         if !is_amper_file(doc) || is_plugin_yaml(doc) {
             return None;
         }
@@ -1155,6 +1159,15 @@ impl openidea_plugin::hover::HoverProvider for Main {
                 }
             }
         }
+        // Batch 5：依赖坐标信息卡——module.yaml 字面 GAV 与 $libs./$catalog.
+        // 引用（经工程 libs.versions.toml 解析）；仅读更新缓存，零网络。
+        {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            if let Some(h) = hover::dep_hover_yaml_at(&doc.path, &doc.text, at, &read) {
+                return Some(h);
+            }
+        }
         if let Some((key, range)) = kotlinnav::catalog_key_at(&doc.text, at)
             && let Some(line) = doc.text.lines().nth(at.line as usize)
             && !catalogrefs::in_comment(line, range.start.character)
@@ -1172,7 +1185,12 @@ impl openidea_plugin::hover::HoverProvider for Main {
             if let Some(gav) = lookup.gav_of(&key) {
                 // 前缀按引用实际形态回显（$catalog. / $libs. 都服务解析值 hover）。
                 let prefix = kotlinnav::catalog_prefix_at(line, range.start.character);
-                let md = format!("### `{prefix}{key}`\n\nCatalog entry: `{gav}`\n");
+                let cache = outdated::load_cache();
+                let info = hover::module_of_gav(&gav).and_then(|m| cache.get(&m).cloned());
+                let md = format!(
+                    "### `{prefix}{key}`\n\nCatalog entry: `{gav}`\n\n{}",
+                    hover::dep_details_markdown(info.as_ref())
+                );
                 return Some(openidea_plugin::hover::Hover::new(md).range(range));
             }
         }
@@ -5703,6 +5721,353 @@ mod tests {
             m.hover(&off_doc, Position::new(5, 15)).is_none(),
             "compose disabled"
         );
+    }
+
+    fn save_dep_cache(module: &str, latest: &str, released_at_millis: i64) {
+        let mut cache = outdated::UpdateCache::new();
+        cache.insert(
+            module.to_string(),
+            outdated::UpdateInfo {
+                latest_stable: Some(latest.to_string()),
+                released_at_millis: Some(released_at_millis),
+                checked_at_ms: 1,
+            },
+        );
+        assert!(outdated::save_cache(&cache));
+    }
+
+    /// Batch 5：module.yaml 字面 GAV 依赖信息卡——缓存有答案时显示最新稳定版、
+    /// 发布日期与 klibs.io 链接；非依赖位置不出卡；零网络请求。
+    #[test]
+    fn hover_dependency_card_for_module_yaml_literal_gav() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-lit"));
+        save_dep_cache("io.ktor:ktor-client-core", "3.3.0", 1_797_724_800_000);
+        let text = "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:3.2.5\n#  - io.ktor:ktor-client-core:3.2.5\n\n";
+        mock.add_file("/ktc-hover-lit/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-hover-lit/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        // Cursor inside the group part of the coordinate still hits the card.
+        let h = m
+            .hover(&doc, Position::new(2, 8))
+            .expect("literal GAV hover card");
+        assert!(
+            h.markdown.contains("### `io.ktor:ktor-client-core:3.2.5`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("Latest stable: **3.3.0**"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("(released 2026-12-20)"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        let range = h.range.expect("range");
+        assert_eq!(range.start, Position::new(2, 4));
+        assert_eq!(range.end, Position::new(2, 34));
+        // Comment line and blank line: no card.
+        assert!(m.hover(&doc, Position::new(3, 8)).is_none(), "comment line");
+        assert!(m.hover(&doc, Position::new(4, 0)).is_none(), "blank line");
+        // Hovering the `dependencies` key never shows the dependency card.
+        if let Some(key_hover) = m.hover(&doc, Position::new(1, 4)) {
+            assert!(!key_hover.markdown.contains("Open on klibs.io"));
+        }
+        assert!(mock.requests().is_empty(), "hover must never fetch");
+    }
+
+    /// Batch 5：缓存缺失时字面 GAV 卡只保留 klibs.io 链接（零网络）。
+    #[test]
+    fn hover_dependency_card_without_cache_falls_back_to_link() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-lit2"));
+        let text = "dependencies:\n  - io.ktor:ktor-client-core:3.2.5\n";
+        let doc = Document {
+            path: "/ktc-hover-lit2/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m.hover(&doc, Position::new(1, 8)).expect("fallback card");
+        assert!(
+            h.markdown.contains("### `io.ktor:ktor-client-core:3.2.5`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        assert!(!h.markdown.contains("Latest stable"), "{}", h.markdown);
+        assert!(mock.requests().is_empty(), "hover must never fetch");
+    }
+
+    /// Batch 5：module.yaml `$libs.` / `$catalog.` 引用信息卡，经工程
+    /// libs.versions.toml 解析；注释行不出卡；零网络请求。
+    #[test]
+    fn hover_dependency_card_for_module_yaml_catalog_reference() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-cat"));
+        let catalog = "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n";
+        mock.add_file("/ktc-hover-cat/project.yaml", "modules: [app]\n");
+        mock.add_file("/ktc-hover-cat/libs.versions.toml", catalog);
+        save_dep_cache("com.squareup.okio:okio", "3.19.0", 1_797_724_800_000);
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n  - $catalog.okio\n#  - $libs.okio\n\n";
+        mock.add_file("/ktc-hover-cat/module.yaml", text);
+        let doc = Document {
+            path: "/ktc-hover-cat/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        for (line, heading, start, end) in [
+            (2u32, "### `$libs.okio`", 4u32, 14u32),
+            (3u32, "### `$catalog.okio`", 4u32, 17u32),
+        ] {
+            let h = m
+                .hover(&doc, Position::new(line, 8))
+                .expect("catalog ref hover card");
+            assert!(h.markdown.contains(heading), "{}", h.markdown);
+            assert!(
+                h.markdown
+                    .contains("Catalog entry: `com.squareup.okio:okio:3.9.0`"),
+                "{}",
+                h.markdown
+            );
+            assert!(
+                h.markdown.contains("Latest stable: **3.19.0**"),
+                "{}",
+                h.markdown
+            );
+            assert!(
+                h.markdown.contains("(released 2026-12-20)"),
+                "{}",
+                h.markdown
+            );
+            assert!(
+                h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+                "{}",
+                h.markdown
+            );
+            let range = h.range.expect("range");
+            assert_eq!(range.start, Position::new(line, start));
+            assert_eq!(range.end, Position::new(line, end));
+        }
+        // Comment line and blank line: no card.
+        assert!(m.hover(&doc, Position::new(4, 8)).is_none(), "comment line");
+        assert!(m.hover(&doc, Position::new(5, 0)).is_none(), "blank line");
+        // A key hover stays a schema hover, not the card.
+        let key_hover = m
+            .hover(&doc, Position::new(0, 3))
+            .expect("schema key hover");
+        assert!(!key_hover.markdown.contains("Open on klibs.io"));
+        assert!(mock.requests().is_empty(), "hover must never fetch");
+    }
+
+    /// Batch 5：module.yaml catalog 引用缓存缺失时只保留 klibs.io 链接。
+    #[test]
+    fn hover_dependency_card_catalog_ref_without_cache_falls_back_to_link() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-cat2"));
+        let catalog = "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n";
+        mock.add_file("/ktc-hover-cat2/project.yaml", "modules: [app]\n");
+        mock.add_file("/ktc-hover-cat2/libs.versions.toml", catalog);
+        let text = "product: jvm/app\ndependencies:\n  - $libs.okio\n";
+        let doc = Document {
+            path: "/ktc-hover-cat2/module.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m.hover(&doc, Position::new(2, 8)).expect("fallback card");
+        assert!(h.markdown.contains("### `$libs.okio`"), "{}", h.markdown);
+        assert!(
+            h.markdown
+                .contains("Catalog entry: `com.squareup.okio:okio:3.9.0`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        assert!(!h.markdown.contains("Latest stable"), "{}", h.markdown);
+        assert!(mock.requests().is_empty(), "hover must never fetch");
+    }
+
+    /// Batch 5：libs.versions.toml 的 `[versions]` 与 `[libraries]` 条目信息卡；
+    /// 光标不在依赖坐标上不出卡；零网络请求。
+    #[test]
+    fn hover_dependency_card_for_libs_versions_toml() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-toml"));
+        save_dep_cache("com.squareup.okio:okio", "3.19.0", 1_797_724_800_000);
+        let text = "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n";
+        mock.add_file("/ktc-hover-toml/libs.versions.toml", text);
+        let doc = Document {
+            path: "/ktc-hover-toml/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        // `[versions]` entry: hover on the version text inside the quotes.
+        let h = m
+            .hover(&doc, Position::new(1, 10))
+            .expect("[versions] hover card");
+        assert!(
+            h.markdown.contains("### `com.squareup.okio:okio:3.9.0`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("Latest stable: **3.19.0**"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("(released 2026-12-20)"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        let range = h.range.expect("range");
+        assert_eq!(range.start, Position::new(1, 8));
+        assert_eq!(range.end, Position::new(1, 13));
+        // `[libraries]` entry: hover on the module coordinate inside the quotes.
+        let lib_line = text.lines().nth(4).unwrap();
+        let module = "com.squareup.okio:okio";
+        let byte = lib_line.find(module).unwrap();
+        let start = lib_line[..byte].encode_utf16().count() as u32;
+        let end = start + module.len() as u32;
+        let h = m
+            .hover(&doc, Position::new(4, start + 2))
+            .expect("[libraries] hover card");
+        assert!(
+            h.markdown.contains("### `com.squareup.okio:okio:3.9.0`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("Latest stable: **3.19.0**"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("(released 2026-12-20)"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        let range = h.range.expect("range");
+        assert_eq!(range.start, Position::new(4, start));
+        assert_eq!(range.end, Position::new(4, end));
+        // Not on a dependency token: header, alias keys, blank line -> no card.
+        assert!(
+            m.hover(&doc, Position::new(0, 2)).is_none(),
+            "section header"
+        );
+        assert!(m.hover(&doc, Position::new(1, 2)).is_none(), "version key");
+        assert!(m.hover(&doc, Position::new(2, 0)).is_none(), "blank line");
+        assert!(
+            m.hover(&doc, Position::new(4, 2)).is_none(),
+            "library alias"
+        );
+        assert!(mock.requests().is_empty(), "hover must never fetch");
+    }
+
+    /// Batch 5：libs.versions.toml 缓存缺失时只显示 klibs.io 链接。
+    #[test]
+    fn hover_dependency_card_toml_without_cache_falls_back_to_link() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/ktc-hover-toml2"));
+        let text = "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\n";
+        let doc = Document {
+            path: "/ktc-hover-toml2/libs.versions.toml".into(),
+            language: "toml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m.hover(&doc, Position::new(1, 10)).expect("fallback card");
+        assert!(
+            h.markdown.contains("### `com.squareup.okio:okio:3.9.0`"),
+            "{}",
+            h.markdown
+        );
+        assert!(
+            h.markdown.contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            h.markdown
+        );
+        assert!(!h.markdown.contains("Latest stable"), "{}", h.markdown);
+        // `[libraries]` module token falls back the same way.
+        let lib_line = text.lines().nth(4).unwrap();
+        let module = "com.squareup.okio:okio";
+        let start = lib_line[..lib_line.find(module).unwrap()]
+            .encode_utf16()
+            .count() as u32;
+        let lib_hover = m
+            .hover(&doc, Position::new(4, start + 2))
+            .expect("libraries fallback card");
+        assert!(
+            lib_hover
+                .markdown
+                .contains("### `com.squareup.okio:okio:3.9.0`"),
+            "{}",
+            lib_hover.markdown
+        );
+        assert!(
+            lib_hover
+                .markdown
+                .contains("[Open on klibs.io](https://klibs.io/)"),
+            "{}",
+            lib_hover.markdown
+        );
+        assert!(
+            !lib_hover.markdown.contains("Latest stable"),
+            "{}",
+            lib_hover.markdown
+        );
+        assert!(mock.requests().is_empty(), "hover must never fetch");
     }
 
     /// lib.rs 补全接线冒烟：doc_text 进入 with_context 后「已写键不再建议」
