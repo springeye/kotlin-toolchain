@@ -14,6 +14,7 @@
 - **从 klibs.io 添加依赖库**：插件自有功能（官方插件和 CLI 没有），在 klibs.io 上检索并把选中的依赖写进 `module.yaml` 或 `libs.versions.toml`。
 - **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
+- **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
 - **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）与手动强制刷新也属于只读请求（配置文件打开/聚焦/保存时的自动检查使用 24 小时缓存，只请求缺失或过期条目）。
 
 ## 编辑
@@ -25,7 +26,7 @@
 
 ### Hover 与 inlay 提示
 
-- **Hover 文档**：键的 schema KDoc、catalog 引用解析出的 `group:artifact:version`。
+- **Hover 文档**：键的 schema KDoc、catalog 引用解析出的 `group:artifact:version`，以及依赖坐标上的信息卡（见下文）。
 - **Inlay 提示**：catalog 引用解析的 `group:artifact:version`、product 平台展开；版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头；过期依赖版本后的 `↑ x.y.z` 提示（见下文）。
 
 ### 导航与重命名
@@ -51,7 +52,8 @@
 - **行内提示与快速修复**：`module.yaml` 字面 `group:artifact:version` 依赖坐标、`module.yaml` 里的 catalog 引用（`$libs.…` 与 `$catalog.…`，经工程的 `libs.versions.toml` `[libraries]` 与 `version.ref` 解析）以及 `libs.versions.toml` `[versions]` 条目若低于最新稳定版，会在版本或引用后显示 `↑ x.y.z`（同一 version key 被多行引用时每行都显示提示）。把光标放在该行，按 Alt+Enter 选择 **Upgrade to x.y.z**；对 catalog 引用会改为更新 `libs.versions.toml` 中对应的 `[versions]` 条目。解析不到带版本 TOML 库条目的引用（如内置 `$compose.…` 别名）静默跳过。当前版本本身是预发布版、等于最新稳定版或已经更新时不显示任何提示；不会往 Problems 面板添加诊断。
 - **批量升级**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。`module.yaml` 中的 catalog 引用会改到 `libs.versions.toml` 的 `[versions]` 条目；因为这会影响所有引用该 key 的模块，执行前会弹出确认框列出本次要改的 version keys（`key → x.y.z`）并说明影响范围，取消则所有文件都保持不变。
 - **状态栏与手动检查**：点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示 `⚠ N` 或中性状态。**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。两种手动检查都会弹出简短通知，列出过期总数和最多三个过期模块，全部为最新时显示确认；计数包含 `module.yaml` 中的 catalog 引用（通知文字按模块去重）。
-- **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；仅在出现此前未提醒过的过期模块时通知，重复打开同一文件保持安静；失败保持安静且不留下状态。补全、诊断、inlay 提示与 quick fix 只读缓存。需要 `net:api.klibs.io`。
+- **悬停查看依赖信息**：在依赖坐标上悬停会显示一张小信息卡，内容来自已保存的检查结果：最新稳定版及其发布日期，以及 **Open on klibs.io** 链接。覆盖 `module.yaml` 的字面 `group:artifact:version` 条目和 `$libs.…` / `$catalog.…` 引用，以及 `libs.versions.toml` 的 `[libraries]` / `[versions]` 条目。悬停只读取已保存的缓存，绝不发起网络请求；还没有缓存结果时，卡片只显示 klibs.io 链接。
+- **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；仅在出现此前未提醒过的过期模块时通知，重复打开同一文件保持安静；失败保持安静且不留下状态。补全、诊断、inlay 提示、hover 信息卡与 quick fix 只读缓存。需要 `net:api.klibs.io`。
 
 ### CLI 新版本提醒与 wrapper 一键升级（插件自有功能）
 
