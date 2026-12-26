@@ -152,9 +152,10 @@ about newer CLI releases or rewrite existing wrapper scripts.
   gains focus), the plugin compares the project's pinned CLI version with the
   newest stable version on the distribution channel behind the existing
   optional `net:cache-redirector.jetbrains.com` grant. Results are cached in
-  `storage` for 24 hours; a fresh cache makes no request, and failures stay
-  quiet. Only a strictly newer stable version notifies (once per version per
-  plugin process); equal or older versions stay quiet.
+  `storage` for 24 hours; a fresh cache makes no request. If a check fails, a
+  warning shows a short reason once, and consecutive failures stay quiet until
+  a later check succeeds. Only a strictly newer stable version notifies (once
+  per version per plugin process); equal or older versions stay quiet.
 - **Notification and one-click upgrade**: the notification names the current
   and latest version and carries **Open release** (opens
   <https://github.com/JetBrains/kotlin-toolchain/releases>) and **Update
@@ -169,9 +170,10 @@ about newer CLI releases or rewrite existing wrapper scripts.
   current pinned version (`CLI 0.15.0`) or the available update (`⚠ 0.16.0`)
   and runs a forced refresh when clicked. **Kotlin Toolchain: Check CLI
   Update** also forces a refresh (bypassing the 24-hour cache) and always shows
-  a result; **Kotlin Toolchain: Update Wrapper Scripts** runs the upgrade
-  directly. Without the `net:cache-redirector.jetbrains.com` grant the check
-  stays quiet and the upgrade reports that it could not fetch the release.
+  a result, including a failure with a short reason; **Kotlin Toolchain:
+  Update Wrapper Scripts** runs the upgrade directly. Without the
+  `net:cache-redirector.jetbrains.com` grant the check reports the failure
+  reason and the upgrade reports that it could not fetch the release.
 
 ## Diagnostics & quick fixes
 

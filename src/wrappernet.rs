@@ -271,46 +271,94 @@ pub fn stamped_scripts(version: &str, sha256: &str) -> (String, String) {
 /// One bounded GET returning the UTF-8 body when the response is HTTP 200
 /// and within the size cap. `None` on any failure (capability denied,
 /// timeout, non-200, over-size).
+#[cfg(test)]
 pub fn fetch_text(
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
     url: &str,
     cap: usize,
 ) -> Option<String> {
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    fetch_text_result(&fallible, url, cap).ok()
+}
+
+/// Fallible variant of [`fetch_text`] that keeps a short failure reason for
+/// the CLI update check notification and log.
+pub fn fetch_text_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    url: &str,
+    cap: usize,
+) -> Result<String, String> {
     let body = fetch(url)?;
-    if body.is_empty() || body.len() > cap {
-        return None;
+    if body.is_empty() {
+        return Err("empty response".to_string());
     }
-    String::from_utf8(body).ok()
+    if body.len() > cap {
+        return Err(format!("response too large ({} bytes)", body.len()));
+    }
+    String::from_utf8(body).map_err(|_| "response is not valid UTF-8".to_string())
+}
+
+/// The default `net.fetch` transport (2 s bound), keeping the failure reason.
+/// Requires the `net:cache-redirector.jetbrains.com` capability.
+pub fn net_fetch_result(url: &str) -> Result<Vec<u8>, String> {
+    let mut req = openidea_plugin::HttpRequest::get(url);
+    req.timeout_ms = Some(FETCH_TIMEOUT_MS);
+    match host::fetch(&req) {
+        Ok(resp) if resp.status == 200 => Ok(resp.body),
+        Ok(resp) => Err(format!("HTTP {}", resp.status)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The default `net.fetch` transport (2 s bound). Requires the
 /// `net:cache-redirector.jetbrains.com` capability; a denial is just a
 /// fallback trigger.
 pub fn net_fetch(url: &str) -> Option<Vec<u8>> {
-    let mut req = openidea_plugin::HttpRequest::get(url);
-    req.timeout_ms = Some(FETCH_TIMEOUT_MS);
-    let resp = host::fetch(&req).ok()?;
-    (resp.status == 200).then_some(resp.body)
+    net_fetch_result(url).ok()
 }
 
 /// `fetchLatestVersion` equivalent: GET + parse + reduce. Injectable fetch
 /// keeps this testable without any network.
+#[cfg(test)]
 pub fn fetch_latest_version(fetch: &dyn Fn(&str) -> Option<Vec<u8>>, repo: &str) -> Option<String> {
-    let metadata = fetch_text(fetch, &metadata_url(repo), MAX_METADATA_BYTES)?;
-    latest_stable_version(&metadata).map(str::to_string)
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    fetch_latest_version_result(&fallible, repo).ok()
+}
+
+/// Fallible variant of [`fetch_latest_version`] keeping the failure reason.
+pub fn fetch_latest_version_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    repo: &str,
+) -> Result<String, String> {
+    let metadata = fetch_text_result(fetch, &metadata_url(repo), MAX_METADATA_BYTES)?;
+    latest_stable_version(&metadata)
+        .map(str::to_string)
+        .ok_or_else(|| "no stable version found in release metadata".to_string())
 }
 
 /// Both fetches: latest stable version + its dist sha256. All-or-nothing —
 /// a version without a verifiable sha would produce a wrapper the CLI
 /// bootstrap would refuse to run, so the pair must succeed together.
+#[cfg(test)]
 pub fn fetch_version_and_sha(
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
     repo: &str,
 ) -> Option<(String, String)> {
-    let version = fetch_latest_version(fetch, repo)?;
-    let sha = fetch_text(fetch, &sha_url(repo, &version), MAX_SHA_BODY_BYTES)?;
-    let sha = parse_sha256(&sha)?.to_string();
-    Some((version, sha))
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    fetch_version_and_sha_result(&fallible, repo).ok()
+}
+
+/// Fallible variant of [`fetch_version_and_sha`] keeping the failure reason.
+pub fn fetch_version_and_sha_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    repo: &str,
+) -> Result<(String, String), String> {
+    let version = fetch_latest_version_result(fetch, repo)?;
+    let sha = fetch_text_result(fetch, &sha_url(repo, &version), MAX_SHA_BODY_BYTES)?;
+    let sha = parse_sha256(&sha)
+        .ok_or_else(|| format!("invalid sha256 sidecar for {version}"))?
+        .to_string();
+    Ok((version, sha))
 }
 
 // -------------------------------------------------------------- storage ---
@@ -349,7 +397,7 @@ pub fn cached_latest_version() -> Option<String> {
 /// Session-level memoization: one successful fetch serves the whole plugin
 /// process lifetime (the plugin process is reclaimed when idle, which acts
 /// as the session TTL).
-type SessionCache = RefCell<Option<Option<(String, String)>>>;
+type SessionCache = RefCell<Option<Result<(String, String), String>>>;
 thread_local! {
     static SESSION_CACHE: SessionCache = const { RefCell::new(None) };
 }
@@ -376,37 +424,65 @@ pub fn cache_ttl_for_test() -> u64 {
 /// metadata-only GET. A fresh storage entry makes no network request at all;
 /// failures are silent and never touch the stored entry. `fetch` is
 /// injectable; pass [`net_fetch`] in production paths.
+#[cfg(test)]
 pub fn latest_version_cached_or_fetch(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    latest_version_cached_or_fetch_result(&fallible).ok()
+}
+
+/// Fallible variant of [`latest_version_cached_or_fetch`] keeping the
+/// failure reason.
+pub fn latest_version_cached_or_fetch_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
     if let Some(version) = cached_latest_version() {
-        return Some(version);
+        return Ok(version);
     }
-    let version = fetch_latest_version(fetch, distribution_repo_url())?;
+    let version = fetch_latest_version_result(fetch, distribution_repo_url())?;
     if let Some(now) = unix_ms() {
         let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
     }
     // A fresh version invalidates the session pair (its sha may differ).
     SESSION_CACHE.with(|cache| *cache.borrow_mut() = None);
-    Some(version)
+    Ok(version)
 }
 
 /// Forced refresh (bypasses the storage TTL and the session cache): runs the
 /// full metadata + sha chain, and only on success replaces both caches.
 /// Used by the manual CLI update check.
+#[cfg(test)]
 pub fn refresh_latest_version_and_sha(
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<(String, String)> {
-    let result = fetch_version_and_sha(fetch, distribution_repo_url())?;
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    refresh_latest_version_and_sha_result(&fallible).ok()
+}
+
+/// Fallible variant of [`refresh_latest_version_and_sha`] keeping the
+/// failure reason; a failed refresh leaves the previous caches untouched.
+pub fn refresh_latest_version_and_sha_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(String, String), String> {
+    let result = fetch_version_and_sha_result(fetch, distribution_repo_url())?;
     if let Some(now) = unix_ms() {
         let _ = host::storage::set(STORAGE_KEY, &format!("{}@{now}", result.0));
     }
-    SESSION_CACHE.with(|cache| *cache.borrow_mut() = Some(Some(result.clone())));
-    Some(result)
+    SESSION_CACHE.with(|cache| *cache.borrow_mut() = Some(Ok(result.clone())));
+    Ok(result)
 }
 
 /// Fetch + memoize (session cache first, then storage TTL, then network).
 /// Writes the storage entry only on a fully validated fetch. `fetch` is
 /// injectable; pass [`net_fetch`] in production paths.
 pub fn latest_version_and_sha(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<(String, String)> {
+    let fallible = |url: &str| fetch(url).ok_or_else(|| "network request failed".to_string());
+    latest_version_and_sha_result(&fallible).ok()
+}
+
+/// Fallible variant of [`latest_version_and_sha`] keeping the failure reason.
+pub fn latest_version_and_sha_result(
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(String, String), String> {
     SESSION_CACHE.with(|cache| {
         if let Some(hit) = cache.borrow().clone() {
             return hit;
@@ -417,18 +493,21 @@ pub fn latest_version_and_sha(fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option
         // the storage entry.
         let cached = cached_latest_version().and_then(|version| {
             let url = sha_url(distribution_repo_url(), &version);
-            fetch_text(fetch, &url, MAX_SHA_BODY_BYTES)
+            fetch_text_result(fetch, &url, MAX_SHA_BODY_BYTES)
+                .ok()
                 .and_then(|b| parse_sha256(&b).map(str::to_string))
                 .map(|sha| (version, sha))
         });
         let result = match cached {
-            Some(pair) => Some(pair),
-            None => fetch_version_and_sha(fetch, distribution_repo_url()).map(|(version, sha)| {
-                if let Some(now) = unix_ms() {
-                    let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
-                }
-                (version, sha)
-            }),
+            Some(pair) => Ok(pair),
+            None => fetch_version_and_sha_result(fetch, distribution_repo_url()).map(
+                |(version, sha)| {
+                    if let Some(now) = unix_ms() {
+                        let _ = host::storage::set(STORAGE_KEY, &format!("{version}@{now}"));
+                    }
+                    (version, sha)
+                },
+            ),
         };
         *cache.borrow_mut() = Some(result.clone());
         result

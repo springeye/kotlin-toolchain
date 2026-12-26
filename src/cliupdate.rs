@@ -8,9 +8,11 @@
 //! grant):
 //!
 //! - automatic check when a project's config file opens (or a restored tab
-//!   gains focus), backed by the existing 24 h storage TTL cache — failures
-//!   stay silent;
-//! - a manual command that forces a refresh (bypasses the TTL);
+//!   gains focus), backed by the existing 24 h storage TTL cache — a failure
+//!   notifies once with a short reason and stays quiet on consecutive
+//!   failures until a later check succeeds;
+//! - a manual command that forces a refresh (bypasses the TTL) and always
+//!   reports a result, including failures with a short reason;
 //! - a notification naming the current and latest version with an
 //!   **Open release** button (opens the real GitHub releases page) and an
 //!   **Update wrapper** button that rewrites the project's `kotlin.bat` /
@@ -75,6 +77,9 @@ pub struct NotifyState {
     checked_projects: BTreeSet<String>,
     /// Latest versions already reminded by a notification (manual or auto).
     notified_versions: BTreeSet<String>,
+    /// True after an automatic failure was notified; cleared by the next
+    /// successful check so consecutive failures notify only once.
+    auto_failure_notified: bool,
 }
 
 impl NotifyState {
@@ -99,6 +104,22 @@ impl NotifyState {
     /// check does not repeat it.
     pub fn record_notified(&mut self, latest: &str) {
         self.notified_versions.insert(latest.to_string());
+    }
+
+    /// Automatic channel failure dedupe: true only for the first failure of a
+    /// consecutive failure run.
+    pub fn should_notify_auto_failure(&mut self) -> bool {
+        if self.auto_failure_notified {
+            false
+        } else {
+            self.auto_failure_notified = true;
+            true
+        }
+    }
+
+    /// Any successful check resets the automatic failure dedupe.
+    pub fn record_check_success(&mut self) {
+        self.auto_failure_notified = false;
     }
 }
 
@@ -163,6 +184,11 @@ pub fn available_body(current: &str, latest: &str) -> String {
 /// Notification body when the project already uses the latest release.
 pub fn up_to_date_body(current: &str) -> String {
     format!("Kotlin Toolchain CLI is up to date ({current}).")
+}
+
+/// Notification body when a check could not reach the distribution channel.
+pub fn check_failed_body(reason: &str) -> String {
+    format!("CLI update check failed: {reason}. Click the CLI status bar item to try again.")
 }
 
 /// Confirmation body for the wrapper rewrite: lists old → new and both files
@@ -274,22 +300,24 @@ fn notify_available(project: &Project, root: &str, current: &str, latest: &str) 
 
 // ------------------------------------------------------------- checking ----
 
-fn auto_latest() -> Option<String> {
+fn auto_latest() -> Result<String, String> {
     if let Some(version) = wrappernet::cached_latest_version() {
-        return Some(version);
+        return Ok(version);
     }
     let _task = host::begin_task(TASK_TITLE, false);
-    wrappernet::latest_version_cached_or_fetch(&wrappernet::net_fetch)
+    wrappernet::latest_version_cached_or_fetch_result(&wrappernet::net_fetch_result)
 }
 
-fn forced_latest() -> Option<String> {
+fn forced_latest() -> Result<String, String> {
     let _task = host::begin_task(TASK_TITLE, true);
-    wrappernet::refresh_latest_version_and_sha(&wrappernet::net_fetch).map(|(version, _)| version)
+    wrappernet::refresh_latest_version_and_sha_result(&wrappernet::net_fetch_result)
+        .map(|(version, _)| version)
 }
 
 /// Automatic check on project open: uses the 24 h storage cache (no request
 /// when fresh), updates the status bar, and notifies only for a newer release
-/// not reminded in this process. Every failure is silent.
+/// not reminded in this process. A failed check notifies once with a short
+/// reason; consecutive failures stay quiet until a later check succeeds.
 pub fn auto_check_project(project: &Project, state: &mut NotifyState) {
     let Ok(root) = project.root() else {
         return;
@@ -297,14 +325,31 @@ pub fn auto_check_project(project: &Project, state: &mut NotifyState) {
     let root = normalize_root(&root);
     let read = |p: &str| project.read_file(p).ok();
     let current = current_version(&root, &read);
-    let latest = auto_latest();
-    let available = latest
-        .as_deref()
-        .filter(|latest| update_available(&current, latest));
+    let latest = match auto_latest() {
+        Ok(latest) => {
+            state.record_check_success();
+            latest
+        }
+        Err(reason) => {
+            publish_status(Some(&current), None);
+            eprintln!("[kc-cliupdate] auto check failed root={root} current={current}: {reason}");
+            if state.should_notify_auto_failure() {
+                let body = check_failed_body(&reason);
+                notify_in_project(
+                    project,
+                    NotificationLevel::Warning,
+                    NOTIFICATION_TITLE,
+                    &body,
+                    &[],
+                );
+            }
+            return;
+        }
+    };
+    let available = Some(latest.as_str()).filter(|latest| update_available(&current, latest));
     publish_status(Some(&current), available);
     eprintln!(
-        "[kc-cliupdate] auto check root={root} current={current} latest={} available={}",
-        latest.as_deref().unwrap_or("?"),
+        "[kc-cliupdate] auto check root={root} current={current} latest={latest} available={}",
         available.is_some()
     );
     let Some(latest) = available else {
@@ -318,7 +363,8 @@ pub fn auto_check_project(project: &Project, state: &mut NotifyState) {
 
 /// `kt-check-cli-update`: forced refresh (bypasses the TTL). An
 /// `open-release` argument opens the releases page instead (notification
-/// button). Manual checks always notify the result; failures stay silent.
+/// button). Manual checks always notify the result, including failures with
+/// a short reason.
 pub fn check_command(
     ctx: &Invocation,
     arg: Option<&str>,
@@ -335,10 +381,22 @@ pub fn check_command(
     let root = normalize_root(&project.root()?);
     let read = |p: &str| project.read_file(p).ok();
     let current = current_version(&root, &read);
-    let Some(latest) = forced_latest() else {
-        eprintln!("[kc-cliupdate] manual check failed silently root={root}");
-        return Ok(None);
+    let latest = match forced_latest() {
+        Ok(latest) => latest,
+        Err(reason) => {
+            eprintln!("[kc-cliupdate] manual check failed root={root}: {reason}");
+            let body = check_failed_body(&reason);
+            notify_in_project(
+                &project,
+                NotificationLevel::Warning,
+                NOTIFICATION_TITLE,
+                &body,
+                &[],
+            );
+            return Ok(Some(body));
+        }
     };
+    state.record_check_success();
     if update_available(&current, &latest) {
         publish_status(Some(&current), Some(&latest));
         state.record_notified(&latest);
@@ -439,20 +497,25 @@ pub fn update_wrapper_command(
         }
     }
     let current = current_version(&root, &read);
-    let Some((version, sha256)) = wrappernet::latest_version_and_sha(&wrappernet::net_fetch) else {
-        let message = "Could not fetch the latest Kotlin Toolchain CLI release from the \
-                       distribution channel (check the network or grant the optional \
-                       net:cache-redirector.jetbrains.com permission)";
-        eprintln!("[kc-cliupdate] update wrapper: {message}");
-        notify_in_project(
-            &project,
-            NotificationLevel::Warning,
-            NOTIFICATION_TITLE,
-            message,
-            &[],
-        );
-        return Ok(None);
-    };
+    let (version, sha256) =
+        match wrappernet::latest_version_and_sha_result(&wrappernet::net_fetch_result) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                let message = format!(
+                    "CLI update check failed: {reason}. Check the network or grant the optional \
+                     net:cache-redirector.jetbrains.com permission, then try again."
+                );
+                eprintln!("[kc-cliupdate] update wrapper: {message}");
+                notify_in_project(
+                    &project,
+                    NotificationLevel::Warning,
+                    NOTIFICATION_TITLE,
+                    &message,
+                    &[],
+                );
+                return Ok(None);
+            }
+        };
     if !update_available(&current, &version) {
         publish_status(Some(&current), None);
         let message = up_to_date_body(&current);
@@ -648,6 +711,10 @@ mod tests {
         assert!(confirm.contains("kotlin"), "{confirm}");
         assert!(confirm.contains("git"), "{confirm}");
         assert!(confirm.contains("Cancel"), "{confirm}");
+        let failed = check_failed_body("HTTP 503");
+        assert!(failed.contains("CLI update check failed"), "{failed}");
+        assert!(failed.contains("HTTP 503"), "{failed}");
+        assert!(failed.contains("try again"), "{failed}");
     }
 
     #[test]
@@ -739,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_check_is_silent_when_up_to_date_or_failing() {
+    fn auto_check_is_silent_when_up_to_date() {
         let sha = test_sha();
         let mock = wrapper_mock("0.15.0", &sha);
         let project = mock.invocation().project().expect("project");
@@ -752,8 +819,10 @@ mod tests {
                 .map(|i| i.text.as_str()),
             Some("CLI 0.15.0")
         );
+    }
 
-        // Network failure: silent, no notification, status shows current CLI.
+    #[test]
+    fn auto_check_failure_notifies_once_and_resets_after_success() {
         let mock = MockHost::install().with_capabilities(&[
             "project.read",
             "storage",
@@ -761,18 +830,72 @@ mod tests {
         ]);
         mock.set_project_root(Some("/proj"));
         mock.add_file("/proj/kotlin.bat", crate::wrapper::WRAPPER_BAT_TEXT);
-        mock.on_fetch(|_req| Err(openidea_plugin::Error::Failed("offline".into())));
+        let offline = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = offline.clone();
+        mock.on_fetch(move |req: &openidea_plugin::HttpRequest| {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(openidea_plugin::Error::Failed("offline".into()));
+            }
+            if req.url == META_URL {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: meta_with(&["0.15.0"]).into_bytes(),
+                })
+            } else {
+                Err(openidea_plugin::Error::Failed("unexpected request".into()))
+            }
+        });
         wrappernet::reset_session_cache();
         completion::reset_cli_version_cache();
         let project = mock.invocation().project().expect("project");
-        auto_check_project(&project, &mut NotifyState::default());
-        assert!(mock.project_notifications().is_empty());
-        assert!(mock.notifications().is_empty());
+        let mut state = NotifyState::default();
+
+        auto_check_project(&project, &mut state);
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1, "first failure notifies");
+        assert_eq!(notes[0].1.notification.level, NotificationLevel::Warning);
+        let body = &notes[0].1.notification.body;
+        assert!(body.contains("CLI update check failed"), "{body}");
+        assert!(body.contains("offline"), "{body}");
+        assert!(body.to_lowercase().contains("try again"), "{body}");
         assert_eq!(
             mock.status_items()
                 .get(STATUS_ITEM_ID)
                 .map(|i| i.text.as_str()),
             Some("CLI 0.15.0")
+        );
+
+        auto_check_project(&project, &mut state);
+        assert_eq!(
+            mock.project_notifications().len(),
+            1,
+            "consecutive failures are deduped"
+        );
+
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        auto_check_project(&project, &mut state);
+        assert_eq!(
+            mock.project_notifications().len(),
+            1,
+            "a successful up-to-date check stays silent"
+        );
+
+        // Expire the storage cache so the next call hits the network again.
+        wrappernet::put_cached_version_for_test("0.15.0", 0);
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        auto_check_project(&project, &mut state);
+        assert_eq!(
+            mock.project_notifications().len(),
+            2,
+            "failure after a success notifies again"
+        );
+        assert!(
+            mock.project_notifications()[1]
+                .1
+                .notification
+                .body
+                .contains("offline")
         );
     }
 
@@ -812,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_check_up_to_date_notifies_and_failure_is_silent() {
+    fn manual_check_notifies_up_to_date_and_every_failure_with_reason() {
         let sha = test_sha();
         let mock = wrapper_mock("0.15.0", &sha);
         let mut state = NotifyState::default();
@@ -841,11 +964,19 @@ mod tests {
         mock.on_fetch(|_req| Err(openidea_plugin::Error::Failed("offline".into())));
         wrappernet::reset_session_cache();
         completion::reset_cli_version_cache();
-        let result = check_command(&mock.invocation(), None, &mut NotifyState::default())
-            .expect("command ok");
-        assert!(result.is_none());
-        assert!(mock.project_notifications().is_empty());
-        assert!(mock.notifications().is_empty());
+        let mut state = NotifyState::default();
+        let result = check_command(&mock.invocation(), None, &mut state).expect("command ok");
+        let body = result.expect("failure message");
+        assert!(body.contains("CLI update check failed"), "{body}");
+        assert!(body.contains("offline"), "{body}");
+        assert!(body.to_lowercase().contains("try again"), "{body}");
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].1.notification.level, NotificationLevel::Warning);
+        assert_eq!(notes[0].1.notification.body, body);
+        // Every manual failure notifies (no dedupe on the manual channel).
+        check_command(&mock.invocation(), None, &mut state).expect("command ok");
+        assert_eq!(mock.project_notifications().len(), 2);
     }
 
     #[test]
@@ -943,6 +1074,41 @@ mod tests {
         let notes = mock.project_notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].1.notification.level, NotificationLevel::Warning);
+    }
+
+    #[test]
+    fn update_wrapper_failure_notifies_with_reason_and_writes_nothing() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:cache-redirector.jetbrains.com",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/kotlin.bat", crate::wrapper::WRAPPER_BAT_TEXT);
+        mock.add_file("/proj/kotlin", crate::wrapper::WRAPPER_SH_TEXT);
+        mock.on_fetch(|_req| Err(openidea_plugin::Error::Failed("offline".into())));
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
+        let result =
+            update_wrapper_command(&mock.invocation(), Some("project:/proj")).expect("command ok");
+        assert!(result.is_none());
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/kotlin.bat").expect("read bat"),
+            crate::wrapper::WRAPPER_BAT_TEXT
+        );
+        assert_eq!(
+            project.read_file("/proj/kotlin").expect("read sh"),
+            crate::wrapper::WRAPPER_SH_TEXT
+        );
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].1.notification.level, NotificationLevel::Warning);
+        let body = &notes[0].1.notification.body;
+        assert!(body.contains("CLI update check failed"), "{body}");
+        assert!(body.contains("offline"), "{body}");
+        assert!(body.to_lowercase().contains("try again"), "{body}");
     }
 
     #[test]
