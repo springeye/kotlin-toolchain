@@ -855,6 +855,201 @@ pub fn toml_refs(text: &str) -> Vec<VersionRef> {
         .collect()
 }
 
+/// One string field of a `[libraries]` entry: decoded value plus the UTF-16
+/// column span of the text inside its quotes.
+#[derive(Clone)]
+struct LibraryToken {
+    value: String,
+    line: u32,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Default)]
+struct LibraryHoverFields {
+    module: Option<LibraryToken>,
+    group: Option<LibraryToken>,
+    name: Option<LibraryToken>,
+    version_ref: Option<String>,
+    version_literal: Option<String>,
+}
+
+fn toml_string_token(line: &str, line_idx: u32, abs: usize, raw: &str) -> Option<LibraryToken> {
+    let (value, inner_start, inner_end, _) = parse_toml_string_span(raw)?;
+    Some(LibraryToken {
+        value,
+        line: line_idx,
+        start: utf16_col(line, abs + inner_start),
+        end: utf16_col(line, abs + inner_end),
+    })
+}
+
+impl LibraryHoverFields {
+    /// `raw` is the trimmed value slice; `abs` is its byte offset in `line`.
+    fn apply(&mut self, line: &str, line_idx: u32, key: &str, raw: &str, abs: usize) {
+        match toml_key_name(key).as_str() {
+            "module" => {
+                if let Some(t) = toml_string_token(line, line_idx, abs, raw) {
+                    self.module = Some(t);
+                }
+            }
+            "group" => {
+                if let Some(t) = toml_string_token(line, line_idx, abs, raw) {
+                    self.group = Some(t);
+                }
+            }
+            "name" => {
+                if let Some(t) = toml_string_token(line, line_idx, abs, raw) {
+                    self.name = Some(t);
+                }
+            }
+            "version.ref" => {
+                if let Some(t) = toml_string_token(line, line_idx, abs, raw) {
+                    self.version_ref = Some(t.value);
+                }
+            }
+            "version" => {
+                if raw.starts_with('{') {
+                    if let Some(r) = version_ref_value(raw) {
+                        self.version_ref = Some(r);
+                    }
+                } else if let Some(t) = toml_string_token(line, line_idx, abs, raw) {
+                    self.version_literal = Some(t.value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flush_library_hover_refs(
+    alias: &str,
+    fields: LibraryHoverFields,
+    versions: &[RawTomlVersion],
+    out: &mut Vec<VersionRef>,
+) {
+    let (module, tokens): (String, Vec<(u32, u32, u32)>) = if let Some(t) = fields.module {
+        let Some(module) = library_module_gav(&t.value) else {
+            return;
+        };
+        (module, vec![(t.line, t.start, t.end)])
+    } else if let (Some(g), Some(n)) = (fields.group, fields.name) {
+        let Some(module) = library_module_gav(&format!("{}:{}", g.value, n.value)) else {
+            return;
+        };
+        (
+            module,
+            vec![(g.line, g.start, g.end), (n.line, n.start, n.end)],
+        )
+    } else {
+        return;
+    };
+    let current = fields
+        .version_ref
+        .and_then(|key| {
+            versions
+                .iter()
+                .find(|v| v.key == key)
+                .map(|v| v.current.clone())
+        })
+        .or(fields.version_literal)
+        .unwrap_or_default();
+    for (line, start, end) in tokens {
+        out.push(VersionRef {
+            label: alias.to_string(),
+            module: Some(module.clone()),
+            current: current.clone(),
+            line,
+            version_start: start,
+            version_end: end,
+            hint_col: end,
+            catalog: None,
+        });
+    }
+}
+
+/// Hover spans for the `[libraries]` entries of `libs.versions.toml`: one
+/// `VersionRef` per module coordinate token (`module = "group:artifact"`, or
+/// the `group` / `name` values), carrying the version from `version.ref` /
+/// `[versions]` or a literal `version` value when present. Used only by the
+/// dependency hover card, so the outdated checks keep their existing
+/// `[versions]`-only view.
+pub fn toml_library_hover_refs(text: &str) -> Vec<VersionRef> {
+    let versions = toml_version_entries(text);
+    let mut out = Vec::new();
+    let mut section = String::new();
+    let mut table_alias: Option<String> = None;
+    let mut table_fields: Option<LibraryHoverFields> = None;
+    for (i, line) in text.lines().enumerate() {
+        let line_idx = i as u32;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if let (Some(alias), Some(fields)) = (table_alias.take(), table_fields.take()) {
+                flush_library_hover_refs(&alias, fields, &versions, &mut out);
+            }
+            section.clear();
+            if let Some(end) = trimmed.find(']') {
+                let inner = trimmed[1..end].trim();
+                section = inner.to_string();
+                if let Some(rest) = inner.strip_prefix("libraries.") {
+                    let alias = toml_key_name(rest);
+                    if !alias.is_empty() {
+                        table_alias = Some(alias);
+                        table_fields = Some(LibraryHoverFields::default());
+                    }
+                }
+            }
+            continue;
+        }
+        let trim_lead = line.len() - line.trim_start().len();
+        if section == "libraries" {
+            let Some(eq) = trimmed.find('=') else {
+                continue;
+            };
+            let alias = toml_key_name(&trimmed[..eq]);
+            if alias.is_empty() {
+                continue;
+            }
+            let after = &trimmed[eq + 1..];
+            let value = after.trim();
+            let lead = after.len() - after.trim_start().len();
+            let value_abs = trim_lead + eq + 1 + lead;
+            let Some(inner) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                continue;
+            };
+            let inner_abs = value_abs + 1;
+            let mut fields = LibraryHoverFields::default();
+            let mut offset = 0usize;
+            for part in inner.split(',') {
+                if let Some((k, v)) = part.split_once('=') {
+                    let v_lead = v.len() - v.trim_start().len();
+                    let v_abs = inner_abs + offset + k.len() + 1 + v_lead;
+                    fields.apply(line, line_idx, k, v.trim(), v_abs);
+                }
+                offset += part.len() + 1;
+            }
+            flush_library_hover_refs(&alias, fields, &versions, &mut out);
+        } else if section.starts_with("libraries.") {
+            let Some(eq) = trimmed.find('=') else {
+                continue;
+            };
+            let after = &trimmed[eq + 1..];
+            let lead = after.len() - after.trim_start().len();
+            let value_abs = trim_lead + eq + 1 + lead;
+            if let Some(fields) = table_fields.as_mut() {
+                fields.apply(line, line_idx, &trimmed[..eq], after.trim(), value_abs);
+            }
+        }
+    }
+    if let (Some(alias), Some(fields)) = (table_alias.take(), table_fields.take()) {
+        flush_library_hover_refs(&alias, fields, &versions, &mut out);
+    }
+    out
+}
+
 /// Extracts version references for a config file kind (literal GAVs only for
 /// `module.yaml`; catalog references need a project context, see
 /// [`extract_refs_for_path`]).
@@ -2045,6 +2240,50 @@ mod tests {
     }
 
     #[test]
+    fn toml_library_hover_refs_cover_inline_and_subtable_coordinates() {
+        let text = "[versions]\nokio = \"3.9.0\"\n\n[libraries]\nokio = { module = \"com.squareup.okio:okio\", version.ref = \"okio\" }\ngroup-lib = { group = \"g\", name = \"n\", version = \"1.2.0\" }\nother = { module = \"a:b\", version.ref = \"missing\" }\n\n[libraries.sub]\nmodule = \"com.example:sub\"\nversion.ref = \"okio\"\n";
+        let refs = toml_library_hover_refs(text);
+        assert_eq!(refs.len(), 5, "{refs:?}");
+        // Inline module coordinate token (inside quotes).
+        assert_eq!(refs[0].line, 4);
+        assert_eq!(refs[0].module.as_deref(), Some("com.squareup.okio:okio"));
+        assert_eq!(refs[0].current, "3.9.0");
+        let line = text.lines().nth(4).unwrap();
+        let start = line.find("com.squareup.okio:okio").unwrap();
+        let start_col = line[..start].encode_utf16().count() as u32;
+        assert_eq!(refs[0].version_start, start_col);
+        assert_eq!(
+            refs[0].version_end,
+            start_col + "com.squareup.okio:okio".len() as u32
+        );
+        // group / name form yields one hover span per value.
+        assert_eq!(refs[1].line, 5);
+        assert_eq!(refs[1].module.as_deref(), Some("g:n"));
+        assert_eq!(refs[1].current, "1.2.0");
+        assert_eq!(refs[2].line, 5);
+        assert_eq!(refs[2].module.as_deref(), Some("g:n"));
+        let line5 = text.lines().nth(5).unwrap();
+        let g = line5.find("\"g\"").unwrap() + 1;
+        let n = line5.find("\"n\"").unwrap() + 1;
+        assert_eq!(refs[1].version_start, g as u32);
+        assert_eq!(refs[2].version_start, n as u32);
+        // Unresolved version.ref still gives the module token (no version).
+        assert_eq!(refs[3].line, 6);
+        assert_eq!(refs[3].module.as_deref(), Some("a:b"));
+        assert_eq!(refs[3].current, "");
+        // `[libraries.<name>]` sub-table module line resolves through `[versions]`.
+        assert_eq!(refs[4].line, 9);
+        assert_eq!(refs[4].module.as_deref(), Some("com.example:sub"));
+        assert_eq!(refs[4].current, "3.9.0");
+        let line9 = text.lines().nth(9).unwrap();
+        let m = line9.find("com.example:sub").unwrap();
+        assert_eq!(
+            refs[4].version_start,
+            line9[..m].encode_utf16().count() as u32
+        );
+    }
+
+    #[test]
     fn toml_refs_resolve_inline_libraries_in_same_file() {
         let text = "[versions]\nktor = \"3.2.5\"\nq = '1.0.0'\n\n[libraries]\nktor-core = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\nq-lib = { group = \"g\", name = \"n\", version = { ref = \"q\" } }\n\n[libraries.table]\nmodule = \"com.example:table\"\nversion.ref = \"q\"\n";
         let refs = toml_refs(text);
@@ -2767,14 +3006,14 @@ mod tests {
             2,
             "editor context menu entries for module.yaml and libs.versions.toml"
         );
-        // The toml provider now offers inlay hints alongside code actions.
+        // The toml provider offers inlay hints, hover cards and code actions.
         let toml_provider = manifest
             .split("[[contributes.providers]]")
             .find(|block| block.contains("languages = [\"toml\"]"))
             .expect("toml provider block");
         assert!(
-            toml_provider.contains("kinds = [\"code-actions\", \"inlay-hints\"]"),
-            "toml provider must declare inlay-hints: {toml_provider}"
+            toml_provider.contains("\"inlay-hints\"") && toml_provider.contains("\"hover\""),
+            "toml provider must declare inlay-hints and hover: {toml_provider}"
         );
     }
 

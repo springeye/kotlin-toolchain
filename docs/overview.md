@@ -31,6 +31,9 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
   a background check on project open (24-hour cache), a notification with
   **Open release** and **Update wrapper** buttons that rewrite `kotlin.bat` /
   `kotlin` with the new version pin and sha256, and a **CLI** status bar item.
+- **Dependency info on hover** — a plugin-only info card on dependency
+  coordinates in `module.yaml` and `libs.versions.toml` with the newest stable
+  version, release date and a klibs.io link from the saved check results.
 - **No telemetry** — network requests are read-only and run only when you
   explicitly trigger the wrapper version fetch, the klibs.io search, or a
   dependency update check, plus the CLI update check on project open (24-hour
@@ -51,7 +54,8 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 ### Hover & inlay hints
 
 - **Hover documentation** — schema KDoc for keys, parsed
-  `group:artifact:version` for catalog references.
+  `group:artifact:version` for catalog references, and a dependency info card
+  on dependency coordinates (see below).
 - **Inlay hints** — resolved `group:artifact:version` for catalog references
   and product platform expansion; `/* 1.0 → 1.1 */` version-upgrade arrows
   when the versions catalog declares a newer version of the same artifact;
@@ -135,13 +139,21 @@ Kotlin Toolchain CLI checks for newer library releases.
   outdated modules, or an "all dependencies are up to date" confirmation when
   nothing is outdated. The count includes catalog references in `module.yaml`
   (deduplicated by module in the notification text).
+- **Dependency info on hover**: hovering a dependency coordinate shows a
+  small info card with the newest stable version and its release date from the
+  saved check results, plus an **Open on klibs.io** link. It covers literal
+  `group:artifact:version` entries and `$libs.…` / `$catalog.…` references in
+  `module.yaml`, and `[libraries]` / `[versions]` entries in
+  `libs.versions.toml`. Hovering only reads the saved cache and never makes a
+  network request; when nothing is cached yet, the card shows just the
+  klibs.io link.
 - **Cache and network**: comparison results are cached in `storage` for 24
   hours. Opening, focusing or saving a config file checks only missing or
   expired entries, one request at a time, in a background task; it notifies
   only when a module not yet reminded appears, so reopening the same file
   stays quiet. Failures are silent and leave no state behind. Completion,
-  diagnostics, inlay hints and quick fixes only read the cache. Needs
-  `net:api.klibs.io`.
+  diagnostics, inlay hints, hover cards and quick fixes only read the cache.
+  Needs `net:api.klibs.io`.
 
 ### CLI release update check and wrapper upgrade (plugin-only)
 

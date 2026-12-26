@@ -633,9 +633,10 @@ languages = ["yaml"]
 # klibs.io dependency insertion code action on libs.versions.toml
 # (plugin-only feature, no official counterpart) plus outdated `[versions]`
 # inline hints and one-click upgrade actions (src/outdated.rs). The handlers
-# filter to libs.versions.toml.
+# filter to libs.versions.toml. Hover shows the cached dependency info card
+# for `[libraries]` / `[versions]` coordinates (Batch 5).
 [[contributes.providers]]
-kinds = ["code-actions", "inlay-hints"]
+kinds = ["code-actions", "inlay-hints", "hover"]
 languages = ["toml"]
 
 # Diagnostics for YAML files.

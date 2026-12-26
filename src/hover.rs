@@ -20,6 +20,8 @@
 //! 仍不在任何可 hover 位置（空行 / 注释 / 列表项 / 未知键）时返回 None，
 //! 不弹空卡片（Review Focus 4）。
 
+use crate::klibs::KLIBS_HOME_URL;
+use crate::outdated::{self, UpdateInfo};
 use crate::schema_data::{self, Kind, Since};
 use openidea_plugin::hover::Hover;
 use openidea_plugin::{Position, Range};
@@ -226,6 +228,163 @@ fn value_hover_markdown(key: &str, value: &str, values: &[&str]) -> String {
     out
 }
 
+// ------------------------------------------- dependency info card (Batch 5) ---
+
+/// Format Unix milliseconds as a UTC date (`YYYY-MM-DD`).
+pub(crate) fn format_release_date(millis: i64) -> String {
+    let days = millis.div_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Days since 1970-01-01 to (year, month, day), UTC (Howard Hinnant's
+/// `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}
+
+/// Details of a dependency hover card: latest stable version and release date
+/// from the saved update cache, plus the klibs.io link. A missing cache entry
+/// (or one without a stable release) leaves only the link — hover never makes
+/// a network request.
+pub(crate) fn dep_details_markdown(info: Option<&UpdateInfo>) -> String {
+    let mut out = String::new();
+    if let Some(info) = info
+        && let Some(latest) = info.latest_stable.as_deref()
+    {
+        out.push_str(&format!("Latest stable: **{latest}**"));
+        if let Some(ms) = info.released_at_millis {
+            out.push_str(&format!(" (released {})", format_release_date(ms)));
+        }
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("[Open on klibs.io]({KLIBS_HOME_URL})\n"));
+    out
+}
+
+/// Standalone dependency hover card: the coordinate heading plus the cached
+/// details (or just the klibs.io link when nothing is cached).
+pub(crate) fn dep_card_markdown(title: &str, info: Option<&UpdateInfo>) -> String {
+    format!("### `{title}`\n\n{}", dep_details_markdown(info))
+}
+
+/// `group:artifact` part of a `group:artifact[:version]` coordinate.
+pub(crate) fn module_of_gav(gav: &str) -> Option<String> {
+    let mut segs = gav.split(':');
+    let group = segs.next()?.trim();
+    let artifact = segs.next()?.trim();
+    if group.is_empty() || artifact.is_empty() {
+        return None;
+    }
+    Some(format!("{group}:{artifact}"))
+}
+
+/// UTF-16 column slice of `line` (clamped to char boundaries).
+fn utf16_slice(line: &str, start: u32, end: u32) -> Option<&str> {
+    let start = byte_at(line, start);
+    let end = byte_at(line, end);
+    line.get(start..end)
+}
+
+/// `module.yaml` dependency hover: literal `group:artifact:version` entries
+/// (pure text, no project reads) and `$libs.` / `$catalog.` references
+/// resolved through the project's `libs.versions.toml`. Reads only the saved
+/// update cache; returns `None` when the cursor is not on a dependency token.
+pub(crate) fn dep_hover_yaml_at(
+    path: &str,
+    text: &str,
+    at: Position,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<Hover> {
+    if let Some((r, start, end)) = literal_gav_at(text, at) {
+        let cache = outdated::load_cache();
+        let info = r.module.as_deref().and_then(|m| cache.get(m));
+        let range = Range::new(Position::new(r.line, start), Position::new(r.line, end));
+        return Some(Hover::new(dep_card_markdown(&r.label, info)).range(range));
+    }
+    // Catalog references need the project catalog: only look them up when
+    // the cursor is actually on a `$libs.` / `$catalog.` token.
+    crate::kotlinnav::catalog_key_at(text, at)?;
+    let refs = outdated::module_catalog_refs(path, text, read);
+    for r in &refs {
+        let (start, end) = (r.version_start, r.version_end);
+        if r.line != at.line || at.character < start || at.character > end {
+            continue;
+        }
+        let Some(module) = r.module.as_deref() else {
+            continue;
+        };
+        let line = text.lines().nth(at.line as usize)?;
+        let ref_text = utf16_slice(line, start, end)?;
+        let cache = outdated::load_cache();
+        let info = cache.get(module);
+        let md = format!(
+            "### `{ref_text}`\n\nCatalog entry: `{module}:{}`\n\n{}",
+            r.current,
+            dep_details_markdown(info)
+        );
+        let range = Range::new(Position::new(r.line, start), Position::new(r.line, end));
+        return Some(Hover::new(md).range(range));
+    }
+    None
+}
+
+/// Literal `group:artifact:version` dependency token under the cursor, with
+/// the UTF-16 span of the whole coordinate (inside quotes when quoted).
+fn literal_gav_at(text: &str, at: Position) -> Option<(outdated::VersionRef, u32, u32)> {
+    for r in outdated::module_refs(text) {
+        let Some(module) = r.module.as_deref() else {
+            continue;
+        };
+        let prefix_cols = format!("{module}:").encode_utf16().count() as u32;
+        let Some(start) = r.version_start.checked_sub(prefix_cols) else {
+            continue;
+        };
+        let end = r.version_end;
+        if r.line == at.line && at.character >= start && at.character <= end {
+            return Some((r, start, end));
+        }
+    }
+    None
+}
+
+/// `libs.versions.toml` dependency hover: `[versions]` entries and
+/// `[libraries]` module coordinate tokens. Reads only the saved update cache;
+/// returns `None` when the cursor is not on a dependency token.
+pub(crate) fn dep_hover_toml_at(text: &str, at: Position) -> Option<Hover> {
+    let mut refs = outdated::toml_refs(text);
+    refs.extend(outdated::toml_library_hover_refs(text));
+    let r = refs.iter().find(|r| {
+        r.line == at.line
+            && at.character >= r.version_start
+            && at.character <= r.version_end
+            && r.module.is_some()
+    })?;
+    let module = r.module.as_deref()?;
+    let cache = outdated::load_cache();
+    let info = cache.get(module);
+    let title = if r.current.is_empty() {
+        module.to_string()
+    } else {
+        format!("{module}:{}", r.current)
+    };
+    let range = Range::new(
+        Position::new(r.line, r.version_start),
+        Position::new(r.line, r.version_end),
+    );
+    Some(Hover::new(dep_card_markdown(&title, info)).range(range))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +512,53 @@ mod tests {
             "{}",
             hover.markdown
         );
+    }
+
+    #[test]
+    fn release_date_formats_unix_millis_as_utc_date() {
+        assert_eq!(format_release_date(0), "1970-01-01");
+        assert_eq!(format_release_date(1_797_724_800_000), "2026-12-20");
+        assert_eq!(format_release_date(1_741_305_600_000), "2025-03-07");
+    }
+
+    #[test]
+    fn dep_details_use_cache_and_fall_back_to_link_only() {
+        let info = UpdateInfo {
+            latest_stable: Some("3.19.0".into()),
+            released_at_millis: Some(1_797_724_800_000),
+            checked_at_ms: 1,
+        };
+        let md = dep_details_markdown(Some(&info));
+        assert!(md.contains("Latest stable: **3.19.0**"), "{md}");
+        assert!(md.contains("(released 2026-12-20)"), "{md}");
+        assert!(
+            md.contains(&format!("[Open on klibs.io]({KLIBS_HOME_URL})")),
+            "{md}"
+        );
+        // Missing cache entry: only the static link stays.
+        let fallback = dep_details_markdown(None);
+        assert!(!fallback.contains("Latest stable"), "{fallback}");
+        assert!(
+            fallback.contains(&format!("[Open on klibs.io]({KLIBS_HOME_URL})")),
+            "{fallback}"
+        );
+        // Cache entry without a stable release: same link-only fallback.
+        let no_stable = UpdateInfo {
+            latest_stable: None,
+            released_at_millis: None,
+            checked_at_ms: 1,
+        };
+        assert_eq!(dep_details_markdown(Some(&no_stable)), fallback);
+        assert!(dep_card_markdown("g:a:1.0", Some(&info)).starts_with("### `g:a:1.0`\n\n"));
+    }
+
+    #[test]
+    fn module_of_gav_keeps_group_and_artifact() {
+        assert_eq!(
+            module_of_gav("io.ktor:ktor-client-core:3.2.5").as_deref(),
+            Some("io.ktor:ktor-client-core")
+        );
+        assert_eq!(module_of_gav("g:a").as_deref(), Some("g:a"));
+        assert_eq!(module_of_gav("only-one"), None);
     }
 }
