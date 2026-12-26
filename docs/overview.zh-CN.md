@@ -70,6 +70,14 @@
 - **Quick fix**：最近键 rename、product 修复、bad-dependency 修复。
 - **官方重构面**：catalog ↔ Maven 坐标互转（提取/内联）、模板重构（段移入已 apply 的模板；模板段/元素内联到全部引用模块）、悬空 `apply` 引用修复。
 
+## 提交前检查
+
+- **入口**：提交窗口的 **Commit Options**（提交按钮旁的齿轮）里列出 **Kotlin Toolchain: kotlin check**，默认勾选。
+- **运行内容**：在 Kotlin Toolchain 工程（根目录有 `project.yaml` 或 `module.yaml`）里提交时，插件在可取消的后台任务中对整个工程运行 `kotlin check` 并流式读取输出；在其他工程里检查直接通过，不启动 CLI。
+- **结果展示**：检查通过时不显示任何内容。检查失败时，提交面板列出 CLI 的错误；盒式诊断与 `path:line:col` 行会变成带位置的条目，附上能打开对应文件与行号的链接；无法识别位置的输出则回退为退出码加上末尾几行输出。检查被取消或运行超过 10 分钟会写明原因；无法启动或无法读取输出时显示「The check could not run」并说明原因。
+- **提交行为**：检查发现问题会挡住提交，直到你修改或选择 **Commit Anyway**（IDE 对插件提交前检查的统一规则）。宿主没有只警告不拦截的模式，也没有按文件过滤的触发条件；不需要时可在 **Commit Options** 里关掉这项检查。Kotlin Toolchain 工程里每次提交都会检查整个工程。
+- **权限**：需要必需权限 `vcs.read`（IDE 要求声明该权限才能提供并运行 `commitChecks` 检查）；从 0.1.10 升级后，IDE 会请你重新确认一次插件权限。
+
 ## 运行与测试
 
 - **逐模块配置**：从 `project.yaml` / `module.yaml` 导出 `kotlin run` / `kotlin test` 配置（库模块不出 run 配置，对齐官方插件行为）。run 配置执行 `kotlin run -m <module>`，test 配置执行 `kotlin test -m <module>`。
@@ -150,7 +158,7 @@
 
 ## 权限
 
-必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取、带 24 小时缓存的 CLI 新版本检查与手动刷新、wrapper 升级）、`net:artifacts-caching-proxy.aws.intellij.net`（同一批请求的 JetBrains 发行镜像 307 重定向目标）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
+必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`、`vcs.read`（提交前检查）。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取、带 24 小时缓存的 CLI 新版本检查与手动刷新、wrapper 升级）、`net:artifacts-caching-proxy.aws.intellij.net`（同一批请求的 JetBrains 发行镜像 307 重定向目标）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
 
 ## 截图与演示
 
