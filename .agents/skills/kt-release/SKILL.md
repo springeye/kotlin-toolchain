@@ -20,8 +20,10 @@ optional, see item 3); (b) anything unusual shipping in the release.
 
 1. **Release PR first, tag last** (trap 1). Branch `agent/release-vX.Y.Z`, PR title
    `[agent] chore: release vX.Y.Z`, label `internal-agent`. In this PR:
-   - `plugin.toml`: version bump; `change-notes` rewritten for this release (style mirrors
-     v0.1.7 — see commit `8b6929f`).
+   - `plugin.toml`: version bump; `change-notes` rewritten for this release — short
+     bullets (bold short title + 1–2 plain sentences) consistent with the CHANGELOG
+     content; more than two sentences is a violation, see the concision rule in
+     AGENTS.md §Commits & Docs (v0.1.7, commit `8b6929f`, is a short-bullet style example).
    - `CHANGELOG.md` + `CHANGELOG.zh-CN.md`: cut `## [Unreleased]` into
      `## [X.Y.Z] - YYYY-MM-DD`, keep an empty `[Unreleased]` section above. Plain human
      language, jargon ban, bilingual.

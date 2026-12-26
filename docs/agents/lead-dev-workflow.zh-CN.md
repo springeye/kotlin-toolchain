@@ -34,7 +34,8 @@
 - `cargo test`——全绿
 - `cargo clippy`——无新增警告
 - 面向用户的改动：双语更新 README / CHANGELOG（英文主版 + `.zh-CN.md` 译版）；
-  CHANGELOG 措辞须遵守 AGENTS.md 的行业黑话禁令（只写平实人话）
+  CHANGELOG 措辞须遵守 AGENTS.md 的行业黑话禁令（只写平实人话）与精简规则
+  （短句 bullet：粗体短标题 + 1–2 句大白话，不写实现细节）
 - 提交：英文 Conventional Commits（`feat:`/`fix:`/`docs:`/…），用
   `git commit -F <file>`（禁止长 `-m`）；每次提交后立即 `git status`——
   已知异常会在提交后把提交前的工作区内容回写，需立即发现并恢复。
