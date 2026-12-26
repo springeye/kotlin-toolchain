@@ -21,7 +21,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **运行/测试配置**——按模块生成，源自你的 YAML；测试运行把 TeamCity 事件流解析进 IDE 测试树，选中测试过滤映射为 `--include-classes`。
 - **构建诊断**——`kotlin build` 的错误按文件落进编辑器：可经 `Show Problems` 按需触发，也会在配置文件保存后经 2 秒防抖自动重跑；诊断携带官方规则 ID 与盒式片段的键值 span（无法映射的消息保留 `cli-forward`）。
-- **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；授予可选网络权限后，快速修复会从 JetBrains 发行镜像获取渠道上最新的稳定 CLI 版本并写入脚本 pin（回退到内嵌模板）。run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
+- **wrapper 支持**——识别工程根的 wrapper 脚本（`kotlin` / `kotlin.bat`），用于 CLI 版本提示、wrapper 缺失/过旧诊断与快速修复；授予可选网络权限后，快速修复会从 JetBrains 发行镜像获取渠道上最新的稳定 CLI 版本并写入脚本 pin（回退到内嵌模板）。打开工程时插件会在后台检查渠道上是否有更新的稳定 CLI 版本（结果缓存 24 小时；检查失败会提示简短原因，连续失败只在第一次提示，直到某次检查成功后再次失败才会再提醒）。发现新版会弹出通知，显示当前版本与最新版本，并带 **Open release**（打开发布页）和 **Update wrapper** 按钮；点 **Update wrapper** 会先确认，确认后把 `kotlin.bat` 与 `kotlin` 重写为新版本 pin 及其 Maven 发行包 sha256（取消则不改任何文件，改动可用 git 回滚）。状态栏的 **CLI** 项常态显示当前版本（`CLI 0.15.0`），有新版时显示 `⚠ 0.16.0`，点击即强制刷新检查；命令面板的 **Kotlin Toolchain: Check CLI Update** 也可强制刷新，并总会给出结果，失败时同样提示简短原因。run/test 配置执行已授权的 `kotlin` 程序（可在 `Settings → Plugins` 把 `process:kotlin` 指向工程 wrapper）。
 
 ### 管理工程
 
@@ -138,14 +138,18 @@ pwsh -File scripts/sync-install.ps1 -Install    # 同步到 IDE 插件目录
 | `build.read`（可选） | 只读探测 IDE 已知的 JDK 列表：授权后 Project Structure 视图中每个模块的 JDK 行会填入宿主真实列出的 JDK；未授权时这些行保持为空（模块声明的 JDK 版本仍会以语言级别的形式呈现），其余功能照常可用 |
 | `code.semantics`（可选） | `.kt` 文件 definition/hover 优先走宿主 language server；缺失时静默降级为内置单文件路线 |
 | `process:powershell`（可选） | 半自动安装 JetBrains Kotlin LSP（`Kotlin Toolchain: Install Kotlin LSP` 命令）：由宿主 PowerShell 从 download.jetbrains.com 下载官方 Apache-2.0 发行包、SHA-256 校验后解压到插件私有目录——wasm 沙箱自身无法启动进程、也无法解压 368MB 级压缩包。未授权时该命令仅输出手动安装指引，其余功能不受影响 |
-| `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本）。仅两个只读 GET，单次 2 秒超时、结果记忆化，且只在你点击该快速修复时执行，绝无后台请求。未授权时快速修复回退到内嵌逐字节一致的模板，其余功能不受影响 |
+| `net:cache-redirector.jetbrains.com`（可选） | 运行时 wrapper 版本获取（官方 `ConfigureAmperFix` 链路）：从 JetBrains 发行镜像读取 `org.jetbrains.kotlin:kotlin-cli` 的 `maven-metadata.xml` 与 dist `.sha256` 旁车文件，让「Add Kotlin wrapper scripts」快速修复能钉住渠道上最新的稳定 CLI 版本（而非插件自带版本），也用于 CLI 新版本检查（比较工程 pin 与渠道最新稳定版，并在确认后重写 wrapper）。仅两个只读 GET，结果记忆化：wrapper 快速修复单次超时 2 秒（两个 GET 在其 5 秒命令预算内），CLI 新版本检查单次超时 10 秒并立即重试（自动检查只取 metadata，最多 3 次尝试；手动刷新与 wrapper 升级每个请求最多 2 次尝试，在 60 秒任务预算内）；在点击该快速修复、打开/聚焦工程配置文件（仅当 24 小时 storage 缓存缺失或过期；失败时会提示一次简短原因）、执行 **Kotlin Toolchain: Check CLI Update** 或点击状态栏 **CLI** 项（强制刷新）以及确认 **Update wrapper** 时执行，绝不在补全、诊断等热提供方里发起。未授权时快速修复回退到内嵌逐字节一致的模板，新版本检查会提示失败原因，其余功能不受影响 |
+| `net:artifacts-caching-proxy.aws.intellij.net`（可选） | JetBrains 发行镜像的重定向目标：对 `cache-redirector.jetbrains.com` 的 wrapper 版本获取与 CLI 新版本检查请求可能返回 307 重定向到这个 JetBrains AWS 制品缓存代理（内容相同）。宿主会单独检查重定向目标域的能力，因此该最窄可选授权与镜像授权并列声明；实际仍是同样的只读 GET，并沿用同样的 24 小时缓存 / 手动刷新入口。未授权时快速修复回退到内嵌模板，新版本检查会提示权限失败原因 |
 | `net:api.klibs.io`（可选） | klibs.io 库检索与依赖版本过期检测（插件自有功能）：只读 JSON 请求（`POST /search/projects`、`GET /project/{owner}/{name}/packages`、`GET /package/{group}/{artifact}/versions`，单请求 10 秒超时，逐条顺序请求）。检索只在你触发 **Add library from klibs.io…** code action 或 **Kotlin Toolchain: Add Library from klibs.io** 命令时执行；版本检查在你打开、聚焦或保存 `module.yaml` / `libs.versions.toml` 时（仅缺失或过期条目，结果在 `storage` 中缓存 24 小时）、执行 **Kotlin Toolchain: Check Outdated Dependencies** 时或点击状态栏 **Dependencies** 项时执行。补全、诊断、inlay 提示与 quick fix 只读缓存，绝不发起请求。未授权时两项功能均禁用，并提示去插件权限设置中授权 |
 
-无遥测。插件侧网络流量仅限于上表的两个只读 GET（仅在授权后由你手动触发
-wrapper 快速修复时发生）以及只读的 klibs.io 请求（库检索在授权
-`net:api.klibs.io` 后由你触发 klibs.io code action 或命令时发生；依赖版本
-检查在授权后由配置文件打开/聚焦/保存、手动检查命令或点击状态栏项触发，
-结果缓存 24 小时）。
+无遥测。插件侧网络流量仅限于上表的两个只读 GET（可能经 307 重定向到
+JetBrains AWS 制品缓存代理 `net:artifacts-caching-proxy.aws.intellij.net`；
+授权后在你触发 wrapper 快速修复、CLI 新版本检查或确认更新 wrapper 时发生；
+打开/聚焦配置文件时的自动检查受 24 小时缓存约束，手动检查会强制刷新）以及
+只读的 klibs.io 请求
+（库检索在授权 `net:api.klibs.io` 后由你触发 klibs.io code action 或命令时
+发生；依赖版本检查在授权后由配置文件打开/聚焦/保存、手动检查命令或点击
+状态栏项触发，结果缓存 24 小时）。
 
 新建项目向导生成器不派生任何能力：创建骨架只在 IDE 自身的 New Project 流程内写工程文件，不运行程序、不声明远程字段、无 `after` 步骤。
 

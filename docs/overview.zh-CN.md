@@ -13,7 +13,8 @@
 - **完整 CLI 面**：从 `Build` 到 `Generate Keystore`，每个 `kotlin` 命令都有 IDE 入口。
 - **从 klibs.io 添加依赖库**：插件自有功能（官方插件和 CLI 没有），在 klibs.io 上检索并把选中的依赖写进 `module.yaml` 或 `libs.versions.toml`。
 - **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
-- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生（配置文件打开/聚焦/保存时的自动检查使用 24 小时缓存，只请求缺失或过期条目）。
+- **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
+- **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）与手动强制刷新也属于只读请求（配置文件打开/聚焦/保存时的自动检查使用 24 小时缓存，只请求缺失或过期条目）。
 
 ## 编辑
 
@@ -51,6 +52,14 @@
 - **批量升级**：在 `module.yaml` 或 `libs.versions.toml` 内右键选择 **Kotlin Toolchain: Upgrade Outdated Dependencies**（也可从命令面板执行），一次升级当前文件的全部过期项。`module.yaml` 中的 catalog 引用会改到 `libs.versions.toml` 的 `[versions]` 条目；因为这会影响所有引用该 key 的模块，执行前会弹出确认框列出本次要改的 version keys（`key → x.y.z`）并说明影响范围，取消则所有文件都保持不变。
 - **状态栏与手动检查**：点击状态栏常驻项 **Dependencies** 会扫描全项目，随后显示 `⚠ N` 或中性状态。**Kotlin Toolchain: Check Outdated Dependencies** 会强制刷新当前聚焦的配置文件（没有聚焦配置文件时扫描全项目）。两种手动检查都会弹出简短通知，列出过期总数和最多三个过期模块，全部为最新时显示确认；计数包含 `module.yaml` 中的 catalog 引用（通知文字按模块去重）。
 - **缓存与网络**：比对结果在 `storage` 中缓存 24 小时。打开、聚焦或保存配置文件时只检查缺失或过期条目，在后台任务中逐条顺序请求；仅在出现此前未提醒过的过期模块时通知，重复打开同一文件保持安静；失败保持安静且不留下状态。补全、诊断、inlay 提示与 quick fix 只读缓存。需要 `net:api.klibs.io`。
+
+### CLI 新版本提醒与 wrapper 一键升级（插件自有功能）
+
+这项功能由本插件提供：官方插件不会提醒新的 CLI 版本，也不会改写已有的 wrapper 脚本。
+
+- **自动检查**：打开工程配置文件（或恢复的页签获得焦点）时，插件通过现有可选权限 `net:cache-redirector.jetbrains.com` 及其 307 重定向目标 `net:artifacts-caching-proxy.aws.intellij.net`（镜像可能把请求重定向到该 JetBrains AWS 制品缓存代理，宿主会单独检查重定向目标域的能力）把工程 pin 的 CLI 版本与发行渠道的最新稳定版比较。结果在 `storage` 中缓存 24 小时，缓存新鲜时不发请求；检查失败时会弹出提示说明简短原因，连续失败只在第一次提示，某次检查成功后再失败才会再次提示；只有严格更新的稳定版才会通知（同一版本每个插件进程只提醒一次），相等或更旧时不提醒。
+- **通知与一键升级**：通知写明当前版本与最新版本，并带 **Open release**（打开 <https://github.com/JetBrains/kotlin-toolchain/releases>）与 **Update wrapper** 按钮。**Update wrapper** 会从同一 Maven 渠道获取新版 dist sha256，先弹出确认框列出旧版本 → 新版本及两个文件（`kotlin.bat`、`kotlin`），确认后按插件模板重写两个脚本（`.bat` 保持 CRLF，`kotlin` 保持 LF），写入新的版本 pin 与 sha256。取消则不改任何文件，改动可用 git 回滚；同名但不是 Kotlin Toolchain wrapper 的文件绝不会被覆盖。
+- **状态栏与手动检查**：状态栏常驻项 **CLI** 显示当前 pin 版本（`CLI 0.15.0`）或可用更新（`⚠ 0.16.0`），点击即强制刷新。**Kotlin Toolchain: Check CLI Update** 也会强制刷新（绕过 24 小时缓存）并总会给出结果，失败时同样提示原因；**Kotlin Toolchain: Update Wrapper Scripts** 直接执行升级。未授予 `net:cache-redirector.jetbrains.com`（或其重定向目标 `net:artifacts-caching-proxy.aws.intellij.net`）时检查会提示失败原因，升级会提示无法获取发行版本。
 
 ## 诊断与 quick fix
 
@@ -117,6 +126,8 @@
 | Check Outdated Dependencies（插件自有） | 强制刷新当前焦点的 `module.yaml` / `libs.versions.toml`（没有焦点文件时扫描全项目）并报告过期依赖版本。需要 `net:api.klibs.io`。 |
 | Check Outdated Dependencies (Whole Project)（插件自有） | 状态栏点击入口：扫描全项目并更新状态栏计数。需要 `net:api.klibs.io`。 |
 | Upgrade Outdated Dependencies（插件自有） | 按缓存的最新稳定版升级当前 `module.yaml` / `libs.versions.toml` 的全部过期项。 |
+| Check CLI Update（插件自有） | 强制刷新发行渠道上的最新 CLI 版本（绕过 24 小时缓存），报告工程 wrapper 是否已是最新。状态栏 **CLI** 项即运行此命令。 |
+| Update Wrapper Scripts（插件自有） | 确认后用最新稳定 CLI 版本 pin 与 dist sha256 重写工程的 `kotlin.bat` / `kotlin`。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |
@@ -130,7 +141,7 @@
 
 ## 权限
 
-必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
+必需：`project.read`、`project.write`、`project.structure`、`process:kotlin`、`events`、`storage`。可选：`build.read`（Project Structure 中的模块 JDK）、`code.semantics`（Kotlin 源码走宿主 language server）、`process:powershell`（由宿主代用户执行 Kotlin LSP 下载）、`net:cache-redirector.jetbrains.com`（wrapper 版本获取、带 24 小时缓存的 CLI 新版本检查与手动刷新、wrapper 升级）、`net:artifacts-caching-proxy.aws.intellij.net`（同一批请求的 JetBrains 发行镜像 307 重定向目标）与 `net:api.klibs.io`（klibs.io 库检索与依赖版本过期检查，包含配置文件打开/聚焦/保存时的后台检查）。网络请求均为只读；无遥测。新建项目生成器不派生任何能力。
 
 ## 截图与演示
 

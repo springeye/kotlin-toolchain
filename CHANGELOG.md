@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **CLI release update reminders and one-click wrapper upgrade** — a feature added by this plugin; the official plugin does not tell you when a newer Kotlin Toolchain CLI is out. When you open a project, the plugin checks the official distribution mirror in the background (results are cached for 24 hours; if a check fails, a warning shows a short reason once, and consecutive failures stay quiet until a check succeeds). If a strictly newer stable release exists, a notification shows the current and latest version with two buttons: **Open release** opens the releases page on GitHub, and **Update wrapper** asks for confirmation (showing old → new and the two files `kotlin.bat` and `kotlin`), then rewrites both scripts with the new version pin and its sha256 checksum; cancelling changes nothing and the files can be reverted with git. A new **CLI** status bar item shows the current pinned version (for example `CLI 0.15.0`) or the available update (`⚠ 0.16.0`); clicking it forces a fresh check, and **Kotlin Toolchain: Check CLI Update** does the same from the command palette. Manual checks always report the result, including failures with a short reason and a retry hint. This uses two optional permissions: `net:cache-redirector.jetbrains.com` and its 307 redirect target `net:artifacts-caching-proxy.aws.intellij.net` (the JetBrains distribution mirror and the AWS artifact cache proxy it redirects to).
+
 ## [0.1.10] - 2026-12-26
 
 ### Added

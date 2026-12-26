@@ -83,6 +83,11 @@ mod klibs;
 // 插件自有增强：依赖版本过期检测（行内提示 + 一键升级）与状态栏计数。
 mod outdated;
 
+// CLI release update check + one-click wrapper upgrade (plugin-only):
+// auto check on project open (24 h TTL), manual forced check, status bar
+// item, notification with Open release + Update wrapper buttons.
+mod cliupdate;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -156,6 +161,8 @@ pub struct Main {
     /// Modules already reminded by outdated-dependency notifications in this
     /// plugin process (automatic-check dedupe).
     outdated_notify: outdated::NotifyState,
+    /// CLI update auto-check dedupe and notified versions (in-process).
+    cli_update_notify: cliupdate::NotifyState,
 }
 
 /// Editor tab titles (API 1.26): the host asks only for files matching the
@@ -2213,6 +2220,34 @@ impl Main {
             eprintln!("[kc-outdated] schedule failed: {e}");
         }
     }
+
+    /// Arms the one-time CLI update auto-check for the project containing a
+    /// config file open / restored-tab focus. Projects already checked in this
+    /// process are skipped; the 250 ms timer keeps the host call budget.
+    fn arm_cli_update_check(&mut self, path: &str) {
+        let path = path.replace('\\', "/");
+        let file = path.rsplit('/').next().unwrap_or("");
+        if !matches!(file, "project.yaml" | "module.yaml" | "libs.versions.toml") {
+            return;
+        }
+        for project in host::projects().unwrap_or_default() {
+            let Ok(root) = project.root() else {
+                continue;
+            };
+            let root = norm_root(&root);
+            if !path.starts_with(&format!("{root}/"))
+                || self.cli_update_notify.is_project_checked(&root)
+            {
+                continue;
+            }
+            if let Err(e) =
+                host::schedule(cliupdate::CLI_UPDATE_TIMER_ID, cliupdate::CLI_OPEN_DELAY_MS)
+            {
+                eprintln!("[kc-cliupdate] schedule failed: {e}");
+            }
+            break;
+        }
+    }
 }
 
 impl Plugin for Main {
@@ -2317,6 +2352,7 @@ impl Plugin for Main {
                         arm_structure_open_sync(path);
                     }
                     self.arm_outdated_check(path);
+                    self.arm_cli_update_check(path);
                 }
                 Event::EditorFocused(Some(path)) => {
                     // Restored-session open trigger: the host restores tabs
@@ -2327,6 +2363,18 @@ impl Plugin for Main {
                         arm_structure_open_sync(path);
                     }
                     self.arm_outdated_check(path);
+                    self.arm_cli_update_check(path);
+                }
+                Event::Timer(id) if id == cliupdate::CLI_UPDATE_TIMER_ID => {
+                    for project in host::projects().unwrap_or_default() {
+                        let Ok(root) = project.root() else {
+                            continue;
+                        };
+                        let root = norm_root(&root);
+                        if self.cli_update_notify.take_auto_check_project(&root) {
+                            cliupdate::auto_check_project(&project, &mut self.cli_update_notify);
+                        }
+                    }
                 }
                 Event::Timer(id) if id == outdated::OUTDATED_TIMER_ID => {
                     if let Some(path) = self.pending_update_check.take()
@@ -2535,6 +2583,10 @@ impl Plugin for Main {
                 outdated::check_updates_command(ctx, arg, true, true, &mut self.outdated_notify)
             }
             outdated::COMMAND_UPGRADE_ID => outdated::upgrade_command(ctx, arg),
+            cliupdate::COMMAND_CHECK_ID => {
+                cliupdate::check_command(ctx, arg, &mut self.cli_update_notify)
+            }
+            cliupdate::COMMAND_UPDATE_WRAPPER_ID => cliupdate::update_wrapper_command(ctx, arg),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
