@@ -34,11 +34,14 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Dependency info on hover** — a plugin-only info card on dependency
   coordinates in `module.yaml` and `libs.versions.toml` with the newest stable
   version, release date and a klibs.io link from the saved check results.
+- **MCP tools for AI agents** — six tools in the IDE's built-in MCP server:
+  read-only `structure`, `dependencies` and `versions`, plus confirmed
+  execution tools `build`, `test` and `task`.
 - **No telemetry** — network requests are read-only and run only when you
   explicitly trigger the wrapper version fetch, the klibs.io search, or a
   dependency update check, plus the CLI update check on project open (24-hour
-  cache) and manual checks (automatic checks on config-file open/focus/save use
-  a 24-hour cache and only ask for missing or expired entries).
+  cache), manual checks and the MCP `versions` tool (which uses the same cache
+  and only asks for missing or expired entries).
 
 ## Editing
 
@@ -246,6 +249,35 @@ about newer CLI releases or rewrite existing wrapper scripts.
   get a Compose Hot-Reload entry.
 - **Form editors**: a web-based form editor for each configuration type.
 
+## MCP tools (AI agents)
+
+When the IDE's built-in MCP server is on, the plugin adds six tools to it
+(shown as `springeye_kotlin_toolchain__<name>`):
+
+- `structure` (read-only) — lists the project's modules: id, folder, product type and target platforms.
+- `dependencies` (read-only) — returns the dependency tree text of one module (`module` argument) or of every module when it is omitted; runs `kotlin show dependencies -m <module>` or `--all-modules`.
+- `build` — runs `kotlin build` (the whole project, or one module with `module`), waits for completion, and returns the exit code plus the last 50 lines of stdout and stderr.
+- `test` — the same for `kotlin test` (the whole project, or one module with `module`).
+- `task` — runs one or more task names with `kotlin task <names...>` (task names come from `kotlin show tasks`, for example `:app:compileJvm`) and returns the exit code plus the last 50 lines of output.
+- `versions` (read-only) — reports the CLI version the project uses (the wrapper pin, or the CLI probe fallback) and the newest stable release. A fresh 24-hour cache makes no request; when the cache is missing or expired it uses the same bounded metadata check as the CLI update check and reports the reason if it fails.
+
+How calls run: the plugin's existing permissions apply; the MCP server grants
+no extra permissions and no new plugin permission is declared. `build`, `test`
+and `task` are writing tools (`readOnly = false`) with confirmation
+(`destructive = true`): they are hidden and refused in Restricted Mode, need a
+trusted project, and ask for confirmation in the project window before running
+(the IDE setting to run tools without confirmation skips the dialog; a call
+with no window to ask fails). `structure`, `dependencies` and `versions` are
+read-only and stay available in Restricted Mode. Arguments are checked against
+per-tool JSON schemas; invalid input gets a message naming the expected value.
+`build`, `test` and `task` run in a cancellable background task, stream
+progress, stop after 30 minutes, and stop the CLI process when the MCP client
+cancels the call. Output is plain text; errors explain the cause (not a Kotlin
+Toolchain project, unknown module with the list of module ids, missing CLI
+permission, CLI exit code and the end of its output, unavailable latest
+version). No tool writes source or configuration files, deletes, publishes, or
+upgrades wrappers.
+
 ## Search Everywhere
 
 - **Entry**: open Search Everywhere (double Shift) and switch to the
@@ -389,7 +421,10 @@ refresh, wrapper upgrade), `net:artifacts-caching-proxy.aws.intellij.net`
 requests) and `net:api.klibs.io` (klibs.io library search and
 outdated dependency checks, including the background check when config files
 open, focus or save). Network requests are read-only; there is no telemetry.
-The New Project generator derives no capabilities.
+The MCP tools reuse these permissions and declare none of their own; the
+`versions` tool reads the same 24-hour CLI update cache and, when it is
+missing or expired, uses the same automatic metadata GET. The New Project
+generator derives no capabilities.
 
 ## Screenshots & demo
 

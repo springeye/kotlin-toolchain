@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "module": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional module id or module directory path from the `structure` tool (for example `app`). Omit to build the whole project."
+    }
+  },
+  "additionalProperties": false
+}

@@ -57,6 +57,13 @@ if (Test-Path $generatorsSrc) {
     New-Item -ItemType Directory -Force -Path (Join-Path $pkg "generators") | Out-Null
     Copy-Item (Join-Path $generatorsSrc "*") (Join-Path $pkg "generators") -Recurse -Force
 }
+# mcp/ 目录（contributes.mcpTools 的 inputSchema JSON Schema 文件）整树进包——
+# 宿主安装与 openidea-plugin check 会检查 manifest 引用的 schema 文件是否在包内。
+$mcpSrc = Join-Path $repo "mcp"
+if (Test-Path $mcpSrc) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $pkg "mcp") | Out-Null
+    Copy-Item (Join-Path $mcpSrc "*") (Join-Path $pkg "mcp") -Recurse -Force
+}
 # description-file / change-notes-file 等文档声明文件（相对仓库根的 .md）也进包。
 $descFile = [regex]::Match($manifest, '(?m)^\s*description-file\s*=\s*"([^"]+)"').Groups[1].Value
 if ($descFile) {

@@ -146,6 +146,10 @@ mod skeleton_templates;
 // `module.yaml (<模块可读名>)`，见 src/tabtitle.rs。
 mod tabtitle;
 
+// Batch 9：内置 MCP 服务器工具（`[[contributes.mcpTools]]` + `mcp-provider` 导出，
+// 宿主 API 1.4）——只读查询 + build/test/task 执行，见 src/mcp.rs。
+mod mcp;
+
 use openidea_plugin::{
     Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
@@ -2016,7 +2020,9 @@ register_plugin!(
     // Batch 3：Search Everywhere 自定义类目（`searchCategories`）。
     search,
     // Batch 8：提交前检查（`[[contributes.commitChecks]]`）导出 `commit-checker`。
-    commit_checks
+    commit_checks,
+    // Batch 9：内置 MCP 服务器工具（`[[contributes.mcpTools]]`）导出 `mcp-provider`。
+    mcp
 );
 
 // ---- Task 14: Run/Test Kotlin (current module) ----

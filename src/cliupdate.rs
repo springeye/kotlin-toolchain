@@ -301,7 +301,7 @@ fn notify_available(project: &Project, root: &str, current: &str, latest: &str) 
 
 // ------------------------------------------------------------- checking ----
 
-fn auto_latest() -> Result<String, String> {
+pub(crate) fn auto_latest() -> Result<String, String> {
     if let Some(version) = wrappernet::cached_latest_version() {
         return Ok(version);
     }
