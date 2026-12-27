@@ -3,8 +3,8 @@
 //!
 //! Safe subset only: three read-only tools (`structure`, `dependencies`,
 //! `versions`) and three execution tools (`build`, `test`, `task`). No tool
-//! writes, deletes or upgrades files, and `task` rejects publishing and
-//! deployment task names.
+//! writes, deletes or upgrades files, and `task` only runs task names on the
+//! measured build/test allowlist (registry #1145).
 //!
 //! Host contract (crates/ide-host/src/plugins/mcp.rs, src/mcp/mod.rs, SDK
 //! docs/en/plugins/guides/mcp.mdx):
@@ -152,12 +152,97 @@ fn optional_module(tool: &str, args: &Map<String, Value>) -> Result<Option<Strin
     }
 }
 
-/// Task names containing `publish` or `deploy` (case-insensitive) are
-/// rejected: publishing can target real repositories, and the task tool has
-/// no way to ask which repository to publish to.
-fn is_restricted_task_name(name: &str) -> bool {
-    let lowered = name.to_ascii_lowercase();
-    lowered.contains("publish") || lowered.contains("deploy")
+/// Allowlisted build/test task names (without the leading `:<module>:`).
+/// The set is measured from `kotlin show tasks` on the CLI's own project
+/// templates (`jvm/app`, `jvm/lib`, `kmp/lib` with every supported platform,
+/// CLI 0.15.0); anything not matching it is rejected, so launching the app
+/// (`runJvm`, `runExecutableJarJvm`) and publishing/deploying cannot be
+/// smuggled through under a broad build/test approval (registry #1145).
+const ALLOWED_TASK_NAMES: [&str; 41] = [
+    // jvm/app + jvm/lib
+    "classesJvm",
+    "compileJvm",
+    "compileJvmTest",
+    "downloadCompilerPluginsMain",
+    "downloadCompilerPluginsTest",
+    "executableJarJvm",
+    "jarJvm",
+    "javadocJarJvm",
+    "mergedClassesJvm",
+    "resolveDependenciesJvm",
+    "resolveDependenciesJvmTest",
+    "runtimeClasspathJvm",
+    "runtimeClasspathJvmTest",
+    "sourcesJarJvm",
+    "testJvm",
+    // kmp/lib common
+    "assembleMetadata",
+    "commonizeNativeDistribution",
+    // kmp/lib jvm
+    "downloadCompilerPluginsCommon",
+    "downloadCompilerPluginsCommonTest",
+    // kmp/lib android
+    "aarAndroidDebug",
+    "aarAndroidRelease",
+    "bundleAndroid",
+    "compileAndroidDebug",
+    "compileAndroidRelease",
+    "compileAndroidTestDebug",
+    "compileAndroidTestRelease",
+    "downloadCompilerPluginsAndroid",
+    "downloadCompilerPluginsAndroidTest",
+    "jarAndroidDebug",
+    "jarAndroidRelease",
+    "javadocJarAndroid",
+    "mockablePlatformJarAndroid",
+    "resolveDependenciesAndroid",
+    "resolveDependenciesAndroidTest",
+    "runtimeClasspathAndroidDebug",
+    "runtimeClasspathAndroidRelease",
+    "runtimeClasspathAndroidTestDebug",
+    "runtimeClasspathAndroidTestRelease",
+    "sourcesJarAndroid",
+    "testAndroidDebug",
+    "testAndroidRelease",
+];
+
+/// Allowlisted environment-provisioning task names (measured, prefix-matched:
+/// `provideJdk<version>-auto-distributions-any` and `provideKotlin*<version>`
+/// carry the compiler/JDK version in the name). These only download and cache
+/// toolchain artifacts and are prerequisites of the build/test tasks above.
+const ALLOWED_PROVIDE_TASK_PREFIXES: [&str; 4] = [
+    "provideJdk",
+    "provideKotlinCompiler",
+    "provideKotlinToolchains",
+    "installGradleDistribution",
+];
+
+/// True when `name` (the part after the last `:` of a possibly
+/// module-qualified task name) is on the measured build/test allowlist.
+fn is_allowed_task_name(name: &str) -> bool {
+    if ALLOWED_TASK_NAMES.contains(&name) {
+        return true;
+    }
+    // The provision tasks carry the compiler/JDK version in their name
+    // (e.g. `provideKotlinCompilerEmbeddable2.5.0`); prefix-match them.
+    ALLOWED_PROVIDE_TASK_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Returns the canonical task name when it hits the measured build/test
+/// allowlist, or a rejection error otherwise. A module-qualified name
+/// (`:<module>:<task>`) is reduced to its task part; bare names must match
+/// directly. Every not-explicitly-allowlisted task is rejected, including
+/// launch tasks like `:app:runJvm` and publishing tasks like `:app:publish`.
+fn check_task_name(name: &str) -> Result<(), Error> {
+    let task_part = name.rsplit(':').next().unwrap_or(name);
+    if is_allowed_task_name(task_part) {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "task: task name \"{name}\" is not a build or test task and is rejected by this tool: it only runs the known compile/test/package tasks (compile*, test*, jar*, classes*, resolveDependencies*, sourcesJar*, javadocJar*, and the provide*/install* prerequisites), measured from `kotlin show tasks`. Launching the app (runJvm) or publishing is not supported; run the app from the IDE run configurations, and to publish run the IDE command palette command \"Kotlin Toolchain: Publish\", which asks you to confirm the target repository."
+    )))
 }
 
 fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<String>, Error> {
@@ -212,11 +297,7 @@ fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<String>, Error> {
                 "task: `tasks[{index}]` is longer than {MAX_TASK_NAME_BYTES} bytes."
             )));
         }
-        if is_restricted_task_name(name) {
-            return Err(Error::Invalid(format!(
-                "task: task name \"{name}\" looks like a publishing/deployment task and is rejected by this tool; to publish, run the IDE command palette command \"Kotlin Toolchain: Publish\", which asks you to confirm the target repository."
-            )));
-        }
+        check_task_name(name)?;
         names.push(name.to_string());
     }
     Ok(names)
@@ -1131,6 +1212,12 @@ mod tests {
             ("task", r#"{"tasks":["-x"]}"#, "not an option"),
             ("task", r#"{"tasks":["ok"],"extra":1}"#, "unknown argument"),
             ("task", &many, "at most 16"),
+            (
+                "task",
+                r#"{"tasks":[":app:runJvm"]}"#,
+                "not a build or test task",
+            ),
+            ("task", r#"{"tasks":["clean"]}"#, "not a build or test task"),
         ];
         for (tool, args, needle) in cases {
             let err = call(&mock, tool, args).unwrap_err().to_string();
@@ -1157,8 +1244,12 @@ mod tests {
     }
 
     #[test]
-    fn task_tool_rejects_publish_and_deploy_task_names() {
+    fn task_tool_rejects_launch_publish_and_unknown_task_names() {
         for name in [
+            ":app:runJvm",
+            "runJvm",
+            ":jvm:runExecutableJarJvm",
+            "runExecutableJarJvm",
             ":mod:publish",
             "publishToMavenCentral",
             ":lib:deployJs",
@@ -1166,44 +1257,70 @@ mod tests {
             "PUBLISH",
             "DePlOy",
             ":app:PuBlIsH",
+            "bundleJvmApp",
+            "notARealTask",
+            "clean",
         ] {
-            assert!(is_restricted_task_name(name), "{name}");
             let err = parse_tasks_args(&[name]).unwrap_err().to_string();
             assert!(err.contains(name), "{name}: {err}");
-            assert!(err.contains("rejected"), "{name}: {err}");
+            assert!(err.contains("not a build or test task"), "{name}: {err}");
+            assert!(err.contains("runJvm"), "{name}: {err}");
             assert!(err.contains("Kotlin Toolchain: Publish"), "{name}: {err}");
             assert!(err.contains("target repository"), "{name}: {err}");
-        }
-        for name in [
-            ":app:compileJvm",
-            "testJvm",
-            "jarJvm",
-            "runJvm",
-            "commonizeNativeDistribution",
-        ] {
-            assert!(!is_restricted_task_name(name), "{name}");
-            let names = parse_tasks_args(&[name]).unwrap();
-            assert_eq!(names, vec![name.to_string()]);
         }
     }
 
     #[test]
-    fn task_tool_rejects_mixed_lists_with_a_publishing_name() {
-        let err = parse_tasks_args(&[":app:compileJvm", ":app:publishToMavenCentral"])
+    fn task_tool_allows_the_measured_build_and_test_task_names() {
+        for name in [
+            ":app:compileJvm",
+            "compileJvm",
+            ":lib:compileJvmTest",
+            "testJvm",
+            ":app:testJvm",
+            "jarJvm",
+            ":app:jarJvm",
+            "classesJvm",
+            "mergedClassesJvm",
+            "sourcesJarJvm",
+            "javadocJarJvm",
+            ":app:resolveDependenciesJvm",
+            "runtimeClasspathJvm",
+            "downloadCompilerPluginsMain",
+            "assembleMetadata",
+            "commonizeNativeDistribution",
+            "compileAndroidDebug",
+            ":lib:compileAndroidRelease",
+            "aarAndroidDebug",
+            "jarAndroidRelease",
+            ":lib:testAndroidDebug",
+            "provideJdk25-auto-distributions-any",
+            "provideKotlinToolchains2.5.0",
+            "provideKotlinCompilerEmbeddable2.5.0",
+            "provideKotlinCompilerRuntime",
+        ] {
+            let names = parse_tasks_args(&[name]).unwrap();
+            assert_eq!(names, vec![name.to_string()], "{name}");
+        }
+    }
+
+    #[test]
+    fn task_tool_rejects_mixed_lists_with_a_disallowed_name() {
+        let err = parse_tasks_args(&[":app:compileJvm", ":app:runJvm"])
             .unwrap_err()
             .to_string();
-        assert!(err.contains(":app:publishToMavenCentral"), "{err}");
-        assert!(err.contains("Kotlin Toolchain: Publish"), "{err}");
+        assert!(err.contains(":app:runJvm"), "{err}");
+        assert!(err.contains("not a build or test task"), "{err}");
 
         let mock = mock_project("/proj");
         let err = call(
             &mock,
             "task",
-            r#"{"tasks":[":app:compileJvm",":lib:deployJs"]}"#,
+            r#"{"tasks":[":app:compileJvm",":app:publishToMavenCentral"]}"#,
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains(":lib:deployJs"), "{err}");
+        assert!(err.contains(":app:publishToMavenCentral"), "{err}");
         assert!(err.contains("Kotlin Toolchain: Publish"), "{err}");
         assert!(
             mock.tasks().is_empty(),
@@ -1224,7 +1341,7 @@ mod tests {
         for (tool, args) in [
             ("build", "{}"),
             ("test", "{}"),
-            ("task", r#"{"tasks":["t"]}"#),
+            ("task", r#"{"tasks":["compileJvm"]}"#),
         ] {
             let err = call(&mock, tool, args).unwrap_err().to_string();
             assert!(err.contains("permission denied"), "{tool}: {err}");

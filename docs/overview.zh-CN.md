@@ -102,7 +102,7 @@
 - `dependencies`（只读）——返回指定模块（传入 `module`）的依赖树文本，不传时返回全部模块；底层运行 `kotlin show dependencies -m <模块>` 或 `--all-modules`。
 - `build`——运行 `kotlin build`（整个工程，或传入 `module` 只构建该模块），等它结束后返回退出码以及 stdout、stderr 的最后 50 行。
 - `test`——同上，对应 `kotlin test`。
-- `task`——用 `kotlin task <任务名…>` 运行一个或多个构建或测试任务（任务名来自 `kotlin show tasks`，例如 `:app:compileJvm`），返回退出码和最后 50 行输出。名字包含 `publish` 或 `deploy`（不区分大小写）的任务会被拒绝；需要发布时请使用 IDE 的 **Kotlin Toolchain: Publish** 命令，它会先让你确认目标仓库。
+- `task`——用 `kotlin task <任务名…>` 运行一个或多个构建或测试任务（任务名来自 `kotlin show tasks`，例如 `:app:compileJvm`），返回退出码和最后 50 行输出。只放行已知的构建/测试任务名；其余一律拒绝——包括启动应用（`runJvm`）和发布、部署类任务。需要发布时请使用 IDE 的 **Kotlin Toolchain: Publish** 命令，它会先让你确认目标仓库。
 - `versions`（只读）——报告工程使用的 CLI 版本（取 wrapper 里的版本 pin，没有时回退到 CLI 版本探测）和渠道上最新的稳定版。24 小时缓存仍新鲜时不发起请求；缓存缺失或过期时复用 CLI 新版本检查的有界查询，失败时给出原因。
 
 调用怎么执行：沿用插件本来就有的权限，MCP 服务器不会追加任何权限，
