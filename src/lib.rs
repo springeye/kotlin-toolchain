@@ -1500,6 +1500,10 @@ impl openidea_plugin::language_features::LanguageFeatures for Main {
 
 impl DiagnosticsProvider for Main {
     fn diagnostics(&mut self, doc: &Document) -> Vec<openidea_plugin::Diagnostic> {
+        if doc.language == "kotlin" {
+            // Plugin-side offline syntax fallback for .kt documents.
+            return kotlinnav::check_kotlin(&doc.text);
+        }
         if doc.language != "yaml" {
             return Vec::new();
         }
@@ -4136,6 +4140,54 @@ mod tests {
             diags
                 .iter()
                 .any(|d| d.code.as_deref() == Some("invalid-yaml"))
+        );
+    }
+
+    #[test]
+    fn kotlin_syntax_diagnostics_wired_through_provider() {
+        let mut m = Main::default();
+        let doc = |path: &str, language: &str, text: &str| Document {
+            path: path.into(),
+            language: language.into(),
+            version: 1,
+            text: text.into(),
+        };
+        let unclosed = m.diagnostics(&doc(
+            "/proj/src/Main.kt",
+            "kotlin",
+            "/* oops\nfun main() {}\n",
+        ));
+        assert_eq!(unclosed.len(), 1, "{unclosed:?}");
+        assert_eq!(unclosed[0].code.as_deref(), Some("unclosed-block-comment"));
+        assert_eq!(unclosed[0].severity, openidea_plugin::Severity::Error);
+        assert_eq!(unclosed[0].range.start, Position::new(0, 0));
+
+        let dup = m.diagnostics(&doc(
+            "/proj/src/Main.kt",
+            "kotlin",
+            "fun foo(a: Int) {}\nfun foo(a: Int) {}\n",
+        ));
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        assert_eq!(dup[0].code.as_deref(), Some("duplicate-declaration"));
+        assert_eq!(dup[0].severity, openidea_plugin::Severity::Warning);
+        assert_eq!(dup[0].range.start.line, 1);
+
+        // Clean Kotlin is empty; non-yaml/non-kotlin languages stay empty.
+        assert!(
+            m.diagnostics(&doc("/proj/src/Main.kt", "kotlin", "fun main() {}\n"))
+                .is_empty()
+        );
+        assert!(
+            m.diagnostics(&doc("/proj/src/lib.rs", "rust", "/* oops\n"))
+                .is_empty()
+        );
+        assert!(
+            m.diagnostics(&doc(
+                "/proj/src/Main.java",
+                "java",
+                "class A {}\nclass A {}\n"
+            ))
+            .is_empty()
         );
     }
 
@@ -7355,6 +7407,20 @@ mod ignore_module_tests {
                 "activation line must contain {kind}: {line}"
             );
         }
+    }
+
+    /// Kotlin provider 同时声明 definition 与插件自有语法诊断（不新增权限）。
+    #[test]
+    fn plugin_toml_declares_kotlin_diagnostics_provider() {
+        let toml = include_str!("../plugin.toml");
+        let idx = toml
+            .find("languages = [\"kotlin\"]")
+            .expect("kotlin provider declared");
+        let block = &toml[idx.saturating_sub(300)..idx];
+        assert!(
+            block.contains("kinds = [\"definition\", \"diagnostics\"]"),
+            "kotlin provider must declare definition + diagnostics: {block}"
+        );
     }
 
     /// 保存 2 秒去抖：多次保存共砭同一 timer id，触发后应用一次。

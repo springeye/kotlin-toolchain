@@ -204,6 +204,15 @@ about newer CLI releases or rewrite existing wrapper scripts.
 
 - **Structural YAML validation**: unknown-key, missing-product,
   invalid-product-type, bad-dependency and related checks, with quick-fixes.
+- **Kotlin syntax diagnostics** (plugin-only offline fallback; the official
+  plugin leaves Kotlin syntax to Kotlin support): for `.kt` files an unclosed
+  `/* ... */` block comment is reported as an Error, and a repeated unindented
+  top-level `class` / `interface` / `object` / `fun` declaration as a Warning.
+  Block comments may nest; markers inside line comments, strings, char literals
+  and multi-line raw strings are ignored, and function overloads with different
+  parameter lists are not reported. The check is purely lexical and line-level,
+  so it is not a full compiler semantic analysis; no network access or extra
+  permission is needed.
 - **`kotlin build` diagnostics**: output parsed into per-file editor
   diagnostics via the `Show Problems` command; console `file:line:col` links
   open the location.
