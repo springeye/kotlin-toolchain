@@ -3,7 +3,8 @@
 //!
 //! Safe subset only: three read-only tools (`structure`, `dependencies`,
 //! `versions`) and three execution tools (`build`, `test`, `task`). No tool
-//! writes, deletes, publishes or upgrades files.
+//! writes, deletes or upgrades files, and `task` rejects publishing and
+//! deployment task names.
 //!
 //! Host contract (crates/ide-host/src/plugins/mcp.rs, src/mcp/mod.rs, SDK
 //! docs/en/plugins/guides/mcp.mdx):
@@ -151,6 +152,14 @@ fn optional_module(tool: &str, args: &Map<String, Value>) -> Result<Option<Strin
     }
 }
 
+/// Task names containing `publish` or `deploy` (case-insensitive) are
+/// rejected: publishing can target real repositories, and the task tool has
+/// no way to ask which repository to publish to.
+fn is_restricted_task_name(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    lowered.contains("publish") || lowered.contains("deploy")
+}
+
 fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<String>, Error> {
     let value = args.get("tasks").ok_or_else(|| {
         Error::Invalid(
@@ -201,6 +210,11 @@ fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<String>, Error> {
         if name.len() > MAX_TASK_NAME_BYTES {
             return Err(Error::Invalid(format!(
                 "task: `tasks[{index}]` is longer than {MAX_TASK_NAME_BYTES} bytes."
+            )));
+        }
+        if is_restricted_task_name(name) {
+            return Err(Error::Invalid(format!(
+                "task: task name \"{name}\" looks like a publishing/deployment task and is rejected by this tool; to publish, run the IDE command palette command \"Kotlin Toolchain: Publish\", which asks you to confirm the target repository."
             )));
         }
         names.push(name.to_string());
@@ -1125,6 +1139,79 @@ mod tests {
         assert!(
             mock.tasks().is_empty(),
             "invalid arguments never start a task"
+        );
+    }
+
+    fn parse_tasks_args(names: &[&str]) -> Result<Vec<String>, Error> {
+        let mut args = Map::new();
+        args.insert(
+            "tasks".to_string(),
+            Value::Array(
+                names
+                    .iter()
+                    .map(|name| Value::String((*name).to_string()))
+                    .collect(),
+            ),
+        );
+        parse_tasks(&args)
+    }
+
+    #[test]
+    fn task_tool_rejects_publish_and_deploy_task_names() {
+        for name in [
+            ":mod:publish",
+            "publishToMavenCentral",
+            ":lib:deployJs",
+            ":app:PublishRelease",
+            "PUBLISH",
+            "DePlOy",
+            ":app:PuBlIsH",
+        ] {
+            assert!(is_restricted_task_name(name), "{name}");
+            let err = parse_tasks_args(&[name]).unwrap_err().to_string();
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("rejected"), "{name}: {err}");
+            assert!(err.contains("Kotlin Toolchain: Publish"), "{name}: {err}");
+            assert!(err.contains("target repository"), "{name}: {err}");
+        }
+        for name in [
+            ":app:compileJvm",
+            "testJvm",
+            "jarJvm",
+            "runJvm",
+            "commonizeNativeDistribution",
+        ] {
+            assert!(!is_restricted_task_name(name), "{name}");
+            let names = parse_tasks_args(&[name]).unwrap();
+            assert_eq!(names, vec![name.to_string()]);
+        }
+    }
+
+    #[test]
+    fn task_tool_rejects_mixed_lists_with_a_publishing_name() {
+        let err = parse_tasks_args(&[":app:compileJvm", ":app:publishToMavenCentral"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(":app:publishToMavenCentral"), "{err}");
+        assert!(err.contains("Kotlin Toolchain: Publish"), "{err}");
+
+        let mock = mock_project("/proj");
+        let err = call(
+            &mock,
+            "task",
+            r#"{"tasks":[":app:compileJvm",":lib:deployJs"]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(":lib:deployJs"), "{err}");
+        assert!(err.contains("Kotlin Toolchain: Publish"), "{err}");
+        assert!(
+            mock.tasks().is_empty(),
+            "a rejected task name starts no task"
+        );
+        assert!(
+            mock.process_runs().is_empty(),
+            "a rejected task name spawns no process"
         );
     }
 

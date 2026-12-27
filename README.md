@@ -43,15 +43,17 @@ server's tool list as `springeye_kotlin_toolchain__<tool>`:
 - `dependencies` (read-only) — shows the resolved dependency tree for one module (pass `module`), or for every module when you leave it out.
 - `build` — runs `kotlin build` for the whole project or one module and returns the exit code plus the last 50 lines of output.
 - `test` — runs `kotlin test` for the whole project or one module and returns the exit code plus the last 50 lines of output.
-- `task` — runs one or more tasks from the project's task graph (`kotlin task <names...>`), such as `:app:compileJvm`, and returns the exit code plus the last 50 lines of output.
+- `task` — runs one or more build or test tasks from the project's task graph (`kotlin task <names...>`), such as `:app:compileJvm`, and returns the exit code plus the last 50 lines of output. Task names containing `publish` or `deploy` are rejected; to publish, run **Kotlin Toolchain: Publish** from the command palette, which asks you to confirm the target repository.
 - `versions` (read-only) — reports the CLI version the project uses and the newest stable release, giving the reason when the newest release cannot be read.
 
 `build`, `test` and `task` write build outputs and run project code, so they
 only work in trusted projects and ask for your confirmation first (unless the
 IDE is set to run tools without confirmation); they can be cancelled.
-Read-only tools never modify files. No tool offered to agents deletes files,
-publishes, or upgrades the wrapper scripts. The tools use the permissions the
-plugin already requests: no new permission is needed. `versions` makes no
+Read-only tools never modify files. No tool offered to agents deletes files
+or upgrades the wrapper scripts; the `task` tool additionally rejects
+publishing and deployment task names — use the IDE's **Kotlin Toolchain:
+Publish** command instead, which confirms the target repository. The tools
+use the permissions the plugin already requests: no new permission is needed. `versions` makes no
 request while the 24-hour cache is fresh; when the cache is missing or expired
 it checks the official distribution mirror with a timeout and reports failures
 with a short reason.

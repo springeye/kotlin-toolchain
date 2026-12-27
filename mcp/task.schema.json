@@ -10,7 +10,7 @@
         "minLength": 1,
         "maxLength": 256
       },
-      "description": "Task names from the project's task graph, as printed by `kotlin show tasks` (for example `:app:compileJvm`). Each name is one argument; names starting with `-` are rejected."
+      "description": "Task names from the project's task graph, as printed by `kotlin show tasks` (for example `:app:compileJvm`). Each name is one argument; names starting with `-` are rejected, and names containing `publish` or `deploy` are rejected because the task tool only runs build and test tasks (use the IDE's Kotlin Toolchain: Publish command to publish)."
     }
   },
   "required": ["tasks"],
