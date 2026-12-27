@@ -140,7 +140,8 @@ patterns = ["module.yaml"]
 # Built-in MCP server tools (API 1.4, host >= 0.1.63; exported through
 # `mcp-provider.call` by src/mcp.rs). Safe subset only: read-only structure /
 # dependencies / versions plus build / test / task execution. No tool writes,
-# deletes, publishes, or upgrades files. The host requires no extra capability
+# deletes, or upgrades files; the task tool rejects publishing and deployment
+# task names. The host requires no extra capability
 # for mcpTools; the tools reuse the plugin's existing grants. readOnly = false
 # tools are hidden and uncallable in Restricted Mode; destructive = true makes
 # the host ask the project window's confirmation on every call (brave mode
@@ -180,7 +181,7 @@ destructive = true
 
 [[contributes.mcpTools]]
 name = "task"
-description = "Run one or more tasks from the project's task graph with `kotlin task <tasks...>` (task names come from `kotlin show tasks`, for example `:app:compileJvm`), wait for them to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
+description = "Run one or more build or test tasks from the project's task graph with `kotlin task <tasks...>` (task names come from `kotlin show tasks`, for example `:app:compileJvm`), wait for them to finish, and return the exit code plus the last 50 lines of output. Only build and test tasks are allowed: task names containing publish or deploy (case-insensitive) are rejected. To publish, run the IDE command palette command \"Kotlin Toolchain: Publish\", which asks you to confirm the target repository. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
 inputSchema = "mcp/task.schema.json"
 readOnly = false
 destructive = true

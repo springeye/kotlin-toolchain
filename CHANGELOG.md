@@ -14,6 +14,10 @@ The Chinese version of this file lives in
 - **Kotlin syntax diagnostics** — while editing `.kt` files, an unclosed block comment shows an error and a repeated top-level declaration shows a warning. The check runs offline, needs no new permission, and is a plugin-only fallback since the official plugin leaves Kotlin syntax to Kotlin language support.
 - **Project structure sync status bar item** — a plugin-only **Sync** status bar item shows the project's module count (`Sync 2`); click it to sync the Project Structure view again. A failed sync shows `⚠ Sync` with the reason in the tooltip, and projects that are not Kotlin Toolchain projects do not show it.
 
+### Fixed
+
+- **MCP `task` tool refuses publishing tasks** — Task names containing `publish` or `deploy` are now rejected. Use the **Kotlin Toolchain: Publish** command instead, which asks you to confirm the target repository.
+
 ## [0.1.11] - 2026-12-26
 
 ### Added
