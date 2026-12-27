@@ -7646,9 +7646,10 @@ mod ignore_module_tests {
         assert_eq!(item.text, "Sync 1");
         let tooltip = item.tooltip.expect("tooltip");
         assert!(
-            tooltip.contains("1 modules — project structure is in sync"),
+            tooltip.contains("1 module — project structure is in sync"),
             "{tooltip}"
         );
+        assert!(!tooltip.contains("1 modules"), "{tooltip}");
     }
 
     /// Focusing a file in a non-Toolchain project hides the sync status item

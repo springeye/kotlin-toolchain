@@ -599,6 +599,15 @@ fn short_reason(reason: &str) -> String {
     out
 }
 
+/// English module count phrase for tooltips: `1 module` vs `<N> modules`.
+fn module_phrase(modules: usize) -> String {
+    if modules == 1 {
+        "1 module".to_string()
+    } else {
+        format!("{modules} modules")
+    }
+}
+
 /// Computes the status bar item for one Toolchain project's sync phase.
 /// `command` stays the manual `kt-sync-structure` command so clicking the item
 /// runs the same sync and its notification.
@@ -613,14 +622,15 @@ fn status_item_for(phase: &SyncPhase) -> StatusItem {
         SyncPhase::Synced { modules } => (
             format!("Sync {modules}"),
             format!(
-                "Kotlin Toolchain: {modules} modules — project structure is in sync (click to sync)"
+                "Kotlin Toolchain: {} — project structure is in sync (click to sync)",
+                module_phrase(*modules)
             ),
         ),
         SyncPhase::Failed { modules, reason } => (
             STATUS_FAILED_TEXT.to_string(),
             format!(
-                "Kotlin Toolchain: {modules} modules — project structure sync failed: {} \
-                 (click to retry)",
+                "Kotlin Toolchain: {} — project structure sync failed: {} (click to retry)",
+                module_phrase(*modules),
                 short_reason(reason)
             ),
         ),
@@ -1411,6 +1421,17 @@ mod tests {
         assert!(tooltip.contains("click to sync"), "{tooltip}");
         assert_eq!(synced.command.as_deref(), Some("kt-sync-structure"));
 
+        // Singular module count uses "1 module", not "1 modules".
+        let single = status_item_for(&SyncPhase::Synced { modules: 1 });
+        assert_eq!(single.text, "Sync 1");
+        let tooltip = single.tooltip.expect("tooltip");
+        assert_eq!(
+            tooltip,
+            "Kotlin Toolchain: 1 module — project structure is in sync (click to sync)"
+        );
+        assert!(tooltip.contains("1 module"), "{tooltip}");
+        assert!(!tooltip.contains("1 modules"), "{tooltip}");
+
         let pending = status_item_for(&SyncPhase::Pending);
         assert_eq!(pending.text, "Sync");
         let tooltip = pending.tooltip.expect("tooltip");
@@ -1431,6 +1452,18 @@ mod tests {
         assert!(tooltip.contains("boom happened"), "{tooltip}");
         assert!(tooltip.contains("click to retry"), "{tooltip}");
         assert_eq!(failed.command.as_deref(), Some("kt-sync-structure"));
+
+        let single_failed = status_item_for(&SyncPhase::Failed {
+            modules: 1,
+            reason: "boom".into(),
+        });
+        let tooltip = single_failed.tooltip.expect("tooltip");
+        assert_eq!(
+            tooltip,
+            "Kotlin Toolchain: 1 module — project structure sync failed: boom (click to retry)"
+        );
+        assert!(tooltip.contains("1 module"), "{tooltip}");
+        assert!(!tooltip.contains("1 modules"), "{tooltip}");
 
         // Long error reasons are clipped in the tooltip.
         let long = status_item_for(&SyncPhase::Failed {
