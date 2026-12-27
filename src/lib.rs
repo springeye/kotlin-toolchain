@@ -2400,6 +2400,10 @@ impl Plugin for Main {
                     self.arm_outdated_check(path);
                 }
                 Event::FileOpened(path) => {
+                    // Sync status bar item: republish the opened project's
+                    // cached state, or hide it when the project is not a
+                    // Toolchain project (one probe per root, then cached).
+                    projectstructure::refresh_status_for_path(path);
                     // Open-time apply (Q1): once per project session, armed by
                     // the first project.yaml/module.yaml open. wit events has
                     // no project-opened kind, so config-file opens stand in
@@ -2411,6 +2415,10 @@ impl Plugin for Main {
                     self.arm_cli_update_check(path);
                 }
                 Event::EditorFocused(Some(path)) => {
+                    // Sync status bar item: same open/focus refresh as
+                    // file-opened, covering restored tabs and non-Toolchain
+                    // projects (whose files never match the config globs).
+                    projectstructure::refresh_status_for_path(path);
                     // Restored-session open trigger: the host restores tabs
                     // without firing `file-opened`; focusing a restored
                     // project.yaml/module.yaml (active editor at startup)
@@ -7543,6 +7551,132 @@ mod ignore_module_tests {
             openidea_plugin::NotificationLevel::Warning
         );
         assert!(notes[0].1.notification.body.contains("nothing was applied"));
+    }
+
+    /// Status bar item (plugin-only): a manual `kt-sync-structure` updates the
+    /// item to `Sync <N>` with the module count reused from the mapping and
+    /// keeps the click command; a non-Toolchain manual sync hides it.
+    #[test]
+    fn manual_sync_updates_sync_status_bar_item() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-status-cmd"));
+        mock.add_file("/p-status-cmd/project.yaml", "modules: [//app, //lib]\n");
+        mock.add_file("/p-status-cmd/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/p-status-cmd/lib/module.yaml", "product: jvm/lib\n");
+        let mut m = Main::default();
+        m.run_command("kt-sync-structure", &mock.invocation(), None)
+            .unwrap();
+        let item = mock
+            .status_items()
+            .get(projectstructure::SYNC_STATUS_ITEM_ID)
+            .expect("status item after manual sync")
+            .clone();
+        assert_eq!(item.text, "Sync 2");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(
+            tooltip.contains("2 modules — project structure is in sync (click to sync)"),
+            "{tooltip}"
+        );
+        assert_eq!(item.command.as_deref(), Some("kt-sync-structure"));
+
+        // A non-Toolchain project hides a previously published item.
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-status-plain"));
+        mock.add_file("/p-status-plain/README.md", "plain\n");
+        host::set_status_item(
+            projectstructure::SYNC_STATUS_ITEM_ID,
+            &openidea_plugin::StatusItem {
+                text: "Sync 2".into(),
+                tooltip: None,
+                command: Some("kt-sync-structure".into()),
+            },
+        );
+        m.run_command("kt-sync-structure", &mock.invocation(), None)
+            .unwrap();
+        assert!(
+            !mock
+                .status_items()
+                .contains_key(projectstructure::SYNC_STATUS_ITEM_ID),
+            "non-Toolchain project hides the item"
+        );
+    }
+
+    /// Open/focus events keep the sync status item current: focusing a
+    /// non-config file in a Toolchain project publishes the pending state, and
+    /// the config-open + timer auto-sync publishes the module count.
+    #[test]
+    fn open_and_focus_events_update_sync_status_bar_item() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-status-focus"));
+        mock.add_file("/p-status-focus/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/p-status-focus/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/p-status-focus/app/src/Main.kt", "fun main() {}\n");
+        mock.set_sdks(vec![jdk("tem-17", Some("17.0.10"), Some("/jdks/17"), true)]);
+        let mut m = Main::default();
+        let focus = Event::EditorFocused(Some("/p-status-focus/app/src/Main.kt".into()));
+        m.handle_events(std::slice::from_ref(&focus), &mock.invocation());
+        let item = mock
+            .status_items()
+            .get(projectstructure::SYNC_STATUS_ITEM_ID)
+            .expect("pending status item")
+            .clone();
+        assert_eq!(item.text, "Sync");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(
+            tooltip.contains("project structure has not been synced yet"),
+            "{tooltip}"
+        );
+        assert!(
+            tooltip.contains("click to sync the project structure"),
+            "{tooltip}"
+        );
+        assert_eq!(item.command.as_deref(), Some("kt-sync-structure"));
+
+        let open = Event::FileOpened("/p-status-focus/app/module.yaml".into());
+        m.handle_events(std::slice::from_ref(&open), &mock.invocation());
+        let ev = mock.fire_timer(STRUCT_OPEN_TIMER_ID).unwrap();
+        m.handle_events(std::slice::from_ref(&ev), &mock.invocation());
+        let item = mock
+            .status_items()
+            .get(projectstructure::SYNC_STATUS_ITEM_ID)
+            .expect("synced status item")
+            .clone();
+        assert_eq!(item.text, "Sync 1");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(
+            tooltip.contains("1 modules — project structure is in sync"),
+            "{tooltip}"
+        );
+    }
+
+    /// Focusing a file in a non-Toolchain project hides the sync status item
+    /// (and still arms no open-sync timer for non-config files).
+    #[test]
+    fn non_toolchain_focus_hides_sync_status_bar_item() {
+        let _guard = projectstructure::sync_state_test_lock().lock().unwrap();
+        let mock = structure_mock();
+        mock.set_project_root(Some("/p-status-non"));
+        mock.add_file("/p-status-non/README.md", "plain\n");
+        host::set_status_item(
+            projectstructure::SYNC_STATUS_ITEM_ID,
+            &openidea_plugin::StatusItem {
+                text: "Sync 2".into(),
+                tooltip: None,
+                command: Some("kt-sync-structure".into()),
+            },
+        );
+        let mut m = Main::default();
+        let focus = Event::EditorFocused(Some("/p-status-non/README.md".into()));
+        m.handle_events(std::slice::from_ref(&focus), &mock.invocation());
+        assert!(
+            !mock
+                .status_items()
+                .contains_key(projectstructure::SYNC_STATUS_ITEM_ID),
+            "non-Toolchain focus hides the sync status item"
+        );
+        assert!(!mock.timers().contains_key(STRUCT_OPEN_TIMER_ID));
     }
 
     /// Auto-sync failure (here: project.structure capability denied) tells the
