@@ -648,6 +648,20 @@ text = "CLI"
 tooltip = "Kotlin Toolchain: check for a newer CLI release (click to check)"
 command = "kt-check-cli-update"
 
+# Project Structure 同步状态栏项（插件自有增强，官方插件无状态栏项）：
+# Toolchain 工程常驻显示 `Sync <N>`（N = 工程模块数），tooltip 说明同步
+# 状态/失败原因，点击运行 kt-sync-structure（复用现有手动同步命令）；同步失败
+# 由插件更新为 `⚠ Sync`；非 Toolchain 工程由插件 remove_status_item 隐藏。
+# `when` 只在根 project.yaml / module.yaml 存在时显示声明的默认项（与
+# is_toolchain_project 判定一致），避免插件代码运行前在非 Toolchain 工程闪现；
+# 代码 set_status_item 设置的项不受 when 影响。
+[[contributes.statusBar]]
+id = "kotlin-toolchain.sync"
+text = "Sync"
+tooltip = "Kotlin Toolchain: project structure has not been synced yet (click to sync the project structure)"
+command = "kt-sync-structure"
+when = "workspaceContains:project.yaml || workspaceContains:module.yaml"
+
 # Project Structure sync（API 1.24 project.structure，自动）：项目内首次
 # 打开/聚焦 project.yaml/module.yaml（含重启后恢复的编辑器）应用一次，
 # 保存后 2 秒去抖重应用；本命令

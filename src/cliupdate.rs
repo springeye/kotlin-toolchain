@@ -1224,8 +1224,8 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("[[contributes.statusBar]]"))
                 .count(),
-            2,
-            "dependencies + CLI status bar items"
+            3,
+            "dependencies + CLI + sync status bar items"
         );
     }
 }

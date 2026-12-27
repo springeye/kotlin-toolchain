@@ -51,8 +51,8 @@
 
 use crate::model::{ToolchainModule, read_project};
 use openidea_plugin::{
-    NotificationAction, NotificationLevel, Project, ProjectStructure, SdkInfo, StructureDependency,
-    StructureLibrary, StructureModule, host,
+    NotificationAction, NotificationLevel, Project, ProjectStructure, SdkInfo, StatusItem,
+    StructureDependency, StructureLibrary, StructureModule, host,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -539,11 +539,173 @@ pub fn mark_open_synced(root: &str) {
         .insert(root.trim_end_matches(['/', '\\']).to_string());
 }
 
+// --- Status bar item (plugin-only; the official plugin has no status item) ---
+
+/// Status bar item id (must match `[[contributes.statusBar]]` in plugin.toml).
+pub const SYNC_STATUS_ITEM_ID: &str = "kotlin-toolchain.sync";
+/// Status bar click command: the existing manual Project Structure sync.
+pub const SYNC_COMMAND_ID: &str = "kt-sync-structure";
+/// Static manifest text / label before the first sync maps the project.
+pub const STATUS_NEUTRAL_TEXT: &str = "Sync";
+/// Failure text: short warning marker, reason lives in the tooltip.
+const STATUS_FAILED_TEXT: &str = "⚠ Sync";
+/// Cap on the failure reason length in the tooltip (host limit is 1 KiB).
+const MAX_REASON_CHARS: usize = 240;
+
+/// Sync state shown by the status bar item for one Toolchain project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SyncPhase {
+    /// A Toolchain project was detected, but no sync ran in this session yet.
+    Pending,
+    /// The last sync succeeded (applied changes or confirmed the structure).
+    Synced { modules: usize },
+    /// The last sync failed; `reason` is the error text.
+    Failed { modules: usize, reason: String },
+}
+
+/// Per-root status bar state; `NotToolchain` roots hide the item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootSyncState {
+    NotToolchain,
+    Toolchain(SyncPhase),
+}
+
+/// Status state per normalized project root (process-global, like the other
+/// sync caches). The host status bar item itself is global across windows
+/// (`host::set_status_item` / `remove_status_item`), matching the existing
+/// Dependencies and CLI items: the most recent open/focus/sync event wins.
+fn sync_states() -> &'static Mutex<HashMap<String, RootSyncState>> {
+    static STATES: OnceLock<Mutex<HashMap<String, RootSyncState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_root(root: &str) -> String {
+    root.trim_end_matches(['/', '\\']).replace('\\', "/")
+}
+
+/// Clips a failure reason for the tooltip, keeping it on char boundaries.
+fn short_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let text = if trimmed.is_empty() {
+        "unknown error"
+    } else {
+        trimmed
+    };
+    if text.chars().count() <= MAX_REASON_CHARS {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(MAX_REASON_CHARS).collect();
+    out.push('…');
+    out
+}
+
+/// English module count phrase for tooltips: `1 module` vs `<N> modules`.
+fn module_phrase(modules: usize) -> String {
+    if modules == 1 {
+        "1 module".to_string()
+    } else {
+        format!("{modules} modules")
+    }
+}
+
+/// Computes the status bar item for one Toolchain project's sync phase.
+/// `command` stays the manual `kt-sync-structure` command so clicking the item
+/// runs the same sync and its notification.
+fn status_item_for(phase: &SyncPhase) -> StatusItem {
+    let (text, tooltip) = match phase {
+        SyncPhase::Pending => (
+            STATUS_NEUTRAL_TEXT.to_string(),
+            "Kotlin Toolchain: project structure has not been synced yet \
+             (click to sync the project structure)"
+                .to_string(),
+        ),
+        SyncPhase::Synced { modules } => (
+            format!("Sync {modules}"),
+            format!(
+                "Kotlin Toolchain: {} — project structure is in sync (click to sync)",
+                module_phrase(*modules)
+            ),
+        ),
+        SyncPhase::Failed { modules, reason } => (
+            STATUS_FAILED_TEXT.to_string(),
+            format!(
+                "Kotlin Toolchain: {} — project structure sync failed: {} (click to retry)",
+                module_phrase(*modules),
+                short_reason(reason)
+            ),
+        ),
+    };
+    StatusItem {
+        text,
+        tooltip: Some(tooltip),
+        command: Some(SYNC_COMMAND_ID.to_string()),
+    }
+}
+
+/// Publishes one root's stored state to the global status bar item.
+fn publish_root_state(state: &RootSyncState) {
+    match state {
+        RootSyncState::NotToolchain => host::remove_status_item(SYNC_STATUS_ITEM_ID),
+        RootSyncState::Toolchain(phase) => {
+            host::set_status_item(SYNC_STATUS_ITEM_ID, &status_item_for(phase));
+        }
+    }
+}
+
+/// Stores `state` for `root` and publishes it (no extra project reads).
+fn record_status(root: &str, state: RootSyncState) {
+    let root = normalize_root(root);
+    sync_states().lock().unwrap().insert(root, state.clone());
+    publish_root_state(&state);
+}
+
+/// Refreshes the status bar item for the project owning `path` on
+/// open/focus events. Known roots republish their cached state without any
+/// file read, so focusing back to a Toolchain project restores its `Sync <N>`
+/// item; an unknown root is probed once and hidden when it is not a Toolchain
+/// project. A newly seen Toolchain project starts in the neutral pending state
+/// until the sync path publishes its module count (reused from the mapping
+/// report).
+pub fn refresh_status_for_path(path: &str) {
+    let path = path.replace('\\', "/");
+    let Some(project) = host::project_of(&path) else {
+        return;
+    };
+    let Ok(root) = project.root() else {
+        return;
+    };
+    let root = normalize_root(&root);
+    let cached = sync_states().lock().unwrap().get(&root).cloned();
+    match cached {
+        Some(state) => publish_root_state(&state),
+        None => {
+            let state = if is_toolchain_project(&project) {
+                RootSyncState::Toolchain(SyncPhase::Pending)
+            } else {
+                RootSyncState::NotToolchain
+            };
+            record_status(&root, state);
+        }
+    }
+}
+
+/// Records and publishes the outcome of a mapping/apply attempt. Reuses the
+/// module count from the mapping report; non-Toolchain roots hide the item.
+fn publish_sync_result(root: &str, is_toolchain: bool, phase: SyncPhase) {
+    let state = if is_toolchain {
+        RootSyncState::Toolchain(phase)
+    } else {
+        RootSyncState::NotToolchain
+    };
+    record_status(root, state);
+}
+
 /// Test hook: clear all sync state (statics are process-global).
 #[allow(dead_code)] // test-only; clippy sees lib tests in the same crate
 pub fn reset_sync_state_for_tests() {
     last_applied().lock().unwrap().clear();
     open_synced_roots().lock().unwrap().clear();
+    sync_states().lock().unwrap().clear();
 }
 
 /// Test-only: the state statics are process-global, so tests that exercise
@@ -597,8 +759,32 @@ pub fn apply_structure(project: &Project) -> Result<(String, bool), openidea_plu
     let sdks = jdk_sdks(project);
     let read = |p: &str| project.read_file(&p.replace('\\', "/")).ok();
     let report = map_structure_with_jdks(&root, &read, &|_, v| jdk_path_for(&sdks, v));
+    let module_count = report.structure.modules.len();
+    // A non-empty mapped structure proves a Toolchain project (project.yaml /
+    // root module.yaml parsed); only an empty one needs the root probe.
+    let is_toolchain = module_count > 0 || is_toolchain_project(project);
     let set = |s: &ProjectStructure| project.set_structure(s);
-    let applied = apply_with_degrade(&root, &report.structure, &set)?;
+    let applied = match apply_with_degrade(&root, &report.structure, &set) {
+        Ok(applied) => applied,
+        Err(e) => {
+            publish_sync_result(
+                &root,
+                is_toolchain,
+                SyncPhase::Failed {
+                    modules: module_count,
+                    reason: e.to_string(),
+                },
+            );
+            return Err(e);
+        }
+    };
+    publish_sync_result(
+        &root,
+        is_toolchain,
+        SyncPhase::Synced {
+            modules: module_count,
+        },
+    );
     let mut notes = report.notes.clone();
     if !applied {
         notes.push("structure unchanged, host contribution kept as is".into());
@@ -729,6 +915,7 @@ pub fn sync_command(
         .map_err(|e| format!("reading project root: {e}"))?;
     mark_open_synced(&root);
     if !is_toolchain_project(&project) {
+        record_status(&root, RootSyncState::NotToolchain);
         let message = "No Kotlin Toolchain project structure was found here \
                        (no project.yaml and no root module.yaml) — nothing was applied.";
         notify_project_or_fallback(
@@ -819,6 +1006,7 @@ fn root_count_of<'a>(summary: &'a str, kind: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -1218,6 +1406,281 @@ mod tests {
         assert_eq!(
             report.structure.modules[0].language_level.as_deref(),
             Some("17")
+        );
+    }
+
+    // ---- Status bar item (plugin-only) ----
+
+    #[test]
+    fn status_item_for_phases_text_tooltip_and_command() {
+        let synced = status_item_for(&SyncPhase::Synced { modules: 3 });
+        assert_eq!(synced.text, "Sync 3");
+        let tooltip = synced.tooltip.expect("tooltip");
+        assert!(tooltip.contains("3 modules"), "{tooltip}");
+        assert!(tooltip.contains("in sync"), "{tooltip}");
+        assert!(tooltip.contains("click to sync"), "{tooltip}");
+        assert_eq!(synced.command.as_deref(), Some("kt-sync-structure"));
+
+        // Singular module count uses "1 module", not "1 modules".
+        let single = status_item_for(&SyncPhase::Synced { modules: 1 });
+        assert_eq!(single.text, "Sync 1");
+        let tooltip = single.tooltip.expect("tooltip");
+        assert_eq!(
+            tooltip,
+            "Kotlin Toolchain: 1 module — project structure is in sync (click to sync)"
+        );
+        assert!(tooltip.contains("1 module"), "{tooltip}");
+        assert!(!tooltip.contains("1 modules"), "{tooltip}");
+
+        let pending = status_item_for(&SyncPhase::Pending);
+        assert_eq!(pending.text, "Sync");
+        let tooltip = pending.tooltip.expect("tooltip");
+        assert!(
+            tooltip.contains("click to sync the project structure"),
+            "{tooltip}"
+        );
+        assert_eq!(pending.command.as_deref(), Some("kt-sync-structure"));
+
+        let failed = status_item_for(&SyncPhase::Failed {
+            modules: 2,
+            reason: "boom happened".into(),
+        });
+        assert_eq!(failed.text, "⚠ Sync");
+        let tooltip = failed.tooltip.expect("tooltip");
+        assert!(tooltip.contains("2 modules"), "{tooltip}");
+        assert!(tooltip.contains("sync failed"), "{tooltip}");
+        assert!(tooltip.contains("boom happened"), "{tooltip}");
+        assert!(tooltip.contains("click to retry"), "{tooltip}");
+        assert_eq!(failed.command.as_deref(), Some("kt-sync-structure"));
+
+        let single_failed = status_item_for(&SyncPhase::Failed {
+            modules: 1,
+            reason: "boom".into(),
+        });
+        let tooltip = single_failed.tooltip.expect("tooltip");
+        assert_eq!(
+            tooltip,
+            "Kotlin Toolchain: 1 module — project structure sync failed: boom (click to retry)"
+        );
+        assert!(tooltip.contains("1 module"), "{tooltip}");
+        assert!(!tooltip.contains("1 modules"), "{tooltip}");
+
+        // Long error reasons are clipped in the tooltip.
+        let long = status_item_for(&SyncPhase::Failed {
+            modules: 1,
+            reason: "x".repeat(500),
+        });
+        let tooltip = long.tooltip.expect("tooltip");
+        assert!(tooltip.chars().count() < 500, "{}", tooltip.len());
+        assert!(tooltip.contains('…'), "{tooltip}");
+    }
+
+    #[test]
+    fn toolchain_apply_publishes_sync_status_with_module_count() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-sync"));
+        mock.add_file("/p-sync/project.yaml", "modules: [//app, //lib]\n");
+        mock.add_file("/p-sync/app/module.yaml", "product: jvm/app\n");
+        mock.add_file("/p-sync/lib/module.yaml", "product: jvm/lib\n");
+        let project = mock.invocation().project().expect("project");
+        assert!(apply_structure(&project).is_ok());
+        let item = mock
+            .status_items()
+            .get(SYNC_STATUS_ITEM_ID)
+            .expect("sync status item")
+            .clone();
+        assert_eq!(item.text, "Sync 2");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(
+            tooltip.contains("2 modules — project structure is in sync"),
+            "{tooltip}"
+        );
+        assert!(tooltip.contains("click to sync"), "{tooltip}");
+        assert_eq!(item.command.as_deref(), Some("kt-sync-structure"));
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn failed_apply_shows_warning_and_later_success_restores() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        // No project.structure grant: set_structure is denied.
+        let failing = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "storage",
+        ]);
+        failing.set_project_root(Some("/p-sync-fail"));
+        failing.add_file("/p-sync-fail/project.yaml", "modules: [//app, //lib]\n");
+        failing.add_file("/p-sync-fail/app/module.yaml", "product: jvm/app\n");
+        failing.add_file("/p-sync-fail/lib/module.yaml", "product: jvm/lib\n");
+        let project = failing.invocation().project().expect("project");
+        let err = apply_structure(&project).expect_err("denied set_structure");
+        assert!(err.to_string().contains("project.structure"), "{err}");
+        let item = failing
+            .status_items()
+            .get(SYNC_STATUS_ITEM_ID)
+            .expect("warning item")
+            .clone();
+        assert_eq!(item.text, "⚠ Sync");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(tooltip.contains("2 modules"), "{tooltip}");
+        assert!(tooltip.contains("sync failed"), "{tooltip}");
+        assert!(tooltip.contains("project.structure"), "{tooltip}");
+        assert!(tooltip.contains("click to retry"), "{tooltip}");
+        assert_eq!(item.command.as_deref(), Some("kt-sync-structure"));
+
+        // Same root with the grant: the cached failure is replaced by success.
+        let working = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "events",
+            "storage",
+        ]);
+        working.set_project_root(Some("/p-sync-fail"));
+        working.add_file("/p-sync-fail/project.yaml", "modules: [//app, //lib]\n");
+        working.add_file("/p-sync-fail/app/module.yaml", "product: jvm/app\n");
+        working.add_file("/p-sync-fail/lib/module.yaml", "product: jvm/lib\n");
+        let project = working.invocation().project().expect("project");
+        assert!(apply_structure(&project).is_ok());
+        let item = working
+            .status_items()
+            .get(SYNC_STATUS_ITEM_ID)
+            .expect("recovered item")
+            .clone();
+        assert_eq!(item.text, "Sync 2");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(tooltip.contains("in sync"), "{tooltip}");
+        assert!(!tooltip.contains("failed"), "{tooltip}");
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn non_toolchain_project_hides_sync_status_item() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-plain"));
+        mock.add_file("/p-plain/README.md", "not a toolchain project\n");
+        let previous = StatusItem {
+            text: "Sync 2".into(),
+            tooltip: None,
+            command: Some(SYNC_COMMAND_ID.into()),
+        };
+        // Simulate an item left over from a Toolchain project.
+        host::set_status_item(SYNC_STATUS_ITEM_ID, &previous);
+        assert!(mock.status_items().contains_key(SYNC_STATUS_ITEM_ID));
+        refresh_status_for_path("/p-plain/README.md");
+        assert!(!mock.status_items().contains_key(SYNC_STATUS_ITEM_ID));
+        // Cached NotToolchain state republishes the hidden state without reads.
+        host::set_status_item(SYNC_STATUS_ITEM_ID, &previous);
+        refresh_status_for_path("/p-plain/README.md");
+        assert!(!mock.status_items().contains_key(SYNC_STATUS_ITEM_ID));
+        // The automatic apply path on the non-Toolchain project hides it too.
+        host::set_status_item(SYNC_STATUS_ITEM_ID, &previous);
+        let project = mock.invocation().project().expect("project");
+        assert!(apply_structure(&project).is_ok());
+        assert!(!mock.status_items().contains_key(SYNC_STATUS_ITEM_ID));
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn focus_refresh_publishes_pending_then_apply_reports_count() {
+        let _guard = sync_state_test_lock().lock().unwrap();
+        reset_sync_state_for_tests();
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/p-pending"));
+        mock.add_file("/p-pending/project.yaml", "modules: [//app]\n");
+        mock.add_file("/p-pending/app/module.yaml", "product: jvm/app\n");
+        refresh_status_for_path("/p-pending/app/module.yaml");
+        let item = mock
+            .status_items()
+            .get(SYNC_STATUS_ITEM_ID)
+            .expect("pending item")
+            .clone();
+        assert_eq!(item.text, "Sync");
+        let tooltip = item.tooltip.expect("tooltip");
+        assert!(tooltip.contains("not been synced yet"), "{tooltip}");
+        assert!(tooltip.contains("click to sync"), "{tooltip}");
+        assert_eq!(item.command.as_deref(), Some("kt-sync-structure"));
+
+        let project = mock.invocation().project().expect("project");
+        assert!(apply_structure(&project).is_ok());
+        let item = mock
+            .status_items()
+            .get(SYNC_STATUS_ITEM_ID)
+            .expect("synced item")
+            .clone();
+        assert_eq!(item.text, "Sync 1");
+        reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn manifest_declares_sync_status_bar_item_and_keeps_capabilities() {
+        let manifest = include_str!("../plugin.toml");
+        let block = manifest
+            .split("[[contributes.statusBar]]")
+            .skip(1)
+            .map(|b| b.split("\n[[").next().unwrap_or(b))
+            .find(|b| b.contains("id = \"kotlin-toolchain.sync\""))
+            .expect("sync status bar item declared");
+        assert!(block.contains("text = \"Sync\""), "{block}");
+        assert!(block.contains("command = \"kt-sync-structure\""), "{block}");
+        assert!(
+            block.contains(
+                "when = \"workspaceContains:project.yaml || workspaceContains:module.yaml\""
+            ),
+            "{block}"
+        );
+        assert!(
+            manifest.contains(
+                "tooltip = \"Kotlin Toolchain: project structure has not been synced yet \
+                 (click to sync the project structure)\""
+            ),
+            "declared tooltip present"
+        );
+        // No capability changes: both lists stay exactly as before.
+        let required = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("required = ["))
+            .expect("required capabilities")
+            .trim();
+        assert_eq!(
+            required,
+            "required = [\"project.read\", \"project.write\", \"project.structure\", \
+             \"process:kotlin\", \"events\", \"storage\", \"vcs.read\"]"
+        );
+        let optional = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("optional = ["))
+            .expect("optional capabilities")
+            .trim();
+        assert_eq!(
+            optional,
+            "optional = [\"build.read\", \"code.semantics\", \"process:powershell\", \
+             \"net:cache-redirector.jetbrains.com\", \
+             \"net:artifacts-caching-proxy.aws.intellij.net\", \"net:api.klibs.io\"]"
         );
     }
 }

@@ -200,6 +200,27 @@ about newer CLI releases or rewrite existing wrapper scripts.
   `net:artifacts-caching-proxy.aws.intellij.net`) the check reports the
   failure reason and the upgrade reports that it could not fetch the release.
 
+### Project Structure sync
+
+- **Automatic apply**: the IDE's Project Structure view shows the Kotlin
+  Toolchain model (source/test roots, module-to-module dependencies and, when
+  the optional `build.read` grant is given, module JDKs). It is applied when a
+  config file opens or gains focus (including a config tab the IDE restored
+  after a restart) and refreshed 2 seconds after each `project.yaml` /
+  `module.yaml` save. External libraries are not listed because their jar files
+  only exist after a build.
+- **Notifications and manual sync**: every sync that applies changes shows a
+  notification with the module and source-root counts; an automatic refresh
+  that finds nothing changed stays silent. **Kotlin Toolchain: Sync Project
+  Structure** always shows a result: success counts with **Sync again**,
+  "already up to date", a clear "nothing was applied" message outside Kotlin
+  Toolchain projects, or the failure reason.
+- **Status bar (plugin-only)**: a **Sync** status bar item shows `Sync <N>`
+  (N = number of modules) with the sync state in its tooltip; clicking it runs
+  **Kotlin Toolchain: Sync Project Structure**. A failed sync changes the item
+  to `⚠ Sync` and puts the reason in the tooltip; projects without a root
+  `project.yaml` or `module.yaml` hide the item.
+
 ## Diagnostics & quick fixes
 
 - **Structural YAML validation**: unknown-key, missing-product,
@@ -437,6 +458,7 @@ dashboard.
 | Check CLI Update (plugin-only) | Force-refresh the latest CLI release from the distribution channel (bypasses the 24-hour cache) and report whether the project's wrapper is current. The status bar **CLI** item runs this command. |
 | Update Wrapper Scripts (plugin-only) | Rewrite the project's `kotlin.bat` and `kotlin` with the latest stable CLI version pin and dist sha256 after confirmation. |
 | Project Dashboard (plugin-only) | Open the read-only project health dashboard editor tab (modules, CLI and wrapper status, cached outdated dependencies); Refresh reads local files and cached results only. |
+| Sync Project Structure | Rebuild and apply the Kotlin Toolchain model to the IDE's Project Structure view; the **Sync** status bar item runs this command. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |
