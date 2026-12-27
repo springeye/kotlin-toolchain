@@ -619,6 +619,17 @@ id = "kt-update-wrapper"
 title = "Kotlin Toolchain: Update Wrapper Scripts"
 category = "Kotlin Toolchain"
 
+# 项目健康仪表盘（插件自有功能，官方插件无此能力）：命令面板打开编辑器区
+# web tab（[[contributes.webTabs]]，API 1.23），只读展示模块表、CLI 当前
+# （wrapper pin）与已缓存最新版、wrapper 脚本状态、已缓存的过期依赖清单。
+# Refresh 只重算本地模型与已缓存结果，不发网络请求、不运行 CLI、不写文件；
+# 点击模块行打开对应 module.yaml。无需新增权限（宿主 open_web_tab 只校验
+# 已声明的 webTabs）。
+[[contributes.commands]]
+id = "kt-open-dashboard"
+title = "Kotlin Toolchain: Project Dashboard"
+category = "Kotlin Toolchain"
+
 # 状态栏常驻项（API 1.21 文本项）：点击触发全项目过期检查；扫描后由插件
 # 用 host::set_status_item 更新为过期计数（如 `⚠ 3`）或中性状态（无过期）。
 [[contributes.statusBar]]
@@ -815,6 +826,18 @@ title = "Kotlin Dependencies"
 icon = "icons/brand-cutout.svg"
 location = "right"
 group = "kotlin-toolchain"
+
+# 项目健康仪表盘编辑器区 web tab（API 1.23；src/dashboard.rs）：由
+# kt-open-dashboard 命令打开，稳定 key 让重复执行命令聚焦已有页签；
+# 页面自包含（web/dashboard/index.html），只读 + Refresh（页面发 tab-message
+# 请插件重算快照后 post_tab_message 回发）。
+[[contributes.webTabs]]
+id = "dashboard"
+title = "Kotlin Toolchain Dashboard"
+icon = "icons/brand-file.svg"
+web = "web/dashboard/index.html"
+keepAlive = true
+restorable = true
 
 # Kotlin Modules 树节点右键菜单（API 1.2 viewItem.context）：只对模块节点
 # 显示（viewItemKind 是节点 key 第一个冒号前的段，模块节点 key 为

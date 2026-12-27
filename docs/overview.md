@@ -34,6 +34,8 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Dependency info on hover** — a plugin-only info card on dependency
   coordinates in `module.yaml` and `libs.versions.toml` with the newest stable
   version, release date and a klibs.io link from the saved check results.
+- **Project dashboard** — a plugin-only read-only editor tab with the project's
+  modules, CLI and wrapper status, and cached outdated dependency list.
 - **MCP tools for AI agents** — six tools in the IDE's built-in MCP server:
   read-only `structure`, `dependencies` and `versions`, plus confirmed
   execution tools `build`, `test` and `task`.
@@ -377,6 +379,27 @@ tool window title and switching between them takes one click on a tab.
   Saving `project.yaml` or `module.yaml` clears the cached result. No new
   permission is needed (`process:kotlin` and `storage` already exist).
 
+### Project dashboard (plugin-only)
+
+This feature is added by this plugin: the official plugin has no project
+dashboard.
+
+- **Open**: run **Kotlin Toolchain: Project Dashboard** from the command
+  palette to open a `Kotlin Toolchain Dashboard` editor tab; running the
+  command again focuses the existing tab.
+- **What it shows**: an overview with the number of modules, the CLI version
+  pinned by the wrapper scripts (`kotlin` / `kotlin.bat`) and the latest
+  stable release from the saved CLI update cache (or "not checked"), the
+  wrapper script status and the number of outdated dependencies from the saved
+  dependency check results; a module table (module id, folder, product type,
+  platforms); and the outdated dependency list (module or catalog entry,
+  current version → latest stable version). Clicking a module row opens its
+  `module.yaml` at the `product` line.
+- **Read-only and refresh**: **Refresh** rebuilds the page from local project
+  files and saved results; it never accesses the network, runs the CLI or
+  changes files. The page follows the IDE theme and speaks English or Chinese
+  according to the IDE language. No new permission is needed.
+
 ### Project tree icons
 
 - **Amper config files** (`module.yaml`, `project.yaml`, `plugin.yaml`,
@@ -404,6 +427,7 @@ tool window title and switching between them takes one click on a tab.
 | Upgrade Outdated Dependencies (plugin-only) | Upgrade every outdated entry in the current `module.yaml` / `libs.versions.toml` from the cached latest stable versions. |
 | Check CLI Update (plugin-only) | Force-refresh the latest CLI release from the distribution channel (bypasses the 24-hour cache) and report whether the project's wrapper is current. The status bar **CLI** item runs this command. |
 | Update Wrapper Scripts (plugin-only) | Rewrite the project's `kotlin.bat` and `kotlin` with the latest stable CLI version pin and dist sha256 after confirmation. |
+| Project Dashboard (plugin-only) | Open the read-only project health dashboard editor tab (modules, CLI and wrapper status, cached outdated dependencies); Refresh reads local files and cached results only. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |
 | Generate Keystore | `kotlin tool generate-keystore` with all six official options; passwords are passed straight to the CLI process and never stored by the plugin. |

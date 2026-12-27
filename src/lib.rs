@@ -117,6 +117,10 @@ mod moduletree;
 // [[contributes.views]] + 命令面板 + Kotlin Modules 树右键）。
 mod depview;
 
+// 插件自有增强：项目健康 web 仪表盘（编辑器区 web tab，[[contributes.webTabs]]
+// + kt-open-dashboard；只读 + Refresh，点模块行打开 module.yaml）。
+mod dashboard;
+
 // Batch G（P2）：document-indexer 跨文件关联图（$catalog/$libs、//path、
 // product.type 枚举值、project.yaml modules）→ Go to Declaration / Find
 // Usages / Rename（SDK 1.24 indexing export，API 1.3）。
@@ -1955,6 +1959,9 @@ impl views::Views for Main {
     /// Select 联动与节点级 run 经核实 SDK 无通道（moduletree.rs 头注释），
     /// 不做。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view == dashboard::TAB_ID {
+            return dashboard::handle(view, event, ctx);
+        }
         if view == depview::VIEW_ID {
             return depview::handle(view, event, ctx);
         }
@@ -2534,6 +2541,7 @@ impl Plugin for Main {
                 &cli::SHOW_MODULES_OPTIONS,
             ),
             depview::COMMAND_ID => depview::command(ctx, arg),
+            dashboard::COMMAND_ID => dashboard::command(ctx),
             "kt-show-settings" => passthrough_batch(
                 ctx,
                 "kt-show-settings",

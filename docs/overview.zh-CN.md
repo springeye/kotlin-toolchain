@@ -15,6 +15,7 @@
 - **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
 - **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
+- **项目健康仪表盘**：插件自有的只读编辑器页签，展示工程模块、CLI 与 wrapper 状态，以及已缓存的过期依赖清单。
 - **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的六个工具——只读的 `structure`、`dependencies`、`versions`，以及确认后才执行的 `build`、`test`、`task`。
 - **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）、手动强制刷新以及 MCP 的 `versions` 工具（读取同一份缓存，只请求缺失或过期条目）也属于只读请求。
 
@@ -149,6 +150,14 @@
 - **树的布局**：先列模块，再列每个解析范围（`main` / `test`、`COMPILE` / `RUNTIME` 以及 `[jvm]` 这样的平台列表），每个范围下面按 CLI 输出逐级显示依赖。依赖树之外的警告和其他行保留在 **Messages** 分组里；解析范围里无法识别的行也会原样作为子节点显示，不会丢弃。
 - **刷新、取消与报错**：工具栏的刷新按钮会重新运行 `kotlin show dependencies`；运行期间会显示可取消的进度项；退出码非零、超时或找不到程序时，会弹出带原因的错误通知，视图里同时显示错误节点和 CLI 输出。执行命令会清掉旧结果并重新运行 CLI；再次打开视图会复用上次结果，点刷新按钮也会重新运行。保存 `project.yaml` 或 `module.yaml` 会清掉缓存。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
 
+### 项目健康仪表盘（插件自有功能）
+
+此功能由本插件新增：官方插件没有项目仪表盘。
+
+- **打开**：在命令面板运行 **Kotlin Toolchain: Project Dashboard**，打开 `Kotlin Toolchain Dashboard` 编辑器页签；再次运行该命令会聚焦已有页签。
+- **展示内容**：概览卡显示模块数、wrapper 脚本（`kotlin` / `kotlin.bat`）固定的 CLI 版本与已缓存 CLI 更新结果中的最新稳定版（没有缓存时显示「未检查」）、wrapper 脚本状态，以及已缓存依赖检查结果中的过期依赖数量；模块表列出模块 id、目录、产品类型和平台；过期依赖清单列出所属模块或 catalog 条目、当前版本 → 最新稳定版。点击模块行会打开对应 `module.yaml` 并定位到 `product` 行。
+- **只读与刷新**：点 **Refresh** 只基于本地工程文件和已保存的结果重算页面，不会访问网络、运行 CLI 或修改任何文件。页面跟随 IDE 主题，并按 IDE 语言显示英文或中文。不需要新权限。
+
 ### 项目树图标
 
 - **Amper 配置文件**（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；模块目录显示平台图标；库模块/未知产品目录与 Kotlin Modules 工具窗（两个页签）显示官方品牌三角渐变 logo。
@@ -172,6 +181,7 @@
 | Upgrade Outdated Dependencies（插件自有） | 按缓存的最新稳定版升级当前 `module.yaml` / `libs.versions.toml` 的全部过期项。 |
 | Check CLI Update（插件自有） | 强制刷新发行渠道上的最新 CLI 版本（绕过 24 小时缓存），报告工程 wrapper 是否已是最新。状态栏 **CLI** 项即运行此命令。 |
 | Update Wrapper Scripts（插件自有） | 确认后用最新稳定 CLI 版本 pin 与 dist sha256 重写工程的 `kotlin.bat` / `kotlin`。 |
+| Project Dashboard（插件自有） | 打开只读的项目健康仪表盘编辑器页签（模块、CLI 与 wrapper 状态、已缓存的过期依赖）；刷新只读取本地文件和已缓存结果。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |

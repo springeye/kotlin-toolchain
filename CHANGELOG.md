@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Project dashboard** — run **Kotlin Toolchain: Project Dashboard** from the command palette to open a read-only editor tab with the project's modules, the CLI version pinned by the wrapper scripts, the cached latest CLI release, wrapper script status and the cached outdated dependency list. Refresh rebuilds the page from local files and saved results without network requests, running the CLI or changing files; clicking a module row opens its `module.yaml`, and no new permission is needed.
+
 ## [0.1.11] - 2026-12-26
 
 ### Added
