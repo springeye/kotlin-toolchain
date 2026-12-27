@@ -370,8 +370,10 @@ id = "kotlin-toolchain"
 title = "Kotlin Toolchain"
 
 [[contributes.providers]]
-# Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）。
-kinds = ["definition"]
+# Kotlin definition（LSP-first，宿主 language server 优先，自研正则降级）与
+# 插件自有的轻量语法诊断兜底（.kt 未闭合块注释 Error、顶层重复声明 Warning；
+# 不联网、不需要新权限）。
+kinds = ["definition", "diagnostics"]
 languages = ["kotlin"]
 
 # Batch G：跨文件关联图（indexing export）。配置/模板/目录 YAML +

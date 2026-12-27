@@ -2,9 +2,11 @@
 //!
 //! - `declarations`：扫描 `class/interface/object/fun Name` 声明（名字 + span）。
 //! - `definition_at`：`at` 位置的词命中本文件已知声明 → 定义 location。
+//! - `check_kotlin`：轻量语法级诊断（P10 移除后已于 2026-12-27 恢复）：未闭合
+//!   块注释（Error）与无缩进顶层声明重复（Warning），纯词法/逐行扫描。
 //! - LSP-first 包装（`definition_at_lsp` / `hover_at_lsp`）见下方。
 
-use openidea_plugin::{Location, Position, Range};
+use openidea_plugin::{Diagnostic, Location, Position, Range, Severity};
 
 /// 一个源码声明：名字及其在文件中的位置（名字 span）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,9 +80,17 @@ fn words_on_line(line: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
+/// 声明种类：`fun interface F` 属于类型声明（Type），普通 `fun` 属于函数
+/// 声明（Fun，重载需比较参数列表）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclKind {
+    Fun,
+    Type,
+}
+
 /// 关键字后跟的名字：`class Foo` / `interface Foo` / `object Foo` /
 /// `fun bar`。行内从 `from` 字节起找第一个整词关键字的下一位标识符。
-fn decl_after_keyword(line: &str) -> Option<(String, usize, usize)> {
+fn decl_after_keyword_kind(line: &str) -> Option<(String, usize, usize, DeclKind)> {
     const KEYWORDS: [&str; 4] = ["class", "interface", "object", "fun"];
     let words = words_on_line(line);
     for (idx, (word, _, _)) in words.iter().enumerate() {
@@ -89,15 +99,32 @@ fn decl_after_keyword(line: &str) -> Option<(String, usize, usize)> {
         }
         // 关键字必须整词出现（words_on_line 已保证）；取其后第一个非关键
         // 字的词为名字（`fun interface F` → F），泛型 `Name<T>` 取裸名。
+        let kind = if word.as_str() == "fun"
+            && words
+                .get(idx + 1)
+                .is_some_and(|(w, _, _)| w.as_str() == "interface")
+        {
+            DeclKind::Type
+        } else if word.as_str() == "fun" {
+            DeclKind::Fun
+        } else {
+            DeclKind::Type
+        };
         for (name, ns, ne) in words.iter().skip(idx + 1) {
             if KEYWORDS.contains(&name.as_str()) {
                 continue;
             }
-            return Some((name.clone(), *ns, *ne));
+            return Some((name.clone(), *ns, *ne, kind));
         }
         return None;
     }
     None
+}
+
+/// 关键字后跟的名字：`class Foo` / `interface Foo` / `object Foo` /
+/// `fun bar`。行内从 `from` 字节起找第一个整词关键字的下一位标识符。
+fn decl_after_keyword(line: &str) -> Option<(String, usize, usize)> {
+    decl_after_keyword_kind(line).map(|(name, start, end, _)| (name, start, end))
 }
 
 /// 扫描全文的 `class/interface/object/fun Name` 声明（含嵌套），返回名字
@@ -491,6 +518,266 @@ pub fn hover_at_lsp(
     None
 }
 
+/// 逐行切分（去掉行尾 `\r`），行号与 `str::lines()` 对常规文件一致。
+fn source_lines(text: &str) -> Vec<&str> {
+    text.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+/// 词法扫描状态：块注释（可嵌套）与 raw 字符串可跨行；普通字符串/字符
+/// 字面量与行注释在行内消费。
+enum LexState {
+    Normal,
+    BlockComment {
+        depth: u32,
+        open_line: u32,
+        open_col: u32,
+    },
+    RawString,
+}
+
+/// 扫描整份 Kotlin 源码，返回：
+/// - 最外层未闭合块注释的起始 `(line, utf16_col)`（已闭合或无则 `None`）；
+/// - 每行的"净化"文本：行注释、块注释、字符串/字符字面量与 raw 字符串内容
+///   替换为空格（字节长度不变，名字/列号仍可定位）。**行首已处于块注释或
+///   raw 字符串内部的行**返回 `None`（该行不参与声明扫描）。
+fn lex_kotlin(text: &str) -> (Option<(u32, u32)>, Vec<Option<String>>) {
+    let mut state = LexState::Normal;
+    let mut unclosed: Option<(u32, u32)> = None;
+    let mut out = Vec::new();
+    for (line_no, line) in source_lines(text).into_iter().enumerate() {
+        let line_no = line_no as u32;
+        let hidden_line = !matches!(state, LexState::Normal);
+        let bytes = line.as_bytes();
+        let mut buf = bytes.to_vec();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match state {
+                LexState::BlockComment { ref mut depth, .. } => {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        *depth += 1;
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        *depth -= 1;
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                        if *depth == 0 {
+                            state = LexState::Normal;
+                        }
+                    } else {
+                        buf[i] = b' ';
+                        i += 1;
+                    }
+                }
+                LexState::RawString => {
+                    if bytes[i] == b'"'
+                        && i + 2 < bytes.len()
+                        && bytes[i + 1] == b'"'
+                        && bytes[i + 2] == b'"'
+                    {
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        buf[i + 2] = b' ';
+                        i += 3;
+                        state = LexState::Normal;
+                    } else {
+                        buf[i] = b' ';
+                        i += 1;
+                    }
+                }
+                LexState::Normal => match bytes[i] {
+                    b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                        for b in &mut buf[i..] {
+                            *b = b' ';
+                        }
+                        i = bytes.len();
+                    }
+                    b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                        let col = line[..i].chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                        state = LexState::BlockComment {
+                            depth: 1,
+                            open_line: line_no,
+                            open_col: col,
+                        };
+                    }
+                    b'"' => {
+                        if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                            // raw 字符串可跨行，内部不处理转义。
+                            buf[i] = b' ';
+                            buf[i + 1] = b' ';
+                            buf[i + 2] = b' ';
+                            i += 3;
+                            state = LexState::RawString;
+                        } else {
+                            // 普通字符串不跨行；`\"` / `\\` 等转义跳过下一字节。
+                            buf[i] = b' ';
+                            i += 1;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    buf[i] = b' ';
+                                    i += 1;
+                                    if i < bytes.len() {
+                                        buf[i] = b' ';
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                                let closing = bytes[i] == b'"';
+                                buf[i] = b' ';
+                                i += 1;
+                                if closing {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    b'\'' => {
+                        // 字符字面量不跨行，`\'` / `\\` 转义跳过下一字节。
+                        buf[i] = b' ';
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                buf[i] = b' ';
+                                i += 1;
+                                if i < bytes.len() {
+                                    buf[i] = b' ';
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            let closing = bytes[i] == b'\'';
+                            buf[i] = b' ';
+                            i += 1;
+                            if closing {
+                                break;
+                            }
+                        }
+                    }
+                    _ => i += 1,
+                },
+            }
+        }
+        if let LexState::BlockComment {
+            open_line,
+            open_col,
+            ..
+        } = state
+        {
+            unclosed = Some((open_line, open_col));
+        } else if matches!(state, LexState::RawString) {
+            // 未闭合 raw 字符串不是本模块的规则；跨行期间仍保持状态。
+        } else {
+            unclosed = None;
+        }
+        if hidden_line {
+            out.push(None);
+        } else {
+            // 注释/字符串被替换为空格（ASCII 字节），其余字节保持原 UTF-8。
+            out.push(Some(
+                String::from_utf8(buf).unwrap_or_else(|_| String::new()),
+            ));
+        }
+    }
+    (unclosed, out)
+}
+
+/// 函数声明的参数列表（空白归一化：去掉全部空白）。找不到成对括号（例如参数
+/// 列表跨行）返回 `None`——不确定的写法宁可不报重复。
+fn normalized_fun_params(line: &str, name_end: usize) -> Option<String> {
+    let rest = line.get(name_end..)?;
+    let open_rel = rest.find('(')?;
+    let open = name_end + open_rel;
+    let bytes = line.as_bytes();
+    let mut depth = 0u32;
+    let mut close = None;
+    for (j, b) in bytes.iter().enumerate().skip(open) {
+        match *b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let params: String = line[open + 1..close]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    Some(params)
+}
+
+/// 轻量语法级诊断（插件自有离线兜底，宁缺勿滥，只做确定性高的规则）：
+/// 1. `unclosed-block-comment`（Error）：`/* ... */` 到文件结束仍未闭合，在
+///    最外层 `/*` 起始处报一条（range 覆盖 `/*` 两列）。注释可嵌套；行注释、
+///    普通字符串、字符字面量、raw 字符串（可跨行）内的标记忽略。
+/// 2. `duplicate-declaration`（Warning）：无缩进的顶层声明重名，从第 2 次起
+///    报。类型声明（class/interface/object，含 `fun interface`）同名即重复；
+///    `fun` 仅当名字与空白归一化后的参数列表都相同才重复（合法重载不报）。
+///    块注释或 raw 字符串内部的行、行注释与字符串里的假声明不参与判定。
+pub fn check_kotlin(text: &str) -> Vec<Diagnostic> {
+    let (unclosed, cleaned) = lex_kotlin(text);
+    let mut out = Vec::new();
+    if let Some((line, col)) = unclosed {
+        out.push(
+            Diagnostic::new(
+                Range::new(Position::new(line, col), Position::new(line, col + 2)),
+                Severity::Error,
+                "Unclosed block comment",
+            )
+            .code("unclosed-block-comment"),
+        );
+    }
+
+    let originals = source_lines(text);
+    let mut seen_types: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_funs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for (idx, original) in originals.iter().enumerate() {
+        if original.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some(Some(cleaned_line)) = cleaned.get(idx) else {
+            continue; // 行内处于块注释/raw 字符串，默认不扫描
+        };
+        let Some((name, _start, end, kind)) = decl_after_keyword_kind(cleaned_line) else {
+            continue;
+        };
+        let duplicate = match kind {
+            DeclKind::Type => !seen_types.insert(name.clone()),
+            DeclKind::Fun => {
+                let Some(params) = normalized_fun_params(cleaned_line, end) else {
+                    continue;
+                };
+                !seen_funs.insert((name.clone(), params))
+            }
+        };
+        if duplicate {
+            let line_no = idx as u32;
+            out.push(
+                Diagnostic::new(
+                    Range::new(Position::new(line_no, 0), Position::new(line_no, 1)),
+                    Severity::Warning,
+                    format!("Duplicate top-level declaration `{name}`"),
+                )
+                .code("duplicate-declaration"),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +826,132 @@ mod tests {
         assert_eq!(word, "你好");
         assert_eq!(range.start.character, 4);
         assert_eq!(range.end.character, 6);
+    }
+
+    // ---- Kotlin 语法诊断（2026-12-27 恢复并加固） ----
+
+    #[test]
+    fn unclosed_block_comment_is_reported_once() {
+        let diags = check_kotlin("/* unterminated\nfun main() {}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-block-comment"));
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.start, Position::new(0, 0));
+        assert_eq!(diags[0].range.end, Position::new(0, 2));
+        assert_eq!(diags[0].message, "Unclosed block comment");
+    }
+
+    #[test]
+    fn unclosed_nested_block_comment_reports_outermost_start() {
+        // 两个 `/*` 只报最外层一条；位置为最外层 `/*` 的两列。
+        let diags = check_kotlin("fun main() {\n    /* outer /* inner */\n}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-block-comment"));
+        assert_eq!(diags[0].range.start, Position::new(1, 4));
+        assert_eq!(diags[0].range.end, Position::new(1, 6));
+    }
+
+    #[test]
+    fn closed_block_comments_are_clean() {
+        assert!(check_kotlin("/* ok */\nfun main() {}\n/* multi\nline */\n").is_empty());
+        // 嵌套块注释：`/* a /* b */ c */` 已闭合，不得把内层 `*/` 当归零。
+        assert!(check_kotlin("/* a /* b */ c */\nfun main() {}\n").is_empty());
+        // 注释符出现在行注释里被忽略。
+        assert!(check_kotlin("// /* not open\n// */ not close\nfun main() {}\n").is_empty());
+        // 字符字面量与普通字符串（含转义）里的标记不影响配平。
+        let text =
+            "val a = '/'\nval b = '*'\nval c = '\\''\nval s = \"a \\\" /* b\"\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn comment_markers_inside_strings_do_not_confuse_the_scan() {
+        // 字符串里的 `/*` 不开启注释；行注释里的 `*/` 不关闭。
+        let text = "val s = \"/* not a comment\"\n// */\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty());
+        // raw 字符串可跨行：内部 `/*` `//` `*/` 与单个 `"` 均为内容。
+        let raw = "val s = \"\"\"\n/* not a comment\n// still string \" quote\n*/\n\"\"\"\nfun main() {}\n";
+        assert!(check_kotlin(raw).is_empty(), "{:?}", check_kotlin(raw));
+        // `""` 空串后跟正常字符，与 `"""` raw 字符串正确区分。
+        let empty = "val a = \"\"\nval b = \"\" + \"/*\"\nval c = \"\"\"ok\"\"\"\nfun main() {}\n";
+        assert!(check_kotlin(empty).is_empty(), "{:?}", check_kotlin(empty));
+    }
+
+    #[test]
+    fn duplicate_top_level_declarations_warn() {
+        let text = "fun dup() {}\nclass Dup {}\nfun dup() {}\n    fun dup() {}\n";
+        let diags = check_kotlin(text);
+        assert_eq!(
+            diags.len(),
+            1,
+            "nested (indented) decl must not count: {diags:?}"
+        );
+        assert_eq!(diags[0].code.as_deref(), Some("duplicate-declaration"));
+        assert_eq!(diags[0].severity, Severity::Warning);
+        assert_eq!(diags[0].range.start, Position::new(2, 0));
+        assert_eq!(diags[0].range.end, Position::new(2, 1));
+        assert_eq!(diags[0].message, "Duplicate top-level declaration `dup`");
+    }
+
+    #[test]
+    fn duplicate_reports_each_repeat_from_second() {
+        let text =
+            "sealed class Foo\nenum class Foo\ndata class Foo\nfun interface F\nfun interface F\n";
+        let diags = check_kotlin(text);
+        assert_eq!(diags.len(), 3, "{diags:?}");
+        let lines: Vec<u32> = diags.iter().map(|d| d.range.start.line).collect();
+        assert_eq!(lines, vec![1, 2, 4]);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.code.as_deref() == Some("duplicate-declaration"))
+        );
+        assert!(diags[0].message.contains("`Foo`"), "{}", diags[0].message);
+        assert!(diags[2].message.contains("`F`"), "{}", diags[2].message);
+        // 前导块注释后的真实声明仍参与判定（列位置不受空格化影响）。
+        let commented = "/* note */ class Bar {}\n/* again */ class Bar {}\n";
+        let diags = check_kotlin(commented);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].range.start.line, 1);
+    }
+
+    #[test]
+    fn overloads_with_different_parameters_are_not_duplicates() {
+        let text = "fun foo(a: Int) {}\nfun foo(a: String) {}\nprivate fun foo() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn duplicate_fun_requires_same_normalized_parameter_list() {
+        let text = "fun foo(a: Int) {}\nfun foo( a:  Int ) {}\nfun foo(a: String) {}\n";
+        let diags = check_kotlin(text);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("duplicate-declaration"));
+        assert_eq!(diags[0].range.start.line, 1);
+        assert!(diags[0].message.contains("`foo`"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn comment_and_raw_string_fake_declarations_are_ignored() {
+        let text = "/*\nclass Foo\n*/\nval s = \"\"\"\nclass Foo\n\"\"\"\n// class Foo\nval t = \"class Foo\"\nclass Foo {}\nclass Foo {}\n";
+        let diags = check_kotlin(text);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].range.start.line, 9);
+        assert_eq!(diags[0].code.as_deref(), Some("duplicate-declaration"));
+    }
+
+    #[test]
+    fn clean_kotlin_has_no_diagnostics() {
+        assert!(check_kotlin(SAMPLE).is_empty());
+        let chinese = "class 问候 {\n    fun 你好(名字: String) {\n        println(\"你好，$名字\")\n    }\n}\nfun 主函数() {}\n";
+        assert!(
+            check_kotlin(chinese).is_empty(),
+            "{:?}",
+            check_kotlin(chinese)
+        );
+        let diags = check_kotlin("class 问候\nclass 问候\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("`问候`"), "{}", diags[0].message);
     }
 
     // ---- 计划二 Task 4：LSP-first 语义（先 LSP 后自研） ----
