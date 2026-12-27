@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-28
+
 ### Fixed
 
 - **MCP `task` tool now only runs build/test tasks** — the tool used to accept any task name except `publish`/`deploy` ones, so an agent could start the app with `:app:runJvm` under a build approval. It now rejects every task name outside the known build/test set; publish with the **Kotlin Toolchain: Publish** command as before.
