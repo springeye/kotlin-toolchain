@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kotlin Toolchain Dashboard</title>
+<style>
+  :root { color-scheme: light; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    box-sizing: border-box;
+    padding: 20px 24px 30px;
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #1f2328;
+    background: var(--openidea-bg-field, #ffffff);
+    --muted: #59636e;
+    --border: #d0d7de;
+    --surface: #f6f8fa;
+    --accent: #0969da;
+    --row-hover: #f3f6fa;
+    --ok: #1a7f37;
+    --ok-soft: rgba(26, 127, 55, .12);
+    --warn: #9a6700;
+    --warn-soft: rgba(154, 103, 0, .14);
+    --danger: #cf222e;
+    --danger-soft: rgba(207, 34, 46, .12);
+    --neutral-soft: rgba(89, 99, 110, .14);
+  }
+  html[data-theme="dark"] body, body[data-theme="dark"] {
+    color: #e6edf3;
+    background: var(--openidea-bg-field, #0d1117);
+    --muted: #9198a1;
+    --border: #3d444d;
+    --surface: #161b22;
+    --accent: #58a6ff;
+    --row-hover: #1c2430;
+    --ok: #3fb950;
+    --ok-soft: rgba(63, 185, 80, .16);
+    --warn: #d29922;
+    --warn-soft: rgba(210, 153, 34, .16);
+    --danger: #f85149;
+    --danger-soft: rgba(248, 81, 73, .16);
+    --neutral-soft: rgba(145, 152, 161, .18);
+  }
+  .page { max-width: 1120px; margin: 0 auto; }
+  .top { display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  .titles { min-width: 0; flex: 1 1 320px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.1px; }
+  .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .updated { color: var(--muted); font-size: 12px; }
+  .updated.error { color: var(--danger); }
+  button.refresh {
+    font: inherit;
+    font-weight: 600;
+    padding: 5px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    color: inherit;
+    background: var(--surface);
+    cursor: pointer;
+  }
+  button.refresh:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  button.refresh:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.refresh:disabled { opacity: .55; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    min-width: 0;
+  }
+  .card-title { color: var(--muted); font-size: 11.5px; font-weight: 650; letter-spacing: .3px; text-transform: uppercase; }
+  .stat-value { font-size: 20px; font-weight: 650; line-height: 1.3; margin-top: 4px; }
+  .stat-sub { color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .stat-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  .stat-row .stat-value { margin-top: 0; }
+  .script-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 5px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 12px; }
+  .strong { font-weight: 600; }
+  .muted { color: var(--muted); }
+  .badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); }
+  .badge.danger { color: var(--danger); background: var(--danger-soft); }
+  .badge.neutral { color: var(--muted); background: var(--neutral-soft); }
+  .section { margin-bottom: 14px; }
+  .section-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .section-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .table-wrap { overflow-x: auto; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.data th {
+    text-align: left;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px 8px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.data td { padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+  table.data tbody tr:last-child td { border-bottom: none; }
+  table.data tr.clickable { cursor: pointer; }
+  table.data tr.clickable:hover, table.data tr.clickable:focus { background: var(--row-hover); }
+  table.data tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .cell-sub { color: var(--muted); font-size: 11.5px; margin-top: 1px; }
+  .col-action { text-align: right !important; white-space: nowrap; }
+  .open-mark { color: var(--accent); font-size: 11.5px; font-weight: 600; }
+  tr.clickable:hover .open-mark, tr.clickable:focus .open-mark { text-decoration: underline; }
+  .latest { color: var(--ok); }
+  .empty { padding: 12px 4px 6px; }
+  .empty strong { display: block; font-size: 13px; margin-bottom: 4px; }
+  .empty p { margin: 0; color: var(--muted); max-width: 640px; }
+  .notice {
+    border: 1px solid var(--warn);
+    background: var(--warn-soft);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+  }
+  .notice strong { display: block; margin-bottom: 3px; }
+  .notice p { margin: 0; color: var(--muted); }
+  .state { padding: 18px 4px; color: var(--muted); }
+  .state.error { color: var(--danger); }
+  .note { margin-top: 16px; color: var(--muted); font-size: 11.5px; max-width: 760px; }
+  .fallback { padding: 20px; color: var(--muted); }
+  code { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 11.5px; }
+</style>
+</head>
+<body>
+<main id="app" class="page">
+  <header class="top">
+    <div class="titles">
+      <h1 id="heading">Kotlin Toolchain Dashboard</h1>
+      <p id="subtitle" class="subtitle"></p>
+    </div>
+    <div class="actions">
+      <span id="updated" class="updated"></span>
+      <button id="refresh" type="button" class="refresh">Refresh</button>
+    </div>
+  </header>
+  <div id="content">
+    <div class="state" id="state">Loading dashboard…</div>
+  </div>
+  <footer id="note" class="note"></footer>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var bridge = window.openidea;
+  var api = window.openidea && window.openidea.tab;
+  var root = document.getElementById("app");
+
+  if (!bridge || !api || typeof window.openidea.postMessage !== "function" || typeof window.openidea.onMessage !== "function") {
+    root.textContent = "";
+    var fallback = document.createElement("p");
+    fallback.className = "fallback";
+    fallback.textContent = "This page is the Kotlin Toolchain project dashboard and must be opened inside the IDE.";
+    root.appendChild(fallback);
+    return;
+  }
+
+  var STRINGS = {
+    en: {
+      title: "Kotlin Toolchain Dashboard",
+      subtitle: "Project health overview",
+      projectLine: "Project: {name}",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      updatedAt: "Updated {time}",
+      refreshFailed: "Refresh timed out — click Refresh to try again.",
+      loading: "Loading dashboard…",
+      loadTimeout: "Could not load the dashboard snapshot. Click Refresh to try again.",
+      modules: "Modules",
+      modulesSub: "Declared in the project model",
+      modulesSection: "Modules",
+      modulesHint: "Click a row to open its module.yaml",
+      notToolchainShort: "Not a Kotlin Toolchain project",
+      notToolchainTitle: "Not a Kotlin Toolchain project",
+      notToolchainBody: "No project.yaml or module.yaml was found in this folder. Open a Kotlin Toolchain project and open the dashboard again.",
+      cliVersion: "CLI version",
+      notSet: "Not set",
+      cliCurrentSub: "Wrapper pin",
+      cliLatest: "Latest cached: {version}",
+      cliLatestNotChecked: "Latest stable: not checked",
+      updateAvailable: "Update available: {version}",
+      upToDate: "Up to date",
+      noPin: "No wrapper pin",
+      notChecked: "Not checked",
+      wrapper: "Wrapper scripts",
+      wrapperReady: "Configured",
+      wrapperMissing: "{count} missing",
+      ready: "Ready",
+      present: "Present",
+      presentPin: "Present, pin {version}",
+      missingScript: "Missing",
+      outdatedTitle: "Outdated dependencies",
+      allUpToDate: "All up to date",
+      outdatedBadge: "outdated",
+      outdatedFiles: "Scanned {count} config files",
+      outdatedNoCacheSub: "Cached results only",
+      outdatedSection: "Outdated dependencies",
+      noCacheTitle: "No cached dependency results yet",
+      noCacheBody: "Run Kotlin Toolchain: Check Outdated Dependencies to check for newer versions. Refresh only reads cached results and never accesses the network.",
+      noOutdatedTitle: "No outdated dependencies in cached results",
+      noOutdatedBody: "Run Kotlin Toolchain: Check Outdated Dependencies to refresh the cached results.",
+      noModulesTitle: "No modules found",
+      noModulesBody: "project.yaml does not list any modules yet.",
+      colModule: "Module",
+      colFolder: "Folder",
+      colProduct: "Product type",
+      colPlatforms: "Platforms",
+      colAction: "Action",
+      colSource: "Source",
+      colEntry: "Entry",
+      colCurrent: "Current",
+      colLatest: "Latest stable",
+      catalog: "Catalog",
+      noProduct: "no product",
+      openLabel: "Open ↗",
+      openModuleHint: "Open {name}'s module.yaml",
+      openModuleAria: "Open module.yaml for module {name}",
+      footerNote: "Read-only view. Refresh rebuilds this page from local project files and saved check results; it never accesses the network, runs the CLI, or changes files."
+    },
+    zh: {
+      title: "Kotlin Toolchain 项目仪表盘",
+      subtitle: "项目健康概览",
+      projectLine: "项目：{name}",
+      refresh: "刷新",
+      refreshing: "刷新中…",
+      updatedAt: "更新于 {time}",
+      refreshFailed: "刷新超时——请点击「刷新」重试。",
+      loading: "正在加载仪表盘…",
+      loadTimeout: "无法加载仪表盘快照，请点击「刷新」重试。",
+      modules: "模块",
+      modulesSub: "工程模型中声明的模块",
+      modulesSection: "模块",
+      modulesHint: "点击行打开对应的 module.yaml",
+      notToolchainShort: "不是 Kotlin Toolchain 工程",
+      notToolchainTitle: "不是 Kotlin Toolchain 工程",
+      notToolchainBody: "此目录下没有找到 project.yaml 或 module.yaml。请打开 Kotlin Toolchain 工程后重新打开仪表盘。",
+      cliVersion: "CLI 版本",
+      notSet: "未设置",
+      cliCurrentSub: "Wrapper 固定版本",
+      cliLatest: "已缓存最新版：{version}",
+      cliLatestNotChecked: "最新稳定版：未检查",
+      updateAvailable: "可更新到 {version}",
+      upToDate: "已是最新",
+      noPin: "无 wrapper 版本",
+      notChecked: "未检查",
+      wrapper: "Wrapper 脚本",
+      wrapperReady: "已配置",
+      wrapperMissing: "缺少 {count} 个",
+      ready: "就绪",
+      present: "存在",
+      presentPin: "存在，固定 {version}",
+      missingScript: "缺失",
+      outdatedTitle: "过期依赖",
+      allUpToDate: "全部为最新",
+      outdatedBadge: "项过期",
+      outdatedFiles: "已扫描 {count} 个配置文件",
+      outdatedNoCacheSub: "仅使用已缓存结果",
+      outdatedSection: "过期依赖清单",
+      noCacheTitle: "暂无已缓存的依赖检查结果",
+      noCacheBody: "请运行 Kotlin Toolchain: Check Outdated Dependencies 检查新版本。刷新只读取已缓存结果，不会访问网络。",
+      noOutdatedTitle: "已缓存结果中没有过期依赖",
+      noOutdatedBody: "可运行 Kotlin Toolchain: Check Outdated Dependencies 更新已缓存结果。",
+      noModulesTitle: "未找到模块",
+      noModulesBody: "project.yaml 尚未列出任何模块。",
+      colModule: "模块",
+      colFolder: "目录",
+      colProduct: "产品类型",
+      colPlatforms: "平台",
+      colAction: "操作",
+      colSource: "来源",
+      colEntry: "条目",
+      colCurrent: "当前版本",
+      colLatest: "最新稳定版",
+      catalog: "Catalog 条目",
+      noProduct: "未声明产品",
+      openLabel: "打开 ↗",
+      openModuleHint: "打开 {name} 的 module.yaml",
+      openModuleAria: "打开模块 {name} 的 module.yaml",
+      footerNote: "只读视图。刷新会基于本地工程文件和已保存的检查结果重新计算本页；不会访问网络、运行 CLI 或修改任何文件。"
+    }
+  };
+
+  var state = {
+    lang: /^zh/i.test(navigator.language || "") ? "zh" : "en",
+    snapshot: null,
+    loading: true,
+    refreshing: false,
+    error: null,
+    updatedAt: null
+  };
+  var pending = false;
+  var loadTimer = 0;
+  var prevVisible = null;
+
+  function langFromLocale(locale) {
+    return /^zh/i.test(String(locale || "")) ? "zh" : "en";
+  }
+
+  function t(key) {
+    var table = STRINGS[state.lang] || STRINGS.en;
+    return table[key] !== undefined ? table[key] : (STRINGS.en[key] !== undefined ? STRINGS.en[key] : key);
+  }
+
+  function fmt(key, name, value) {
+    return t(key).split("{" + name + "}").join(String(value));
+  }
+
+  function make(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function badge(text, tone) {
+    return make("span", "badge " + tone, text);
+  }
+
+  function card(title) {
+    var el = make("section", "card");
+    el.appendChild(make("div", "card-title", title));
+    return el;
+  }
+
+  function emptyState(title, body) {
+    var box = make("div", "empty");
+    box.appendChild(make("strong", null, title));
+    box.appendChild(make("p", null, body));
+    return box;
+  }
+
+  function applyTheme(theme) {
+    var dark;
+    if (theme && typeof theme === "object") dark = !!theme.dark;
+    else dark = String(theme || "").indexOf("dark") >= 0;
+    var mode = dark ? "dark" : "light";
+    document.documentElement.dataset.theme = mode;
+    document.body.dataset.theme = mode;
+  }
+
+  if (bridge.onThemeChange) bridge.onThemeChange(applyTheme);
+  applyTheme(bridge.theme);
+
+  function parseSnapshot(text) {
+    if (typeof text !== "string") return null;
+    try {
+      var value = JSON.parse(text);
+      if (value && typeof value === "object" && value.version === 1 &&
+          typeof value.projectName === "string" && Array.isArray(value.modules)) {
+        return value;
+      }
+    } catch (e) { /* not a snapshot */ }
+    return null;
+  }
+
+  function send(payload) {
+    try {
+      window.openidea.postMessage(JSON.stringify(payload));
+    } catch (e) { /* bridge gone */ }
+  }
+
+  function requestSnapshot() {
+    if (pending) return;
+    pending = true;
+    state.refreshing = true;
+    state.error = null;
+    clearTimeout(loadTimer);
+    loadTimer = setTimeout(function () {
+      if (!pending) return;
+      pending = false;
+      state.refreshing = false;
+      state.loading = false;
+      state.error = "timeout";
+      render();
+    }, 6000);
+    send({ type: "refresh" });
+    render();
+  }
+
+  function formatTime(date) {
+    try {
+      return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch (e) {
+      return date.toTimeString().slice(0, 8);
+    }
+  }
+
+  var content = document.getElementById("content");
+  var heading = document.getElementById("heading");
+  var subtitle = document.getElementById("subtitle");
+  var updated = document.getElementById("updated");
+  var refreshBtn = document.getElementById("refresh");
+  var note = document.getElementById("note");
+
+  function applyTexts(snap) {
+    document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+    document.title = t("title");
+    heading.textContent = t("title");
+    subtitle.textContent = snap ? fmt("projectLine", "name", snap.projectName) : t("subtitle");
+    note.textContent = t("footerNote");
+    refreshBtn.textContent = t(state.refreshing ? "refreshing" : "refresh");
+    refreshBtn.disabled = state.refreshing;
+    refreshBtn.setAttribute("aria-busy", state.refreshing ? "true" : "false");
+    updated.className = "updated";
+    if (state.error === "timeout") {
+      updated.textContent = t(state.snapshot ? "refreshFailed" : "loadTimeout");
+      updated.className = "updated error";
+    } else if (state.updatedAt) {
+      updated.textContent = fmt("updatedAt", "time", formatTime(state.updatedAt));
+    } else {
+      updated.textContent = "";
+    }
+  }
+
+  function tableCell(text, cls, subText) {
+    var td = make("td", cls || "");
+    if (text) td.appendChild(make("div", cls === "muted" ? "" : cls, text));
+    if (subText) td.appendChild(make("div", "cell-sub", subText));
+    return td;
+  }
+
+  function renderOverview(snap) {
+    var grid = make("div", "grid");
+
+    var modCard = card(t("modules"));
+    modCard.appendChild(make("div", "stat-value", String(snap.modules.length)));
+    modCard.appendChild(make("div", "stat-sub", snap.isToolchainProject ? t("modulesSub") : t("notToolchainShort")));
+    grid.appendChild(modCard);
+
+    var cliCard = card(t("cliVersion"));
+    cliCard.appendChild(make("div", "stat-value mono", snap.cli.current || t("notSet")));
+    cliCard.appendChild(make("div", "stat-sub", t("cliCurrentSub")));
+    var cliRow = make("div", "stat-row");
+    if (snap.cli.latest) {
+      cliRow.appendChild(make("span", "stat-sub", fmt("cliLatest", "version", snap.cli.latest)));
+      if (snap.cli.updateAvailable) {
+        cliRow.appendChild(badge(fmt("updateAvailable", "version", snap.cli.latest), "warn"));
+      } else if (snap.cli.current) {
+        cliRow.appendChild(badge(t("upToDate"), "ok"));
+      } else {
+        cliRow.appendChild(badge(t("noPin"), "neutral"));
+      }
+    } else {
+      cliRow.appendChild(make("span", "stat-sub", t("cliLatestNotChecked")));
+      cliRow.appendChild(badge(t("notChecked"), "neutral"));
+    }
+    cliCard.appendChild(cliRow);
+    grid.appendChild(cliCard);
+
+    var wrapCard = card(t("wrapper"));
+    var wrapRow = make("div", "stat-row");
+    var missingCount = snap.wrapper.missing.length;
+    wrapRow.appendChild(make("span", "stat-value", missingCount ? fmt("wrapperMissing", "count", missingCount) : t("wrapperReady")));
+    wrapRow.appendChild(badge(missingCount ? t("missingScript") : t("ready"), missingCount ? "warn" : "ok"));
+    wrapCard.appendChild(wrapRow);
+    [snap.wrapper.bat, snap.wrapper.sh].forEach(function (script) {
+      var line = make("div", "script-row");
+      line.appendChild(make("span", "mono strong", script.path));
+      if (script.present) {
+        line.appendChild(badge(script.version ? fmt("presentPin", "version", script.version) : t("present"), "ok"));
+      } else {
+        line.appendChild(badge(t("missingScript"), "warn"));
+      }
+      wrapCard.appendChild(line);
+    });
+    grid.appendChild(wrapCard);
+
+    var out = snap.outdated;
+    var outCard = card(t("outdatedTitle"));
+    var outRow = make("div", "stat-row");
+    if (!out.hasCache) {
+      outRow.appendChild(make("span", "stat-value", "—"));
+      outRow.appendChild(badge(t("notChecked"), "neutral"));
+    } else if (out.entries.length === 0) {
+      outRow.appendChild(make("span", "stat-value", "0"));
+      outRow.appendChild(badge(t("upToDate"), "ok"));
+    } else {
+      outRow.appendChild(make("span", "stat-value", String(out.entries.length)));
+      outRow.appendChild(badge(t("outdatedBadge"), "warn"));
+    }
+    outCard.appendChild(outRow);
+    outCard.appendChild(make("div", "stat-sub",
+      out.hasCache ? fmt("outdatedFiles", "count", out.filesScanned) : t("outdatedNoCacheSub")));
+    grid.appendChild(outCard);
+
+    return grid;
+  }
+
+  function renderModules(snap) {
+    var section = make("section", "card section");
+    var head = make("div", "section-head");
+    head.appendChild(make("h2", null, t("modulesSection")));
+    if (snap.modules.length) head.appendChild(make("span", "hint", t("modulesHint")));
+    section.appendChild(head);
+
+    if (!snap.modules.length) {
+      section.appendChild(emptyState(
+        snap.isToolchainProject ? t("noModulesTitle") : t("notToolchainTitle"),
+        snap.isToolchainProject ? t("noModulesBody") : t("notToolchainBody")
+      ));
+      return section;
+    }
+
+    var table = make("table", "data");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    [t("colModule"), t("colFolder"), t("colProduct"), t("colPlatforms"), t("colAction")].forEach(function (label, index) {
+      var th = make("th", index === 4 ? "col-action" : "", label);
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    snap.modules.forEach(function (mod) {
+      var row = document.createElement("tr");
+      row.className = "clickable";
+      row.tabIndex = 0;
+      row.title = fmt("openModuleHint", "name", mod.id);
+      row.setAttribute("aria-label", fmt("openModuleAria", "name", mod.id));
+      row.appendChild(tableCell(mod.id, "strong"));
+      row.appendChild(tableCell(mod.path || ".", "mono"));
+      row.appendChild(tableCell(mod.product || t("noProduct"), mod.product ? "mono" : "muted"));
+      row.appendChild(tableCell(mod.platforms && mod.platforms.length ? mod.platforms.join(", ") : "—"));
+      var action = make("td", "col-action");
+      action.appendChild(make("span", "open-mark", t("openLabel")));
+      row.appendChild(action);
+
+      function openModule() {
+        send({ type: "open", module: mod.path || "" });
+      }
+      row.addEventListener("click", openModule);
+      row.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+          event.preventDefault();
+          openModule();
+        }
+      });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    var wrap = make("div", "table-wrap");
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    return section;
+  }
+
+  function renderOutdated(snap) {
+    var section = make("section", "card section");
+    var head = make("div", "section-head");
+    head.appendChild(make("h2", null, t("outdatedSection")));
+    section.appendChild(head);
+
+    var out = snap.outdated;
+    if (!snap.isToolchainProject) {
+      section.appendChild(emptyState(t("notToolchainTitle"), t("notToolchainBody")));
+      return section;
+    }
+    if (!out.hasCache) {
+      section.appendChild(emptyState(t("noCacheTitle"), t("noCacheBody")));
+      return section;
+    }
+    if (!out.entries.length) {
+      section.appendChild(emptyState(t("noOutdatedTitle"), t("noOutdatedBody")));
+      return section;
+    }
+
+    var table = make("table", "data");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    [t("colSource"), t("colEntry"), t("colCurrent"), t("colLatest")].forEach(function (label) {
+      headRow.appendChild(make("th", "", label));
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    out.entries.forEach(function (entry) {
+      var row = document.createElement("tr");
+      row.appendChild(tableCell(entry.module || t("catalog"), entry.module ? "strong" : "muted", entry.file));
+      var entryText = entry.coordinate && entry.coordinate !== entry.label
+        ? entry.label + " (" + entry.coordinate + ")"
+        : entry.label;
+      row.appendChild(tableCell(entryText, "mono"));
+      row.appendChild(tableCell(entry.current, "mono"));
+      row.appendChild(tableCell(entry.latest, "mono latest strong"));
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    var wrap = make("div", "table-wrap");
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    return section;
+  }
+
+  function render() {
+    var snap = state.snapshot;
+    applyTexts(snap);
+    content.textContent = "";
+    if (!snap) {
+      if (state.error) {
+        content.appendChild(make("div", "state error", t("loadTimeout")));
+      } else {
+        content.appendChild(make("div", "state", t("loading")));
+      }
+      return;
+    }
+    if (!snap.isToolchainProject) {
+      var notice = make("div", "notice");
+      notice.appendChild(make("strong", null, t("notToolchainTitle")));
+      notice.appendChild(make("p", null, t("notToolchainBody")));
+      content.appendChild(notice);
+    }
+    content.appendChild(renderOverview(snap));
+    content.appendChild(renderModules(snap));
+    content.appendChild(renderOutdated(snap));
+  }
+
+  window.openidea.onMessage(function (text) {
+    var snap = parseSnapshot(text);
+    if (!snap) return;
+    pending = false;
+    clearTimeout(loadTimer);
+    state.snapshot = snap;
+    state.loading = false;
+    state.refreshing = false;
+    state.error = null;
+    state.updatedAt = new Date();
+    state.lang = langFromLocale(snap.locale);
+    render();
+  });
+
+  refreshBtn.addEventListener("click", requestSnapshot);
+
+  if (typeof api.onChange === "function") {
+    api.onChange(function (next) {
+      if (!next) return;
+      var was = prevVisible;
+      prevVisible = !!next.visible;
+      if (was === false && next.visible) requestSnapshot();
+    });
+  }
+
+  try {
+    api.get().then(function (info) {
+      if (info && prevVisible === null) prevVisible = !!info.visible;
+    }, function () { /* the initial refresh still runs */ });
+  } catch (e) { /* the initial refresh still runs */ }
+
+  requestSnapshot();
+})();
+</script>
+</body>
+</html>
