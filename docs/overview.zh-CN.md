@@ -65,6 +65,12 @@
 - **通知与一键升级**：通知写明当前版本与最新版本，并带 **Open release**（打开 <https://github.com/JetBrains/kotlin-toolchain/releases>）与 **Update wrapper** 按钮。**Update wrapper** 会从同一 Maven 渠道获取新版 dist sha256，先弹出确认框列出旧版本 → 新版本及两个文件（`kotlin.bat`、`kotlin`），确认后按插件模板重写两个脚本（`.bat` 保持 CRLF，`kotlin` 保持 LF），写入新的版本 pin 与 sha256。取消则不改任何文件，改动可用 git 回滚；同名但不是 Kotlin Toolchain wrapper 的文件绝不会被覆盖。
 - **状态栏与手动检查**：状态栏常驻项 **CLI** 显示当前 pin 版本（`CLI 0.15.0`）或可用更新（`⚠ 0.16.0`），点击即强制刷新。**Kotlin Toolchain: Check CLI Update** 也会强制刷新（绕过 24 小时缓存）并总会给出结果，失败时同样提示原因；**Kotlin Toolchain: Update Wrapper Scripts** 直接执行升级。未授予 `net:cache-redirector.jetbrains.com`（或其重定向目标 `net:artifacts-caching-proxy.aws.intellij.net`）时检查会提示失败原因，升级会提示无法获取发行版本。
 
+### Project Structure 同步
+
+- **自动应用**：IDE 的 Project Structure 视图会自动呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK）。打开或聚焦配置文件（包括 IDE 重启后恢复的配置文件页签）时应用，`project.yaml` / `module.yaml` 保存 2 秒后刷新。外部依赖库不会列出，因为它们的 jar 只有构建后才存在。
+- **通知与手动同步**：每次真正应用了变更的同步都会弹出带模块数与 source 根目录数的通知；自动刷新发现结构没有变化时保持静默。**Kotlin Toolchain: Sync Project Structure** 总会给出结果：成功带统计和 **Sync again** 按钮、没有变化时提示「已是最新」、非 Kotlin Toolchain 工程明确提示「未应用任何内容」，失败时给出原因。
+- **状态栏（插件自有）**：**Sync** 状态栏项显示 `Sync <N>`（N 为模块数），悬停提示说明同步状态；点击它运行 **Kotlin Toolchain: Sync Project Structure**。同步失败时该项变为 `⚠ Sync`，悬停提示写明原因；根目录没有 `project.yaml` 或 `module.yaml` 的工程隐藏该项。
+
 ## 诊断与 quick fix
 
 - **YAML 结构校验**：unknown-key、missing-product、invalid-product-type、bad-dependency 等检查，附 quick fix。
@@ -183,6 +189,7 @@
 | Check CLI Update（插件自有） | 强制刷新发行渠道上的最新 CLI 版本（绕过 24 小时缓存），报告工程 wrapper 是否已是最新。状态栏 **CLI** 项即运行此命令。 |
 | Update Wrapper Scripts（插件自有） | 确认后用最新稳定 CLI 版本 pin 与 dist sha256 重写工程的 `kotlin.bat` / `kotlin`。 |
 | Project Dashboard（插件自有） | 打开只读的项目健康仪表盘编辑器页签（模块、CLI 与 wrapper 状态、已缓存的过期依赖）；刷新只读取本地文件和已缓存结果。 |
+| Sync Project Structure | 重新映射并应用 Kotlin Toolchain 工程模型到 IDE 的 Project Structure 视图；状态栏 **Sync** 项运行此命令。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |
 | Generate Keystore | `kotlin tool generate-keystore` 全部六个官方选项；密码直传 CLI 进程，插件不存储。 |

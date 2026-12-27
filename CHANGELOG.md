@@ -12,6 +12,7 @@ The Chinese version of this file lives in
 
 - **Project dashboard** — run **Kotlin Toolchain: Project Dashboard** from the command palette to open a read-only editor tab with the project's modules, the CLI version pinned by the wrapper scripts, the cached latest CLI release, wrapper script status and the cached outdated dependency list. Refresh rebuilds the page from local files and saved results without network requests, running the CLI or changing files; clicking a module row opens its `module.yaml`, and no new permission is needed.
 - **Kotlin syntax diagnostics** — while editing `.kt` files, an unclosed block comment shows an error and a repeated top-level declaration shows a warning. The check runs offline, needs no new permission, and is a plugin-only fallback since the official plugin leaves Kotlin syntax to Kotlin language support.
+- **Project structure sync status bar item** — a plugin-only **Sync** status bar item shows the project's module count (`Sync 2`); click it to sync the Project Structure view again. A failed sync shows `⚠ Sync` with the reason in the tooltip, and projects that are not Kotlin Toolchain projects do not show it.
 
 ## [0.1.11] - 2026-12-26
 
