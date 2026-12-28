@@ -16,7 +16,7 @@
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
 - **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
 - **项目健康仪表盘**：插件自有的只读编辑器页签，展示工程模块、CLI 与 wrapper 状态，以及已缓存的过期依赖清单。
-- **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的十个工具——只读的 `structure`、`dependencies`、`tasks`、`outdated`、`diagnostics`、`versions`，以及确认后才执行的 `build`、`test`、`check`、`task`。
+- **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的十二个工具——只读的 `structure`、`dependencies`、`tasks`、`checks`、`commands`、`outdated`、`diagnostics`、`versions`，以及确认后才执行的 `build`、`test`、`check`、`task`。
 - **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）、手动强制刷新以及 MCP 的 `versions` 工具（读取同一份缓存，只请求缺失或过期条目）也属于只读请求。
 
 ## 编辑
@@ -95,12 +95,14 @@
 
 ## MCP 工具（面向 AI 代理）
 
-打开 IDE 内置的 MCP 服务器后，本插件会添加十个工具（显示为
+打开 IDE 内置的 MCP 服务器后，本插件会添加十二个工具（显示为
 `springeye_kotlin_toolchain__<工具名>`）：
 
 - `structure`（只读）——列出工程的模块：id、目录、产品类型和目标平台。
 - `dependencies`（只读）——返回指定模块（传入 `module`）的依赖树文本，不传时返回全部模块；底层运行 `kotlin show dependencies -m <模块>` 或 `--all-modules`。
 - `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名（无选项、无参数）；`task` 工具接受的任务名就来自这份列表。
+- `checks`（只读）——运行 `kotlin show checks` 列出工程（或传入 `module` 时的单个模块）可用的检查；只报告有哪些检查，绝不执行任何检查。
+- `commands`（只读）——运行 `kotlin show commands` 列出工程（或单个模块）定义的自定义命令；只列出定义，绝不执行任何命令。
 - `outdated`（只读）——从插件本地存储读取最近一次过期依赖检查的保存结果；不联网，还没有保存结果时提示先运行 IDE 命令 **Kotlin Toolchain: Check Outdated Dependencies**。
 - `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套离线规则），按文件、行号、严重级别列出问题；不运行 CLI、不联网。
 - `build`——运行 `kotlin build`（整个工程，或传入 `module` 只构建该模块），等它结束后返回退出码以及 stdout、stderr 的最后 50 行。

@@ -1,11 +1,12 @@
 //! Batch 9: Kotlin Toolchain tools for the IDE's built-in MCP server
 //! (`[[contributes.mcpTools]]` + the `mcp-provider.call` export, host API 1.4).
 //!
-//! Safe subset only: six read-only tools (`structure`, `dependencies`, `tasks`,
-//! `outdated`, `diagnostics`, `versions`) and four execution tools (`build`,
-//! `test`, `check`, `task`). No tool writes, deletes or upgrades files, and
-//! `task` only runs task names on the measured build/test allowlist
-//! (registry #1145).
+//! Safe subset only: eight read-only tools (`structure`, `dependencies`, `tasks`,
+//! `checks`, `commands`, `outdated`, `diagnostics`, `versions`) and four
+//! execution tools (`build`, `test`, `check`, `task`). No tool writes, deletes
+//! or upgrades files, and `task` only runs task names on the measured
+//! build/test allowlist (registry #1145). The `checks` and `commands` tools
+//! only LIST the project's checks and custom commands; they never run them.
 //!
 //! Host contract (crates/ide-host/src/plugins/mcp.rs, src/mcp/mod.rs, SDK
 //! docs/en/plugins/guides/mcp.mdx):
@@ -36,10 +37,12 @@ use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
 
 /// Local tool names declared in `plugin.toml` (used in error hints and tests).
-pub const TOOL_NAMES: [&str; 10] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "structure",
     "dependencies",
     "tasks",
+    "checks",
+    "commands",
     "outdated",
     "diagnostics",
     "build",
@@ -97,6 +100,11 @@ pub(crate) fn call_tool(tool: &str, arguments: &str, ctx: &Invocation) -> Result
             let args = parse_object(arguments, tool)?;
             check_keys(tool, &args, &[])?;
             diagnostics(ctx)
+        }
+        "checks" | "commands" => {
+            let args = parse_object(arguments, tool)?;
+            check_keys(tool, &args, &["module"])?;
+            show_report(ctx, tool, &args)
         }
         "build" | "test" | "check" => {
             let args = parse_object(arguments, tool)?;
@@ -495,6 +503,26 @@ fn tasks(ctx: &Invocation) -> Result<String, Error> {
         &cli_args,
         "Kotlin Toolchain: listing kotlin tasks",
     )?;
+    Ok(format_dependency_output(&out.stdout, &out.stderr))
+}
+
+/// Lists the checks available in the project with `kotlin show checks`
+/// (`-m/--module` optional per `SHOW_REPORT_OPTIONS`, `src/cli.rs`). A
+/// read-only CLI query: it reports what exists but never runs any check.
+fn show_report(ctx: &Invocation, tool: &str, args: &Map<String, Value>) -> Result<String, Error> {
+    let context = load_project(ctx, tool)?;
+    let requested = optional_module(tool, args)?;
+    let module = match requested {
+        Some(requested) => Some(resolve_module(&context, tool, &requested)?),
+        None => None,
+    };
+    let mut cli_args = vec![String::from("show"), String::from(tool)];
+    if let Some(module) = &module {
+        cli_args.push(String::from("-m"));
+        cli_args.push(module.clone());
+    }
+    let title = format!("Kotlin Toolchain: listing kotlin {tool}");
+    let out = run_kotlin_readonly(&context, tool, &cli_args, &title)?;
     Ok(format_dependency_output(&out.stdout, &out.stderr))
 }
 
@@ -1202,12 +1230,14 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_the_ten_tools_flags_and_valid_schema_files() {
+    fn manifest_declares_the_twelve_tools_flags_and_valid_schema_files() {
         let blocks = tool_blocks();
         let expected = [
             ("structure", true, false),
             ("dependencies", true, false),
             ("tasks", true, false),
+            ("checks", true, false),
+            ("commands", true, false),
             ("outdated", true, false),
             ("diagnostics", true, false),
             ("build", false, true),
@@ -1219,7 +1249,7 @@ mod tests {
         assert_eq!(
             blocks.len(),
             expected.len(),
-            "plugin.toml declares ten tools"
+            "plugin.toml declares twelve tools"
         );
         let mut schemas = Vec::new();
         for (block, (name, read_only, destructive)) in blocks.iter().zip(expected) {
@@ -1522,6 +1552,12 @@ mod tests {
             ("check", r#"{"module":42}"#, "`module` must be a string"),
             ("check", r#"{"module":""}"#, "`module` must not be empty"),
             ("check", r#"{"bogus":true}"#, "unknown argument"),
+            ("checks", r#"{"module":"nope"}"#, "unknown module"),
+            ("checks", r#"{"module":42}"#, "`module` must be a string"),
+            ("checks", r#"{"module":""}"#, "`module` must not be empty"),
+            ("checks", r#"{"bogus":true}"#, "unknown argument"),
+            ("commands", r#"{"module":"nope"}"#, "unknown module"),
+            ("commands", r#"{"extra":1}"#, "unknown argument"),
             ("tasks", r#"{"extra":1}"#, "unknown argument"),
             ("outdated", r#"{"extra":1}"#, "unknown argument"),
             ("diagnostics", r#"{"extra":1}"#, "unknown argument"),
@@ -1950,5 +1986,80 @@ mod tests {
             assert!(task.ended, "{task:?}");
             assert_eq!(task.reports.last().unwrap().2.as_deref(), Some("done"));
         }
+    }
+
+    #[test]
+    fn checks_and_commands_list_definitions_via_the_show_reports() {
+        let mock = mock_project("/proj");
+        mock.on_process("kotlin", |args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("report for {}", args.join(" ")),
+                stderr: String::new(),
+            })
+        });
+        let out = call(&mock, "checks", "{}").unwrap();
+        assert!(out.contains("report for show checks"), "{out}");
+        let out = call(&mock, "checks", r#"{"module":"app"}"#).unwrap();
+        assert!(out.contains("report for show checks -m app"), "{out}");
+        let out = call(&mock, "commands", r#"{"module":"lib"}"#).unwrap();
+        assert!(out.contains("report for show commands -m lib"), "{out}");
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(
+            runs[0].args,
+            vec![String::from("show"), String::from("checks")]
+        );
+        assert_eq!(
+            runs[1].args,
+            vec![
+                String::from("show"),
+                String::from("checks"),
+                String::from("-m"),
+                String::from("app")
+            ]
+        );
+        assert_eq!(
+            runs[2].args,
+            vec![
+                String::from("show"),
+                String::from("commands"),
+                String::from("-m"),
+                String::from("lib")
+            ]
+        );
+        assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].title, "Kotlin Toolchain: listing kotlin checks");
+        assert_eq!(tasks[2].title, "Kotlin Toolchain: listing kotlin commands");
+        for task in &tasks {
+            assert!(task.ended);
+            assert_eq!(task.reports.last().unwrap().2.as_deref(), Some("done"));
+        }
+        assert!(
+            mock.requests().is_empty(),
+            "the show reports make no network request"
+        );
+
+        // CLI failure and cancellation are reported like every read-only tool.
+        let failing = mock_project("/proj");
+        failing.on_process("kotlin", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(2),
+                stdout: String::new(),
+                stderr: "ERROR: boom\n".into(),
+            })
+        });
+        let err = call(&failing, "checks", "{}").unwrap_err().to_string();
+        assert!(
+            err.contains("checks: `kotlin show checks` failed (exit code 2)"),
+            "{err}"
+        );
+
+        let cancelled = mock_project("/proj");
+        cancelled.on_process("kotlin", |_args, _stdin| Err(Error::Cancelled));
+        let err = call(&cancelled, "commands", "{}").unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
     }
 }

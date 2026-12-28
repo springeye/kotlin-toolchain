@@ -36,12 +36,14 @@ plugin itself does no compiler integration (see
 ### MCP tools for AI agents
 
 When the IDE's built-in MCP server is on, AI agents can drive a Kotlin
-Toolchain project through ten tools added by this plugin. They appear in the
+Toolchain project through twelve tools added by this plugin. They appear in the
 server's tool list as `springeye_kotlin_toolchain__<tool>`:
 
 - `structure` (read-only) — lists the project's modules with each module's id, folder, product type and target platforms.
 - `dependencies` (read-only) — shows the resolved dependency tree for one module (pass `module`), or for every module when you leave it out.
 - `tasks` (read-only) — lists the task names of the project's task graph by running `kotlin show tasks`; use it to pick the task names the `task` tool accepts.
+- `checks` (read-only) — lists the checks available in the project (or one module, pass `module`) by running `kotlin show checks`; it only reports which checks exist and never runs any check.
+- `commands` (read-only) — lists the custom commands defined in the project (or one module, pass `module`) by running `kotlin show commands`; it only lists the defined commands and never runs any of them.
 - `outdated` (read-only) — reports the saved results of the latest outdated-dependency check (each library and its newest stable release) from local plugin storage. It never accesses the network; when nothing has been checked yet it tells you to run **Kotlin Toolchain: Check Outdated Dependencies** in the IDE first.
 - `diagnostics` (read-only) — validates `project.yaml` and every `module.yaml` offline (the same rules the editor diagnostics use) and reports each problem with its file, line and severity; it does not run the CLI.
 - `build` — runs `kotlin build` for the whole project or one module and returns the exit code plus the last 50 lines of output.

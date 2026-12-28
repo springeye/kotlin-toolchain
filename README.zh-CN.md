@@ -26,13 +26,15 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ### 面向 AI 代理的 MCP 工具
 
-打开 IDE 内置的 MCP 服务器后，AI 代理可以通过本插件添加的十个工具操作
+打开 IDE 内置的 MCP 服务器后，AI 代理可以通过本插件添加的十二个工具操作
 Kotlin Toolchain 工程。它们在服务器的工具列表里显示为
 `springeye_kotlin_toolchain__<工具名>`：
 
 - `structure`（只读）——列出工程的模块，给出每个模块的 id、目录、产品类型和目标平台。
 - `dependencies`（只读）——显示指定模块（传入 `module`）的依赖树，不传时显示全部模块。
 - `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名，用于挑选 `task` 工具接受的任务名。
+- `checks`（只读）——运行 `kotlin show checks` 列出工程（或传入 `module` 时的单个模块）可用的检查；只报告有哪些检查，绝不执行任何检查。
+- `commands`（只读）——运行 `kotlin show commands` 列出工程（或单个模块）定义的自定义命令；只列出定义，绝不执行任何命令。
 - `outdated`（只读）——从插件本地存储读取最近一次过期依赖检查的保存结果（每个依赖及其最新稳定版）。它不会联网；还没有保存结果时会提示先在 IDE 里运行 **Kotlin Toolchain: Check Outdated Dependencies**。
 - `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套规则），按文件、行号、严重级别列出问题；不运行 CLI。
 - `build`——对整个工程或指定模块运行 `kotlin build`，返回退出码和最后 50 行输出。
