@@ -14,14 +14,17 @@
 //!   opens `module.yaml` at the module's `product` line only when the path is
 //!   in the current project model's module list (page input is never trusted
 //!   as a filesystem path); `{"type":"open-file","file":"<rel>","line":<1-based>}`
-//!   opens a whitelisted config file (project.yaml / a model module.yaml);
+//!   opens a whitelisted config file (project.yaml / a model module.yaml /
+//!   `libs.versions.toml`, at the line an outdated entry or issue points to);
 //!   `{"type":"sync"}` runs the existing `kt-sync-structure` body and posts the
 //!   refreshed snapshot; `{"type":"check-update"}` runs the existing
-//!   `kt-check-cli-update` body (explicit user click: this is the only path
-//!   here that may touch the network, via the CLI update check);
-//!   `{"type":"open-view","view":"modules"|"dependencies"}` reveals the
+//!   `kt-check-cli-update` body and `{"type":"update-wrapper"}` runs the
+//!   existing `kt-update-wrapper` body (explicit user clicks: these are the
+//!   only paths here that may touch the network or write the wrapper scripts,
+//!   the latter after the command's own confirm dialog);
+//!   `{"type":"open-view","view":"modules"|"dependencies"|"show"}` reveals the
 //!   matching tool window tab.
-//! - plugin → page: the snapshot JSON (`version: 2`) or a small
+//! - plugin → page: the snapshot JSON (`version: 3`) or a small
 //!   `{"kind":"status","ok":<bool>,"text":"..."}` action outcome.
 //!
 //! Restore path: the tab is opened without `params`; a restored or freshly
@@ -32,7 +35,7 @@
 
 use crate::{
     cliupdate, completion, depview, diagnostics_check, model, moduletree, outdated,
-    projectstructure, quickfix, wrapper, wrappernet,
+    projectstructure, quickfix, showview, wrapper, wrappernet,
 };
 use openidea_plugin::views::WebTab;
 use openidea_plugin::{Error, Invocation, Project, Severity, host};
@@ -50,7 +53,7 @@ pub const TAB_TITLE: &str = "Kotlin Toolchain Dashboard";
 /// Command palette command id (declared in `plugin.toml`).
 pub const COMMAND_ID: &str = "kt-open-dashboard";
 /// Snapshot JSON schema version understood by the page.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 /// Upper bound on `module.yaml` files checked by the offline diagnostics pass
 /// (pure in-memory parsing over already-memoized texts; the cap keeps even a
 /// huge project comfortably inside the host's 500 ms call budget).
@@ -213,6 +216,12 @@ pub struct OutdatedEntry {
     pub coordinate: Option<String>,
     pub current: String,
     pub latest: String,
+    /// File the editable version lives in (relative to the project root):
+    /// the `libs.versions.toml` `[versions]` entry for a module.yaml catalog
+    /// reference, otherwise `file` itself.
+    pub target_file: String,
+    /// 1-based line of the editable version in `target_file` (0 = unknown).
+    pub line: u32,
 }
 
 // --------------------------------------------------------------- building ---
@@ -429,6 +438,13 @@ pub fn build_snapshot(
             _ => None,
         };
         for (reference, latest) in found {
+            // The click target is the editable version text: the catalog
+            // `[versions]` entry for a module.yaml catalog reference, else
+            // this file's own occurrence (both 0-based → 1-based).
+            let (target_file, line) = match &reference.catalog {
+                Some(target) => (relative_to(&root, &target.path), target.line + 1),
+                None => (file.clone(), reference.line + 1),
+            };
             let entry = OutdatedEntry {
                 file: file.clone(),
                 module: module_id.clone(),
@@ -436,6 +452,8 @@ pub fn build_snapshot(
                 coordinate: reference.module.clone(),
                 current: reference.current.clone(),
                 latest,
+                target_file,
+                line,
             };
             if !entries.contains(&entry) {
                 entries.push(entry);
@@ -645,6 +663,8 @@ enum TabRequest {
     CheckUpdate,
     #[serde(rename = "open-view")]
     OpenView { view: String },
+    #[serde(rename = "update-wrapper")]
+    UpdateWrapper,
 }
 
 fn post_snapshot(key: &str, snapshot: &DashboardSnapshot) -> Result<(), Error> {
@@ -723,6 +743,9 @@ pub fn handle(
         TabRequest::OpenView { view } => {
             reveal_tool_view(ctx, &view)?;
         }
+        TabRequest::UpdateWrapper => {
+            run_update_wrapper(ctx, &message.key)?;
+        }
     }
     Ok(())
 }
@@ -773,6 +796,33 @@ fn run_check_update(
     Ok(())
 }
 
+/// `{"type":"update-wrapper"}`: runs the existing `kt-update-wrapper` body on
+/// the explicit user click — it fetches the latest stable pin, shows its own
+/// confirm dialog (cancel leaves both scripts untouched), rewrites the
+/// wrapper scripts and notifies the outcome. Afterwards the refreshed
+/// snapshot (updated wrapper pins) plus a status line are posted, so a
+/// cancelled or failed update is never silent on the page.
+fn run_update_wrapper(ctx: &Invocation, key: &str) -> Result<(), Error> {
+    if ctx.project().is_none() {
+        post_status(key, false, "kt-update-wrapper needs an open project window")?;
+        return Ok(());
+    }
+    let result = cliupdate::update_wrapper_command(ctx, None);
+    match &result {
+        // `Some` = performed (updated or already up to date, notified);
+        // `None` = not performed (cancelled confirm, refused file, failed
+        // fetch — all already notified/warned by the command body).
+        Ok(Some(summary)) => post_status(key, true, summary)?,
+        Ok(None) => post_status(key, false, "wrapper scripts were not updated")?,
+        Err(error) => {
+            eprintln!("[kc-dashboard] update-wrapper action failed: {error}");
+            post_status(key, false, &error.to_string())?;
+        }
+    }
+    post_refreshed_snapshot(ctx, key)?;
+    Ok(())
+}
+
 /// Rebuilds and posts the snapshot for the invocation's project (used after
 /// button actions; falls back to the empty snapshot without a project).
 fn post_refreshed_snapshot(ctx: &Invocation, key: &str) -> Result<(), Error> {
@@ -793,6 +843,7 @@ fn reveal_tool_view(ctx: &Invocation, view: &str) -> Result<(), Error> {
     let target = match view {
         "modules" => moduletree::VIEW_ID,
         "dependencies" => depview::VIEW_ID,
+        "show" => showview::VIEW_ID,
         _ => return Ok(()),
     };
     if ctx.project().is_none() {
@@ -826,9 +877,10 @@ fn open_module(ctx: &Invocation, module_path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Opens a whitelisted config file (`project.yaml` or a model module's
-/// `module.yaml`) at a 1-based line from the page. Any other value — `..`,
-/// absolute paths, unknown files — is ignored, like [`open_module`].
+/// Opens a whitelisted config file (`project.yaml`, a model module's
+/// `module.yaml`, or an existing `libs.versions.toml` under the root) at a
+/// 1-based line from the page. Any other value — `..`, absolute paths,
+/// unknown files — is ignored, like [`open_module`].
 fn open_config_file(ctx: &Invocation, file: &str, line: u32) -> Result<(), Error> {
     if line == 0 {
         return Ok(());
@@ -837,14 +889,22 @@ fn open_config_file(ctx: &Invocation, file: &str, line: u32) -> Result<(), Error
         return Ok(());
     };
     let root = normalize_root(&project.root().ok().unwrap_or_default());
-    let wanted = format!("{}/{}", root.trim_end_matches('/'), file.replace('\\', "/"));
+    let rel = file.replace('\\', "/");
+    // No absolute paths and no `..` components: the page never picks the
+    // file's location, the snapshot's whitelist does.
+    if rel.starts_with('/') || rel.split('/').any(|part| part == "..") {
+        return Ok(());
+    }
+    let wanted = format!("{}/{}", root.trim_end_matches('/'), rel);
     let mut allowed: Vec<String> = vec![format!("{}/project.yaml", root.trim_end_matches('/'))];
     let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
     let model = model::read_project(&root, &read);
     for module in &model.modules {
         allowed.push(module_yaml_path(&root, module));
     }
-    if !allowed.contains(&wanted) {
+    let is_catalog =
+        rel.rsplit('/').next() == Some("libs.versions.toml") && read(&wanted).is_some();
+    if !allowed.contains(&wanted) && !is_catalog {
         return Ok(());
     }
     host::open_location(&wanted, line - 1, 0)?;
@@ -973,7 +1033,7 @@ mod tests {
 
         let json = serde_json::to_string(&snapshot).unwrap();
         for field in [
-            "\"version\":2",
+            "\"version\":3",
             "\"projectName\":\"proj\"",
             "\"isToolchainProject\":true",
             "\"updateAvailable\":true",
@@ -1453,6 +1513,7 @@ mod tests {
         for text in [
             r#"{"type":"open-view","view":"modules"}"#,
             r#"{"type":"open-view","view":"dependencies"}"#,
+            r#"{"type":"open-view","view":"show"}"#,
             r#"{"type":"open-view","view":"../editor"}"#,
             r#"{"type":"open-view","view":""}"#,
         ] {
@@ -1465,7 +1526,7 @@ mod tests {
         }
         assert_eq!(
             mock.revealed_views(),
-            vec![moduletree::VIEW_ID, depview::VIEW_ID]
+            vec![moduletree::VIEW_ID, depview::VIEW_ID, showview::VIEW_ID,]
         );
         assert!(mock.fetches() == 0);
     }
@@ -1492,8 +1553,20 @@ mod tests {
             &mock.invocation(),
         )
         .unwrap();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(
+                TAB_KEY,
+                r#"{"type":"open-file","file":"libs.versions.toml","line":2}"#,
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
         for bad in [
             r#"{"type":"open-file","file":"../outside.yaml","line":1}"#,
+            r#"{"type":"open-file","file":"../libs.versions.toml","line":1}"#,
+            r#"{"type":"open-file","file":"/proj/libs.versions.toml","line":1}"#,
+            r#"{"type":"open-file","file":"sub/libs.versions.toml","line":1}"#,
             r#"{"type":"open-file","file":"unknown.yaml","line":1}"#,
             r#"{"type":"open-file","file":"project.yaml","line":0}"#,
             r#"{"type":"open-file","file":"","line":1}"#,
@@ -1510,8 +1583,234 @@ mod tests {
             vec![
                 ("/proj/project.yaml".to_string(), 1, 0),
                 ("/proj/app/module.yaml".to_string(), 2, 0),
+                ("/proj/libs.versions.toml".to_string(), 1, 0),
             ]
         );
+    }
+
+    #[test]
+    fn build_snapshot_outdated_entries_carry_clickable_source_locations() {
+        let mut cache = outdated::UpdateCache::new();
+        cache.insert("io.ktor:ktor-client-core".into(), info("1.2.0"));
+        cache.insert("org.example:lib".into(), info("2.5.0"));
+        let read = files(&[
+            ("/proj/project.yaml", "modules:\n  - //app\n"),
+            (
+                "/proj/app/module.yaml",
+                "product: jvm/app\ndependencies:\n  - io.ktor:ktor-client-core:1.0.0\n  - $libs.sample\n",
+            ),
+            (
+                "/proj/libs.versions.toml",
+                "[versions]\nsample = \"2.0.0\"\n[libraries]\nsample = { module = \"org.example:lib\", version.ref = \"sample\" }\n",
+            ),
+        ]);
+        let snapshot = build_snapshot(
+            "/proj",
+            &read,
+            &[],
+            "en",
+            None,
+            &cache,
+            SyncSnapshot::untracked(),
+        );
+        // Literal module.yaml dependency: the entry points at its own line.
+        let ktor = snapshot
+            .outdated
+            .entries
+            .iter()
+            .find(|entry| entry.coordinate.as_deref() == Some("io.ktor:ktor-client-core"))
+            .expect("literal dependency entry");
+        assert_eq!(ktor.file, "app/module.yaml");
+        assert_eq!(ktor.target_file, "app/module.yaml");
+        assert_eq!(ktor.line, 3, "1-based line of the dependency entry");
+        // Catalog reference: the entry points at the `[versions]` entry in
+        // libs.versions.toml, not at the module.yaml reference token.
+        let catalog_ref = snapshot
+            .outdated
+            .entries
+            .iter()
+            .find(|entry| entry.module.as_deref() == Some("app") && entry.label == "sample")
+            .expect("module.yaml catalog reference entry");
+        assert_eq!(catalog_ref.target_file, "libs.versions.toml");
+        assert_eq!(catalog_ref.line, 2, "1-based line of the [versions] entry");
+        // The catalog's own scan of libs.versions.toml resolves to the same
+        // location.
+        let toml_entry = snapshot
+            .outdated
+            .entries
+            .iter()
+            .find(|entry| entry.file == "libs.versions.toml")
+            .expect("toml entry");
+        assert_eq!(toml_entry.target_file, "libs.versions.toml");
+        assert_eq!(toml_entry.line, 2);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            json.contains("\"targetFile\":\"libs.versions.toml\""),
+            "{json}"
+        );
+        assert!(json.contains("\"line\":3"), "{json}");
+    }
+
+    fn wrapper_update_mock(latest: &str, sha: &str) -> MockHost {
+        use openidea_plugin::HttpResponse;
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:cache-redirector.jetbrains.com",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        mock.add_file(
+            "/proj/kotlin.bat",
+            "@echo off\r\nset kotlin_cli_version=0.15.0\r\n",
+        );
+        mock.add_file("/proj/kotlin", "#!/bin/sh\nkotlin_cli_version=0.15.0\n");
+        let repo = wrappernet::distribution_repo_url();
+        let meta_url = wrappernet::metadata_url(repo);
+        let sha_url = wrappernet::sha_url(repo, latest);
+        let meta = format!(
+            "<versions><version>0.15.0</version><version>{latest}-dev-1</version><version>{latest}</version></versions>"
+        );
+        let sha_body = format!("{sha}\n");
+        mock.on_fetch(move |req: &openidea_plugin::HttpRequest| {
+            if req.url == meta_url {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: meta.clone().into_bytes(),
+                })
+            } else if req.url == sha_url {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: sha_body.clone().into_bytes(),
+                })
+            } else {
+                Err(openidea_plugin::Error::Denied("net".into()))
+            }
+        });
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
+        mock
+    }
+
+    fn wrapper_test_sha() -> String {
+        "abcdef0123456789".repeat(4)
+    }
+
+    #[test]
+    fn update_wrapper_message_confirms_writes_scripts_and_posts_snapshot() {
+        let sha = wrapper_test_sha();
+        let mock = wrapper_update_mock("0.16.0", &sha);
+        mock.answer_next_prompt(Some(&["ok"]));
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"update-wrapper"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        // The wrapper scripts were rewritten with the new pin.
+        let project = mock.invocation().project().expect("project");
+        let bat = project.read_file("/proj/kotlin.bat").expect("bat");
+        let sh = project.read_file("/proj/kotlin").expect("sh");
+        assert!(bat.contains("set kotlin_cli_version=0.16.0"), "{bat}");
+        assert!(sh.contains("kotlin_cli_version=0.16.0"), "{sh}");
+        assert!(!mock.project_notifications().is_empty());
+        // The page got a status line and the refreshed snapshot with the new
+        // wrapper pin.
+        let messages = mock.tab_messages();
+        assert!(messages.iter().any(|(_, _, text)| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .is_some_and(|v| v["kind"] == "status" && v["ok"] == true)
+        }));
+        let snapshot = messages
+            .iter()
+            .filter_map(|(_, _, text)| serde_json::from_str::<DashboardSnapshot>(text).ok())
+            .next_back()
+            .expect("update-wrapper posts the refreshed snapshot");
+        assert_eq!(snapshot.wrapper.bat.version.as_deref(), Some("0.16.0"));
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
+    }
+
+    #[test]
+    fn update_wrapper_message_cancel_keeps_files_and_posts_status() {
+        let sha = wrapper_test_sha();
+        let mock = wrapper_update_mock("0.16.0", &sha);
+        // Unscripted prompt -> confirm dismissed (false).
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"update-wrapper"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/kotlin.bat").expect("bat"),
+            "@echo off\r\nset kotlin_cli_version=0.15.0\r\n"
+        );
+        assert_eq!(
+            project.read_file("/proj/kotlin").expect("sh"),
+            "#!/bin/sh\nkotlin_cli_version=0.15.0\n"
+        );
+        // Not silent: a "not updated" status line still reaches the page.
+        let messages = mock.tab_messages();
+        assert!(messages.iter().any(|(_, _, text)| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .is_some_and(|v| v["kind"] == "status" && v["ok"] == false)
+        }));
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
+    }
+
+    #[test]
+    fn update_wrapper_message_network_failure_reports_and_writes_nothing() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:cache-redirector.jetbrains.com",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file(
+            "/proj/kotlin.bat",
+            "@echo off\r\nset kotlin_cli_version=0.15.0\r\n",
+        );
+        mock.on_fetch(|_req| Err(openidea_plugin::Error::Failed("offline".into())));
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"update-wrapper"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(
+            mock.project_notifications()
+                .iter()
+                .any(|(_, n)| n.notification.body.contains("CLI update check failed"))
+        );
+        let messages = mock.tab_messages();
+        assert!(messages.iter().any(|(_, _, text)| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .is_some_and(|v| v["kind"] == "status" && v["ok"] == false)
+        }));
+        let project = mock.invocation().project().expect("project");
+        assert_eq!(
+            project.read_file("/proj/kotlin.bat").expect("bat"),
+            "@echo off\r\nset kotlin_cli_version=0.15.0\r\n"
+        );
+        wrappernet::reset_session_cache();
+        completion::reset_cli_version_cache();
     }
 
     #[test]
@@ -1551,8 +1850,14 @@ mod tests {
         assert!(page.contains("\"open-file\""));
         assert!(page.contains("\"sync\""));
         assert!(page.contains("\"check-update\""));
+        assert!(page.contains("\"update-wrapper\""));
         assert!(page.contains("\"open-view\""));
         assert!(page.contains("\"dependencies\""));
+        assert!(page.contains("\"show\""));
+        assert!(page.contains("actUpdateWrapper"));
+        assert!(page.contains("actShow"));
+        assert!(page.contains("outdatedHint"));
+        assert!(page.contains("targetFile"));
         assert!(page.contains("dataset.theme"));
     }
 }
