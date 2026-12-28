@@ -550,6 +550,26 @@ id = "kt-show-dependency-tree"
 title = "Kotlin Toolchain: Show Dependency Tree"
 category = "Kotlin Toolchain"
 
+# Kotlin Show 结构化视图（issue #8 P10 收尾项恢复）：`kotlin show
+# modules/tasks/dependencies` 的树状页签（Kotlin Show，见 [[contributes.views]]
+# kotlin-show）。-view 后缀与上方 Batch D 的日志 tab 薄转发命令
+# （kt-show-modules 等）区分：这些命令把输出切到结构化树页签而不是日志。
+# CLI 仍走 process:kotlin（required 已含，零新增权限）。
+[[contributes.commands]]
+id = "kt-show-modules-view"
+title = "Kotlin Toolchain: Show Modules (View)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-tasks-view"
+title = "Kotlin Toolchain: Show Tasks (View)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-deps-view"
+title = "Kotlin Toolchain: Show Dependencies (View)"
+category = "Kotlin Toolchain"
+
 # kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
 # kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
 # 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
@@ -842,6 +862,18 @@ group = "kotlin-toolchain"
 [[contributes.views]]
 id = "kotlin-dependency-tree"
 title = "Kotlin Dependencies"
+icon = "icons/brand-cutout.svg"
+location = "right"
+group = "kotlin-toolchain"
+
+# 页签 3（kotlin-show，issue #8 P10 收尾项恢复）：`kotlin show
+# modules/tasks/dependencies` 的结构化原生树。命令面板入口是下方三个
+# `-view` 后缀命令（kt-show-modules-view 等与日志 tab 薄转发的
+# kt-show-modules 等区分）；视图内工具栏按钮切换三类报表 + Refresh 重跑
+# CLI。CLI 失败/空输出显示错误节点。
+[[contributes.views]]
+id = "kotlin-show"
+title = "Kotlin Show"
 icon = "icons/brand-cutout.svg"
 location = "right"
 group = "kotlin-toolchain"

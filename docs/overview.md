@@ -377,10 +377,11 @@ upgrades wrappers.
 
 ### Kotlin Modules tool window
 
-The tool window has one tab per tree — **Kotlin Modules** (the default tab)
-and **Kotlin Dependencies** — so the right sidebar shows a single Kotlin
-Toolchain icon. Both trees share one view group, so the tab bar replaces the
-tool window title and switching between them takes one click on a tab.
+The tool window has one tab per tree — **Kotlin Modules** (the default tab),
+**Kotlin Dependencies** and **Kotlin Show** — so the right sidebar shows a
+single Kotlin Toolchain icon. All trees share one view group, so the tab bar
+replaces the tool window title and switching between them takes one click on
+a tab.
 
 - **Read-only module tree**: app modules under the project root, libraries
   grouped separately, IDE module icons, a refresh button.
@@ -413,6 +414,24 @@ tool window title and switching between them takes one click on a tab.
   reopening the view reuses the last result, and the refresh button reruns it.
   Saving `project.yaml` or `module.yaml` clears the cached result. No new
   permission is needed (`process:kotlin` and `storage` already exist).
+
+### Kotlin Show view
+
+The **Kotlin Show** tab shows the structured output of `kotlin show` as a
+tree, next to the log-tab wrappers (`Kotlin Toolchain: Show Modules` etc.)
+that print the raw CLI output. No new permission is needed.
+
+- **Open**: run **Kotlin Toolchain: Show Modules (View)**, **Show Tasks
+  (View)** or **Show Dependencies (View)** from the command palette; the
+  command switches to the Kotlin Show tab with that report.
+- **Three reports**: modules (name, type and short description per module),
+  tasks (each task with its dependencies as children) and the dependency
+  graph (grouped by module and resolution scope, same layout as the
+  dependency tree view).
+- **Switch and refresh**: the toolbar **Modules** / **Tasks** /
+  **Dependencies** buttons switch the report in place; **Refresh** runs the
+  CLI again. A failed or empty CLI run shows an error node instead of a
+  blank view.
 
 ### Project dashboard (plugin-only)
 
@@ -483,6 +502,7 @@ dashboard.
 | Run / Test | Run or test with the full official option tables (`-m`/`-p`/`-d`/`-v`, `--main-class`, `--jvm-args`, `--port`, `--include-classes`/`--exclude-classes`, `--include-tag`/`--exclude-tag`, `--format`, ...). |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | The six `kotlin show` reports, each opening a log tab with its official option table. |
 | Show Dependency Tree | Open the graphical **Kotlin Dependencies** tab of the Kotlin Modules tool window for the whole project or one module picked from the Kotlin Modules tree (see the dependency tree view section above); runs `kotlin show dependencies`. |
+| Show Modules (View) / Show Tasks (View) / Show Dependencies (View) | Open the **Kotlin Show** tab of the Kotlin Modules tool window with the matching `kotlin show` report as a tree (modules / tasks / dependencies; see the Kotlin Show view section above). |
 | Custom commands | Run custom `kotlin do` commands. |
 | Install Kotlin LSP | Semi-automatic JetBrains Kotlin LSP installation. |
 | Quick run/test (editor & project-view menus) | Run or test the current module straight from the right-click menu. |

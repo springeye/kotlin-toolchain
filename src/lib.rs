@@ -154,6 +154,12 @@ mod tabtitle;
 // 宿主 API 1.4）——只读查询 + build/test/task 执行，见 src/mcp.rs。
 mod mcp;
 
+// Show 家族结构化视图（issue #8 P10 收尾项恢复）：`kotlin show
+// modules/tasks/dependencies` 的原生树页签（kotlin-show，与模块树/依赖树
+// 同组同工具窗）；命令用 `-view` 后缀 id（kt-show-modules-view 等），
+// 与既有 `kt-show-*` 日志 tab 薄转发命令共存，见 src/showview.rs。
+mod showview;
+
 use openidea_plugin::{
     Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
@@ -1901,6 +1907,9 @@ impl views::Views for Main {
         if view == depview::VIEW_ID {
             return Ok(depview::render_view(ctx));
         }
+        if view == showview::VIEW_ID {
+            return Ok(showview::render_view(ctx));
+        }
         if view != moduletree::VIEW_ID {
             return Ok(View::message(&format!("unknown view: {view}")));
         }
@@ -1968,6 +1977,9 @@ impl views::Views for Main {
         }
         if view == depview::VIEW_ID {
             return depview::handle(view, event, ctx);
+        }
+        if view == showview::VIEW_ID {
+            return showview::handle(view, event, ctx);
         }
         if view != moduletree::VIEW_ID {
             return Ok(());
@@ -2355,6 +2367,8 @@ impl Plugin for Main {
                             // Batch 7：依赖树视图的 CLI 输出快照失效，下次打开/
                             // 刷新时重跑 `kotlin show dependencies`。
                             depview::invalidate_cache(&root);
+                            // Show 视图：CLI 输出快照失效，下次打开/刷新时重跑。
+                            showview::invalidate_cache(&root);
                             // Kotlin Modules 工具窗：树数据随配置文件变化刷新
                             // （best-effort，视图未打开时宿主忽略）。
                             host::refresh_view(moduletree::VIEW_ID);
@@ -2553,6 +2567,9 @@ impl Plugin for Main {
                 &cli::SHOW_MODULES_OPTIONS,
             ),
             depview::COMMAND_ID => depview::command(ctx, arg),
+            id if showview::command_for_id(id).is_some() => {
+                showview::command(ctx, showview::command_for_id(id).unwrap())
+            }
             dashboard::COMMAND_ID => dashboard::command(ctx),
             "kt-show-settings" => passthrough_batch(
                 ctx,

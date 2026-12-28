@@ -1,0 +1,982 @@
+//! Show 家族结构化视图（issue #8 P10 收尾项，2026-12-28 恢复）：把
+//! `kotlin show <sub>` 的 CLI 输出解析为右侧工具窗的原生树。
+//!
+//! 视图 id `kotlin-show`（plugin.toml `[[contributes.views]]`），与
+//! `kotlin-modules` / `kotlin-dependency-tree` 共享 `group =
+//! "kotlin-toolchain"`，是同一工具窗的第三个页签 **Kotlin Show**。
+//!
+//! 子命令覆盖（聚焦 issue #8 的三类，其余子命令仍走既有 `kt-show-*`
+//! 日志 tab 薄转发命令）：modules / tasks / dependencies。
+//!
+//! CLI 0.15.0 输出格式为 2026-12-28 本机 CLI 字节级实测
+//! （`kotlin-cli-0.15.0`，临时工程 `kotlin init --from-template jvm-cli`）：
+//! - `show modules`：默认盒式表格 `│ Name │ Type │ Short description │`
+//!   （`--format plain` 只输出名字；`--fields` 可选
+//!   name/type/platforms/shortdesc/description——本视图用默认表）。
+//! - `show tasks`：`task :module:name -> dep1, dep2` 行（无选项）。
+//! - `show dependencies`：`Dependencies of module X:` + `Module` 块 + 盒式
+//!   连线树——与 `src/depview.rs` 已有的 0.15.0 解析一致，直接复用其解析器。
+//!
+//! 命令 id 冲突处理：`kt-show-modules` / `kt-show-tasks` 等已被 Batch D 的
+//! 日志 tab 薄转发命令占用，本视图的命令用 `-view` 后缀：
+//! `kt-show-modules-view` / `kt-show-tasks-view` / `kt-show-deps-view`。
+//! 命令行为：记录页签状态（按工程根分键存 storage）→ `reveal_view` 切到
+//! 本页签 → `refresh_view` 重拉。
+//!
+//! 执行：复用 `cli::KOTLIN_PROGRAM` 与 `process:kotlin` 授权（required 已含，
+//! 零新增权限）；渲染时缓存未命中才跑 CLI（`host::begin_task` 进度 + 可
+//! 取消），失败/取消/空输出都有明确节点；配置文件变化时由 lib.rs 失效缓存。
+//! 页签切换用工具栏按钮（Modules / Tasks / Dependencies + Refresh）。
+
+use crate::cli;
+use crate::depview;
+use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent};
+use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// plugin.toml 声明的 view id。
+pub const VIEW_ID: &str = "kotlin-show";
+/// 工具栏刷新按钮 id。
+pub const REFRESH_BUTTON: &str = "refresh";
+/// 工具栏页签切换按钮 id。
+pub const TAB_MODULES_BUTTON: &str = "tab-modules";
+pub const TAB_TASKS_BUTTON: &str = "tab-tasks";
+pub const TAB_DEPS_BUTTON: &str = "tab-deps";
+
+const TAB_KEY_PREFIX: &str = "kotlin-toolchain/show/tab/";
+const CACHE_KEY_PREFIX: &str = "kotlin-toolchain/show/cache/";
+const COLLAPSED_KEY_PREFIX: &str = "kotlin-toolchain/show/collapsed/";
+
+/// 视图覆盖的 `kotlin show` 子命令（真实 CLI 词）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowCommand {
+    /// `kotlin show modules` — 模块清单表。
+    Modules,
+    /// `kotlin show tasks` — 任务列表与依赖。
+    Tasks,
+    /// `kotlin show dependencies` — 依赖图（复用 depview 解析器）。
+    Dependencies,
+}
+
+impl ShowCommand {
+    /// 交给 `Project::run_process` 的完整 CLI 参数。
+    pub fn cli_args(self) -> Vec<String> {
+        let sub = match self {
+            ShowCommand::Modules => "modules",
+            ShowCommand::Tasks => "tasks",
+            ShowCommand::Dependencies => "dependencies",
+        };
+        vec!["show".into(), sub.into()]
+    }
+
+    /// 状态栏里展示的命令行摘要。
+    pub fn status_text(self) -> String {
+        match self {
+            ShowCommand::Modules => "kotlin show modules".into(),
+            ShowCommand::Tasks => "kotlin show tasks".into(),
+            ShowCommand::Dependencies => "kotlin show dependencies".into(),
+        }
+    }
+
+    /// 子命令词（错误节点文案用）。
+    pub fn subcommand(self) -> &'static str {
+        match self {
+            ShowCommand::Modules => "modules",
+            ShowCommand::Tasks => "tasks",
+            ShowCommand::Dependencies => "dependencies",
+        }
+    }
+}
+
+/// Maps a `[[contributes.commands]]` id to the show subcommand it reveals.
+pub fn command_for_id(id: &str) -> Option<ShowCommand> {
+    match id {
+        "kt-show-modules-view" => Some(ShowCommand::Modules),
+        "kt-show-tasks-view" => Some(ShowCommand::Tasks),
+        "kt-show-deps-view" => Some(ShowCommand::Dependencies),
+        _ => None,
+    }
+}
+
+fn root_key(root: &str) -> String {
+    root.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+fn tab_storage_key(root: &str) -> String {
+    format!("{TAB_KEY_PREFIX}{}", root_key(root))
+}
+
+fn cache_storage_key(root: &str) -> String {
+    format!("{CACHE_KEY_PREFIX}{}", root_key(root))
+}
+
+fn collapsed_storage_key(root: &str) -> String {
+    format!("{COLLAPSED_KEY_PREFIX}{}", root_key(root))
+}
+
+/// 读取当前工程根的页签；无记录或坏 JSON 回退 Modules。
+pub fn load_tab(root: &str) -> ShowCommand {
+    host::storage::get(&tab_storage_key(root))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<ShowCommand>(&json).ok())
+        .unwrap_or(ShowCommand::Modules)
+}
+
+/// 保存当前工程根的页签。
+pub fn save_tab(root: &str, cmd: ShowCommand) {
+    if let Ok(json) = serde_json::to_string(&cmd) {
+        let _ = host::storage::set(&tab_storage_key(root), &json);
+    }
+}
+
+/// 删除当前工程根的 CLI 输出快照（配置文件变化/手动刷新/切页签后重跑 CLI）。
+pub fn invalidate_cache(root: &str) {
+    let _ = host::storage::delete(&cache_storage_key(root));
+}
+
+/// 当前工程根被收起的节点 key 集合；坏 JSON 视为空集。
+pub fn collapsed_keys(root: &str) -> HashSet<String> {
+    host::storage::get(&collapsed_storage_key(root))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn set_collapsed(root: &str, key: &str, collapsed: bool) {
+    let mut keys = collapsed_keys(root);
+    if collapsed {
+        keys.insert(key.to_string());
+    } else {
+        keys.remove(key);
+    }
+    let list: Vec<&String> = keys.iter().collect();
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = host::storage::set(&collapsed_storage_key(root), &json);
+    }
+}
+
+/// 一次 CLI 调用的快照（存 storage；查询子命令不一致视为失效）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowSnapshot {
+    pub query: ShowCommand,
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    /// spawn 等进程层错误（不是 CLI 非零退出）。
+    pub error: Option<String>,
+    pub cancelled: bool,
+}
+
+fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
+    let json = host::storage::get(&cache_storage_key(root))
+        .ok()
+        .flatten()?;
+    let snap: ShowSnapshot = serde_json::from_str(&json).ok()?;
+    (snap.query == query).then_some(snap)
+}
+
+fn save_cache(root: &str, snap: &ShowSnapshot) {
+    if let Ok(json) = serde_json::to_string(snap) {
+        let _ = host::storage::set(&cache_storage_key(root), &json);
+    }
+}
+
+/// 命令入口：记录页签、清缓存、reveal + refresh 视图页签。
+pub fn command(ctx: &Invocation, cmd: ShowCommand) -> Result<Option<String>, Error> {
+    let Some(project) = ctx.project() else {
+        return Err(Error::Failed(format!(
+            "{} needs an open project window",
+            command_id_of(cmd)
+        )));
+    };
+    let root = project.root().ok().unwrap_or_default();
+    save_tab(&root, cmd);
+    invalidate_cache(&root);
+    host::reveal_view(VIEW_ID)?;
+    host::refresh_view(VIEW_ID);
+    Ok(Some(format!("opened Kotlin Show ({})", cmd.status_text())))
+}
+
+fn command_id_of(cmd: ShowCommand) -> &'static str {
+    match cmd {
+        ShowCommand::Modules => "kt-show-modules-view",
+        ShowCommand::Tasks => "kt-show-tasks-view",
+        ShowCommand::Dependencies => "kt-show-deps-view",
+    }
+}
+
+/// 视图渲染（宿主拉取式）：缓存命中直接渲染，否则跑一次 CLI（begin_task
+/// 进度 + 可取消）并写回缓存。失败/取消/空输出都有明确节点，不留白屏。
+pub fn render_view(ctx: &Invocation) -> View {
+    let Some(project) = ctx.project() else {
+        return View::message("打开一个 Kotlin Toolchain 工程以查看 show 报表");
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let query = load_tab(&root);
+    let snap = match load_cache(&root, query) {
+        Some(snap) => snap,
+        None => run_cli(&project, &root, query),
+    };
+    let collapsed = collapsed_keys(&root);
+    build_view(query, &snap, &collapsed)
+}
+
+/// 在 begin_task 作用域里执行 CLI 并生成快照，同时负责失败/取消通知。
+fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
+    let task = host::begin_task("Kotlin Toolchain: running kotlin show", true);
+    task.report(0, None, Some(&query.status_text()));
+    let outcome = project.run_process(cli::KOTLIN_PROGRAM, &query.cli_args(), None);
+    let cancelled = task.is_cancelled() || matches!(outcome, Err(Error::Cancelled));
+    let snap = if cancelled {
+        ShowSnapshot {
+            query,
+            ok: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: None,
+            cancelled: true,
+        }
+    } else {
+        match outcome {
+            Ok(out) => ShowSnapshot {
+                query,
+                ok: out.status == Some(0),
+                stdout: out.stdout,
+                stderr: out.stderr,
+                error: None,
+                cancelled: false,
+            },
+            Err(e) => ShowSnapshot {
+                query,
+                ok: false,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: Some(e.to_string()),
+                cancelled: false,
+            },
+        }
+    };
+    if snap.cancelled {
+        host::notify(
+            NotificationLevel::Info,
+            "Kotlin Toolchain",
+            "show 报表加载已取消，点击视图的刷新按钮重试",
+        );
+    } else if !snap.ok {
+        host::notify(
+            NotificationLevel::Error,
+            "Kotlin Toolchain: show",
+            &format!(
+                "{} 失败或超时：{}",
+                query.status_text(),
+                failure_detail(&snap)
+            ),
+        );
+    }
+    task.report(
+        1,
+        Some(1),
+        Some(if snap.ok {
+            "done"
+        } else if snap.cancelled {
+            "cancelled"
+        } else {
+            "failed"
+        }),
+    );
+    save_cache(root, &snap);
+    snap
+}
+
+/// 视图树事件：页签按钮切换子命令；refresh 清缓存重拉；展开/收起写 storage。
+pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+    let root = ctx
+        .project()
+        .and_then(|p| p.root().ok())
+        .unwrap_or_default();
+    match event {
+        ViewEvent::Button(id) if id == REFRESH_BUTTON => {
+            invalidate_cache(&root);
+            host::refresh_view(view);
+        }
+        ViewEvent::Button(id) => {
+            let cmd = match id.as_str() {
+                TAB_MODULES_BUTTON => Some(ShowCommand::Modules),
+                TAB_TASKS_BUTTON => Some(ShowCommand::Tasks),
+                TAB_DEPS_BUTTON => Some(ShowCommand::Dependencies),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                save_tab(&root, cmd);
+                invalidate_cache(&root);
+                host::refresh_view(view);
+            }
+        }
+        ViewEvent::Collapse(key) => {
+            set_collapsed(&root, &key, true);
+            host::refresh_view(view);
+        }
+        ViewEvent::Expand(key) => {
+            set_collapsed(&root, &key, false);
+            host::refresh_view(view);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// ---- 输出解析（0.15.0 实测格式）----
+
+/// 盒式表格（`│ Name │ Type │ …` 行）的数据行：跳过边框行与表头。
+/// 表头按字样识别（首行含 Name/Type 列），识别不到不跳行。
+pub fn parse_box_table(stdout: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        if !line.contains('│') {
+            continue;
+        }
+        let cells: Vec<String> = line
+            .split('│')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if cells.is_empty() {
+            continue;
+        }
+        rows.push(cells);
+    }
+    let has_header = rows
+        .first()
+        .is_some_and(|r| r.iter().any(|c| c == "Name" || c == "Type"));
+    if has_header {
+        rows.remove(0);
+    }
+    rows
+}
+
+/// `task :app:name -> dep1, dep2` 行 → (任务，依赖)。无依赖行 deps 为空。
+pub fn parse_tasks(stdout: &str) -> Vec<(String, Vec<String>)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("task ")?;
+            let (name, deps) = match rest.split_once(" -> ") {
+                Some((n, d)) => (n.trim(), d),
+                None => (rest.trim(), ""),
+            };
+            let deps = deps
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some((name.to_string(), deps))
+        })
+        .collect()
+}
+
+// ---- 视图 body 构造 ----
+
+fn first_nonempty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+fn failure_detail(snap: &ShowSnapshot) -> String {
+    if let Some(line) = first_nonempty_line(&snap.stderr) {
+        return line.to_string();
+    }
+    if let Some(err) = snap
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return err.to_string();
+    }
+    if let Some(line) = first_nonempty_line(&snap.stdout) {
+        return line.to_string();
+    }
+    "无输出".to_string()
+}
+
+fn push_dep_forest(
+    items: &mut Vec<TreeItem>,
+    parent_key: &str,
+    nodes: &[depview::DepNode],
+    collapsed: &HashSet<String>,
+    seq: &mut usize,
+) {
+    for node in nodes {
+        let key = format!("dep:{}", *seq);
+        *seq += 1;
+        let mut item = TreeItem::new(&key, &node.label).parent(parent_key);
+        if !node.children.is_empty() {
+            item = item.expandable(!collapsed.contains(&key));
+        }
+        items.push(item);
+        if !node.children.is_empty() {
+            push_dep_forest(items, &key, &node.children, collapsed, seq);
+        }
+    }
+}
+
+/// 依赖页签的树：模块 → 解析范围块 → 依赖层级（复用 depview 解析结果）。
+pub fn dependency_items(stdout: &str, collapsed: &HashSet<String>) -> (Vec<TreeItem>, Vec<String>) {
+    let report = depview::parse_dependencies(stdout);
+    let mut items: Vec<TreeItem> = Vec::new();
+    let mut seq = 0usize;
+    for (mi, section) in report.modules.iter().enumerate() {
+        let module_key = format!("module:{mi}");
+        let mut module_item = TreeItem::new(&module_key, &section.name);
+        if !section.blocks.is_empty() || !section.loose_lines.is_empty() {
+            module_item = module_item.expandable(!collapsed.contains(&module_key));
+        }
+        items.push(module_item);
+        for (bi, block) in section.blocks.iter().enumerate() {
+            let block_key = format!("scope:{mi}:{bi}");
+            let mut block_item = TreeItem::new(&block_key, &depview::block_label(&block.metadata))
+                .parent(&module_key)
+                .detail(&block.metadata.join(" · "));
+            if !block.roots.is_empty() || !block.loose_lines.is_empty() {
+                block_item = block_item.expandable(!collapsed.contains(&block_key));
+            }
+            items.push(block_item);
+            push_dep_forest(&mut items, &block_key, &block.roots, collapsed, &mut seq);
+            for (k, line) in block.loose_lines.iter().enumerate() {
+                items.push(
+                    TreeItem::new(&format!("raw:{mi}:{bi}:{k}"), line)
+                        .parent(&block_key)
+                        .detail("unparsed output"),
+                );
+            }
+        }
+        for (k, line) in section.loose_lines.iter().enumerate() {
+            items.push(
+                TreeItem::new(&format!("raw:{mi}:section:{k}"), line)
+                    .parent(&module_key)
+                    .detail("unparsed output"),
+            );
+        }
+    }
+    (items, report.messages)
+}
+
+/// 由 CLI 输出构造视图树。`ok=false` 或输出为空 → 错误节点树（不 panic）。
+pub fn build_items(snap: &ShowSnapshot, collapsed: &HashSet<String>) -> Vec<TreeItem> {
+    if snap.cancelled {
+        return vec![TreeItem::new("cancelled", "show 报表加载已取消").detail("点击刷新重试")];
+    }
+    if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
+        let detail = failure_detail(snap);
+        let mut error = TreeItem::new(
+            "error",
+            &format!("kotlin show {} 失败或无输出", snap.query.subcommand()),
+        )
+        .detail(&detail);
+        let lines: Vec<&str> = snap
+            .stderr
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if lines.len() > 1 {
+            error = error.expandable(true);
+        }
+        let mut items = vec![error];
+        for (i, line) in lines.iter().enumerate() {
+            items.push(
+                TreeItem::new(&format!("error:{i}"), line)
+                    .parent("error")
+                    .icon("error"),
+            );
+        }
+        return items;
+    }
+    let items = match snap.query {
+        ShowCommand::Modules => parse_box_table(&snap.stdout)
+            .iter()
+            .enumerate()
+            .map(|(i, cells)| {
+                let label = cells.first().cloned().unwrap_or_default();
+                let detail = cells
+                    .get(1..)
+                    .map(|rest| rest.join(" · "))
+                    .unwrap_or_default();
+                TreeItem::new(&format!("row:{i}"), &label)
+                    .detail(&detail)
+                    .icon("module")
+            })
+            .collect(),
+        ShowCommand::Tasks => parse_tasks(&snap.stdout)
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (task, deps))| {
+                let key = format!("task:{i}");
+                let mut item = TreeItem::new(&key, task);
+                if !deps.is_empty() {
+                    item = item.expandable(true);
+                }
+                let mut items = vec![item];
+                for (j, dep) in deps.iter().enumerate() {
+                    items.push(TreeItem::new(&format!("task:{i}:{j}"), dep).parent(&key));
+                }
+                items
+            })
+            .collect(),
+        ShowCommand::Dependencies => dependency_items(&snap.stdout, collapsed).0,
+    };
+    if items.is_empty() {
+        return vec![TreeItem::new("empty", "没有输出").detail("kotlin show returned no rows")];
+    }
+    items
+}
+
+/// 由查询与快照构造完整视图（工具栏页签切换 + refresh 按钮 + 状态行）。
+pub fn build_view(query: ShowCommand, snap: &ShowSnapshot, collapsed: &HashSet<String>) -> View {
+    let status = if snap.cancelled {
+        format!("{} cancelled", query.status_text())
+    } else if !snap.ok || snap.error.is_some() {
+        format!("{} failed", query.status_text())
+    } else {
+        query.status_text()
+    };
+    View::new(Body::Tree(build_items(snap, collapsed)))
+        .button(Button::new(TAB_MODULES_BUTTON, "Modules"))
+        .button(Button::new(TAB_TASKS_BUTTON, "Tasks"))
+        .button(Button::new(TAB_DEPS_BUTTON, "Dependencies"))
+        .button(Button::new(REFRESH_BUTTON, "Refresh").icon("refresh"))
+        .status(&status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::Plugin;
+
+    // CLI 0.15.0 实测样本（2026-12-28，临时工程 `kotlin init --from-template
+    // jvm-cli` 生成；字节级取自原始输出，仅截去 JVM 启动 WARNING 头）。
+    const SAMPLE_MODULES: &str = "\
+╭────────┬─────────┬───────────────────╮
+│ Name   │ Type    │ Short description │
+├────────┼─────────┼───────────────────┤
+│ ktinit │ jvm/app │                   │
+╰────────┴─────────┴───────────────────╯
+";
+    const SAMPLE_TASKS: &str = "\
+task :ktinit:classesJvm -> :ktinit:compileJvm
+task :ktinit:compileJvm -> provideKotlinToolchains2.5.0, :ktinit:downloadCompilerPluginsMain, provideJdk25-auto-distributions-any, :ktinit:resolveDependenciesJvm
+task :ktinit:downloadCompilerPluginsMain
+task :ktinit:testJvm -> :ktinit:compileJvmTest, :ktinit:runtimeClasspathJvmTest, provideJdk25-auto-distributions-any
+";
+    const SAMPLE_DEPS: &str = "\
+Dependencies of module ktinit:
+
+Module ktinit
+│ - main
+│ - scope = COMPILE
+│ - platforms = [jvm]
+╰─── ktinit:main:org.jetbrains.kotlin:kotlin-stdlib:2.5.0, implicit
+     ╰─── org.jetbrains.kotlin:kotlin-stdlib:2.5.0
+          ╰─── org.jetbrains:annotations:13.0
+";
+
+    fn snapshot(query: ShowCommand, stdout: &str) -> ShowSnapshot {
+        ShowSnapshot {
+            query,
+            ok: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            error: None,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn cli_args_matrix_matches_measured_subcommands() {
+        assert_eq!(
+            ShowCommand::Modules.cli_args(),
+            vec!["show".to_string(), "modules".to_string()]
+        );
+        assert_eq!(
+            ShowCommand::Tasks.cli_args(),
+            vec!["show".to_string(), "tasks".to_string()]
+        );
+        assert_eq!(
+            ShowCommand::Dependencies.cli_args(),
+            vec!["show".to_string(), "dependencies".to_string()]
+        );
+        for args in [
+            ShowCommand::Modules.cli_args(),
+            ShowCommand::Tasks.cli_args(),
+            ShowCommand::Dependencies.cli_args(),
+        ] {
+            assert_eq!(args[0], "show");
+        }
+    }
+
+    #[test]
+    fn command_ids_map_to_subcommands() {
+        assert_eq!(
+            command_for_id("kt-show-modules-view"),
+            Some(ShowCommand::Modules)
+        );
+        assert_eq!(
+            command_for_id("kt-show-tasks-view"),
+            Some(ShowCommand::Tasks)
+        );
+        assert_eq!(
+            command_for_id("kt-show-deps-view"),
+            Some(ShowCommand::Dependencies)
+        );
+        // 已被日志 tab 薄转发占用的旧 id 不得映射到视图命令。
+        assert_eq!(command_for_id("kt-show-modules"), None);
+        assert_eq!(command_for_id("kt-show-tasks"), None);
+        assert_eq!(command_for_id("kt-show-dependencies"), None);
+        assert_eq!(command_for_id("kt-show-nope"), None);
+    }
+
+    #[test]
+    fn parse_box_table_parses_measured_0_15_table() {
+        let rows = parse_box_table(SAMPLE_MODULES);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], vec!["ktinit".to_string(), "jvm/app".to_string()]);
+        // 无表头的盒表不吞数据行。
+        let rows = parse_box_table("╭──┬──╮\n│ a │ b │\n╰──┴──╯\n");
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn parse_tasks_extracts_task_and_deps() {
+        let tasks = parse_tasks(SAMPLE_TASKS);
+        assert_eq!(tasks.len(), 4);
+        assert_eq!(tasks[0].0, ":ktinit:classesJvm");
+        assert_eq!(tasks[0].1, vec![":ktinit:compileJvm".to_string()]);
+        assert_eq!(tasks[1].1.len(), 4);
+        assert!(tasks[2].1.is_empty(), "no-deps task has empty list");
+        assert_eq!(tasks[3].1.len(), 3);
+    }
+
+    #[test]
+    fn build_items_modules_tree_with_type_detail() {
+        let items = build_items(
+            &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
+            &HashSet::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "ktinit");
+        assert_eq!(items[0].detail.as_deref(), Some("jvm/app"));
+    }
+
+    #[test]
+    fn build_items_tasks_expandable_with_dep_children() {
+        let items = build_items(&snapshot(ShowCommand::Tasks, SAMPLE_TASKS), &HashSet::new());
+        assert_eq!(items.len(), 12, "4 tasks + 1+4+0+3 dep children");
+        assert!(items[0].expandable && items[0].expanded);
+        assert_eq!(items[1].parent.as_deref(), Some("task:0"));
+        // 无依赖任务不可展开。
+        let no_deps = items.iter().find(|i| i.key == "task:2").unwrap();
+        assert!(!no_deps.expandable);
+    }
+
+    #[test]
+    fn build_items_dependencies_nested_tree_reuses_depview_parser() {
+        let items = build_items(
+            &snapshot(ShowCommand::Dependencies, SAMPLE_DEPS),
+            &HashSet::new(),
+        );
+        let module = items.iter().find(|i| i.key == "module:0").unwrap();
+        assert_eq!(module.label, "ktinit");
+        let scope = items.iter().find(|i| i.key == "scope:0:0").unwrap();
+        assert_eq!(scope.label, "main · COMPILE · [jvm]");
+        let leaf = items
+            .iter()
+            .find(|i| i.label == "org.jetbrains:annotations:13.0")
+            .unwrap();
+        let stdlib = items
+            .iter()
+            .find(|i| i.label == "org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
+            .unwrap();
+        assert_eq!(leaf.parent.as_deref(), Some(stdlib.key.as_str()));
+        let root_dep = items
+            .iter()
+            .find(|i| i.label.starts_with("ktinit:main:"))
+            .unwrap();
+        assert_eq!(stdlib.parent.as_deref(), Some(root_dep.key.as_str()));
+    }
+
+    #[test]
+    fn build_items_error_node_on_failure_empty_and_cancel() {
+        // CLI 失败 → 错误节点 + stderr 明细子节点，不 panic。
+        let failed = ShowSnapshot {
+            query: ShowCommand::Tasks,
+            ok: false,
+            stdout: String::new(),
+            stderr: "ERROR: No Kotlin project found.\n".into(),
+            error: None,
+            cancelled: false,
+        };
+        let items = build_items(&failed, &HashSet::new());
+        assert_eq!(items[0].key, "error");
+        assert!(items[0].label.contains("tasks"));
+        assert_eq!(
+            items[0].detail.as_deref(),
+            Some("ERROR: No Kotlin project found.")
+        );
+        // 成功但无输出 → 同样错误节点。
+        let empty = snapshot(ShowCommand::Modules, "   \n");
+        assert_eq!(build_items(&empty, &HashSet::new())[0].key, "error");
+        // spawn 层取消 → 取消节点。
+        let cancelled = ShowSnapshot {
+            query: ShowCommand::Dependencies,
+            ok: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: None,
+            cancelled: true,
+        };
+        let items = build_items(&cancelled, &HashSet::new());
+        assert_eq!(items[0].key, "cancelled");
+        assert!(items[0].label.contains("取消"));
+    }
+
+    #[test]
+    fn build_view_has_tab_buttons_refresh_and_status() {
+        let view = build_view(
+            ShowCommand::Modules,
+            &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
+            &HashSet::new(),
+        );
+        let ids: Vec<&str> = view.toolbar.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                TAB_MODULES_BUTTON,
+                TAB_TASKS_BUTTON,
+                TAB_DEPS_BUTTON,
+                REFRESH_BUTTON
+            ]
+        );
+        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
+        let failed = ShowSnapshot {
+            query: ShowCommand::Dependencies,
+            ok: false,
+            stdout: String::new(),
+            stderr: "boom".into(),
+            error: None,
+            cancelled: false,
+        };
+        let view = build_view(ShowCommand::Dependencies, &failed, &HashSet::new());
+        assert_eq!(
+            view.status.as_deref(),
+            Some("kotlin show dependencies failed")
+        );
+    }
+
+    // ---- plugin.toml / lib.rs 接线一致性 ----
+
+    #[test]
+    fn plugin_toml_declares_view_and_view_commands() {
+        let toml = include_str!("../plugin.toml");
+        let views = crate::moduletree::view_declarations();
+        assert_eq!(
+            views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            vec![crate::moduletree::VIEW_ID, crate::depview::VIEW_ID, VIEW_ID,],
+            "one grouped tool window holds the three tree views as tabs"
+        );
+        let show = &views[2];
+        assert_eq!(show.title, "Kotlin Show");
+        assert_eq!(show.location, "right");
+        assert_eq!(
+            show.group, views[0].group,
+            "show view must share the module tree's group"
+        );
+        for (id, title) in [
+            (
+                "kt-show-modules-view",
+                "Kotlin Toolchain: Show Modules (View)",
+            ),
+            ("kt-show-tasks-view", "Kotlin Toolchain: Show Tasks (View)"),
+            (
+                "kt-show-deps-view",
+                "Kotlin Toolchain: Show Dependencies (View)",
+            ),
+        ] {
+            let block = toml
+                .split("[[contributes.commands]]")
+                .skip(1)
+                .find(|block| block.contains(&format!("id = \"{id}\"")))
+                .unwrap_or_else(|| panic!("plugin.toml declares {id}"));
+            assert!(block.contains(&format!("title = \"{title}\"")), "{block}");
+        }
+    }
+
+    #[test]
+    fn lib_rs_dispatches_view_commands() {
+        // run_command 分发与 command_for_id 一致：plugin.toml 里声明的三个
+        // 视图命令都能进入 showview::command。
+        for id in [
+            "kt-show-modules-view",
+            "kt-show-tasks-view",
+            "kt-show-deps-view",
+        ] {
+            assert!(
+                command_for_id(id).is_some(),
+                "{id} must map to a show subcommand"
+            );
+        }
+        assert_eq!(VIEW_ID, "kotlin-show");
+    }
+
+    // ---- host integration (mock) ----
+
+    fn show_mock(root: &str) -> openidea_plugin::mock::MockHost {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:kotlin",
+            "storage",
+        ]);
+        mock.set_project_root(Some(root));
+        mock.add_file(&format!("{root}/module.yaml"), "product: jvm/app\n");
+        mock
+    }
+
+    #[test]
+    fn command_sets_tab_reveals_and_refreshes() {
+        let mock = show_mock("/p/showcmd");
+        let mut m = crate::Main::default();
+        let out = m
+            .run_command("kt-show-tasks-view", &mock.invocation(), None)
+            .unwrap();
+        assert!(out.unwrap_or_default().contains("opened Kotlin Show"));
+        assert_eq!(load_tab("/p/showcmd"), ShowCommand::Tasks);
+        assert_eq!(mock.revealed_views(), vec![VIEW_ID.to_string()]);
+        assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
+        assert!(
+            mock.process_runs().is_empty(),
+            "CLI runs on view render, not command"
+        );
+    }
+
+    #[test]
+    fn render_runs_cli_caches_and_buttons_switch_refresh() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = show_mock("/p/showrender");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            let stdout = if args == ["show", "modules"] {
+                SAMPLE_MODULES
+            } else if args == ["show", "tasks"] {
+                SAMPLE_TASKS
+            } else {
+                SAMPLE_DEPS
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showrender", ShowCommand::Modules);
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        match view.body {
+            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
+            other => panic!("expected tree, got {other:?}"),
+        }
+        assert_eq!(*calls.borrow(), 1);
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].args,
+            vec!["show".to_string(), "modules".to_string()]
+        );
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].ended);
+
+        // 第二次渲染命中 storage 缓存（不再跑 CLI）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+
+        // 页签按钮切换子命令：清缓存 + 重拉 + 状态更新。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(view.status.as_deref(), Some("kotlin show tasks"));
+        match view.body {
+            Body::Tree(items) => {
+                assert!(items.iter().any(|i| i.label == ":ktinit:classesJvm"));
+            }
+            other => panic!("expected tree, got {other:?}"),
+        }
+
+        // Refresh 清缓存重拉（切页签后缓存 key 是 tasks）。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(REFRESH_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 3);
+    }
+
+    #[test]
+    fn render_failure_shows_error_node_and_notification() {
+        use openidea_plugin::views::Views;
+        let mock = show_mock("/p/showfail");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "ERROR: No Kotlin project found.\n".to_string(),
+            })
+        });
+        let mut m = crate::Main::default();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        match view.body {
+            Body::Tree(items) => {
+                assert_eq!(items[0].key, "error");
+                assert_eq!(
+                    items[0].detail.as_deref(),
+                    Some("ERROR: No Kotlin project found.")
+                );
+            }
+            other => panic!("expected tree, got {other:?}"),
+        }
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Error);
+    }
+
+    #[test]
+    fn collapse_state_is_persisted_and_applied() {
+        let mut collapsed = HashSet::new();
+        collapsed.insert("scope:0:0".to_string());
+        let items = build_items(
+            &snapshot(ShowCommand::Dependencies, SAMPLE_DEPS),
+            &collapsed,
+        );
+        let scope = items.iter().find(|i| i.key == "scope:0:0").unwrap();
+        assert!(scope.expandable);
+        assert!(!scope.expanded);
+        // 子节点仍保留以便重新展开。
+        assert!(
+            items
+                .iter()
+                .any(|i| i.parent.as_deref() == Some("scope:0:0"))
+        );
+    }
+}
