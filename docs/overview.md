@@ -216,7 +216,9 @@ about newer CLI releases or rewrite existing wrapper scripts.
   that finds nothing changed stays silent. **Kotlin Toolchain: Sync Project
   Structure** always shows a result: success counts with **Sync again**,
   "already up to date", a clear "nothing was applied" message outside Kotlin
-  Toolchain projects, or the failure reason.
+  Toolchain projects, or the failure reason. The command is also offered by
+  right-clicking a module in the **Kotlin Modules** tree or a single directory
+  in the project view.
 - **Status bar (plugin-only)**: a **Sync** status bar item shows `Sync <N>`
   (N = number of modules) with the sync state in its tooltip; clicking it runs
   **Kotlin Toolchain: Sync Project Structure**. A failed sync changes the item
@@ -431,7 +433,9 @@ that print the raw CLI output. No new permission is needed.
 
 - **Open**: run **Kotlin Toolchain: Show Modules (View)**, **Show Tasks
   (View)** or **Show Dependencies (View)** from the command palette; the
-  command switches to the Kotlin Show tab with that report.
+  command switches to the Kotlin Show tab with that report. The modules and
+  tasks views are also offered by right-clicking a module in the
+  **Kotlin Modules** tree.
 - **Three reports**: modules (name, type and short description per module),
   tasks (each task with its dependencies as children) and the dependency
   graph (grouped by module and resolution scope, same layout as the
@@ -499,7 +503,7 @@ dashboard.
 | Publish | Publish the project. |
 | Init From Template | Initialize a project from a template. |
 | New Project | Create a new project. |
-| New Module | Create a module: pick one of the seven official New File templates (JVM Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom), enter the module directory relative to the project root (created automatically when missing), then the plugin writes `module.yaml` (never overwriting an existing one), registers the module as a `//dir` entry in `project.yaml` when one exists, and generates the minimal source skeleton for supported module types (unsupported types are announced and the manifest steps still complete). |
+| New Module | Create a module: pick one of the seven official New File templates (JVM Application, Desktop, Android, KMP Library, JVM Library, iOS, Custom), enter the module directory relative to the project root (created automatically when missing; right-clicking a single directory in the project view prefills it), then the plugin writes `module.yaml` (never overwriting an existing one), registers the module as a `//dir` entry in `project.yaml` when one exists, and generates the minimal source skeleton for supported module types (unsupported types are announced and the manifest steps still complete). |
 | Generate Module Skeleton | Project-view right-click on a module directory: fill in the minimal CLI-template source files for its module type without overwriting existing files, and merge missing settings/dependencies into `module.yaml` (Ktor / Spring Boot / Android). |
 | Add Library from klibs.io (plugin-only) | Search klibs.io and add the chosen library to the focused `module.yaml` or `libs.versions.toml` (or a picked module). Needs `net:api.klibs.io`. |
 | Check Outdated Dependencies (plugin-only) | Force-refresh the focused `module.yaml` / `libs.versions.toml` (or the whole project when none is focused) and report outdated dependency versions. Needs `net:api.klibs.io`. |

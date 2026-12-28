@@ -895,6 +895,20 @@ menu = "projectView.context"
 command = "kt-generate-module-skeleton"
 when = "resourceIsDir && resourceSelectionCount == 1"
 
+# 项目视图右键单个目录：从官方模板新建模块（目录输入框预填选中目录的
+# 工程内相对路径）；命令只读 selected_paths，忽略多余参数。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "kt-new-module"
+when = "resourceIsDir && resourceSelectionCount == 1"
+
+# 项目视图右键单个目录：手动同步 Project Structure（全工程动作，命令忽略
+# 参数；限定目录选中避免普通文件右键堆积无关项）。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "kt-sync-structure"
+when = "resourceIsDir && resourceSelectionCount == 1"
+
 # Kotlin Toolchain 工具窗（P1 模块树 + Batch 7 依赖树，合并为右侧同一个
 # 工具窗的两个页签）：两个 [[contributes.views]] 声明共享 `group`
 # （contributes.views.group，API 1.3；SDK 视图组实现见宿主
@@ -956,6 +970,30 @@ restorable = true
 menu = "viewItem.context"
 view = "kotlin-modules"
 command = "kt-show-dependency-tree"
+when = "viewItemKind == module"
+
+# 模块节点右键补充入口（API 1.2 viewItem.context，同 view 同 when）：三个命令
+# 均只作用于当前工程、忽略节点参数——kt-sync-structure 全工程同步
+# （projectstructure.rs::sync_command 只读 project root），kt-show-modules-view /
+# kt-show-tasks-view 切换 Kotlin Show 页签（showview.rs::command 不读 arg，
+# lib.rs 分发即证）。kt-show-deps-view 不加：kt-show-dependency-tree 已覆盖
+# 依赖查询且带单模块过滤，重复入口没有增量。
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "kotlin-modules"
+command = "kt-sync-structure"
+when = "viewItemKind == module"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "kotlin-modules"
+command = "kt-show-modules-view"
+when = "viewItemKind == module"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "kotlin-modules"
+command = "kt-show-tasks-view"
 when = "viewItemKind == module"
 
 # Project-tree file icons (API 1.8). Two layers mirroring src/fileicons.rs:
