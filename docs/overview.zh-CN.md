@@ -14,6 +14,7 @@
 - **从 klibs.io 添加依赖库**：插件自有功能（官方插件和 CLI 没有），在 klibs.io 上检索并把选中的依赖写进 `module.yaml` 或 `libs.versions.toml`。
 - **依赖版本过期提示与一键升级**：插件自有功能，提供行内提示 `↑ x.y.z`、**Upgrade to x.y.z** 快速修复、批量升级命令，以及点击即可扫描全项目并显示过期计数的状态栏常驻项。
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
+- **依赖版本冲突检测**：插件自有的完全离线静态扫描（**Kotlin Toolchain: Find Dependency Conflicts**），同一 Maven 库在 `module.yaml` / `libs.versions.toml` 中被声明为两个及以上不同具体版本时给出告警，并附文件：行号位置。
 - **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
 - **项目健康仪表盘**：插件自有的只读编辑器页签，展示工程模块、CLI 与 wrapper 状态，以及已缓存的过期依赖清单。
 - **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的十二个工具——只读的 `structure`、`dependencies`、`tasks`、`checks`、`commands`、`outdated`、`diagnostics`、`versions`，以及确认后才执行的 `build`、`test`、`check`、`task`。
@@ -201,6 +202,7 @@
 | Add Library from klibs.io（插件自有） | 在 klibs.io 上检索库并写入当前焦点的 `module.yaml` 或 `libs.versions.toml`（没有焦点文件时选模块）。需要 `net:api.klibs.io`。 |
 | Check Outdated Dependencies（插件自有） | 强制刷新当前焦点的 `module.yaml` / `libs.versions.toml`（没有焦点文件时扫描全项目）并报告过期依赖版本。需要 `net:api.klibs.io`。 |
 | Check Outdated Dependencies (Whole Project)（插件自有） | 状态栏点击入口：扫描全项目并更新状态栏计数。需要 `net:api.klibs.io`。 |
+| Find Dependency Conflicts（插件自有） | 离线静态扫描 `module.yaml` / `libs.versions.toml`：同一 Maven 库被声明为两个及以上不同具体版本时告警（catalog 引用经 `[versions]` 解析；动态/范围版本与内置别名跳过；不解析传递依赖）。不联网、不调 CLI。 |
 | Upgrade Outdated Dependencies（插件自有） | 按缓存的最新稳定版升级当前 `module.yaml` / `libs.versions.toml` 的全部过期项。 |
 | Check CLI Update（插件自有） | 强制刷新发行渠道上的最新 CLI 版本（绕过 24 小时缓存），报告工程 wrapper 是否已是最新。状态栏 **CLI** 项即运行此命令。 |
 | Update Wrapper Scripts（插件自有） | 确认后用最新稳定 CLI 版本 pin 与 dist sha256 重写工程的 `kotlin.bat` / `kotlin`。 |

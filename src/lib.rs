@@ -88,6 +88,10 @@ mod outdated;
 // item, notification with Open release + Update wrapper buttons.
 mod cliupdate;
 
+// Offline dependency version conflict detection (plugin-only): static scan
+// of module.yaml / libs.versions.toml, one command entry point.
+mod conflicts;
+
 // P2①（计划二 Task 1）：`kotlin build` 控制台输出着色 + file:line:col 可点击跳转。
 mod console_view;
 
@@ -2667,6 +2671,7 @@ impl Plugin for Main {
                 outdated::check_updates_command(ctx, arg, true, true, &mut self.outdated_notify)
             }
             outdated::COMMAND_UPGRADE_ID => outdated::upgrade_command(ctx, arg),
+            conflicts::COMMAND_ID => conflicts::find_conflicts_command(ctx),
             cliupdate::COMMAND_CHECK_ID => {
                 cliupdate::check_command(ctx, arg, &mut self.cli_update_notify)
             }

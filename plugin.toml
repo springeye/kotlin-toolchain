@@ -687,6 +687,19 @@ id = "kt-upgrade-dependencies"
 title = "Kotlin Toolchain: Upgrade Outdated Dependencies"
 category = "Kotlin Toolchain"
 
+# 依赖版本冲突检测（插件自有功能，官方插件/CLI 无对应）：完全离线的静态
+# 扫描——读取工程内 module.yaml（project.yaml 声明的全部模块或根单模块）
+# 与 libs.versions.toml，按 group:artifact 比较显式声明的具体版本字符串
+# （字面坐标、catalog 引用经 [libraries]/[versions] 解析、[libraries] 内联
+# 字面版本）；同一坐标出现 ≥2 个不同具体版本 → warning 通知列前 5 组 +
+# 总数，无冲突 → info 确认。动态/范围版本（+、[1,2)、latest.* 等）与内置
+# 别名（$compose.* 等）无法确定具体版本，保守跳过；不解析传递依赖、
+# 不联网、不调 CLI。实现见 src/conflicts.rs。
+[[contributes.commands]]
+id = "kt-find-dependency-conflicts"
+title = "Kotlin Toolchain: Find Dependency Conflicts"
+category = "Kotlin Toolchain"
+
 # CLI 新版本提醒与一键升级 wrapper（插件自有功能）：kt-check-cli-update
 # 手动强刷（绕过 24h TTL；arg=open-release 时打开官方 releases 页，供通知
 # 的 Open release 按钮调用）；kt-update-wrapper 在确认后把工程根

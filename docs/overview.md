@@ -31,6 +31,10 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
   a background check on project open (24-hour cache), a notification with
   **Open release** and **Update wrapper** buttons that rewrite `kotlin.bat` /
   `kotlin` with the new version pin and sha256, and a **CLI** status bar item.
+- **Dependency version conflict detection** — a plugin-only offline scan
+  (**Kotlin Toolchain: Find Dependency Conflicts**) that warns when the same
+  Maven library is declared with two or more different concrete versions
+  across `module.yaml` / `libs.versions.toml`, with file:line locations.
 - **Dependency info on hover** — a plugin-only info card on dependency
   coordinates in `module.yaml` and `libs.versions.toml` with the newest stable
   version, release date and a klibs.io link from the saved check results.
@@ -508,6 +512,7 @@ dashboard.
 | Add Library from klibs.io (plugin-only) | Search klibs.io and add the chosen library to the focused `module.yaml` or `libs.versions.toml` (or a picked module). Needs `net:api.klibs.io`. |
 | Check Outdated Dependencies (plugin-only) | Force-refresh the focused `module.yaml` / `libs.versions.toml` (or the whole project when none is focused) and report outdated dependency versions. Needs `net:api.klibs.io`. |
 | Check Outdated Dependencies (Whole Project, plugin-only) | Status bar click entry: scan the whole project and update the status bar count. Needs `net:api.klibs.io`. |
+| Find Dependency Conflicts (plugin-only) | Offline static scan of `module.yaml` / `libs.versions.toml`: warns when the same Maven library is declared with two or more different concrete versions (catalog references resolved through `[versions]`; dynamic/range versions and built-in aliases skipped; no transitive resolution). No network, no CLI. |
 | Upgrade Outdated Dependencies (plugin-only) | Upgrade every outdated entry in the current `module.yaml` / `libs.versions.toml` from the cached latest stable versions. |
 | Check CLI Update (plugin-only) | Force-refresh the latest CLI release from the distribution channel (bypasses the 24-hour cache) and report whether the project's wrapper is current. The status bar **CLI** item runs this command. |
 | Update Wrapper Scripts (plugin-only) | Rewrite the project's `kotlin.bat` and `kotlin` with the latest stable CLI version pin and dist sha256 after confirmation. |
