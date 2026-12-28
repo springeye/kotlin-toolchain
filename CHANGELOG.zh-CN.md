@@ -5,12 +5,14 @@
 
 ## [未发布]
 
+## [0.1.14] - 2026-12-28
+
 ### 新增
 
 - **项目仪表盘**——仪表盘一览工程健康：模块、CLI/wrapper 状态、Project Structure 同步状态、离线诊断、依赖版本冲突与过期依赖（问题和过期行可点击打开对应文件与行号），并提供同步、检查 CLI 更新、更新 wrapper 以及打开模块树、依赖树和 Kotlin Show 工具窗的按钮。刷新页面本身仍只读，不访问网络、不运行 CLI、不改动文件。
 - **Kotlin Show 视图**——**Kotlin Show** 页签在跟随 IDE 主题的简洁页面中显示全部六类 `kotlin show` 报表：模块带有对应品牌图标，每个任务带 **Run** 按钮可在日志页签中运行。点击模块可打开其 `module.yaml`；六个 "Show … (View)" 命令可直达对应报表，页签栏可切换报表或重新运行 CLI。
 - **新建模块完整流程**——**Kotlin Toolchain: New Module** 现在会询问模块目录（相对工程根，不存在时自动创建），同时把新模块登记进 `project.yaml` 并补齐最小源码骨架（已有文件绝不覆盖；暂无骨架的模块类型只提示）。
-- **右键快捷入口**——项目视图右键目录可新建模块（目录输入框自动预填）或同步 Project Structure；Kotlin Modules 工具窗右键模块节点可同步 Project Structure 或打开 Modules/Tasks 报表。
+- **右键快捷入口**——项目视图右键目录可新建模块（目录输入框自动预填）或同步 Project Structure。
 - **查找依赖版本冲突**——新增命令 **Kotlin Toolchain: Find Dependency Conflicts**，离线检查配置文件中同一 Maven 库是否声明了不同版本，并列出各版本所在文件与行号。动态版本与内置 catalog 别名会被跳过。
 - **更多 Kotlin 语法离线检查**——插件自有的 `.kt` 语法诊断在未闭合块注释之外，新增未闭合字符串/字符字面量与括号不配对的错误提示。
 - **更多 MCP 工具**——新增六个面向 AI 代理的工具：只读的 `tasks`（列出任务名）、`outdated`（已保存的过期依赖结果，不联网）、`diagnostics`（离线校验配置文件）、`checks` 与 `commands`（列出可用检查与自定义命令），以及 `check`（运行 `kotlin check`，与 `build`/`test` 一样先确认）。
