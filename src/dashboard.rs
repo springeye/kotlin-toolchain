@@ -22,8 +22,9 @@
 //!   existing `kt-update-wrapper` body (explicit user clicks: these are the
 //!   only paths here that may touch the network or write the wrapper scripts,
 //!   the latter after the command's own confirm dialog);
-//!   `{"type":"open-view","view":"modules"|"dependencies"|"show"}` reveals the
-//!   matching tool window tab.
+//!   `{"type":"open-view","view":"modules"|"dependencies"|"show"}` (legacy
+//!   alias `"deps"` = `"dependencies"`) reveals the matching tool window tab
+//!   and posts a status line back.
 //! - plugin → page: the snapshot JSON (`version: 4`) or a small
 //!   `{"kind":"status","ok":<bool>,"text":"..."}` action outcome.
 //!
@@ -831,7 +832,7 @@ pub fn handle(
             run_check_update(ctx, &message.key, cli_notify)?;
         }
         TabRequest::OpenView { view } => {
-            reveal_tool_view(ctx, &view)?;
+            reveal_tool_view(ctx, &view, &message.key)?;
         }
         TabRequest::UpdateWrapper => {
             run_update_wrapper(ctx, &message.key)?;
@@ -928,19 +929,31 @@ fn post_refreshed_snapshot(ctx: &Invocation, key: &str) -> Result<(), Error> {
 
 /// `{"type":"open-view"}`: brings the declared tool window tab to the front
 /// and asks the host to re-render it (same channel the `kt-show-modules` /
-/// `kt-show-dependency-tree` commands use). Unknown view names are ignored.
-fn reveal_tool_view(ctx: &Invocation, view: &str) -> Result<(), Error> {
-    let target = match view {
-        "modules" => moduletree::VIEW_ID,
-        "dependencies" => depview::VIEW_ID,
-        "show" => showview::VIEW_ID,
+/// `kt-show-dependency-tree` commands use). `"dependencies"` and the legacy
+/// `"deps"` alias both target the Kotlin Dependencies tab. Unknown view names
+/// are ignored; every handled request posts a status line back to the page so
+/// a reveal failure (or a missing project) is never silent.
+fn reveal_tool_view(ctx: &Invocation, view: &str, key: &str) -> Result<(), Error> {
+    let (target, label) = match view {
+        "modules" => (moduletree::VIEW_ID, "Kotlin Modules"),
+        "dependencies" | "deps" => (depview::VIEW_ID, "Kotlin Dependencies"),
+        "show" => (showview::VIEW_ID, "Kotlin Show"),
         _ => return Ok(()),
     };
     if ctx.project().is_none() {
+        post_status(key, false, "open-view needs an open project window")?;
         return Ok(());
     }
-    host::reveal_view(target)?;
-    host::refresh_view(target);
+    match host::reveal_view(target) {
+        Ok(()) => {
+            host::refresh_view(target);
+            post_status(key, true, &format!("opened {label}"))?;
+        }
+        Err(error) => {
+            eprintln!("[kc-dashboard] open-view action failed: {error}");
+            post_status(key, false, &error.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -1679,12 +1692,63 @@ mod tests {
     fn open_view_message_reveals_tool_views_and_ignores_unknown_names() {
         let mock = dashboard_mock();
         let mut m = crate::Main::default();
+        let cases = [
+            (
+                r#"{"type":"open-view","view":"modules"}"#,
+                "opened Kotlin Modules",
+            ),
+            (
+                r#"{"type":"open-view","view":"dependencies"}"#,
+                "opened Kotlin Dependencies",
+            ),
+            // Legacy page payload (old cached page sending "deps") still works.
+            (
+                r#"{"type":"open-view","view":"deps"}"#,
+                "opened Kotlin Dependencies",
+            ),
+            (
+                r#"{"type":"open-view","view":"show"}"#,
+                "opened Kotlin Show",
+            ),
+        ];
+        for (text, expected_status) in cases {
+            m.handle(
+                TAB_ID,
+                ViewEvent::from_tab_message(TAB_KEY, text),
+                &mock.invocation(),
+            )
+            .unwrap();
+            let messages = mock.tab_messages();
+            let last: serde_json::Value =
+                serde_json::from_str(&messages.last().expect("status posted").2).unwrap();
+            assert_eq!(last["kind"], "status", "{text}");
+            assert_eq!(last["ok"], true, "{text}");
+            assert_eq!(last["text"], expected_status, "{text}");
+        }
+        assert_eq!(
+            mock.revealed_views(),
+            vec![
+                moduletree::VIEW_ID,
+                depview::VIEW_ID,
+                depview::VIEW_ID,
+                showview::VIEW_ID,
+            ]
+        );
+        assert_eq!(
+            mock.refreshed_views(),
+            vec![
+                moduletree::VIEW_ID,
+                depview::VIEW_ID,
+                depview::VIEW_ID,
+                showview::VIEW_ID,
+            ]
+        );
+        // Unknown / malformed names are still ignored without any feedback.
+        let before = mock.tab_messages().len();
         for text in [
-            r#"{"type":"open-view","view":"modules"}"#,
-            r#"{"type":"open-view","view":"dependencies"}"#,
-            r#"{"type":"open-view","view":"show"}"#,
             r#"{"type":"open-view","view":"../editor"}"#,
             r#"{"type":"open-view","view":""}"#,
+            r#"{"type":"open-view","view":"nope"}"#,
         ] {
             m.handle(
                 TAB_ID,
@@ -1693,11 +1757,27 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(
-            mock.revealed_views(),
-            vec![moduletree::VIEW_ID, depview::VIEW_ID, showview::VIEW_ID,]
-        );
+        assert_eq!(mock.tab_messages().len(), before);
         assert!(mock.fetches() == 0);
+    }
+
+    #[test]
+    fn open_view_message_without_project_posts_failure_status() {
+        let mock = MockHost::install();
+        mock.set_project_root(None);
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"open-view","view":"modules"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let messages = mock.tab_messages();
+        assert_eq!(messages.len(), 1);
+        let status: serde_json::Value = serde_json::from_str(&messages[0].2).unwrap();
+        assert_eq!(status["kind"], "status");
+        assert_eq!(status["ok"], false);
+        assert!(mock.revealed_views().is_empty());
     }
 
     #[test]
@@ -2022,6 +2102,10 @@ mod tests {
         assert!(page.contains("\"update-wrapper\""));
         assert!(page.contains("\"open-view\""));
         assert!(page.contains("\"dependencies\""));
+        // The dependency-tree button sends the canonical "dependencies" view
+        // name directly (no legacy "deps" remap needed on the page).
+        assert!(page.contains("runAction(\"open-view\", \"dependencies\")"));
+        assert!(!page.contains("runAction(\"open-view\", \"deps\")"));
         assert!(page.contains("\"show\""));
         assert!(page.contains("actUpdateWrapper"));
         assert!(page.contains("actShow"));
