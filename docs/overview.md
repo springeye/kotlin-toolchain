@@ -35,7 +35,8 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
   coordinates in `module.yaml` and `libs.versions.toml` with the newest stable
   version, release date and a klibs.io link from the saved check results.
 - **Project dashboard** — a plugin-only read-only editor tab with the project's
-  modules, CLI and wrapper status, and cached outdated dependency list.
+  health overview, modules, CLI and wrapper status, cached outdated dependency
+  list, Project Structure sync status and offline diagnostic counts.
 - **MCP tools for AI agents** — six tools in the IDE's built-in MCP server:
   read-only `structure`, `dependencies` and `versions`, plus confirmed
   execution tools `build`, `test` and `task`.
@@ -426,9 +427,21 @@ dashboard.
   stable release from the saved CLI update cache (or "not checked"), the
   wrapper script status and the number of outdated dependencies from the saved
   dependency check results; a module table (module id, folder, product type,
-  platforms); and the outdated dependency list (module or catalog entry,
-  current version → latest stable version). Clicking a module row opens its
-  `module.yaml` at the `product` line.
+  platforms); the outdated dependency list (module or catalog entry, current
+  version → latest stable version); the Project Structure sync status of this
+  project (pending / synced with its module count / failed with the reason,
+  or "no sync record yet" for a project never synced in this IDE session);
+  and offline diagnostic counts for `project.yaml` and every `module.yaml`
+  (error / warning split, with the first issues listed — clicking an issue
+  opens the file at that line). Clicking a module row opens its `module.yaml`
+  at the `product` line.
+- **Actions**: the buttons run the matching existing commands only when you
+  click them — **Sync Project Structure** (the `kt-sync-structure` sync, with
+  its usual result notification), **Check CLI Update** (the forced
+  `kt-check-cli-update` check, which may access the network), **Open Module
+  Tree** and **Open Dependency Tree** (bring the tool window tabs to the
+  front). After an action the page refreshes so the sync status and the CLI
+  cache follow; a failed action is reported, never silent.
 - **Read-only and refresh**: **Refresh** rebuilds the page from local project
   files and saved results; it never accesses the network, runs the CLI or
   changes files. The page follows the IDE theme and speaks English or Chinese
@@ -461,7 +474,7 @@ dashboard.
 | Upgrade Outdated Dependencies (plugin-only) | Upgrade every outdated entry in the current `module.yaml` / `libs.versions.toml` from the cached latest stable versions. |
 | Check CLI Update (plugin-only) | Force-refresh the latest CLI release from the distribution channel (bypasses the 24-hour cache) and report whether the project's wrapper is current. The status bar **CLI** item runs this command. |
 | Update Wrapper Scripts (plugin-only) | Rewrite the project's `kotlin.bat` and `kotlin` with the latest stable CLI version pin and dist sha256 after confirmation. |
-| Project Dashboard (plugin-only) | Open the read-only project health dashboard editor tab (modules, CLI and wrapper status, cached outdated dependencies); Refresh reads local files and cached results only. |
+| Project Dashboard (plugin-only) | Open the read-only project health dashboard editor tab (modules, CLI and wrapper status, cached outdated dependencies, Project Structure sync status, offline diagnostic counts); Refresh reads local files and cached results only, the buttons run the matching commands on click. |
 | Sync Project Structure | Rebuild and apply the Kotlin Toolchain model to the IDE's Project Structure view; the **Sync** status bar item runs this command. |
 | Convert Project | Convert a project, with the official `--pom` / `--overwrite-existing` / `--enable-compatibility-plugins` options. |
 | Jaeger | Jaeger tracing, with the official `--open-browser` / `--preload-existing-traces` / `--jaeger-port` / `--jaeger-version` option table. |

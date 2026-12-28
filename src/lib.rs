@@ -1964,7 +1964,7 @@ impl views::Views for Main {
     /// 不做。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if view == dashboard::TAB_ID {
-            return dashboard::handle(view, event, ctx);
+            return dashboard::handle(view, event, ctx, &mut self.cli_update_notify);
         }
         if view == depview::VIEW_ID {
             return depview::handle(view, event, ctx);
