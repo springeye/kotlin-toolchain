@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **More MCP tools** — four new AI-agent tools: read-only `tasks` (list the task names), `outdated` (the saved outdated-dependency results, no network) and `diagnostics` (offline config validation), plus `check`, which runs `kotlin check` with the same confirmation as `build`/`test`.
+
 ## [0.1.13] - 2026-12-28
 
 ### Fixed

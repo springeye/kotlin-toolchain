@@ -36,19 +36,24 @@ plugin itself does no compiler integration (see
 ### MCP tools for AI agents
 
 When the IDE's built-in MCP server is on, AI agents can drive a Kotlin
-Toolchain project through six tools added by this plugin. They appear in the
+Toolchain project through ten tools added by this plugin. They appear in the
 server's tool list as `springeye_kotlin_toolchain__<tool>`:
 
 - `structure` (read-only) — lists the project's modules with each module's id, folder, product type and target platforms.
 - `dependencies` (read-only) — shows the resolved dependency tree for one module (pass `module`), or for every module when you leave it out.
+- `tasks` (read-only) — lists the task names of the project's task graph by running `kotlin show tasks`; use it to pick the task names the `task` tool accepts.
+- `outdated` (read-only) — reports the saved results of the latest outdated-dependency check (each library and its newest stable release) from local plugin storage. It never accesses the network; when nothing has been checked yet it tells you to run **Kotlin Toolchain: Check Outdated Dependencies** in the IDE first.
+- `diagnostics` (read-only) — validates `project.yaml` and every `module.yaml` offline (the same rules the editor diagnostics use) and reports each problem with its file, line and severity; it does not run the CLI.
 - `build` — runs `kotlin build` for the whole project or one module and returns the exit code plus the last 50 lines of output.
 - `test` — runs `kotlin test` for the whole project or one module and returns the exit code plus the last 50 lines of output.
 - `task` — runs one or more build or test tasks from the project's task graph (`kotlin task <names...>`), such as `:app:compileJvm`, and returns the exit code plus the last 50 lines of output. Only the known build/test task names are allowed; anything else — including launching the app (`runJvm`) and publishing or deployment tasks — is rejected; to publish, run **Kotlin Toolchain: Publish** from the command palette, which asks you to confirm the target repository.
+- `check` — runs `kotlin check` for the whole project or one module and returns the exit code plus the last 50 lines of output.
 - `versions` (read-only) — reports the CLI version the project uses and the newest stable release, giving the reason when the newest release cannot be read.
 
-`build`, `test` and `task` write build outputs and run project code, so they
-only work in trusted projects and ask for your confirmation first (unless the
-IDE is set to run tools without confirmation); they can be cancelled.
+`build`, `test`, `check` and `task` write build outputs and run project code,
+so they only work in trusted projects and ask for your confirmation first
+(unless the IDE is set to run tools without confirmation); they can be
+cancelled.
 Read-only tools never modify files. No tool offered to agents deletes files
 or upgrades the wrapper scripts; the `task` tool additionally only runs the
 known build/test task names (launching the app or publishing is rejected) —

@@ -26,20 +26,24 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 ### 面向 AI 代理的 MCP 工具
 
-打开 IDE 内置的 MCP 服务器后，AI 代理可以通过本插件添加的六个工具操作
+打开 IDE 内置的 MCP 服务器后，AI 代理可以通过本插件添加的十个工具操作
 Kotlin Toolchain 工程。它们在服务器的工具列表里显示为
 `springeye_kotlin_toolchain__<工具名>`：
 
 - `structure`（只读）——列出工程的模块，给出每个模块的 id、目录、产品类型和目标平台。
 - `dependencies`（只读）——显示指定模块（传入 `module`）的依赖树，不传时显示全部模块。
+- `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名，用于挑选 `task` 工具接受的任务名。
+- `outdated`（只读）——从插件本地存储读取最近一次过期依赖检查的保存结果（每个依赖及其最新稳定版）。它不会联网；还没有保存结果时会提示先在 IDE 里运行 **Kotlin Toolchain: Check Outdated Dependencies**。
+- `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套规则），按文件、行号、严重级别列出问题；不运行 CLI。
 - `build`——对整个工程或指定模块运行 `kotlin build`，返回退出码和最后 50 行输出。
 - `test`——对整个工程或指定模块运行 `kotlin test`，返回退出码和最后 50 行输出。
 - `task`——运行工程任务图里的一个或多个构建或测试任务（`kotlin task <任务名…>`，例如 `:app:compileJvm`），返回退出码和最后 50 行输出。只放行已知的构建/测试任务名；其余一律拒绝——包括启动应用（`runJvm`）和发布、部署类任务。需要发布时请在命令面板运行 **Kotlin Toolchain: Publish**，它会先让你确认目标仓库。
+- `check`——对整个工程或指定模块运行 `kotlin check`，返回退出码和最后 50 行输出。
 - `versions`（只读）——报告工程使用的 CLI 版本和渠道上最新的稳定版；读不到最新版时说明原因。
 
-`build`、`test`、`task` 会写构建产物并运行工程代码，因此只在受信任的
-工程里可用，调用前会先向你确认（除非 IDE 设置为无需确认即可运行工具），
-并且可以取消。只读工具不会改动文件。提供给代理的工具里没有删除文件或升级
+`build`、`test`、`check`、`task` 会写构建产物并运行工程代码，因此只在受
+信任的工程里可用，调用前会先向你确认（除非 IDE 设置为无需确认即可运行工
+具），并且可以取消。只读工具不会改动文件。提供给代理的工具里没有删除文件或升级
 wrapper 脚本的操作；`task` 工具还只放行已知的构建/测试任务名（启动应用与
 发布类任务会被拒绝）——需要发布时请改用 IDE 的 **Kotlin Toolchain:
 Publish** 命令，它会先让你确认目标仓库。这些工具

@@ -1,10 +1,11 @@
 //! Batch 9: Kotlin Toolchain tools for the IDE's built-in MCP server
 //! (`[[contributes.mcpTools]]` + the `mcp-provider.call` export, host API 1.4).
 //!
-//! Safe subset only: three read-only tools (`structure`, `dependencies`,
-//! `versions`) and three execution tools (`build`, `test`, `task`). No tool
-//! writes, deletes or upgrades files, and `task` only runs task names on the
-//! measured build/test allowlist (registry #1145).
+//! Safe subset only: six read-only tools (`structure`, `dependencies`, `tasks`,
+//! `outdated`, `diagnostics`, `versions`) and four execution tools (`build`,
+//! `test`, `check`, `task`). No tool writes, deletes or upgrades files, and
+//! `task` only runs task names on the measured build/test allowlist
+//! (registry #1145).
 //!
 //! Host contract (crates/ide-host/src/plugins/mcp.rs, src/mcp/mod.rs, SDK
 //! docs/en/plugins/guides/mcp.mdx):
@@ -35,11 +36,15 @@ use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
 
 /// Local tool names declared in `plugin.toml` (used in error hints and tests).
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 10] = [
     "structure",
     "dependencies",
+    "tasks",
+    "outdated",
+    "diagnostics",
     "build",
     "test",
+    "check",
     "task",
     "versions",
 ];
@@ -78,7 +83,22 @@ pub(crate) fn call_tool(tool: &str, arguments: &str, ctx: &Invocation) -> Result
             check_keys(tool, &args, &["module"])?;
             dependencies(ctx, &args)
         }
-        "build" | "test" => {
+        "tasks" => {
+            let args = parse_object(arguments, tool)?;
+            check_keys(tool, &args, &[])?;
+            tasks(ctx)
+        }
+        "outdated" => {
+            let args = parse_object(arguments, tool)?;
+            check_keys(tool, &args, &[])?;
+            outdated(ctx)
+        }
+        "diagnostics" => {
+            let args = parse_object(arguments, tool)?;
+            check_keys(tool, &args, &[])?;
+            diagnostics(ctx)
+        }
+        "build" | "test" | "check" => {
             let args = parse_object(arguments, tool)?;
             check_keys(tool, &args, &["module"])?;
             run_build_or_test(ctx, &args, tool)
@@ -454,13 +474,45 @@ fn dependencies(ctx: &Invocation, args: &Map<String, Value>) -> Result<String, E
         None => DepQuery::All,
     };
     let cli_args = query.cli_args();
-    let command = command_line(&cli_args);
-    let task = host::begin_task("Kotlin Toolchain: resolving dependencies", true);
+    let out = run_kotlin_readonly(
+        &context,
+        "dependencies",
+        &cli_args,
+        "Kotlin Toolchain: resolving dependencies",
+    )?;
+    Ok(format_dependency_output(&out.stdout, &out.stderr))
+}
+
+/// Lists the project's task-graph task names with `kotlin show tasks`
+/// (`ShowTasksCommand` takes no options, `src/cli.rs`). Complements the
+/// `task` tool, which only accepts names from this list.
+fn tasks(ctx: &Invocation) -> Result<String, Error> {
+    let context = load_project(ctx, "tasks")?;
+    let cli_args = vec!["show".to_string(), "tasks".to_string()];
+    let out = run_kotlin_readonly(
+        &context,
+        "tasks",
+        &cli_args,
+        "Kotlin Toolchain: listing kotlin tasks",
+    )?;
+    Ok(format_dependency_output(&out.stdout, &out.stderr))
+}
+
+/// Runs one read-only `kotlin ...` process under a task budget (the shared
+/// path of the `dependencies` and `tasks` tools) and returns the raw output.
+fn run_kotlin_readonly(
+    context: &ProjectContext,
+    tool: &str,
+    cli_args: &[String],
+    task_title: &str,
+) -> Result<openidea_plugin::ProcessOutput, Error> {
+    let command = command_line(cli_args);
+    let task = host::begin_task(task_title, true);
     let running = format!("Running {command}");
     task.report(0, None, Some(&running));
     let outcome = context
         .project
-        .run_process(cli::KOTLIN_PROGRAM, &cli_args, None);
+        .run_process(cli::KOTLIN_PROGRAM, cli_args, None);
     let cancelled = task.is_cancelled() || matches!(&outcome, Err(Error::Cancelled));
     if cancelled {
         task.report(1, Some(1), Some("cancelled"));
@@ -470,26 +522,26 @@ fn dependencies(ctx: &Invocation, args: &Map<String, Value>) -> Result<String, E
         Ok(out) => match out.status {
             Some(0) => {
                 task.report(1, Some(1), Some("done"));
-                Ok(format_dependency_output(&out.stdout, &out.stderr))
+                Ok(out)
             }
             Some(code) => {
                 task.report(1, Some(1), Some("failed"));
                 Err(Error::Failed(format!(
-                    "dependencies: `{command}` failed (exit code {code}): {}",
+                    "{tool}: `{command}` failed (exit code {code}): {}",
                     cli_failure_reason(&out.stdout, &out.stderr)
                 )))
             }
             None => {
                 task.report(1, Some(1), Some("failed"));
                 Err(Error::Failed(format!(
-                    "dependencies: `{command}` ended without an exit status: {}",
+                    "{tool}: `{command}` ended without an exit status: {}",
                     cli_failure_reason(&out.stdout, &out.stderr)
                 )))
             }
         },
         Err(error) => {
             task.report(1, Some(1), Some("failed"));
-            Err(process_error("dependencies", &command, &error))
+            Err(process_error(tool, &command, &error))
         }
     }
 }
@@ -579,6 +631,16 @@ fn test_command_args(module: Option<&str>) -> Vec<String> {
     args
 }
 
+fn check_command_args(module: Option<&str>) -> Vec<String> {
+    let mut args = vec!["check".to_string()];
+    if let Some(module) = module {
+        // `kotlin check -m <module>` is `--module` (official CheckCommand).
+        args.push("-m".to_string());
+        args.push(module.to_string());
+    }
+    args
+}
+
 fn task_command_args(tasks: &[String]) -> Vec<String> {
     let mut args = vec!["task".to_string()];
     args.extend(tasks.iter().cloned());
@@ -605,10 +667,10 @@ fn run_build_or_test(
         Some(requested) => Some(resolve_module(&context, tool, &requested)?),
         None => None,
     };
-    let cli_args = if tool == "build" {
-        build_command_args(module.as_deref())
-    } else {
-        test_command_args(module.as_deref())
+    let cli_args = match tool {
+        "build" => build_command_args(module.as_deref()),
+        "test" => test_command_args(module.as_deref()),
+        _ => check_command_args(module.as_deref()),
     };
     let task_title = format!("Kotlin Toolchain: running kotlin {tool}");
     run_kotlin_stream(&context, tool, &cli_args, &task_title)
@@ -828,6 +890,256 @@ fn format_versions(current: &str, latest: Result<String, String>) -> String {
     }
 }
 
+// -------------------------------------------------------------- outdated ----
+
+/// Reports the saved outdated-dependency check results from plugin storage
+/// (`outdated::load_cache`). Read-only by design: no network request, no
+/// storage write; an empty cache points at the IDE command instead of
+/// silently returning nothing.
+fn outdated(ctx: &Invocation) -> Result<String, Error> {
+    // Needs an open project window like every other tool, but reads only the
+    // plugin's saved check results (never the network, never the CLI).
+    project_for(ctx, "outdated")?;
+    let cache = crate::outdated::load_cache();
+    Ok(format_outdated_cache(&cache))
+}
+
+fn format_outdated_cache(cache: &crate::outdated::UpdateCache) -> String {
+    if cache.is_empty() {
+        return "No saved outdated-dependency check results yet. Run the IDE command palette command \"Kotlin Toolchain: Check Outdated Dependencies\" first, then query again. This tool only reports saved results and never accesses the network.".into();
+    }
+    let newest = cache
+        .values()
+        .map(|info| info.checked_at_ms)
+        .max()
+        .unwrap_or(0);
+    let mut out = format!(
+        "Saved outdated-dependency check results ({} entries; newest check at {}):\n",
+        cache.len(),
+        format_utc_ms(newest)
+    );
+    for (module, info) in cache {
+        let latest = info
+            .latest_stable
+            .as_deref()
+            .unwrap_or("(no stable release)");
+        out.push_str(&format!(
+            "- {module} -> latest stable {latest} (checked {})\n",
+            format_utc_ms(info.checked_at_ms)
+        ));
+    }
+    out.push_str(
+        "\nThese are the results saved by the IDE's outdated-dependency checks; the version your files currently use is compared by the IDE's inline hints. Run \"Kotlin Toolchain: Check Outdated Dependencies\" in the IDE to refresh the saved results. This tool never accesses the network.",
+    );
+    out
+}
+
+/// Formats Unix milliseconds as `YYYY-MM-DD HH:MM:SS UTC` (no host clock API).
+fn format_utc_ms(millis: u64) -> String {
+    let secs = (millis / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    // civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mth:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+// ----------------------------------------------------------- diagnostics ----
+
+/// Offline validation of `project.yaml` and every `module.yaml` (the same
+/// offline rules the editor diagnostics use), reported as plain text. No CLI
+/// run, no network; all file reads go through `Project::read_file`.
+fn diagnostics(ctx: &Invocation) -> Result<String, Error> {
+    let context = load_project(ctx, "diagnostics")?;
+    // The editor provider runs the same checks under the host's diagnostics
+    // budget; here one begin_task raises the 5 s MCP budget to 60 s so a
+    // project with many modules does not trip the per-call deadline.
+    let task = host::begin_task("Kotlin Toolchain: checking configuration files", true);
+    let out = format_diagnostics(&context);
+    task.report(1, Some(1), Some("done"));
+    Ok(out)
+}
+
+fn format_diagnostics(context: &ProjectContext) -> String {
+    let project = &context.project;
+    let root = context.root.clone();
+    // One memoized reader: every Project::read_file is an IPC round trip.
+    let memo: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let read = move |p: &str| {
+        let key = p.replace('\\', "/");
+        let mut map = memo.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        let text = project.read_file(&key).ok();
+        map.insert(key, text.clone());
+        text
+    };
+    let mut entries: Vec<(String, openidea_plugin::Diagnostic)> = Vec::new();
+    let project_text = read(&format!("{root}/project.yaml"));
+    if let Some(text) = &project_text {
+        if serde_yaml::from_str::<serde_yaml::Value>(text).is_err() {
+            entries.push((
+                "project.yaml".into(),
+                openidea_plugin::Diagnostic::new(
+                    Default::default(),
+                    openidea_plugin::Severity::Error,
+                    "invalid YAML",
+                ),
+            ));
+        }
+        let stat = |p: &str| project.stat(p).ok().map(|s| s.kind);
+        for d in crate::diagnostics_check::check_project_yaml_with_context(
+            text,
+            Some(&root),
+            Some(&stat),
+        ) {
+            entries.push(("project.yaml".into(), d));
+        }
+    }
+    // Catalog entries shared by every module's context (read once).
+    let catalog_entries: Vec<(String, String)> =
+        project_text.as_ref().map_or_else(Vec::new, |_| {
+            let mut out = Vec::new();
+            for (name, extract) in [
+                (
+                    "catalog.yaml",
+                    &crate::quickfix::catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+                ),
+                ("libs.versions.toml", &crate::quickfix::catalog_gav_toml),
+            ] {
+                if let Some(text) = read(&format!("{root}/{name}")) {
+                    for (k, g) in extract(&text) {
+                        if !out.iter().any(|(ek, _)| *ek == k) {
+                            out.push((k, g));
+                        }
+                    }
+                }
+            }
+            out
+        });
+    let project_modules: Option<Vec<String>> = project_text
+        .as_ref()
+        .map(|t| crate::diagnostics_check::parse_project_modules(t));
+    // Check every module listed in project.yaml (even ones whose module.yaml
+    // is broken, which the project model drops into warnings), and the root
+    // module when there is no project.yaml.
+    let module_dirs: Vec<String> = match &project_modules {
+        Some(listed) => listed
+            .iter()
+            .map(|entry| entry.trim().trim_matches('/').to_string())
+            .filter(|entry| !entry.is_empty() && !entry.contains('*') && !entry.contains('?'))
+            .collect(),
+        None => context
+            .model
+            .modules
+            .iter()
+            .map(|module| module.path.trim_matches('/').to_string())
+            .collect(),
+    };
+    for rel in &module_dirs {
+        let dir = if rel.is_empty() {
+            root.clone()
+        } else {
+            format!("{}/{}", root.trim_end_matches('/'), rel)
+        };
+        let label = if rel.is_empty() {
+            "module.yaml".to_string()
+        } else {
+            format!("{}/module.yaml", rel)
+        };
+        let Some(text) = read(&format!("{dir}/module.yaml")) else {
+            entries.push((
+                label.clone(),
+                openidea_plugin::Diagnostic::new(
+                    Default::default(),
+                    openidea_plugin::Severity::Error,
+                    "file is missing (the module is listed in project.yaml)",
+                ),
+            ));
+            continue;
+        };
+        if serde_yaml::from_str::<serde_yaml::Value>(&text).is_err() {
+            entries.push((
+                label.clone(),
+                openidea_plugin::Diagnostic::new(
+                    Default::default(),
+                    openidea_plugin::Severity::Error,
+                    "invalid YAML",
+                ),
+            ));
+            continue;
+        }
+        // Memoized apply-chain gates (same construction as the diagnostics
+        // provider in src/lib.rs; the gates cache their own IPC reads).
+        let (feature_state, compose_version) =
+            crate::completion::chain_alias_gates(&text, root.clone(), dir.clone(), &read);
+        let module_dir_rel = rel.to_string();
+        let source_dir = dir.clone();
+        let has_source = move |names: &[String]| -> bool {
+            names.iter().any(|n| {
+                project
+                    .exists(&format!("{source_dir}/{n}"))
+                    .unwrap_or(false)
+            })
+        };
+        let ctx = crate::diagnostics_check::ModuleContext {
+            catalog_entries: &catalog_entries,
+            project_modules: project_modules.as_deref(),
+            module_dir_rel: Some(module_dir_rel.as_str()),
+            has_source_folder: Some(&has_source),
+            project_root: Some(root.as_str()),
+            module_dir: Some(dir.as_str()),
+            read_file: Some(&read),
+        };
+        for d in crate::diagnostics_check::check_module_yaml_with_context(
+            &text,
+            &feature_state,
+            &compose_version,
+            Some(&ctx),
+        ) {
+            entries.push((label.clone(), d));
+        }
+    }
+    if entries.is_empty() {
+        return "No problems found in project.yaml or module.yaml.".into();
+    }
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.range.start.line.cmp(&b.1.range.start.line))
+    });
+    let mut out = format!("Found {} problem(s):\n", entries.len());
+    for (label, d) in &entries {
+        let code = d.code.as_deref().unwrap_or("diagnostic");
+        out.push_str(&format!(
+            "{label}:{}: {} {} ({code})\n",
+            d.range.start.line + 1,
+            severity_text(d.severity),
+            d.message,
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn severity_text(severity: openidea_plugin::Severity) -> &'static str {
+    match severity {
+        openidea_plugin::Severity::Error => "error",
+        openidea_plugin::Severity::Warning => "warning",
+        _ => "info",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,20 +1202,24 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_the_six_tools_flags_and_valid_schema_files() {
+    fn manifest_declares_the_ten_tools_flags_and_valid_schema_files() {
         let blocks = tool_blocks();
         let expected = [
             ("structure", true, false),
             ("dependencies", true, false),
+            ("tasks", true, false),
+            ("outdated", true, false),
+            ("diagnostics", true, false),
             ("build", false, true),
             ("test", false, true),
+            ("check", false, true),
             ("task", false, true),
             ("versions", true, false),
         ];
         assert_eq!(
             blocks.len(),
             expected.len(),
-            "plugin.toml declares six tools"
+            "plugin.toml declares ten tools"
         );
         let mut schemas = Vec::new();
         for (block, (name, read_only, destructive)) in blocks.iter().zip(expected) {
@@ -1202,6 +1518,13 @@ mod tests {
             ("build", r#"{"module":""}"#, "`module` must not be empty"),
             ("build", r#"{"module":"nope"}"#, "unknown module"),
             ("test", r#"{"module":"nope"}"#, "unknown module"),
+            ("check", r#"{"module":"nope"}"#, "unknown module"),
+            ("check", r#"{"module":42}"#, "`module` must be a string"),
+            ("check", r#"{"module":""}"#, "`module` must not be empty"),
+            ("check", r#"{"bogus":true}"#, "unknown argument"),
+            ("tasks", r#"{"extra":1}"#, "unknown argument"),
+            ("outdated", r#"{"extra":1}"#, "unknown argument"),
+            ("diagnostics", r#"{"extra":1}"#, "unknown argument"),
             ("build", r#"{"bogus":true}"#, "unknown argument"),
             ("task", "{}", "missing required argument `tasks`"),
             ("task", r#"{"tasks":[]}"#, "at least one task name"),
@@ -1362,6 +1685,8 @@ mod tests {
         assert_eq!(build_command_args(Some("app")), vec!["build", "-m", "app"]);
         assert_eq!(test_command_args(None), vec!["test"]);
         assert_eq!(test_command_args(Some("lib")), vec!["test", "-m", "lib"]);
+        assert_eq!(check_command_args(None), vec!["check"]);
+        assert_eq!(check_command_args(Some("app")), vec!["check", "-m", "app"]);
         assert_eq!(
             task_command_args(&["a".into(), "b".into()]),
             vec!["task", "a", "b"]
@@ -1508,5 +1833,122 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown argument `extra`"), "{err}");
+    }
+
+    #[test]
+    fn tasks_lists_the_task_graph_via_kotlin_show_tasks() {
+        let mock = mock_project("/proj");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: ":app:compileJvm\n:app:jarJvm\n:testJvm\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let out = call(&mock, "tasks", "{}").unwrap();
+        assert!(out.contains(":app:compileJvm"), "{out}");
+        assert!(out.contains(":app:jarJvm"), "{out}");
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "kotlin");
+        assert_eq!(
+            runs[0].args,
+            vec![String::from("show"), String::from("tasks")]
+        );
+        assert_eq!(runs[0].cwd.as_deref(), Some("/proj"));
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "Kotlin Toolchain: listing kotlin tasks");
+        assert!(tasks[0].ended);
+        assert_eq!(
+            tasks[0].reports.first().unwrap().2.as_deref(),
+            Some("Running kotlin show tasks")
+        );
+        assert_eq!(tasks[0].reports.last().unwrap().2.as_deref(), Some("done"));
+
+        let failing = mock_project("/proj");
+        failing.on_process("kotlin", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "boom\n".into(),
+            })
+        });
+        let err = call(&failing, "tasks", "{}").unwrap_err().to_string();
+        assert!(
+            err.contains("tasks: `kotlin show tasks` failed (exit code 1)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn outdated_reads_the_saved_cache_without_network_or_writes() {
+        let mock = mock_project("/proj");
+        let out = call(&mock, "outdated", "{}").unwrap();
+        assert!(
+            out.contains("No saved outdated-dependency check results yet"),
+            "{out}"
+        );
+        assert!(out.contains("Check Outdated Dependencies"), "{out}");
+
+        let payload = r#"{"org.example:tool": {"latest_stable": "2.5.0", "released_at_millis": null, "checked_at_ms": 1798436000000}}"#;
+        openidea_plugin::host::storage::set(crate::outdated::CACHE_KEY, payload).unwrap();
+        let before = mock.storage();
+        let out = call(&mock, "outdated", "{}").unwrap();
+        assert!(out.contains("org.example:tool"), "{out}");
+        assert!(out.contains("latest stable 2.5.0"), "{out}");
+        assert!(out.contains("2026-12"), "{out}");
+        assert!(out.contains("never accesses the network"), "{out}");
+        assert!(
+            mock.requests().is_empty(),
+            "the cache read makes no network request"
+        );
+        assert!(mock.tasks().is_empty(), "the cache read needs no task");
+        assert_eq!(mock.storage(), before, "the cache read writes nothing");
+    }
+
+    #[test]
+    fn diagnostics_reports_offline_problems_or_a_clean_result() {
+        // A clean single-module project reports nothing.
+        let clean = MockHost::install().with_capabilities(&["project.read"]);
+        clean.set_project_root(Some("/p/demo"));
+        clean.add_file("/p/demo/module.yaml", "product: jvm/app\n");
+        clean.add_dir("/p/demo/src");
+        let out = call(&clean, "diagnostics", "{}").unwrap();
+        assert!(out.contains("No problems found"), "{out}");
+        assert_eq!(clean.tasks().len(), 1, "diagnostics runs in a task budget");
+
+        let broken = MockHost::install().with_capabilities(&["project.read"]);
+        broken.set_project_root(Some("/p/broken"));
+        broken.add_file("/p/broken/project.yaml", "modules:\n  - app\n  - ghost\n");
+        broken.add_file("/p/broken/app/module.yaml", "product: [oops\n");
+        let out = call(&broken, "diagnostics", "{}").unwrap();
+        assert!(out.contains("Found "), "{out}");
+        assert!(out.contains("app/module.yaml"), "{out}");
+        assert!(out.contains("invalid YAML"), "{out}");
+        assert!(out.contains("ghost/module.yaml"), "{out}");
+        assert!(out.contains("file is missing"), "{out}");
+
+        let empty = MockHost::install().with_capabilities(&["project.read"]);
+        empty.set_project_root(Some("/empty"));
+        let err = call(&empty, "diagnostics", "{}").unwrap_err().to_string();
+        assert!(err.contains("not a Kotlin Toolchain project"), "{err}");
+    }
+
+    #[test]
+    fn check_runs_kotlin_check_with_optional_module() {
+        let mock = mock_project("/proj");
+        let out = call(&mock, "check", "{}").unwrap();
+        assert!(out.contains("exit code: 0"), "{out}");
+        assert!(out.contains("command: kotlin check"), "{out}");
+        let out = call(&mock, "check", r#"{"module":"app"}"#).unwrap();
+        assert!(out.contains("command: kotlin check -m app"), "{out}");
+        let tasks = mock.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].title, "Kotlin Toolchain: running kotlin check");
+        for task in &tasks {
+            assert!(task.ended, "{task:?}");
+            assert_eq!(task.reports.last().unwrap().2.as_deref(), Some("done"));
+        }
     }
 }
