@@ -499,6 +499,16 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
                         open_module(ctx, &root, name);
                     }
                 }
+                "run-task" => {
+                    // Tasks 报表每行的 Run 按钮：仅 Tasks 页签生效，任务名
+                    // 校验与 `kt-task` 命令口径一致（单 token、不以 - 开头）。
+                    if load_tab(&root) == ShowCommand::Tasks
+                        && let Some(task) = msg.get("task").and_then(|v| v.as_str())
+                        && valid_task_name(task)
+                    {
+                        run_task(ctx, task);
+                    }
+                }
                 _ => {}
             }
         }
@@ -513,6 +523,38 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
         _ => {}
     }
     Ok(())
+}
+
+/// Tasks 报表 Run 按钮的任务名校验：非空、≤256 字节、不含空白/控制字符、
+/// 不以 `-` 开头（与 `lib.rs::kt_task_command` 的 CLI 选项口径一致）。
+pub fn valid_task_name(task: &str) -> bool {
+    !task.is_empty()
+        && task.len() <= 256
+        && !task.starts_with('-')
+        && !task.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 在日志页签运行 `kotlin task <task>`（与命令面板 `kt-task` 同款
+/// `open_log_tab(ProcessLog)`、固定 key `kt-task`：重复点击复用同一日志
+/// 页签并刷新输出）。失败打印诊断并弹错误通知，不静默。
+fn run_task(ctx: &Invocation, task: &str) {
+    if ctx.project().is_none() {
+        return;
+    }
+    let title = format!("kotlin task {task}");
+    let args = ["task", task];
+    if let Err(e) = host::open_log_tab(
+        "kt-task",
+        &title,
+        &openidea_plugin::details::ProcessLog::new(cli::KOTLIN_PROGRAM, &args),
+    ) {
+        eprintln!("[kc-show] run task {task} failed: {e}");
+        host::notify(
+            NotificationLevel::Error,
+            "Kotlin Toolchain: task",
+            &format!("could not run {task}: {e}"),
+        );
+    }
 }
 
 /// 打开指定模块 id 对应的 module.yaml（HTML 模块行 / 旧 Activate 共用）；
@@ -534,13 +576,42 @@ fn open_module(ctx: &Invocation, root: &str, name: &str) {
 
 // ---- 输出解析（0.15.0 实测格式）----
 
+/// 剥掉 CLI 在标准输出前/中夹带的诊断盒框（`WEAK WARNING:` / `WARNING:` /
+/// `ERROR:` / `INFO:` 等，盒顶 `╭─ <级别>…` 到盒底 `╰─`）。真实表格的
+/// 顶/底边是 `╭────┬…` / `╰────┴…`（`╭─` 后无空格、长度大），不会误伤。
+/// 幂等；CRLF 行按 `\r` 剥离；多个连续/分散警告框逐个跳过；无警告文本
+/// 原样返回（仅按 `\n` 重新连接）。未闭合的盒框吞到结尾（CLI 不会产出
+/// 这种，防御式处理）。
+pub fn strip_cli_diagnostics(stdout: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for raw in stdout.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if skipping {
+            let end = trimmed.trim_end();
+            if end.starts_with("╰─") && end.chars().count() <= 3 {
+                skipping = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("╭─ ") {
+            skipping = true;
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// 盒式表格（`│ Name │ Type │ …` / `│ Check name │ ID of the plugin … │`
 /// 行）的数据行：跳过边框行与表头。表头按字样识别（首行含 Name/Type 列，
 /// 或 checks 表的 "Check name"/"ID of the plugin…" 列——均为 0.15.0 实测
-/// 表头词），识别不到不跳行。
+/// 表头词），识别不到不跳行。先剥 CLI 诊断盒框再解析。
 pub fn parse_box_table(stdout: &str) -> Vec<Vec<String>> {
+    let cleaned = strip_cli_diagnostics(stdout);
     let mut rows = Vec::new();
-    for line in stdout.lines() {
+    for line in cleaned.lines() {
         if !line.contains('│') {
             continue;
         }
@@ -572,10 +643,11 @@ type SettingsSection = (String, Vec<(String, Vec<String>)>);
 /// （保留原始缩进语义，标签取 trim 后文本）挂到当前组下。无 `Module:`
 /// 头的行（旧格式/诊断行）归入 messages。返回 (分段, 组外行)。
 pub fn parse_settings(stdout: &str) -> (Vec<SettingsSection>, Vec<String>) {
+    let cleaned = strip_cli_diagnostics(stdout);
     let mut sections: Vec<SettingsSection> = Vec::new();
     let mut messages: Vec<String> = Vec::new();
     let mut cur_group: Option<(String, Vec<String>)> = None;
-    for raw in stdout.lines() {
+    for raw in cleaned.lines() {
         let line = raw.trim_end();
         if line.trim().is_empty() {
             continue;
@@ -620,7 +692,8 @@ fn push_group(sections: &mut Vec<SettingsSection>, group: (String, Vec<String>))
 
 /// `task :app:name -> dep1, dep2` 行 → (任务，依赖)。无依赖行 deps 为空。
 pub fn parse_tasks(stdout: &str) -> Vec<(String, Vec<String>)> {
-    stdout
+    let cleaned = strip_cli_diagnostics(stdout);
+    cleaned
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("task ")?;
@@ -758,6 +831,7 @@ const IC_BRAND: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="
 const IC_REFRESH: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>"#;
 const IC_WARN: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9.5v5M12 17.2v.3"/></svg>"#;
 const IC_CANCEL: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>"#;
+const IC_PLAY: &str = r#"<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5L7 4.5Z"/></svg>"#;
 const IC_EMPTY: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>"#;
 
 const IC_ANDROID: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13h16v5.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5V13Z"/><path d="M4 13a8 8 0 0 1 16 0"/><path d="m6.5 5.5 1.4 2M17.5 5.5l-1.4 2"/><circle cx="9" cy="10.5" r=".7"/><circle cx="15" cy="10.5" r=".7"/></svg>"#;
@@ -913,6 +987,15 @@ body{
 .task-name{flex:1;min-width:0;font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));overflow-wrap:anywhere;word-break:break-word}
 .task-deps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-start;margin-top:5px;padding-left:14px;min-width:0}
 .task-none{font-size:11.5px}
+.run-btn{
+  flex:none;display:inline-flex;align-items:center;gap:4px;height:23px;padding:0 7px;border-radius:4px;
+  border:1px solid var(--openidea-border,var(--hairline));background:transparent;color:var(--openidea-fg-muted,#6b7280);
+  font:inherit;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap;
+  transition:background .12s ease,color .12s ease,border-color .12s ease;
+}
+.run-btn svg{width:10px;height:10px;flex:none}
+.run-btn:hover{background:var(--openidea-bg-hover,var(--tint-2));color:var(--openidea-accent,var(--dot-blue));border-color:var(--openidea-accent,var(--dot-blue))}
+.run-btn:focus-visible{outline:2px solid var(--openidea-focus-ring,var(--openidea-accent,var(--dot-blue)));outline-offset:-2px}
 /* ---- empty / error / loading ---- */
 .empty,.panel{display:flex;align-items:flex-start;gap:10px;padding:12px;border-radius:6px}
 .empty{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:22px 14px;border:1px dashed var(--openidea-border,var(--hairline))}
@@ -993,16 +1076,18 @@ const SHOW_JS: &str = r#"
   function target(ev){
     var el = ev.target;
     if (!el || typeof el.closest !== 'function') return null;
-    return el.closest('[data-tab],[data-refresh],[data-open-module]');
+    return el.closest('[data-tab],[data-refresh],[data-open-module],[data-run-task]');
   }
   function activate(el){
     if (el.hasAttribute('data-tab')) { post({type:'tab', tab: el.getAttribute('data-tab')}); }
     else if (el.hasAttribute('data-refresh')) { post({type:'refresh'}); }
     else if (el.hasAttribute('data-open-module')) { post({type:'open-module', name: el.getAttribute('data-open-module')}); }
+    else if (el.hasAttribute('data-run-task')) { post({type:'run-task', task: el.getAttribute('data-run-task')}); }
   }
   document.addEventListener('click', function(ev){
     var el = target(ev);
     if (!el) return;
+    if (el.hasAttribute('data-run-task')) { ev.preventDefault(); ev.stopPropagation(); activate(el); return; }
     if (el.hasAttribute('data-open-module') && ev.detail > 1) return;
     activate(el);
   });
@@ -1179,9 +1264,12 @@ fn tasks_html(stdout: &str) -> String {
     for (task, deps) in &tasks {
         // 两行卡片布局：第一行琥珀圆点 + 任务名（占满宽度、可优雅断行），
         // 第二行依赖 chips 左对齐、可换行、单个 chip 内部可折行。
+        let esc_task = escape_html(task);
         s.push_str("<div class=\"card task-row\"><div class=\"task-head\"><span class=\"dot dot-amber\"></span><span class=\"name mono task-name\">");
-        s.push_str(&escape_html(task));
-        s.push_str("</span></div>");
+        s.push_str(&esc_task);
+        s.push_str(&format!(
+            "</span><button type=\"button\" class=\"run-btn\" data-run-task=\"{esc_task}\" title=\"Run task\" aria-label=\"Run task\">{IC_PLAY}<span>Run</span></button></div>"
+        ));
         if deps.is_empty() {
             s.push_str("<div class=\"task-deps\"><span class=\"muted task-none\">no dependencies</span></div>");
         } else {
@@ -1221,7 +1309,8 @@ fn push_dep_html(out: &mut String, nodes: &[depview::DepNode]) {
 }
 
 fn dependencies_html(stdout: &str) -> String {
-    let report = depview::parse_dependencies(stdout);
+    let cleaned = strip_cli_diagnostics(stdout);
+    let report = depview::parse_dependencies(&cleaned);
     let mut out = String::new();
     for sec in &report.modules {
         out.push_str("<details class=\"card dep-module\" open><summary>");
@@ -1385,15 +1474,16 @@ fn checks_html(stdout: &str) -> String {
 }
 
 fn commands_html(stdout: &str) -> String {
-    if stdout.contains("No custom commands found") {
+    let cleaned = strip_cli_diagnostics(stdout);
+    if cleaned.contains("No custom commands found") {
         return format!(
             "<div class=\"empty\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><div class=\"empty-title\">No custom commands found in the project.</div><div class=\"muted\">kotlin show commands returned no entries</div></div>"
         );
     }
-    let rows = parse_box_table(stdout);
+    let rows = parse_box_table(&cleaned);
     let mut s = String::from("<div class=\"list\">");
     if rows.is_empty() {
-        for line in stdout
+        for line in cleaned
             .lines()
             .map(str::trim_end)
             .filter(|l| !l.trim().is_empty())
@@ -1421,7 +1511,7 @@ fn commands_html(stdout: &str) -> String {
         }
     }
     s.push_str("</div>");
-    if rows.is_empty() && !stdout.lines().any(|l| !l.trim().is_empty()) {
+    if rows.is_empty() && !cleaned.lines().any(|l| !l.trim().is_empty()) {
         return empty_state_html(
             "没有自定义命令输出",
             "kotlin show commands returned nothing",
@@ -2778,5 +2868,255 @@ settings@jvm:
         assert!(css.contains(".tabs{"));
         assert!(!css.contains("scrollbar-width:thin") || css.contains("scrollbar-width:none"));
         assert!(css.contains("scrollbar-width:none"));
+    }
+    // ---- CLI 诊断盒框剥离（dsm_mobile 实测形态）----
+    const DIAG_WARNINGS: &str = "\
+    ╭─ WEAK WARNING: It is recommended to sort the `modules` list alphabetically...
+    │ → C:\\demo\\project.yaml:2:3
+    │
+    │   ⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄⌄
+  2 │   - androidApp
+    │ ⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃⌃
+    ╰─
+    ╭─ WARNING: Android signing enabled, but no signing config found...
+    │ → androidApp\\module.yaml:24:14
+    ╰─
+";
+    const DIAG_MODULES_TABLE: &str = "\
+╭────────────┬─────────────┬───────────────────╮
+│ Name       │ Type        │ Short description │
+├────────────┼─────────────┼───────────────────┤
+│ androidApp │ android/app │ Android app       │
+│ dsm-sdk    │ jvm/lib     │ SDK               │
+│ iosApp     │ ios/app     │ iOS app           │
+│ shared     │ kmp/lib     │ Shared            │
+│ test-web   │ wasm-js/app │ Web               │
+╰────────────┴─────────────┴───────────────────╯
+";
+
+    #[test]
+    fn strip_cli_diagnostics_removes_boxes_and_keeps_tables_intact() {
+        // 多个连续警告框 + 真表格：只剩表格（逐行核对）。
+        let cleaned = strip_cli_diagnostics(&format!("{DIAG_WARNINGS}{DIAG_MODULES_TABLE}"));
+        assert!(cleaned.starts_with("╭────────────┬"));
+        assert!(!cleaned.contains("WEAK WARNING"));
+        assert!(!cleaned.contains('⌃'));
+        assert!(!cleaned.contains('⌄'));
+        assert!(
+            !cleaned.lines().any(|l| {
+                let s = l.trim();
+                s.starts_with("╰─") && s.chars().count() <= 3
+            }),
+            "no warning box bottom line survives"
+        );
+        // 幂等：剥过的文本再剥不变；无警告文本原样语义。
+        assert_eq!(
+            strip_cli_diagnostics(&cleaned),
+            cleaned.trim_end().to_string()
+        );
+        let plain = "task :app:a -> :app:b\n";
+        assert_eq!(strip_cli_diagnostics(plain), plain.trim_end());
+        // CRLF 行同样处理。
+        let crlf = format!("{DIAG_WARNINGS}{DIAG_MODULES_TABLE}").replace('\n', "\r\n");
+        let cleaned_crlf = strip_cli_diagnostics(&crlf);
+        assert!(!cleaned_crlf.contains("WARNING"));
+        assert!(cleaned_crlf.starts_with("╭────────────┬"));
+        // 分散在正文之间的警告框也只丢盒框，正文都保留。
+        let mixed = "line-before\n    ╭─ INFO: note\n    │ detail\n    ╰─\nline-after\n";
+        let kept = strip_cli_diagnostics(mixed);
+        assert_eq!(kept, "line-before\nline-after");
+    }
+
+    #[test]
+    fn parse_box_table_drops_diagnostic_rows_and_returns_five_modules() {
+        let rows = parse_box_table(&format!("{DIAG_WARNINGS}{DIAG_MODULES_TABLE}"));
+        let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["androidApp", "dsm-sdk", "iosApp", "shared", "test-web"]
+        );
+        for row in &rows {
+            for cell in row {
+                assert!(!cell.contains('⌃') && !cell.contains('⌄'), "{cell}");
+                assert!(!cell.contains('→'), "{cell}");
+                assert!(!cell.contains("WARNING"), "{cell}");
+                assert_ne!(cell, "- androidApp");
+                assert_ne!(cell, "v");
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_never_render_as_rows_in_any_report() {
+        // Modules：5 个模块，无 ⌃/⌄/→/警告文本。
+        let html = render_html(
+            ShowCommand::Modules,
+            &snapshot(
+                ShowCommand::Modules,
+                &format!("{DIAG_WARNINGS}{DIAG_MODULES_TABLE}"),
+            ),
+        );
+        for name in ["androidApp", "dsm-sdk", "iosApp", "shared", "test-web"] {
+            assert!(html.contains(&format!(">{name}<")), "{name}");
+        }
+        assert!(!html.contains('⌃'));
+        assert!(!html.contains('⌄'));
+        assert!(!html.contains('→'));
+        assert!(!html.contains("WEAK WARNING"));
+        // Settings：诊断前缀不产生 Messages 垃圾。
+        let settings =
+            format!("{DIAG_WARNINGS}Module: app\n\nsettings@jvm:\n  junit: junit-5  # default\n");
+        let (sections, messages) = parse_settings(&settings);
+        assert!(messages.is_empty(), "{messages:?}");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].0, "app");
+        let html = render_html(
+            ShowCommand::Settings,
+            &snapshot(ShowCommand::Settings, &settings),
+        );
+        assert!(!html.contains("WEAK WARNING"));
+        assert!(!html.contains("Messages"));
+        assert!(html.contains(">app<"));
+        assert!(html.contains("junit"));
+        // Commands：诊断前缀 + 空态文案仍是空态。
+        let commands = format!("{DIAG_WARNINGS}No custom commands found in the project.\n");
+        let html = render_html(
+            ShowCommand::CustomCommands,
+            &snapshot(ShowCommand::CustomCommands, &commands),
+        );
+        assert!(html.contains("No custom commands found in the project."));
+        assert!(html.contains("class=\"empty\""));
+        assert!(!html.contains("class=\"row card cmd-row\""));
+        assert!(!html.contains("WARNING"));
+        // Checks：诊断前缀不产生假行。
+        let checks = format!(
+            "{DIAG_WARNINGS}╭────────────┬──────────╮\n│ Check name │ ID of the plugin providing the check │\n├────────────┼──────────┤\n│ tests      │ (builtin) │\n╰────────────┴──────────╯\n"
+        );
+        let rows = parse_box_table(&checks);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], "tests");
+        // Dependencies：诊断前缀在交给 depview 解析前剥掉，不进树/消息。
+        let deps = format!("{DIAG_WARNINGS}{SAMPLE_DEPS}");
+        let html = render_html(
+            ShowCommand::Dependencies,
+            &snapshot(ShowCommand::Dependencies, &deps),
+        );
+        assert!(!html.contains("WEAK WARNING"));
+        assert!(!html.contains("╭─"));
+        assert!(!html.contains("│ →"));
+        assert!(html.contains("ktinit"));
+        assert!(html.contains("kotlin-stdlib:2.5.0"));
+        let report = depview::parse_dependencies(&strip_cli_diagnostics(&deps));
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+        // Tasks：诊断前缀不影响解析。
+        let tasks = format!("{DIAG_WARNINGS}task :app:build\n");
+        let parsed = parse_tasks(&tasks);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, ":app:build");
+    }
+
+    // ---- Tasks Run 按钮 + run-task 消息 ----
+
+    #[test]
+    fn tasks_report_renders_run_buttons_and_js_wiring() {
+        let html = render_html(
+            ShowCommand::Tasks,
+            &snapshot(ShowCommand::Tasks, SAMPLE_TASKS),
+        );
+        assert!(html.contains(
+            "class=\"run-btn\" data-run-task=\":ktinit:classesJvm\" title=\"Run task\" aria-label=\"Run task\""
+        ));
+        assert!(html.contains(">Run<"));
+        assert!(html.contains("M7 4.5v15l12.5-7.5L7 4.5Z"), "play icon svg");
+        assert!(html.contains(".run-btn{"));
+        // JS：选择器含 data-run-task，点击发 run-task 并阻止冒泡，Enter/Space 可激活。
+        assert!(html.contains("[data-open-module],[data-run-task]"));
+        assert!(html.contains("type:'run-task'"));
+        assert!(html.contains("ev.preventDefault(); ev.stopPropagation()"));
+        // 任务名含引号/尖括号时在属性中正确转义。
+        let evil = ":app:a\"b'<c>&";
+        let html = render_html(
+            ShowCommand::Tasks,
+            &snapshot(ShowCommand::Tasks, &format!("task {evil} -> :app:dep\n")),
+        );
+        assert!(html.contains("data-run-task=\":app:a&quot;b&#39;&lt;c&gt;&amp;\""));
+    }
+
+    #[test]
+    fn run_task_message_opens_kt_task_log_tab_and_rejects_invalid() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = show_mock("/p/showrun");
+        let mut m = crate::Main::default();
+        save_tab("/p/showrun", ShowCommand::Tasks);
+
+        // 合法任务名 → 打开固定的 kt-task 日志页签（同 kt-task 命令）。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"run-task\",\"task\":\":ktinit:classesJvm\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let tabs = mock.log_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].key, "kt-task");
+        assert_eq!(tabs[0].title, "kotlin task :ktinit:classesJvm");
+        assert_eq!(tabs[0].log.program, "kotlin");
+        assert_eq!(
+            tabs[0].log.args,
+            vec!["task".to_string(), ":ktinit:classesJvm".to_string()]
+        );
+        assert!(mock.process_runs().is_empty(), "runs via log tab, not sync");
+
+        // 重复点击复用同一 key 的日志页签（mock 按 key 替换）。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"run-task\",\"task\":\":ktinit:classesJvm\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.log_tabs().len(), 1);
+
+        // 非法任务名全部静默忽略：空、含空白、- 开头、超长、含控制字符。
+        let long_name = format!(":{}", "a".repeat(300));
+        let invalids = [
+            "".to_string(),
+            "has space".to_string(),
+            "-flag".to_string(),
+            long_name,
+            "bad\tname".to_string(),
+        ];
+        for bad in &invalids {
+            let payload = serde_json::json!({"type": "run-task", "task": bad}).to_string();
+            m.handle(VIEW_ID, ViewEvent::Message(payload), &mock.invocation())
+                .unwrap();
+        }
+        // 坏 JSON / 缺 task 字段同样忽略。
+        for raw in ["not json", "{\"type\":\"run-task\"}"] {
+            m.handle(VIEW_ID, ViewEvent::Message(raw.into()), &mock.invocation())
+                .unwrap();
+        }
+        assert_eq!(
+            mock.log_tabs()[0].title,
+            "kotlin task :ktinit:classesJvm",
+            "invalid payloads must not open or replace log tabs"
+        );
+
+        // 非 Tasks 页签忽略 run-task。
+        save_tab("/p/showrun", ShowCommand::Modules);
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"run-task\",\"task\":\":app:other\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.log_tabs()[0].title, "kotlin task :ktinit:classesJvm");
+        // 校验函数口径直接断言。
+        assert!(valid_task_name(":ktinit:classesJvm"));
+        assert!(!valid_task_name(""));
+        assert!(!valid_task_name("-x"));
+        assert!(!valid_task_name("a b"));
+        assert!(!valid_task_name("a\nb"));
+        assert!(!valid_task_name(&"x".repeat(257)));
+        assert!(valid_task_name(&"x".repeat(256)));
     }
 }

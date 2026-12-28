@@ -450,7 +450,8 @@ that print the raw CLI output. No new permission is needed.
   action menu in the **Kotlin Modules** view.
 - **Six reports**: modules (name, type and short description per module;
   double-click a module row to open its `module.yaml`), tasks (each task
-  with its dependencies as children), the dependency graph (grouped by module
+  with its dependencies as children; each row has a **Run** button that
+  runs `kotlin task <task>` in a log tab), the dependency graph (grouped by module
   and resolution scope, same layout as the dependency tree view), the
   effective settings of every module, the available checks and the custom
   commands (a "no custom commands" note when there are none).
