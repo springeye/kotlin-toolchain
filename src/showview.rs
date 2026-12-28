@@ -72,6 +72,13 @@ pub const TAB_COMMANDS_BUTTON: &str = "tab-commands";
 /// （其余为纯数字，Activate 分支忽略）。
 const MODULE_ROW_PREFIX: &str = "module:";
 
+/// 缓存未命中时后台加载报表的一次性定时器 id（`Event::Timer` 回
+/// `showview::load_current_tab`，接线见 lib.rs handle_events）。
+pub const LOAD_TIMER_ID: &str = "kt-show-load";
+/// 后台加载延迟（宿主 `events.schedule` 最小 250ms，见 lib.rs
+/// STRUCT_OPEN_DELAY_MS 同源约束）。
+const LOAD_DELAY_MS: u32 = 250;
+
 const TAB_KEY_PREFIX: &str = "kotlin-toolchain/show/tab/";
 const CACHE_KEY_PREFIX: &str = "kotlin-toolchain/show/cache/";
 const COLLAPSED_KEY_PREFIX: &str = "kotlin-toolchain/show/collapsed/";
@@ -98,13 +105,17 @@ impl ShowCommand {
     /// 交给 `Project::run_process` 的完整 CLI 参数（全部落在本子命令的
     /// 官方选项表 `cli::SHOW_MODULES_OPTIONS` / `NO_OPTIONS` /
     /// `SHOW_DEPENDENCIES_OPTIONS` / `SHOW_SETTINGS_OPTIONS` /
-    /// `SHOW_REPORT_OPTIONS` 内；settings 固定 `-a`，否则 CLI 进入交互
-    /// 选择模块——实测 `--help` 文案）。
+    /// `SHOW_REPORT_OPTIONS` 内；settings 固定 `-a`（否则 CLI 进入交互
+    /// 选择）、dependencies 固定 `--all-modules`（0.15.0 实测：不给模块过滤
+    /// 会报 "Please specify the module(s) to inspect…"，与 depview 一致
+    /// 查看全模块）。
     pub fn cli_args(self) -> Vec<String> {
         let mut args = match self {
             ShowCommand::Modules => vec!["modules".to_string()],
             ShowCommand::Tasks => vec!["tasks".to_string()],
-            ShowCommand::Dependencies => vec!["dependencies".to_string()],
+            ShowCommand::Dependencies => {
+                vec!["dependencies".to_string(), "--all-modules".to_string()]
+            }
             ShowCommand::Settings => vec!["settings".to_string(), "-a".to_string()],
             ShowCommand::Checks => vec!["checks".to_string()],
             ShowCommand::CustomCommands => vec!["commands".to_string()],
@@ -118,7 +129,7 @@ impl ShowCommand {
         match self {
             ShowCommand::Modules => "kotlin show modules".into(),
             ShowCommand::Tasks => "kotlin show tasks".into(),
-            ShowCommand::Dependencies => "kotlin show dependencies".into(),
+            ShowCommand::Dependencies => "kotlin show dependencies --all-modules".into(),
             ShowCommand::Settings => "kotlin show settings -a".into(),
             ShowCommand::Checks => "kotlin show checks".into(),
             ShowCommand::CustomCommands => "kotlin show commands".into(),
@@ -288,20 +299,66 @@ fn command_id_of(cmd: ShowCommand) -> &'static str {
     }
 }
 
-/// 视图渲染（宿主拉取式）：缓存命中直接渲染，否则跑一次 CLI（begin_task
-/// 进度 + 可取消）并写回缓存。失败/取消/空输出都有明确节点，不留白屏。
+/// 视图渲染（宿主拉取式）：**永不跑 CLI**——缓存命中直接渲染；未命中
+/// 则调度一次性定时器（`LOAD_TIMER_ID` → `load_current_tab` 在后台跑
+/// CLI），立即返回 Loading 占位视图（同 7 按钮工具栏 + 加载节点 + 状态
+/// 行），切换永远不被 JVM 启动（数秒）挂住。调度失败（宿主不支持
+/// `events.schedule`）时回退同步 `run_cli`，保证功能不空白。失败/取消/
+/// 空输出的快照同样缓存，Refresh 才重试。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
         return View::message("打开一个 Kotlin Toolchain 工程以查看 show 报表");
     };
     let root = project.root().ok().unwrap_or_default();
     let query = load_tab(&root);
-    let snap = match load_cache(&root, query) {
-        Some(snap) => snap,
-        None => run_cli(&project, &root, query),
+    let Some(snap) = load_cache(&root, query) else {
+        if let Err(e) = host::schedule(LOAD_TIMER_ID, LOAD_DELAY_MS) {
+            // 回退：宿主不支持调度就同步拉取（旧语义），不空白卡死。
+            eprintln!("[kc-show] schedule {LOAD_TIMER_ID} failed: {e}");
+            let snap = run_cli(&project, &root, query);
+            let collapsed = collapsed_keys(&root);
+            return build_view(query, &snap, &collapsed);
+        }
+        return loading_view(query);
     };
     let collapsed = collapsed_keys(&root);
     build_view(query, &snap, &collapsed)
+}
+
+/// Loading 占位视图：与正式视图同 7 按钮工具栏（切换/刷新随时可用），
+/// 状态行与树节点标明正在加载的报表。
+fn loading_view(query: ShowCommand) -> View {
+    let status = format!("loading {}…", query.status_text());
+    View::new(Body::Tree(vec![
+        TreeItem::new("loading", &format!("加载中：{}…", query.status_text()))
+            .detail("the CLI runs in the background; the view refreshes when done"),
+    ]))
+    .button(Button::new(TAB_MODULES_BUTTON, "Modules"))
+    .button(Button::new(TAB_TASKS_BUTTON, "Tasks"))
+    .button(Button::new(TAB_DEPS_BUTTON, "Dependencies"))
+    .button(Button::new(TAB_SETTINGS_BUTTON, "Settings"))
+    .button(Button::new(TAB_CHECKS_BUTTON, "Checks"))
+    .button(Button::new(TAB_COMMANDS_BUTTON, "Commands"))
+    .button(Button::new(REFRESH_BUTTON, "Refresh").icon("refresh"))
+    .status(&status)
+}
+
+/// 定时器回调（lib.rs `Event::Timer(LOAD_TIMER_ID)`）：当前页签报表缓存
+/// 仍缺失才跑 CLI（begin_task 进度 + 可取消 + 失败/取消通知 + 写缓存），
+/// 然后 `refresh_view` 让视图换成本报表的树。触发时缓存已存在（如用户
+/// 已切到别的报表且那份已缓存）则不动、不刷新。重入安全：CLI 只在缓存
+/// 缺失时运行。
+pub fn load_current_tab(ctx: &Invocation) {
+    let Some(project) = ctx.project() else {
+        return;
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let query = load_tab(&root);
+    if load_cache(&root, query).is_some() {
+        return;
+    }
+    run_cli(&project, &root, query);
+    host::refresh_view(VIEW_ID);
 }
 
 /// 在 begin_task 作用域里执行 CLI 并生成快照，同时负责失败/取消通知。
@@ -901,7 +958,15 @@ settings@jvm:
         );
         assert_eq!(
             ShowCommand::Dependencies.cli_args(),
-            vec!["show".to_string(), "dependencies".to_string()]
+            vec![
+                "show".to_string(),
+                "dependencies".to_string(),
+                "--all-modules".to_string()
+            ]
+        );
+        assert_eq!(
+            ShowCommand::Dependencies.status_text(),
+            "kotlin show dependencies --all-modules"
         );
         // settings 固定 -a（不给模块过滤时 CLI 进入交互选择，实测 --help）。
         assert_eq!(
@@ -930,6 +995,21 @@ settings@jvm:
         assert!(
             cli::SHOW_SETTINGS_OPTIONS.flags.contains(&"-a"),
             "-a must be in SHOW_SETTINGS_OPTIONS"
+        );
+        assert!(
+            cli::SHOW_DEPENDENCIES_OPTIONS
+                .flags
+                .contains(&"--all-modules"),
+            "--all-modules must be in SHOW_DEPENDENCIES_OPTIONS"
+        );
+        // 每报表缓存的 storage key 按子命令分。
+        assert_ne!(
+            cache_storage_key("/r", ShowCommand::Modules),
+            cache_storage_key("/r", ShowCommand::Tasks)
+        );
+        assert_ne!(
+            cache_storage_key("/r", ShowCommand::Modules),
+            cache_storage_key("/r2", ShowCommand::Modules)
         );
     }
 
@@ -1105,7 +1185,7 @@ settings@jvm:
         let view = build_view(ShowCommand::Dependencies, &failed, &HashSet::new());
         assert_eq!(
             view.status.as_deref(),
-            Some("kotlin show dependencies failed")
+            Some("kotlin show dependencies --all-modules failed")
         );
     }
 
@@ -1230,9 +1310,18 @@ settings@jvm:
         );
     }
 
+    /// 模拟宿主定时器触发：走 lib.rs 的 `handle_events` 接线（与真机
+    /// `Event::Timer` 分发同路径）。
+    fn fire_load_timer(m: &mut crate::Main, mock: &openidea_plugin::mock::MockHost) {
+        m.handle_events(
+            &[openidea_plugin::Event::Timer(LOAD_TIMER_ID.into())],
+            &mock.invocation(),
+        );
+    }
+
     #[test]
-    fn render_runs_cli_caches_and_buttons_switch_refresh() {
-        use openidea_plugin::views::{ViewEvent, Views};
+    fn render_cache_miss_shows_loading_and_timer_loads_in_background() {
+        use openidea_plugin::views::Views;
         let mock = show_mock("/p/showrender");
         let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
         let calls_for_handler = calls.clone();
@@ -1253,11 +1342,28 @@ settings@jvm:
         });
         let mut m = crate::Main::default();
         save_tab("/p/showrender", ShowCommand::Modules);
+
+        // 缓存未命中：**不跑 CLI**、无任务，返回 Loading 占位 + 调度定时器。
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 0, "render never runs the CLI");
+        assert!(mock.process_runs().is_empty());
+        assert!(mock.tasks().is_empty());
+        assert_eq!(mock.timers().get(LOAD_TIMER_ID), Some(&LOAD_DELAY_MS));
+        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
         match view.body {
-            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
-            other => panic!("expected tree, got {other:?}"),
+            Body::Tree(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].key, "loading");
+                assert!(items[0].label.contains("kotlin show modules"));
+            }
+            other => panic!("expected loading tree, got {other:?}"),
         }
+        // Loading 视图保留完整工具栏（切换/刷新随时可用）。
+        assert_eq!(view.toolbar.len(), 7);
+
+        // 定时器触发（lib.rs Event::Timer 接线）：跑 1 次 CLI → 写缓存 →
+        // refresh_view → 之后渲染返回真实树。
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 1);
         let runs = mock.process_runs();
         assert_eq!(runs.len(), 1);
@@ -1268,42 +1374,23 @@ settings@jvm:
         let tasks = mock.tasks();
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].ended);
-
-        // 第二次渲染命中 storage 缓存（不再跑 CLI）。
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 1);
-
-        // 页签按钮切换子命令：不清缓存，Tasks 无缓存 → 跑 1 次 CLI。
-        m.handle(
-            VIEW_ID,
-            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
-            &mock.invocation(),
-        )
-        .unwrap();
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 2);
-        assert_eq!(view.status.as_deref(), Some("kotlin show tasks"));
+        assert_eq!(*calls.borrow(), 1);
         match view.body {
-            Body::Tree(items) => {
-                assert!(items.iter().any(|i| i.label == ":ktinit:classesJvm"));
-            }
+            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
             other => panic!("expected tree, got {other:?}"),
         }
+        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
 
-        // Refresh 清缓存重拉（切页签后缓存 key 是 tasks）。
-        m.handle(
-            VIEW_ID,
-            ViewEvent::Button(REFRESH_BUTTON.to_string()),
-            &mock.invocation(),
-        )
-        .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 3);
+        // 已缓存报表渲染：直接树、不再调度、不再跑 CLI。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
     }
 
     #[test]
-    fn tab_switches_reuse_cached_reports_and_refresh_only_reruns_current() {
+    fn tab_switches_show_loading_then_cache_makes_switches_instant() {
         use openidea_plugin::views::{ViewEvent, Views};
         let mock = show_mock("/p/showswitch");
         let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
@@ -1326,21 +1413,26 @@ settings@jvm:
         let mut m = crate::Main::default();
         save_tab("/p/showswitch", ShowCommand::Modules);
 
-        // 首次渲染 Modules：跑 1 次 CLI。
+        // Modules：Loading → timer 加载（1 次 CLI）。
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 1);
 
-        // 切到 Tasks：无缓存 → 跑 1 次（共 2）。
+        // 切到 Tasks：立即 Loading（不跑 CLI）→ timer 加载（共 2）。
         m.handle(
             VIEW_ID,
             ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
             &mock.invocation(),
         )
         .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1, "switch must not block on the CLI");
+        assert_eq!(view.status.as_deref(), Some("loading kotlin show tasks…"));
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 2);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
 
-        // 切回 Modules：**不再跑 CLI**，直接用缓存渲染。
+        // 切回 Modules：**即时**——直接树、不跑 CLI、不调度。
         m.handle(
             VIEW_ID,
             ViewEvent::Button(TAB_MODULES_BUTTON.to_string()),
@@ -1355,34 +1447,29 @@ settings@jvm:
             other => panic!("expected tree, got {other:?}"),
         }
 
-        // 再切 Tasks：仍不跑。
-        m.handle(
-            VIEW_ID,
-            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
-            &mock.invocation(),
-        )
-        .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 2);
-
-        // Refresh 只重跑**当前页签**（Tasks）：+1；Modules 缓存仍在，
-        // 切回去不跑。
+        // Refresh 只重跑**当前页签**（Modules）：render → Loading + 定时器
+        // → timer 重跑（共 3）；Tasks 缓存仍在（切回去不跑）。
         m.handle(
             VIEW_ID,
             ViewEvent::Button(REFRESH_BUTTON.to_string()),
             &mock.invocation(),
         )
         .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 3);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+
         m.handle(
             VIEW_ID,
-            ViewEvent::Button(TAB_MODULES_BUTTON.to_string()),
+            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
             &mock.invocation(),
         )
         .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 3, "Modules cache survived Tasks refresh");
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 3, "Tasks cache survived Modules refresh");
+        assert_eq!(view.status.as_deref(), Some("kotlin show tasks"));
     }
 
     #[test]
@@ -1406,23 +1493,25 @@ settings@jvm:
         });
         let mut m = crate::Main::default();
 
-        // kt-show-modules-view → 渲染跑 1 次。
+        // kt-show-modules-view → Loading → timer 跑 1 次。
+        m.run_command("kt-show-modules-view", &mock.invocation(), None)
+            .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 1);
+
+        // 同一命令再执行（已缓存）→ 直接树，不跑 CLI。
         m.run_command("kt-show-modules-view", &mock.invocation(), None)
             .unwrap();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1);
 
-        // 同一命令再执行（已缓存）→ 不跑 CLI。
-        m.run_command("kt-show-modules-view", &mock.invocation(), None)
-            .unwrap();
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(*calls.borrow(), 1);
-
-        // 切到 Tasks 命令 → 未缓存，跑 1 次（共 2）；再切回 Modules 命令
-        // → 缓存命中，不跑。
+        // 切到 Tasks 命令 → Loading → timer 跑 1 次（共 2）；再切回
+        // Modules 命令 → 缓存命中，不跑。
         m.run_command("kt-show-tasks-view", &mock.invocation(), None)
             .unwrap();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 2);
         m.run_command("kt-show-modules-view", &mock.invocation(), None)
             .unwrap();
@@ -1447,10 +1536,11 @@ settings@jvm:
         let mut m = crate::Main::default();
         save_tab("/p/showinv", ShowCommand::Modules);
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 1);
 
         // 配置文件变化语义：invalidate 清全部 6 个报表（含旧 key）→
-        // 下一渲染重跑 CLI。
+        // 下一渲染是 Loading 并重跑 CLI。
         invalidate_cache("/p/showinv");
         for query in [
             ShowCommand::Modules,
@@ -1466,7 +1556,10 @@ settings@jvm:
                 query
             );
         }
-        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 2);
 
         // 存储按工程根分键：另一 root 的缓存不受影响、互不串。
@@ -1478,7 +1571,7 @@ settings@jvm:
     }
 
     #[test]
-    fn render_failure_shows_error_node_and_notification() {
+    fn render_failure_shows_loading_then_error_node_after_timer() {
         use openidea_plugin::views::Views;
         let mock = show_mock("/p/showfail");
         mock.on_process("kotlin", |_args, _stdin| {
@@ -1489,6 +1582,12 @@ settings@jvm:
             })
         });
         let mut m = crate::Main::default();
+        // 第一步：Loading 占位（无 CLI）。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        // 第二步：timer 里跑 CLI → 失败快照缓存 + 错误通知 + refresh；
+        // 之后渲染显示错误节点。
+        fire_load_timer(&mut m, &mock);
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         match view.body {
             Body::Tree(items) => {
@@ -1503,6 +1602,9 @@ settings@jvm:
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Error);
+        // 失败也缓存：再渲染仍是错误节点、不重跑（Refresh 才重试）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert!(mock.notifications().len() == 1);
     }
 
     #[test]

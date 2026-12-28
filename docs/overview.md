@@ -451,10 +451,12 @@ that print the raw CLI output. No new permission is needed.
   **Dependencies** / **Settings** / **Checks** / **Commands** buttons
   switch the report in place; **Refresh** runs the CLI again for the
   current report only. Each report is cached on its own, so switching
-  tabs shows it instantly; the CLI only runs the first time a report is
-  opened or on Refresh, and saving `project.yaml` / `module.yaml`
-  invalidates all reports. A failed or empty CLI run shows an error node
-  instead of a blank view.
+  tabs shows it instantly. Opening a report for the first time (or
+  Refresh) shows a loading note while the CLI runs in the background,
+  and the view fills in automatically when it finishes — switching is
+  never blocked. Saving `project.yaml` / `module.yaml` invalidates all
+  reports. A failed or empty CLI run shows an error node instead of a
+  blank view.
 
 ### Project dashboard (plugin-only)
 
