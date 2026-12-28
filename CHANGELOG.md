@@ -10,6 +10,10 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **Project dashboard additions** — the dashboard now shows the project's Project Structure sync status and offline problem counts for `project.yaml` / `module.yaml` (click an issue to open it), with buttons for syncing, checking CLI updates and opening the module/dependency trees. Refreshing the page itself stays read-only and never touches the network, the CLI or your files.
+- **Kotlin Show view** — the Kotlin Modules tool window has a new **Kotlin Show** tab that shows `kotlin show` reports (modules, tasks, dependencies) as a tree; three "Show … (View)" commands open it, and the toolbar switches reports or reruns the CLI.
+- **Full new-module flow** — **Kotlin Toolchain: New Module** now also registers the new module in `project.yaml` and fills in the minimal source skeleton (existing files are never overwritten; module types without a skeleton just get a notice).
+- **More Kotlin syntax checks offline** — the plugin's built-in `.kt` syntax fallback now also flags unclosed string or character literals and unbalanced brackets as errors, in addition to unclosed block comments.
 - **More MCP tools** — four new AI-agent tools: read-only `tasks` (list the task names), `outdated` (the saved outdated-dependency results, no network) and `diagnostics` (offline config validation), plus `check`, which runs `kotlin check` with the same confirmation as `build`/`test`.
 
 ## [0.1.13] - 2026-12-28
