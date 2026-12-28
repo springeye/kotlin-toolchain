@@ -65,6 +65,8 @@
   button.refresh:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button.refresh:disabled { opacity: .55; cursor: default; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .actions-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .actions-bar .bar-hint { color: var(--muted); font-size: 12px; margin-right: auto; }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -149,6 +151,13 @@
       <button id="refresh" type="button" class="refresh">Refresh</button>
     </div>
   </header>
+  <div class="actions-bar" id="actions-bar">
+    <span id="actions-hint" class="bar-hint"></span>
+    <button id="act-sync" type="button" class="refresh">Sync Project Structure</button>
+    <button id="act-check-update" type="button" class="refresh">Check CLI Update</button>
+    <button id="act-modules" type="button" class="refresh">Open Module Tree</button>
+    <button id="act-deps" type="button" class="refresh">Open Dependency Tree</button>
+  </div>
   <div id="content">
     <div class="state" id="state">Loading dashboard…</div>
   </div>
@@ -231,7 +240,35 @@
       openLabel: "Open ↗",
       openModuleHint: "Open {name}'s module.yaml",
       openModuleAria: "Open module.yaml for module {name}",
-      footerNote: "Read-only view. Refresh rebuilds this page from local project files and saved check results; it never accesses the network, runs the CLI, or changes files."
+      syncTitle: "Project Structure sync",
+      syncPending: "Not synced yet",
+      syncPendingBadge: "pending",
+      syncSyncedBadge: "synced",
+      syncFailedBadge: "failed",
+      syncUntracked: "No sync record yet",
+      syncUntrackedSub: "Sync status appears here after this project is opened or synced",
+      syncModules: "{count} modules",
+      syncFailedSub: "Last sync failed: {reason}",
+      diagnosticsTitle: "Offline diagnostics",
+      diagnosticsOk: "No problems found",
+      diagnosticsBadge: "problems",
+      diagnosticsFiles: "Checked {count} config files (project.yaml + module.yaml)",
+      diagnosticsHint: "Offline checks only; click a row to open the file",
+      diagnosticsSection: "Diagnostics",
+      colFile: "File",
+      colLine: "Line",
+      colSeverity: "Severity",
+      colMessage: "Message",
+      actionsTitle: "Actions",
+      actionsHint: "Each button runs the matching existing command",
+      actSync: "Sync Project Structure",
+      actCheckUpdate: "Check CLI Update",
+      actModules: "Open Module Tree",
+      actDeps: "Open Dependency Tree",
+      actionDone: "Done: {text}",
+      actionFailed: "Failed: {text}",
+      actionBusy: "Running…",
+      footerNote: "Read-only view. Refresh rebuilds this page from local project files and saved check results; it never accesses the network, runs the CLI, or changes files. The buttons above run the matching commands only when you click them."
     },
     zh: {
       title: "Kotlin Toolchain 项目仪表盘",
@@ -292,7 +329,35 @@
       openLabel: "打开 ↗",
       openModuleHint: "打开 {name} 的 module.yaml",
       openModuleAria: "打开模块 {name} 的 module.yaml",
-      footerNote: "只读视图。刷新会基于本地工程文件和已保存的检查结果重新计算本页；不会访问网络、运行 CLI 或修改任何文件。"
+      syncTitle: "Project Structure 同步",
+      syncPending: "尚未同步",
+      syncPendingBadge: "待同步",
+      syncSyncedBadge: "已同步",
+      syncFailedBadge: "失败",
+      syncUntracked: "暂无同步记录",
+      syncUntrackedSub: "打开或同步此工程后会在这里显示同步状态",
+      syncModules: "{count} 个模块",
+      syncFailedSub: "上次同步失败：{reason}",
+      diagnosticsTitle: "离线诊断",
+      diagnosticsOk: "未发现问题",
+      diagnosticsBadge: "个问题",
+      diagnosticsFiles: "已检查 {count} 个配置文件（project.yaml + module.yaml）",
+      diagnosticsHint: "仅离线检查；点击行打开对应文件",
+      diagnosticsSection: "诊断",
+      colFile: "文件",
+      colLine: "行",
+      colSeverity: "级别",
+      colMessage: "内容",
+      actionsTitle: "操作",
+      actionsHint: "每个按钮执行对应的既有命令",
+      actSync: "同步 Project Structure",
+      actCheckUpdate: "检查 CLI 更新",
+      actModules: "打开模块树",
+      actDeps: "打开依赖树",
+      actionDone: "已完成：{text}",
+      actionFailed: "失败：{text}",
+      actionBusy: "正在执行…",
+      footerNote: "只读视图。刷新会基于本地工程文件和已保存的检查结果重新计算本页；不会访问网络、运行 CLI 或修改任何文件。上方按钮只在点击时执行对应命令。"
     }
   };
 
@@ -302,7 +367,8 @@
     loading: true,
     refreshing: false,
     error: null,
-    updatedAt: null
+    updatedAt: null,
+    action: null
   };
   var pending = false;
   var loadTimer = 0;
@@ -361,7 +427,7 @@
     if (typeof text !== "string") return null;
     try {
       var value = JSON.parse(text);
-      if (value && typeof value === "object" && value.version === 1 &&
+      if (value && typeof value === "object" && value.version === 2 &&
           typeof value.projectName === "string" && Array.isArray(value.modules)) {
         return value;
       }
@@ -407,6 +473,30 @@
   var updated = document.getElementById("updated");
   var refreshBtn = document.getElementById("refresh");
   var note = document.getElementById("note");
+  var actionsHint = document.getElementById("actions-hint");
+  var actionButtons = {
+    sync: document.getElementById("act-sync"),
+    "check-update": document.getElementById("act-check-update"),
+    modules: document.getElementById("act-modules"),
+    deps: document.getElementById("act-deps")
+  };
+
+  var actionTimer = 0;
+
+  function runAction(type, view) {
+    if (state.action && state.action.pending) return;
+    clearTimeout(actionTimer);
+    state.action = { pending: true, ok: null, text: null };
+    actionTimer = setTimeout(function () {
+      if (!state.action || !state.action.pending) return;
+      state.action = { pending: false, ok: false, text: null };
+      render();
+    }, 8000);
+    var payload = { type: type };
+    if (view) payload.view = view === "deps" ? "dependencies" : view;
+    send(payload);
+    render();
+  }
 
   function applyTexts(snap) {
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
@@ -417,8 +507,24 @@
     refreshBtn.textContent = t(state.refreshing ? "refreshing" : "refresh");
     refreshBtn.disabled = state.refreshing;
     refreshBtn.setAttribute("aria-busy", state.refreshing ? "true" : "false");
+    actionsHint.textContent = t("actionsHint");
+    actionButtons.sync.textContent = t("actSync");
+    actionButtons["check-update"].textContent = t("actCheckUpdate");
+    actionButtons.modules.textContent = t("actModules");
+    actionButtons.deps.textContent = t("actDeps");
     updated.className = "updated";
-    if (state.error === "timeout") {
+    if (state.action) {
+      if (state.action.pending) {
+        updated.textContent = t("actionBusy");
+      } else if (state.action.ok === false) {
+        updated.textContent = state.action.text
+          ? fmt("actionFailed", "text", state.action.text)
+          : t("actionBusy");
+        updated.className = "updated error";
+      } else if (state.action.text) {
+        updated.textContent = fmt("actionDone", "text", state.action.text);
+      }
+    } else if (state.error === "timeout") {
       updated.textContent = t(state.snapshot ? "refreshFailed" : "loadTimeout");
       updated.className = "updated error";
     } else if (state.updatedAt) {
@@ -499,7 +605,102 @@
       out.hasCache ? fmt("outdatedFiles", "count", out.filesScanned) : t("outdatedNoCacheSub")));
     grid.appendChild(outCard);
 
+    var sync = snap.sync || { tracked: false };
+    var syncCard = card(t("syncTitle"));
+    var syncRow = make("div", "stat-row");
+    var syncSub = make("div", "stat-sub");
+    if (!sync.tracked) {
+      syncRow.appendChild(make("span", "stat-value", "—"));
+      syncRow.appendChild(badge(t("syncUntracked"), "neutral"));
+      syncSub.textContent = t("syncUntrackedSub");
+    } else if (sync.phase === "pending") {
+      syncRow.appendChild(make("span", "stat-value", t("syncPending")));
+      syncRow.appendChild(badge(t("syncPendingBadge"), "neutral"));
+    } else if (sync.phase === "synced") {
+      syncRow.appendChild(make("span", "stat-value", fmt("syncModules", "count", sync.modules || 0)));
+      syncRow.appendChild(badge(t("syncSyncedBadge"), "ok"));
+    } else {
+      syncRow.appendChild(make("span", "stat-value", fmt("syncModules", "count", sync.modules || 0)));
+      syncRow.appendChild(badge(t("syncFailedBadge"), "danger"));
+      if (sync.reason) syncSub.textContent = fmt("syncFailedSub", "reason", sync.reason);
+    }
+    syncCard.appendChild(syncRow);
+    if (syncSub.textContent) syncCard.appendChild(syncSub);
+    grid.appendChild(syncCard);
+
+    var diag = snap.diagnostics || { errors: 0, warnings: 0, filesChecked: 0, issues: [] };
+    var diagCard = card(t("diagnosticsTitle"));
+    var diagRow = make("div", "stat-row");
+    var diagTotal = diag.errors + diag.warnings;
+    if (diagTotal === 0) {
+      diagRow.appendChild(make("span", "stat-value", "0"));
+      diagRow.appendChild(badge(t("diagnosticsOk"), "ok"));
+    } else {
+      diagRow.appendChild(make("span", "stat-value", String(diagTotal)));
+      diagRow.appendChild(badge(fmt("diagnosticsBadge", "count", diagTotal), diag.errors ? "danger" : "warn"));
+      if (diag.errors) diagRow.appendChild(make("span", "stat-sub", diag.errors + " × error"));
+      if (diag.warnings) diagRow.appendChild(make("span", "stat-sub", diag.warnings + " × warning"));
+    }
+    diagCard.appendChild(diagRow);
+    diagCard.appendChild(make("div", "stat-sub", fmt("diagnosticsFiles", "count", diag.filesChecked)));
+    grid.appendChild(diagCard);
+
     return grid;
+  }
+
+  function renderDiagnostics(snap) {
+    var section = make("section", "card section");
+    var head = make("div", "section-head");
+    head.appendChild(make("h2", null, t("diagnosticsSection")));
+    section.appendChild(head);
+
+    var diag = snap.diagnostics || { issues: [] };
+    if (!snap.isToolchainProject) {
+      section.appendChild(emptyState(t("notToolchainTitle"), t("notToolchainBody")));
+      return section;
+    }
+    if (!diag.issues || !diag.issues.length) {
+      section.appendChild(emptyState(t("diagnosticsOk"), fmt("diagnosticsFiles", "count", diag.filesChecked)));
+      return section;
+    }
+    if (snap.modules.length) head.appendChild(make("span", "hint", t("diagnosticsHint")));
+
+    var table = make("table", "data");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    [t("colFile"), t("colLine"), t("colSeverity"), t("colMessage")].forEach(function (label, index) {
+      headRow.appendChild(make("th", index === 3 ? "" : "", label));
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    diag.issues.forEach(function (issue) {
+      var row = document.createElement("tr");
+      row.className = "clickable";
+      row.tabIndex = 0;
+      row.title = issue.file + ":" + issue.line;
+      row.appendChild(tableCell(issue.file, "mono"));
+      row.appendChild(tableCell(String(issue.line)));
+      row.appendChild(make("td", "", badge(issue.severity, issue.severity === "error" ? "danger" : issue.severity === "warning" ? "warn" : "neutral")));
+      row.appendChild(tableCell(issue.message));
+      function openIssue() {
+        send({ type: "open-file", file: issue.file, line: issue.line });
+      }
+      row.addEventListener("click", openIssue);
+      row.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+          event.preventDefault();
+          openIssue();
+        }
+      });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    var wrap = make("div", "table-wrap");
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    return section;
   }
 
   function renderModules(snap) {
@@ -630,23 +831,40 @@
     content.appendChild(renderOverview(snap));
     content.appendChild(renderModules(snap));
     content.appendChild(renderOutdated(snap));
+    content.appendChild(renderDiagnostics(snap));
   }
 
   window.openidea.onMessage(function (text) {
+    var parsed = null;
+    try {
+      parsed = typeof text === "string" ? JSON.parse(text) : null;
+    } catch (e) { /* not JSON */ }
+    if (parsed && parsed.kind === "status") {
+      clearTimeout(actionTimer);
+      state.action = { pending: false, ok: !!parsed.ok, text: String(parsed.text || "") };
+      render();
+      return;
+    }
     var snap = parseSnapshot(text);
     if (!snap) return;
     pending = false;
     clearTimeout(loadTimer);
+    clearTimeout(actionTimer);
     state.snapshot = snap;
     state.loading = false;
     state.refreshing = false;
     state.error = null;
+    if (state.action && state.action.pending) state.action = null;
     state.updatedAt = new Date();
     state.lang = langFromLocale(snap.locale);
     render();
   });
 
   refreshBtn.addEventListener("click", requestSnapshot);
+  actionButtons.sync.addEventListener("click", function () { runAction("sync"); });
+  actionButtons["check-update"].addEventListener("click", function () { runAction("check-update"); });
+  actionButtons.modules.addEventListener("click", function () { runAction("open-view", "modules"); });
+  actionButtons.deps.addEventListener("click", function () { runAction("open-view", "deps"); });
 
   if (typeof api.onChange === "function") {
     api.onChange(function (next) {

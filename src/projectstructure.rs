@@ -554,7 +554,7 @@ const MAX_REASON_CHARS: usize = 240;
 
 /// Sync state shown by the status bar item for one Toolchain project.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SyncPhase {
+pub(crate) enum SyncPhase {
     /// A Toolchain project was detected, but no sync ran in this session yet.
     Pending,
     /// The last sync succeeded (applied changes or confirmed the structure).
@@ -698,6 +698,18 @@ fn publish_sync_result(root: &str, is_toolchain: bool, phase: SyncPhase) {
         RootSyncState::NotToolchain
     };
     record_status(root, state);
+}
+
+/// Read-only sync status lookup for the Project Dashboard: returns the phase
+/// stored in the in-process status table for an already normalized root,
+/// without probing files, publishing anything or starting a new sync. `None`
+/// means the root has no Toolchain record yet (never opened/focused/synced).
+pub(crate) fn sync_status_for(root: &str) -> Option<SyncPhase> {
+    let root = normalize_root(root);
+    match sync_states().lock().unwrap().get(&root) {
+        Some(RootSyncState::Toolchain(phase)) => Some(phase.clone()),
+        _ => None,
+    }
 }
 
 /// Test hook: clear all sync state (statics are process-global).

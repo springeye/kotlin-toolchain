@@ -162,7 +162,8 @@
 此功能由本插件新增：官方插件没有项目仪表盘。
 
 - **打开**：在命令面板运行 **Kotlin Toolchain: Project Dashboard**，打开 `Kotlin Toolchain Dashboard` 编辑器页签；再次运行该命令会聚焦已有页签。
-- **展示内容**：概览卡显示模块数、wrapper 脚本（`kotlin` / `kotlin.bat`）固定的 CLI 版本与已缓存 CLI 更新结果中的最新稳定版（没有缓存时显示「未检查」）、wrapper 脚本状态，以及已缓存依赖检查结果中的过期依赖数量；模块表列出模块 id、目录、产品类型和平台；过期依赖清单列出所属模块或 catalog 条目、当前版本 → 最新稳定版。点击模块行会打开对应 `module.yaml` 并定位到 `product` 行。
+- **展示内容**：概览卡显示模块数、wrapper 脚本（`kotlin` / `kotlin.bat`）固定的 CLI 版本与已缓存 CLI 更新结果中的最新稳定版（没有缓存时显示「未检查」）、wrapper 脚本状态，以及已缓存依赖检查结果中的过期依赖数量；模块表列出模块 id、目录、产品类型和平台；过期依赖清单列出所属模块或 catalog 条目、当前版本 → 最新稳定版；还有本工程的 Project Structure 同步状态（待同步 / 已同步及模块数 / 失败及原因，本 IDE 会话从未同步过的工程显示「暂无同步记录」），以及 `project.yaml` 与全部 `module.yaml` 的离线诊断计数（按错误 / 警告分列，并列出前几条问题——点击问题行会打开对应文件的对应行）。点击模块行会打开对应 `module.yaml` 并定位到 `product` 行。
+- **操作按钮**：每个按钮只在点击时执行对应的既有命令——**同步 Project Structure**（即 `kt-sync-structure` 同步，照常弹出结果通知）、**检查 CLI 更新**（强制 `kt-check-cli-update` 检查，可能访问网络）、**打开模块树**和**打开依赖树**（把工具窗切到对应页签）。操作完成后页面会自动刷新，同步状态与 CLI 缓存随之更新；操作失败会有明确提示，不会静默。
 - **只读与刷新**：点 **Refresh** 只基于本地工程文件和已保存的结果重算页面，不会访问网络、运行 CLI 或修改任何文件。页面跟随 IDE 主题，并按 IDE 语言显示英文或中文。不需要新权限。
 
 ### 项目树图标
@@ -188,7 +189,7 @@
 | Upgrade Outdated Dependencies（插件自有） | 按缓存的最新稳定版升级当前 `module.yaml` / `libs.versions.toml` 的全部过期项。 |
 | Check CLI Update（插件自有） | 强制刷新发行渠道上的最新 CLI 版本（绕过 24 小时缓存），报告工程 wrapper 是否已是最新。状态栏 **CLI** 项即运行此命令。 |
 | Update Wrapper Scripts（插件自有） | 确认后用最新稳定 CLI 版本 pin 与 dist sha256 重写工程的 `kotlin.bat` / `kotlin`。 |
-| Project Dashboard（插件自有） | 打开只读的项目健康仪表盘编辑器页签（模块、CLI 与 wrapper 状态、已缓存的过期依赖）；刷新只读取本地文件和已缓存结果。 |
+| Project Dashboard（插件自有） | 打开只读的项目健康仪表盘编辑器页签（模块、CLI 与 wrapper 状态、已缓存的过期依赖、Project Structure 同步状态、离线诊断计数）；刷新只读取本地文件和已缓存结果，按钮在点击时执行对应命令。 |
 | Sync Project Structure | 重新映射并应用 Kotlin Toolchain 工程模型到 IDE 的 Project Structure 视图；状态栏 **Sync** 项运行此命令。 |
 | Convert Project | 工程转换，含官方 `--pom`/`--overwrite-existing`/`--enable-compatibility-plugins` 选项。 |
 | Jaeger | Jaeger 追踪，含官方 `--open-browser`/`--preload-existing-traces`/`--jaeger-port`/`--jaeger-version` 选项表。 |

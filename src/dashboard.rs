@@ -13,8 +13,16 @@
 //!   the snapshot JSON via `host::post_tab_message`; `{"type":"open","module":"<path>"}`
 //!   opens `module.yaml` at the module's `product` line only when the path is
 //!   in the current project model's module list (page input is never trusted
-//!   as a filesystem path);
-//! - plugin → page: the snapshot JSON (`version: 1`).
+//!   as a filesystem path); `{"type":"open-file","file":"<rel>","line":<1-based>}`
+//!   opens a whitelisted config file (project.yaml / a model module.yaml);
+//!   `{"type":"sync"}` runs the existing `kt-sync-structure` body and posts the
+//!   refreshed snapshot; `{"type":"check-update"}` runs the existing
+//!   `kt-check-cli-update` body (explicit user click: this is the only path
+//!   here that may touch the network, via the CLI update check);
+//!   `{"type":"open-view","view":"modules"|"dependencies"}` reveals the
+//!   matching tool window tab.
+//! - plugin → page: the snapshot JSON (`version: 2`) or a small
+//!   `{"kind":"status","ok":<bool>,"text":"..."}` action outcome.
 //!
 //! Restore path: the tab is opened without `params`; a restored or freshly
 //! loaded page sends `{"type":"refresh"}` on load. The host answers that
@@ -22,9 +30,12 @@
 //! activates an inactive plugin on demand, so no extra manifest activation is
 //! needed.
 
-use crate::{cliupdate, model, outdated, wrapper, wrappernet};
+use crate::{
+    cliupdate, completion, depview, diagnostics_check, model, moduletree, outdated,
+    projectstructure, quickfix, wrapper, wrappernet,
+};
 use openidea_plugin::views::WebTab;
-use openidea_plugin::{Error, Invocation, Project, host};
+use openidea_plugin::{Error, Invocation, Project, Severity, host};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -39,7 +50,14 @@ pub const TAB_TITLE: &str = "Kotlin Toolchain Dashboard";
 /// Command palette command id (declared in `plugin.toml`).
 pub const COMMAND_ID: &str = "kt-open-dashboard";
 /// Snapshot JSON schema version understood by the page.
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
+/// Upper bound on `module.yaml` files checked by the offline diagnostics pass
+/// (pure in-memory parsing over already-memoized texts; the cap keeps even a
+/// huge project comfortably inside the host's 500 ms call budget).
+const DIAGNOSTICS_MAX_FILES: usize = 32;
+/// Upper bound on diagnostic entries listed in the snapshot (counts stay
+/// complete; the list keeps the first ones for display).
+const DIAGNOSTICS_MAX_ISSUES: usize = 10;
 
 // ------------------------------------------------------------ snapshot types ---
 
@@ -54,6 +72,77 @@ pub struct DashboardSnapshot {
     pub cli: CliSnapshot,
     pub wrapper: WrapperSnapshot,
     pub outdated: OutdatedSnapshot,
+    /// Project Structure sync status, read from the in-process status table
+    /// only (no new sync, no file reads).
+    pub sync: SyncSnapshot,
+    /// Offline diagnostics counts for project.yaml + module.yaml files.
+    pub diagnostics: DiagnosticsSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSnapshot {
+    /// True when the in-process status table has a Toolchain record for this
+    /// root; `false` means the project was never opened/focused/synced here.
+    pub tracked: bool,
+    /// `"pending"`, `"synced"` or `"failed"` when tracked.
+    pub phase: Option<String>,
+    /// Module count of the last mapping (synced / failed).
+    pub modules: Option<usize>,
+    /// Failure reason of the last sync attempt, clipped.
+    pub reason: Option<String>,
+}
+
+impl SyncSnapshot {
+    pub fn untracked() -> SyncSnapshot {
+        SyncSnapshot {
+            tracked: false,
+            phase: None,
+            modules: None,
+            reason: None,
+        }
+    }
+
+    /// Builds the dashboard view of a stored sync phase (read-only table
+    /// lookup; the reason is clipped like the status bar tooltip).
+    pub fn from_phase(phase: &projectstructure::SyncPhase) -> SyncSnapshot {
+        let (name, modules, reason) = match phase {
+            projectstructure::SyncPhase::Pending => ("pending", None, None),
+            projectstructure::SyncPhase::Synced { modules } => ("synced", Some(*modules), None),
+            projectstructure::SyncPhase::Failed { modules, reason } => {
+                ("failed", Some(*modules), Some(reason.clone()))
+            }
+        };
+        SyncSnapshot {
+            tracked: true,
+            phase: Some(name.to_string()),
+            modules,
+            reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsSnapshot {
+    /// `project.yaml` / `module.yaml` files checked (memoized reads only).
+    pub files_checked: usize,
+    pub errors: usize,
+    /// Warnings and weaker severities.
+    pub warnings: usize,
+    /// First issues for display (`file` relative to the project root, `line`
+    /// 1-based; the counts above stay complete).
+    pub issues: Vec<DiagnosticEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticEntry {
+    pub file: String,
+    pub line: u32,
+    /// `"error"`, `"warning"` or `"info"`.
+    pub severity: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +312,7 @@ pub fn build_snapshot(
     locale: &str,
     latest_cli: Option<&str>,
     cache: &outdated::UpdateCache,
+    sync: SyncSnapshot,
 ) -> DashboardSnapshot {
     let root = normalize_root(root);
     let memo: RefCell<BTreeMap<String, Option<String>>> = RefCell::new(BTreeMap::new());
@@ -353,6 +443,8 @@ pub fn build_snapshot(
         }
     }
 
+    let diagnostics = collect_diagnostics(&root, &read_memo, &config_files);
+
     DashboardSnapshot {
         version: SNAPSHOT_VERSION,
         locale: locale.to_string(),
@@ -366,7 +458,130 @@ pub fn build_snapshot(
             files_scanned,
             entries,
         },
+        sync,
+        diagnostics,
     }
+}
+
+/// Offline diagnostics counts over the already-memoized `project.yaml` /
+/// `module.yaml` texts (pure in-memory parsing: no extra file reads, no
+/// network, no CLI). Mirrors the editor diagnostics provider's offline family
+/// with two deliberate deviations to bound the host's 500 ms call budget:
+/// - alias gates are evaluated from the document text only
+///   (`completion::text_gate_bool` / `text_feature_version`, same as
+///   `check_module_yaml`), not along the apply chain (per-alias IPC reads);
+/// - source-folder and directory-stat rules are skipped (`has_source_folder`
+///   / `stat` context `None` — each would add per-module `Project::exists`
+///   IPC round-trips).
+fn collect_diagnostics(
+    root: &str,
+    read_memo: &dyn Fn(&str) -> Option<String>,
+    config_files: &[String],
+) -> DiagnosticsSnapshot {
+    let mut out = DiagnosticsSnapshot {
+        files_checked: 0,
+        errors: 0,
+        warnings: 0,
+        issues: Vec::new(),
+    };
+    let project_yaml = format!("{}/project.yaml", root.trim_end_matches('/'));
+    let project_text = read_memo(&project_yaml);
+    let project_modules = project_text
+        .as_ref()
+        .map(|text| diagnostics_check::parse_project_modules(text));
+
+    // Catalog entries for the module context (root catalog.yaml /
+    // libs.versions.toml, memoized — the toml text is already read for the
+    // outdated scan).
+    let mut catalog_entries: Vec<(String, String)> = Vec::new();
+    for (name, extract) in [
+        (
+            "catalog.yaml",
+            &quickfix::catalog_gav_yaml as &dyn Fn(&str) -> Vec<(String, String)>,
+        ),
+        ("libs.versions.toml", &quickfix::catalog_gav_toml),
+    ] {
+        let path = format!("{}/{}", root.trim_end_matches('/'), name);
+        if let Some(text) = read_memo(&path) {
+            for (key, gav) in extract(&text) {
+                if !catalog_entries.iter().any(|(existing, _)| *existing == key) {
+                    catalog_entries.push((key, gav));
+                }
+            }
+        }
+    }
+
+    let mut push = |file: &str, diagnostic: &openidea_plugin::Diagnostic| {
+        match diagnostic.severity {
+            Severity::Error => out.errors += 1,
+            _ => out.warnings += 1,
+        }
+        if out.issues.len() < DIAGNOSTICS_MAX_ISSUES {
+            let severity = match diagnostic.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                _ => "info",
+            };
+            out.issues.push(DiagnosticEntry {
+                file: relative_to(root, file),
+                line: diagnostic.range.start.line.saturating_add(1),
+                severity: severity.to_string(),
+                message: diagnostic.message.chars().take(200).collect(),
+            });
+        }
+    };
+
+    if let Some(text) = project_text.as_deref() {
+        out.files_checked += 1;
+        for diagnostic in diagnostics_check::check_project_yaml_with_context(text, Some(root), None)
+        {
+            push(&project_yaml, &diagnostic);
+        }
+    }
+
+    for path in config_files {
+        if out.files_checked >= DIAGNOSTICS_MAX_FILES {
+            break;
+        }
+        if outdated::config_kind(path) != Some(outdated::ConfigKind::ModuleYaml) {
+            continue;
+        }
+        let Some(text) = read_memo(path) else {
+            continue;
+        };
+        out.files_checked += 1;
+        // Module dir relative to the root ("" for the root module).
+        let rel = relative_to(root, path);
+        let module_dir_rel = rel
+            .strip_suffix("/module.yaml")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let dir_abs = if module_dir_rel.is_empty() {
+            root.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/{}", root.trim_end_matches('/'), module_dir_rel)
+        };
+        let feature_state = |feature: &str| completion::text_gate_bool(&text, feature);
+        let compose_version = || completion::text_feature_version(&text, "compose");
+        let ctx = diagnostics_check::ModuleContext {
+            catalog_entries: &catalog_entries,
+            project_modules: project_modules.as_deref(),
+            module_dir_rel: Some(&module_dir_rel),
+            has_source_folder: None,
+            project_root: None,
+            module_dir: Some(dir_abs.as_str()),
+            read_file: None,
+        };
+        for diagnostic in diagnostics_check::check_module_yaml_with_context(
+            &text,
+            &feature_state,
+            &compose_version,
+            Some(&ctx),
+        ) {
+            push(path, &diagnostic);
+        }
+    }
+    out
 }
 
 /// Production snapshot for an open project: injects the host locale and reads
@@ -377,14 +592,40 @@ pub fn current_snapshot(project: &Project, root: &str) -> DashboardSnapshot {
     let cache = outdated::load_cache();
     let root = normalize_root(root);
     let extra = collect_config_files(project, &root);
+    let sync = sync_snapshot_for_root(&root);
     let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
-    build_snapshot(&root, &read, &extra, &locale, latest.as_deref(), &cache)
+    build_snapshot(
+        &root,
+        &read,
+        &extra,
+        &locale,
+        latest.as_deref(),
+        &cache,
+        sync,
+    )
+}
+
+/// Sync section of the snapshot: an in-process table lookup only (`None`
+/// record stays untracked; a `NotToolchain` record also reports untracked).
+fn sync_snapshot_for_root(root: &str) -> SyncSnapshot {
+    match projectstructure::sync_status_for(root) {
+        Some(phase) => SyncSnapshot::from_phase(&phase),
+        None => SyncSnapshot::untracked(),
+    }
 }
 
 fn no_project_snapshot(locale: &str) -> DashboardSnapshot {
     let empty = outdated::UpdateCache::new();
     let read = |_path: &str| -> Option<String> { None };
-    build_snapshot("", &read, &[], locale, None, &empty)
+    build_snapshot(
+        "",
+        &read,
+        &[],
+        locale,
+        None,
+        &empty,
+        SyncSnapshot::untracked(),
+    )
 }
 
 // ---------------------------------------------------------------- events ---
@@ -396,11 +637,26 @@ enum TabRequest {
     Refresh,
     #[serde(rename = "open")]
     Open { module: String },
+    #[serde(rename = "open-file")]
+    OpenFile { file: String, line: u32 },
+    #[serde(rename = "sync")]
+    Sync,
+    #[serde(rename = "check-update")]
+    CheckUpdate,
+    #[serde(rename = "open-view")]
+    OpenView { view: String },
 }
 
 fn post_snapshot(key: &str, snapshot: &DashboardSnapshot) -> Result<(), Error> {
     let json = serde_json::to_string(snapshot)
         .map_err(|e| Error::Failed(format!("dashboard snapshot serialization failed: {e}")))?;
+    host::post_tab_message(TAB_ID, key, &json)
+}
+
+/// Posts a small action-outcome message to the page (`kind: "status"`), so a
+/// button click that could not refresh the snapshot never fails silently.
+fn post_status(key: &str, ok: bool, text: &str) -> Result<(), Error> {
+    let json = serde_json::json!({ "kind": "status", "ok": ok, "text": text }).to_string();
     host::post_tab_message(TAB_ID, key, &json)
 }
 
@@ -421,11 +677,15 @@ pub fn command(ctx: &Invocation) -> Result<Option<String>, Error> {
 /// Handles the dashboard web tab's events: `refresh` rebuilds the snapshot
 /// from local files and cached results and posts it back; `open` opens the
 /// matching module's `module.yaml` only when the module path is in the
-/// current project model. Other events/messages are ignored.
+/// current project model; `open-file` opens a whitelisted config path at a
+/// line; `sync` / `check-update` run the existing command bodies (explicit
+/// user click) and post the refreshed snapshot; `open-view` reveals a tool
+/// window tab. Other events/messages are ignored.
 pub fn handle(
     view: &str,
     event: openidea_plugin::views::ViewEvent,
     ctx: &Invocation,
+    cli_notify: &mut cliupdate::NotifyState,
 ) -> Result<(), Error> {
     if view != TAB_ID {
         return Ok(());
@@ -451,7 +711,95 @@ pub fn handle(
         TabRequest::Open { module } => {
             open_module(ctx, &module)?;
         }
+        TabRequest::OpenFile { file, line } => {
+            open_config_file(ctx, &file, line)?;
+        }
+        TabRequest::Sync => {
+            run_sync(ctx, &message.key)?;
+        }
+        TabRequest::CheckUpdate => {
+            run_check_update(ctx, &message.key, cli_notify)?;
+        }
+        TabRequest::OpenView { view } => {
+            reveal_tool_view(ctx, &view)?;
+        }
     }
+    Ok(())
+}
+
+/// `{"type":"sync"}`: runs the existing `kt-sync-structure` body (it shows
+/// its own result notification), then posts the refreshed snapshot so the
+/// page's sync status follows. The post happens on both outcomes; a failed
+/// sync is visible both as the command's error notification and as the
+/// `failed` phase (with reason) in the refreshed snapshot.
+fn run_sync(ctx: &Invocation, key: &str) -> Result<(), Error> {
+    if ctx.project().is_none() {
+        post_status(key, false, "kt-sync-structure needs an open project window")?;
+        return Ok(());
+    }
+    let result = projectstructure::sync_command(ctx);
+    if let Err(error) = &result {
+        eprintln!("[kc-dashboard] sync action failed: {error}");
+    }
+    post_refreshed_snapshot(ctx, key)?;
+    Ok(())
+}
+
+/// `{"type":"check-update"}`: runs the existing `kt-check-cli-update` body
+/// (forced check, own result notification including failures), then posts the
+/// refreshed snapshot (fresh CLI-latest cache) plus a status line.
+fn run_check_update(
+    ctx: &Invocation,
+    key: &str,
+    cli_notify: &mut cliupdate::NotifyState,
+) -> Result<(), Error> {
+    if ctx.project().is_none() {
+        post_status(
+            key,
+            false,
+            "kt-check-cli-update needs an open project window",
+        )?;
+        return Ok(());
+    }
+    let result = cliupdate::check_command(ctx, None, cli_notify);
+    match &result {
+        Ok(summary) => post_status(key, true, summary.as_deref().unwrap_or("done"))?,
+        Err(error) => {
+            eprintln!("[kc-dashboard] check-update action failed: {error}");
+            post_status(key, false, &error.to_string())?;
+        }
+    }
+    post_refreshed_snapshot(ctx, key)?;
+    Ok(())
+}
+
+/// Rebuilds and posts the snapshot for the invocation's project (used after
+/// button actions; falls back to the empty snapshot without a project).
+fn post_refreshed_snapshot(ctx: &Invocation, key: &str) -> Result<(), Error> {
+    let snapshot = match ctx.project() {
+        Some(project) => {
+            let root = project.root().ok().unwrap_or_default();
+            current_snapshot(&project, &root)
+        }
+        None => no_project_snapshot(&host::locale()),
+    };
+    post_snapshot(key, &snapshot)
+}
+
+/// `{"type":"open-view"}`: brings the declared tool window tab to the front
+/// and asks the host to re-render it (same channel the `kt-show-modules` /
+/// `kt-show-dependency-tree` commands use). Unknown view names are ignored.
+fn reveal_tool_view(ctx: &Invocation, view: &str) -> Result<(), Error> {
+    let target = match view {
+        "modules" => moduletree::VIEW_ID,
+        "dependencies" => depview::VIEW_ID,
+        _ => return Ok(()),
+    };
+    if ctx.project().is_none() {
+        return Ok(());
+    }
+    host::reveal_view(target)?;
+    host::refresh_view(target);
     Ok(())
 }
 
@@ -475,6 +823,31 @@ fn open_module(ctx: &Invocation, module_path: &str) -> Result<(), Error> {
     let yaml = module_yaml_path(&root, module);
     let line = module.product_span.map(|span| span.line).unwrap_or(0);
     host::open_location(&yaml, line, 0)?;
+    Ok(())
+}
+
+/// Opens a whitelisted config file (`project.yaml` or a model module's
+/// `module.yaml`) at a 1-based line from the page. Any other value — `..`,
+/// absolute paths, unknown files — is ignored, like [`open_module`].
+fn open_config_file(ctx: &Invocation, file: &str, line: u32) -> Result<(), Error> {
+    if line == 0 {
+        return Ok(());
+    }
+    let Some(project) = ctx.project() else {
+        return Ok(());
+    };
+    let root = normalize_root(&project.root().ok().unwrap_or_default());
+    let wanted = format!("{}/{}", root.trim_end_matches('/'), file.replace('\\', "/"));
+    let mut allowed: Vec<String> = vec![format!("{}/project.yaml", root.trim_end_matches('/'))];
+    let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
+    let model = model::read_project(&root, &read);
+    for module in &model.modules {
+        allowed.push(module_yaml_path(&root, module));
+    }
+    if !allowed.contains(&wanted) {
+        return Ok(());
+    }
+    host::open_location(&wanted, line - 1, 0)?;
     Ok(())
 }
 
@@ -531,7 +904,15 @@ mod tests {
         cache.insert("org.example:lib".into(), info("2.5.0"));
         let pair_list = project_files();
         let read = files(&pair_list);
-        let snapshot = build_snapshot("/proj", &read, &[], "zh-CN", Some("0.16.0"), &cache);
+        let snapshot = build_snapshot(
+            "/proj",
+            &read,
+            &[],
+            "zh-CN",
+            Some("0.16.0"),
+            &cache,
+            SyncSnapshot::untracked(),
+        );
         assert_eq!(snapshot.version, SNAPSHOT_VERSION);
         assert_eq!(snapshot.locale, "zh-CN");
         assert_eq!(snapshot.project_name, "proj");
@@ -592,7 +973,7 @@ mod tests {
 
         let json = serde_json::to_string(&snapshot).unwrap();
         for field in [
-            "\"version\":1",
+            "\"version\":2",
             "\"projectName\":\"proj\"",
             "\"isToolchainProject\":true",
             "\"updateAvailable\":true",
@@ -613,7 +994,15 @@ mod tests {
     fn build_snapshot_without_cache_shows_not_checked_empty_outdated() {
         let read = files(&[("/proj/module.yaml", "product: jvm/app\n")]);
         let empty = outdated::UpdateCache::new();
-        let snapshot = build_snapshot("/proj", &read, &[], "en", None, &empty);
+        let snapshot = build_snapshot(
+            "/proj",
+            &read,
+            &[],
+            "en",
+            None,
+            &empty,
+            SyncSnapshot::untracked(),
+        );
         assert!(snapshot.is_toolchain_project);
         assert_eq!(snapshot.project_name, "proj");
         assert_eq!(snapshot.modules.len(), 1);
@@ -634,7 +1023,15 @@ mod tests {
     fn build_snapshot_handles_non_toolchain_directory_and_windows_wrapper_shape() {
         let none = |_path: &str| -> Option<String> { None };
         let empty = outdated::UpdateCache::new();
-        let snapshot = build_snapshot("C:/plain", &none, &[], "en", Some("0.16.0"), &empty);
+        let snapshot = build_snapshot(
+            "C:/plain",
+            &none,
+            &[],
+            "en",
+            Some("0.16.0"),
+            &empty,
+            SyncSnapshot::untracked(),
+        );
         assert!(!snapshot.is_toolchain_project);
         assert!(snapshot.modules.is_empty());
         assert_eq!(snapshot.project_name, "plain");
@@ -664,6 +1061,7 @@ mod tests {
             "en",
             None,
             &cache,
+            SyncSnapshot::untracked(),
         );
         assert!(
             counter.borrow().values().all(|count| *count == 1),
@@ -673,7 +1071,12 @@ mod tests {
     }
 
     fn dashboard_mock() -> MockHost {
-        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:cache-redirector.jetbrains.com",
+            "net:artifacts-caching-proxy.aws.intellij.net",
+        ]);
         mock.set_project_root(Some("/proj"));
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.add_file(
@@ -844,6 +1247,274 @@ mod tests {
     }
 
     #[test]
+    fn sync_snapshot_from_phase_variants_serialize() {
+        let untracked = SyncSnapshot::untracked();
+        assert!(!untracked.tracked);
+        assert_eq!(untracked.phase, None);
+
+        let pending = SyncSnapshot::from_phase(&projectstructure::SyncPhase::Pending);
+        assert!(pending.tracked);
+        assert_eq!(pending.phase.as_deref(), Some("pending"));
+        assert_eq!(pending.modules, None);
+        assert_eq!(pending.reason, None);
+
+        let synced = SyncSnapshot::from_phase(&projectstructure::SyncPhase::Synced { modules: 3 });
+        assert_eq!(synced.phase.as_deref(), Some("synced"));
+        assert_eq!(synced.modules, Some(3));
+
+        let failed = SyncSnapshot::from_phase(&projectstructure::SyncPhase::Failed {
+            modules: 2,
+            reason: "boom".into(),
+        });
+        assert_eq!(failed.phase.as_deref(), Some("failed"));
+        assert_eq!(failed.modules, Some(2));
+        assert_eq!(failed.reason.as_deref(), Some("boom"));
+
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(json.contains("\"tracked\":true"));
+        assert!(json.contains("\"phase\":\"failed\""));
+        assert!(json.contains("\"reason\":\"boom\""));
+    }
+
+    #[test]
+    fn build_snapshot_counts_offline_diagnostics_and_carries_sync_status() {
+        let read = files(&[
+            ("/proj/project.yaml", "modules:\n  - //app\n  - //lib\n"),
+            ("/proj/app/module.yaml", "product: web/app\nbogus: 1\n"),
+            ("/proj/lib/module.yaml", "product: jvm/lib\n"),
+        ]);
+        let sync = SyncSnapshot::from_phase(&projectstructure::SyncPhase::Synced { modules: 2 });
+        let snapshot = build_snapshot(
+            "/proj",
+            &read,
+            &[],
+            "en",
+            None,
+            &outdated::UpdateCache::new(),
+            sync,
+        );
+        assert_eq!(snapshot.sync.phase.as_deref(), Some("synced"));
+        assert_eq!(snapshot.sync.modules, Some(2));
+        assert!(snapshot.sync.tracked);
+
+        let diag = &snapshot.diagnostics;
+        assert!(
+            diag.errors >= 1,
+            "expected the illegal product type error: {diag:?}"
+        );
+        assert!(diag.files_checked >= 2);
+        let first = diag
+            .issues
+            .iter()
+            .find(|issue| issue.severity == "error")
+            .expect("illegal product type listed as an error issue");
+        assert_eq!(first.file, "app/module.yaml");
+        assert_eq!(first.line, 1);
+        assert!(first.message.contains("web/app"));
+        // The unknown key on the same file shows up as a warning entry.
+        assert!(
+            diag.warnings >= 1,
+            "expected the unknown-key warning: {diag:?}"
+        );
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        for field in ["\"diagnostics\"", "\"filesChecked\"", "\"sync\":{"] {
+            assert!(
+                json.contains(field),
+                "snapshot JSON missing {field}: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_snapshot_diagnostics_reads_no_extra_paths() {
+        // Diagnostics must reuse the snapshot's memoized reads: run the
+        // counting-reader test scenario again and confirm every path is still
+        // read exactly once.
+        let counter = std::cell::RefCell::new(BTreeMap::<String, usize>::new());
+        let read = |path: &str| -> Option<String> {
+            *counter.borrow_mut().entry(path.to_string()).or_insert(0) += 1;
+            Some("product: jvm/app\n".to_string())
+        };
+        let sync = SyncSnapshot::from_phase(&projectstructure::SyncPhase::Pending);
+        let _ = build_snapshot(
+            "/proj",
+            &read,
+            &[
+                "/proj/module.yaml".into(),
+                "/proj/libs.versions.toml".into(),
+            ],
+            "en",
+            None,
+            &outdated::UpdateCache::new(),
+            sync,
+        );
+        assert!(
+            counter.borrow().values().all(|count| *count == 1),
+            "diagnostics must not re-read paths: {:?}",
+            counter.borrow()
+        );
+    }
+
+    #[test]
+    fn sync_message_runs_the_sync_body_and_posts_the_updated_snapshot() {
+        let _guard = projectstructure::sync_state_test_lock().lock();
+        projectstructure::reset_sync_state_for_tests();
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/app/module.yaml", "product: jvm/app\n");
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"sync"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        // The sync body ran: the structure contribution was applied and the
+        // status bar shows the synced phase.
+        assert!(mock.project_structure().is_some());
+        assert!(
+            mock.status_items()
+                .values()
+                .any(|item| item.text == "Sync 1")
+        );
+        // The page got the refreshed snapshot with the synced phase.
+        let messages = mock.tab_messages();
+        let snapshot = messages
+            .iter()
+            .filter_map(|(_, _, text)| serde_json::from_str::<DashboardSnapshot>(text).ok())
+            .next_back()
+            .expect("sync posts the refreshed snapshot");
+        assert_eq!(snapshot.sync.phase.as_deref(), Some("synced"));
+        assert_eq!(snapshot.sync.modules, Some(1));
+        assert_eq!(mock.fetches(), 0);
+        projectstructure::reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn sync_message_without_project_posts_failure_status() {
+        let _guard = projectstructure::sync_state_test_lock().lock();
+        projectstructure::reset_sync_state_for_tests();
+        let mock = MockHost::install();
+        mock.set_project_root(None);
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"sync"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let messages = mock.tab_messages();
+        assert_eq!(messages.len(), 1);
+        let status: serde_json::Value = serde_json::from_str(&messages[0].2).unwrap();
+        assert_eq!(status["kind"], "status");
+        assert_eq!(status["ok"], false);
+        projectstructure::reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn check_update_message_runs_the_forced_check_and_posts_snapshot() {
+        let mock = dashboard_mock();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counter = calls.clone();
+        mock.on_fetch(move |_req| {
+            counter.set(counter.get() + 1);
+            Err(openidea_plugin::Error::Failed("offline".into()))
+        });
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(TAB_KEY, r#"{"type":"check-update"}"#),
+            &mock.invocation(),
+        )
+        .unwrap();
+        // The forced check reached the network once; the mock fetch fails, so
+        // the existing command body shows its failure notification.
+        assert!(calls.get() >= 1, "check-update must trigger the CLI fetch");
+        assert!(!mock.project_notifications().is_empty());
+        let messages = mock.tab_messages();
+        assert!(
+            messages
+                .iter()
+                .any(|(_, _, text)| serde_json::from_str::<DashboardSnapshot>(text).is_ok())
+        );
+    }
+
+    #[test]
+    fn open_view_message_reveals_tool_views_and_ignores_unknown_names() {
+        let mock = dashboard_mock();
+        let mut m = crate::Main::default();
+        for text in [
+            r#"{"type":"open-view","view":"modules"}"#,
+            r#"{"type":"open-view","view":"dependencies"}"#,
+            r#"{"type":"open-view","view":"../editor"}"#,
+            r#"{"type":"open-view","view":""}"#,
+        ] {
+            m.handle(
+                TAB_ID,
+                ViewEvent::from_tab_message(TAB_KEY, text),
+                &mock.invocation(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            mock.revealed_views(),
+            vec![moduletree::VIEW_ID, depview::VIEW_ID]
+        );
+        assert!(mock.fetches() == 0);
+    }
+
+    #[test]
+    fn open_file_message_opens_whitelisted_config_paths_only() {
+        let mock = dashboard_mock();
+        let mut m = crate::Main::default();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(
+                TAB_KEY,
+                r#"{"type":"open-file","file":"project.yaml","line":2}"#,
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        m.handle(
+            TAB_ID,
+            ViewEvent::from_tab_message(
+                TAB_KEY,
+                r#"{"type":"open-file","file":"app/module.yaml","line":3}"#,
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        for bad in [
+            r#"{"type":"open-file","file":"../outside.yaml","line":1}"#,
+            r#"{"type":"open-file","file":"unknown.yaml","line":1}"#,
+            r#"{"type":"open-file","file":"project.yaml","line":0}"#,
+            r#"{"type":"open-file","file":"","line":1}"#,
+        ] {
+            m.handle(
+                TAB_ID,
+                ViewEvent::from_tab_message(TAB_KEY, bad),
+                &mock.invocation(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            mock.opened_locations(),
+            vec![
+                ("/proj/project.yaml".to_string(), 1, 0),
+                ("/proj/app/module.yaml".to_string(), 2, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn plugin_toml_declares_dashboard_web_tab_and_command() {
         let toml = include_str!("../plugin.toml");
         assert!(toml.contains("[[contributes.webTabs]]"));
@@ -877,6 +1548,11 @@ mod tests {
         assert!(page.contains("openidea.postMessage"));
         assert!(page.contains("\"refresh\""));
         assert!(page.contains("\"open\""));
+        assert!(page.contains("\"open-file\""));
+        assert!(page.contains("\"sync\""));
+        assert!(page.contains("\"check-update\""));
+        assert!(page.contains("\"open-view\""));
+        assert!(page.contains("\"dependencies\""));
         assert!(page.contains("dataset.theme"));
     }
 }
