@@ -914,7 +914,7 @@
       render();
     }, 8000);
     var payload = { type: type };
-    if (view) payload.view = view === "deps" ? "dependencies" : view;
+    if (view) payload.view = view;
     send(payload);
     render();
   }
@@ -1470,7 +1470,7 @@
   actionButtons.sync.addEventListener("click", function () { runAction("sync"); });
   actionButtons["check-update"].addEventListener("click", function () { runAction("check-update"); });
   actionButtons.modules.addEventListener("click", function () { runAction("open-view", "modules"); });
-  actionButtons.deps.addEventListener("click", function () { runAction("open-view", "deps"); });
+  actionButtons.deps.addEventListener("click", function () { runAction("open-view", "dependencies"); });
   actionButtons.show.addEventListener("click", function () { runAction("open-view", "show"); });
   actionButtons["update-wrapper"].addEventListener("click", function () { runAction("update-wrapper"); });
 
