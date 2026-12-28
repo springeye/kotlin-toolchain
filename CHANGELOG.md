@@ -8,12 +8,14 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-28
+
 ### Added
 
 - **Project dashboard** — the dashboard shows the project's health at a glance: modules, CLI and wrapper status, the Project Structure sync status, offline diagnostics, dependency version conflicts and outdated dependencies (problem and outdated rows open the matching file and line), with buttons to sync, check CLI updates, update the wrapper and open the module, dependency and Kotlin Show tool windows. Refreshing the page itself stays read-only and never touches the network, the CLI or your files.
 - **Kotlin Show view** — the **Kotlin Show** tab shows all six `kotlin show` reports in a clean page that follows the IDE theme, with brand icons for modules and a **Run** button on every task that runs it in a log tab. Clicking a module opens its `module.yaml`; six "Show … (View)" commands open the matching report and the tab bar switches reports or reruns the CLI.
 - **Full new-module flow** — **Kotlin Toolchain: New Module** now asks for a module directory relative to the project root (created automatically when missing) and also registers the module in `project.yaml` and fills in the minimal source skeleton (existing files are never overwritten; module types without a skeleton just get a notice).
-- **Right-click shortcuts** — right-click a directory in the project view to create a new module (with the directory prefilled) or sync the project structure, and right-click a module in the Kotlin Modules tree to sync the project structure or open the Modules/Tasks reports.
+- **Right-click shortcuts** — right-click a directory in the project view to create a new module (with the directory prefilled) or sync the project structure.
 - **Find dependency version conflicts** — the new **Kotlin Toolchain: Find Dependency Conflicts** command checks your config files offline for Maven libraries declared with different versions and lists each version with its file and line. Dynamic versions and built-in catalog aliases are skipped.
 - **More Kotlin syntax checks offline** — the plugin's built-in `.kt` syntax fallback now also flags unclosed string or character literals and unbalanced brackets as errors, in addition to unclosed block comments.
 - **More MCP tools** — six new AI-agent tools: read-only `tasks`, `outdated`, `diagnostics`, `checks` and `commands` (list task names, saved outdated results without network, offline config validation, available checks and custom commands), plus `check`, which runs `kotlin check` with the same confirmation as `build`/`test`.
