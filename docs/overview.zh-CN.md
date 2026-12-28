@@ -169,9 +169,9 @@
 
 **Kotlin Show** 页签把 `kotlin show` 的结构化输出显示为树，与打印原始 CLI 输出的日志页签命令（**Kotlin Toolchain: Show Modules** 等）互为补充。不需要新权限。
 
-- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
-- **三类报表**：模块清单（每个模块的名称、类型与简短描述）、任务列表（每个任务下面挂它的依赖任务）以及依赖图（按模块和解析范围分组，布局与依赖树视图一致）。
-- **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** 按钮就地切换报表；**Refresh** 重新运行 CLI。CLI 失败或无输出时显示错误节点，不会白屏。
+- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)**、**Show Dependencies (View)**、**Show Settings (View)**、**Show Checks (View)** 或 **Show Custom Commands (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
+- **六类报表**：模块清单（每个模块的名称、类型与简短描述；双击模块行打开对应 `module.yaml`）、任务列表（每个任务下面挂它的依赖任务）、依赖图（按模块和解析范围分组，布局与依赖树视图一致）、每模块生效 settings、可用检查清单和自定义命令清单（没有自定义命令时显示提示节点）。
+- **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** / **Settings** / **Checks** / **Commands** 按钮就地切换报表；**Refresh** 重新运行 CLI。CLI 失败或无输出时显示错误节点，不会白屏。
 
 ### 项目健康仪表盘（插件自有功能）
 
@@ -215,7 +215,7 @@
 | Run / Test | 运行或测试，带完整官方选项表（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）。 |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | 六个 `kotlin show` 报表，各自按官方选项表打开日志 tab。 |
 | Show Dependency Tree | 打开 Kotlin Modules 工具窗里的图形化 **Kotlin Dependencies** 页签，查看全项目或从 Kotlin Modules 树右键选中的单个模块（见上文「依赖树视图」）；运行 `kotlin show dependencies`。 |
-| Show Modules (View) / Show Tasks (View) / Show Dependencies (View) | 打开 Kotlin Modules 工具窗的 **Kotlin Show** 页签，以树状显示对应的 `kotlin show` 报表（模块 / 任务 / 依赖，见上文「Kotlin Show 视图」）。 |
+| Show Modules (View) / Show Tasks (View) / Show Dependencies (View) / Show Settings (View) / Show Checks (View) / Show Custom Commands (View) | 打开 Kotlin Modules 工具窗的 **Kotlin Show** 页签，以树状显示对应的 `kotlin show` 报表（六个报表全覆盖，见上文「Kotlin Show 视图」）。 |
 | 自定义命令 | 运行自定义 `kotlin do` 命令。 |
 | Install Kotlin LSP | 半自动安装 JetBrains Kotlin LSP。 |
 | 快速运行/测试（编辑器与项目视图菜单） | 从右键菜单直接运行/测试当前模块。 |

@@ -627,6 +627,25 @@ id = "kt-show-deps-view"
 title = "Kotlin Toolchain: Show Dependencies (View)"
 category = "Kotlin Toolchain"
 
+# Kotlin Show 视图补全（2026-12-28 第二批）：settings / checks / commands
+# 三类报表的命令面板入口，与上方三个 `-view` 命令同构；命令 id 与既有
+# 日志转发命令（kt-show-settings / kt-show-checks / kt-show-commands）
+# 只差 `-view` 后缀，互不冲突。CLI 仍走 process:kotlin（零新增权限）。
+[[contributes.commands]]
+id = "kt-show-settings-view"
+title = "Kotlin Toolchain: Show Settings (View)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-checks-view"
+title = "Kotlin Toolchain: Show Checks (View)"
+category = "Kotlin Toolchain"
+
+[[contributes.commands]]
+id = "kt-show-commands-view"
+title = "Kotlin Toolchain: Show Custom Commands (View)"
+category = "Kotlin Toolchain"
+
 # kotlin init 薄封装（计划三 Task 4）：arg=模板 id（jvm-cli |
 # kotlin-multiplatform-library | ktor-server | spring-boot-kotlin，
 # 本机 `kotlin init --help` 实测）；或官方脚手架选项透传
