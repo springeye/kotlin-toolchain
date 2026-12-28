@@ -38,8 +38,11 @@
 //! 本页签 → `refresh_view` 重拉。
 //!
 //! 执行：复用 `cli::KOTLIN_PROGRAM` 与 `process:kotlin` 授权（required 已含，
-//! 零新增权限）；渲染时缓存未命中才跑 CLI（`host::begin_task` 进度 + 可
-//! 取消），失败/取消/空输出都有明确节点；配置文件变化时由 lib.rs 失效缓存。
+//! 零新增权限）；渲染时缓存未命中才跑 CLI（`host::begin_task` 进度 +
+//! 取消），失败/取消/空输出都有明确节点；配置文件变化时由 lib.rs 失效
+//! 缓存。缓存**按报表分 key**（`cache/<root>/<subcommand>`）：页签切换
+//! 与 `-view` 命令不清缓存——已看过的报表即时切换，首次打开某报表才跑
+//! 一次 CLI；Refresh 只重跑当前报表；配置文件变化失效全部 6 个报表。
 //! 页签切换用工具栏按钮（Modules / Tasks / Dependencies / Settings /
 //! Checks / Commands + Refresh；宿主 PluginView 对工具栏按钮逐个 map 渲染、
 //! 无数量上限，SDK views.wit `toolbar: list<button>` 亦无上限，7 按钮直接
@@ -156,7 +159,17 @@ fn tab_storage_key(root: &str) -> String {
     format!("{TAB_KEY_PREFIX}{}", root_key(root))
 }
 
-fn cache_storage_key(root: &str) -> String {
+fn cache_storage_key(root: &str, query: ShowCommand) -> String {
+    // 每个报表一份快照：切页签不再互相清缓存，切回已看过的报表即时渲染。
+    format!(
+        "{CACHE_KEY_PREFIX}{}/{}",
+        root_key(root),
+        query.subcommand()
+    )
+}
+
+/// 旧版单 key 缓存（每根只存当前报表），无历史包袱：失效时顺手清理。
+fn legacy_cache_storage_key(root: &str) -> String {
     format!("{CACHE_KEY_PREFIX}{}", root_key(root))
 }
 
@@ -180,9 +193,21 @@ pub fn save_tab(root: &str, cmd: ShowCommand) {
     }
 }
 
-/// 删除当前工程根的 CLI 输出快照（配置文件变化/手动刷新/切页签后重跑 CLI）。
+/// 删除当前工程根**全部 6 个报表**的 CLI 输出快照（配置文件变化时由
+/// lib.rs 调用：语义不变——配置变了所有报表都要重跑）。旧版单 key 一并
+/// 清理。页签切换与 Refresh **不走这里**（Refresh 只清当前报表）。
 pub fn invalidate_cache(root: &str) {
-    let _ = host::storage::delete(&cache_storage_key(root));
+    for query in [
+        ShowCommand::Modules,
+        ShowCommand::Tasks,
+        ShowCommand::Dependencies,
+        ShowCommand::Settings,
+        ShowCommand::Checks,
+        ShowCommand::CustomCommands,
+    ] {
+        let _ = host::storage::delete(&cache_storage_key(root, query));
+    }
+    let _ = host::storage::delete(&legacy_cache_storage_key(root));
 }
 
 /// 当前工程根被收起的节点 key 集合；坏 JSON 视为空集。
@@ -208,7 +233,7 @@ fn set_collapsed(root: &str, key: &str, collapsed: bool) {
     }
 }
 
-/// 一次 CLI 调用的快照（存 storage；查询子命令不一致视为失效）。
+/// 一次 CLI 调用的快照（按报表分 key 存 storage）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShowSnapshot {
     pub query: ShowCommand,
@@ -221,7 +246,7 @@ pub struct ShowSnapshot {
 }
 
 fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
-    let json = host::storage::get(&cache_storage_key(root))
+    let json = host::storage::get(&cache_storage_key(root, query))
         .ok()
         .flatten()?;
     let snap: ShowSnapshot = serde_json::from_str(&json).ok()?;
@@ -230,11 +255,14 @@ fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
 
 fn save_cache(root: &str, snap: &ShowSnapshot) {
     if let Ok(json) = serde_json::to_string(snap) {
-        let _ = host::storage::set(&cache_storage_key(root), &json);
+        let _ = host::storage::set(&cache_storage_key(root, snap.query), &json);
     }
 }
 
-/// 命令入口：记录页签、清缓存、reveal + refresh 视图页签。
+/// 命令入口：记录页签、reveal + refresh 视图页签。**不清缓存**——目标
+/// 报表已有快照（同会话看过/刷新过）则渲染直接命中，秒开；没有才在
+/// render 时跑一次 CLI。配置文件变化由 lib.rs 的 invalidate_cache 统一
+/// 失效，这里不做重复失效。
 pub fn command(ctx: &Invocation, cmd: ShowCommand) -> Result<Option<String>, Error> {
     let Some(project) = ctx.project() else {
         return Err(Error::Failed(format!(
@@ -244,7 +272,6 @@ pub fn command(ctx: &Invocation, cmd: ShowCommand) -> Result<Option<String>, Err
     };
     let root = project.root().ok().unwrap_or_default();
     save_tab(&root, cmd);
-    invalidate_cache(&root);
     host::reveal_view(VIEW_ID)?;
     host::refresh_view(VIEW_ID);
     Ok(Some(format!("opened Kotlin Show ({})", cmd.status_text())))
@@ -344,7 +371,9 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
     snap
 }
 
-/// 视图树事件：页签按钮切换子命令；refresh 清缓存重拉；展开/收起写 storage。
+/// 视图树事件：页签按钮切换子命令（**不清缓存**——已有快照的报表即时
+/// 切换，未缓存的报表 render 时才跑 CLI）；refresh 只清**当前页签**报表
+/// 的缓存并重跑（其他报表缓存保留，切回去仍即时）；展开/收起写 storage。
 pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
     let root = ctx
         .project()
@@ -352,7 +381,8 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
         .unwrap_or_default();
     match event {
         ViewEvent::Button(id) if id == REFRESH_BUTTON => {
-            invalidate_cache(&root);
+            // 只失效当前页签报表的快照，其它报表切回时仍然即时。
+            let _ = host::storage::delete(&cache_storage_key(&root, load_tab(&root)));
             host::refresh_view(view);
         }
         ViewEvent::Button(id) => {
@@ -367,7 +397,6 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
             };
             if let Some(cmd) = cmd {
                 save_tab(&root, cmd);
-                invalidate_cache(&root);
                 host::refresh_view(view);
             }
         }
@@ -1244,7 +1273,7 @@ settings@jvm:
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1);
 
-        // 页签按钮切换子命令：清缓存 + 重拉 + 状态更新。
+        // 页签按钮切换子命令：不清缓存，Tasks 无缓存 → 跑 1 次 CLI。
         m.handle(
             VIEW_ID,
             ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
@@ -1271,6 +1300,181 @@ settings@jvm:
         .unwrap();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 3);
+    }
+
+    #[test]
+    fn tab_switches_reuse_cached_reports_and_refresh_only_reruns_current() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = show_mock("/p/showswitch");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            let stdout = if args == ["show", "modules"] {
+                SAMPLE_MODULES
+            } else if args == ["show", "tasks"] {
+                SAMPLE_TASKS
+            } else {
+                SAMPLE_DEPS
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showswitch", ShowCommand::Modules);
+
+        // 首次渲染 Modules：跑 1 次 CLI。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+
+        // 切到 Tasks：无缓存 → 跑 1 次（共 2）。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+
+        // 切回 Modules：**不再跑 CLI**，直接用缓存渲染。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(TAB_MODULES_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
+        match view.body {
+            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
+            other => panic!("expected tree, got {other:?}"),
+        }
+
+        // 再切 Tasks：仍不跑。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(TAB_TASKS_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+
+        // Refresh 只重跑**当前页签**（Tasks）：+1；Modules 缓存仍在，
+        // 切回去不跑。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(REFRESH_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 3);
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Button(TAB_MODULES_BUTTON.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 3, "Modules cache survived Tasks refresh");
+    }
+
+    #[test]
+    fn commands_do_not_invalidate_cached_reports() {
+        use openidea_plugin::views::Views;
+        let mock = show_mock("/p/showcmdcache");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            let stdout = if args == ["show", "modules"] {
+                SAMPLE_MODULES
+            } else {
+                SAMPLE_TASKS
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+
+        // kt-show-modules-view → 渲染跑 1 次。
+        m.run_command("kt-show-modules-view", &mock.invocation(), None)
+            .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+
+        // 同一命令再执行（已缓存）→ 不跑 CLI。
+        m.run_command("kt-show-modules-view", &mock.invocation(), None)
+            .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+
+        // 切到 Tasks 命令 → 未缓存，跑 1 次（共 2）；再切回 Modules 命令
+        // → 缓存命中，不跑。
+        m.run_command("kt-show-tasks-view", &mock.invocation(), None)
+            .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+        m.run_command("kt-show-modules-view", &mock.invocation(), None)
+            .unwrap();
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    #[test]
+    fn invalidate_cache_clears_all_reports_and_isolates_roots() {
+        use openidea_plugin::views::Views;
+        let mock = show_mock("/p/showinv");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_MODULES.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showinv", ShowCommand::Modules);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+
+        // 配置文件变化语义：invalidate 清全部 6 个报表（含旧 key）→
+        // 下一渲染重跑 CLI。
+        invalidate_cache("/p/showinv");
+        for query in [
+            ShowCommand::Modules,
+            ShowCommand::Tasks,
+            ShowCommand::Dependencies,
+            ShowCommand::Settings,
+            ShowCommand::Checks,
+            ShowCommand::CustomCommands,
+        ] {
+            assert!(
+                load_cache("/p/showinv", query).is_none(),
+                "{:?} cache must be gone",
+                query
+            );
+        }
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 2);
+
+        // 存储按工程根分键：另一 root 的缓存不受影响、互不串。
+        save_tab("/p/showinv2", ShowCommand::Tasks);
+        assert_eq!(load_tab("/p/showinv2"), ShowCommand::Tasks);
+        assert_eq!(load_tab("/p/showinv"), ShowCommand::Modules);
+        invalidate_cache("/p/showinv2");
+        assert!(load_cache("/p/showinv", ShowCommand::Modules).is_some());
     }
 
     #[test]
