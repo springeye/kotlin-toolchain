@@ -194,7 +194,7 @@
 | Publish | 发布工程。 |
 | Init From Template | 从模板初始化工程。 |
 | New Project | 新建工程。 |
-| New Module | 新建模块：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom）和目标目录，写入 `module.yaml`（已有绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型生成最小源码骨架（不支持的类型会提示，登记步骤照常完成）。 |
+| New Module | 新建模块：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom），输入相对工程根的模块目录（不存在会自动创建），插件写入 `module.yaml`（已有绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型生成最小源码骨架（不支持的类型会提示，登记步骤照常完成）。 |
 | Generate Module Skeleton | 项目视图右键模块目录：按模块类型补齐 CLI 模板的最小源码文件（不覆盖已有文件），并为 Ktor / Spring Boot / Android 合并缺失的 settings 与依赖段进 `module.yaml`。 |
 | Add Library from klibs.io（插件自有） | 在 klibs.io 上检索库并写入当前焦点的 `module.yaml` 或 `libs.versions.toml`（没有焦点文件时选模块）。需要 `net:api.klibs.io`。 |
 | Check Outdated Dependencies（插件自有） | 强制刷新当前焦点的 `module.yaml` / `libs.versions.toml`（没有焦点文件时扫描全项目）并报告过期依赖版本。需要 `net:api.klibs.io`。 |

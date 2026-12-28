@@ -609,7 +609,8 @@ id = "kt-init"
 title = "Kotlin Toolchain: Init From Template"
 category = "Kotlin Toolchain"
 
-# 「新建模块」完整流程：pick 选 7 个官方模板骨架 → pick_directory 选目录 →
+# 「新建模块」完整流程：pick 选 7 个官方模板骨架 → input 输入模块目录
+# （相对工程根，不存在则写 module.yaml 时自动创建）→
 # project.write 写 <dir>/module.yaml → 登记 project.yaml 的 modules 列表
 # （//dir）→ 复用 Generate Module Skeleton 逻辑补最小源码骨架（不覆盖已有
 # 文件；不支持的 product 类型提示后仍完成登记）。模板逐字节对照官方解包
