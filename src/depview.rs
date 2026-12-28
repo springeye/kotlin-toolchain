@@ -773,7 +773,7 @@ fn source_tone(source: &str) -> &'static str {
     } else if s.contains("android") {
         "green"
     } else if s.contains("ios") {
-        "pink"
+        "indigo"
     } else if s.contains("main") || s.contains("jvm") {
         "teal"
     } else {
@@ -786,7 +786,7 @@ fn platform_tone(platform: &str) -> &'static str {
     if p.contains("android") {
         "green"
     } else if p.contains("ios") || p.contains("mac") {
-        "pink"
+        "indigo"
     } else if p.contains("jvm") || p.contains("java") {
         "blue"
     } else if p.contains("wasm") || p.contains("js") || p.contains("web") {
@@ -843,51 +843,54 @@ fn label_html(label: &str) -> String {
 }
 
 const DEPS_CSS: &str = r##"
-.scroll.deps{padding:10px 12px 20px}
-.summary{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 10px}
-.dep-card{border:1px solid var(--v-border);border-radius:9px;background:var(--v-elev);margin:0 0 10px}
+.scroll.deps{padding:8px 10px 14px}
+.summary{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0 0 8px}
+.dep-card{border:1px solid var(--v-border);border-radius:6px;background:var(--v-bg);margin:0 0 6px}
 .dep-card:last-child{margin-bottom:0}
-.mod-head{display:flex;align-items:center;gap:6px;padding:7px 9px 7px 5px;flex-wrap:wrap;border-radius:8px}
+.mod-head{display:flex;align-items:center;gap:5px;padding:4px 8px 4px 4px;min-height:32px;flex-wrap:wrap;border-radius:6px 6px 0 0}
 .mod-head:hover{background:var(--v-hover)}
-.mod-ic{width:24px;height:24px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.22);background:linear-gradient(140deg,rgba(255,255,255,.26),rgba(255,255,255,0) 62%),var(--tone-color,var(--tone-blue))}
+.mod-ic{width:20px;height:20px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--v-muted);background:transparent}
 .mod-ic .ic{width:14px;height:14px}
-.mod-name{font-size:12.5px;font-weight:650;color:var(--v-strong);overflow-wrap:anywhere}
+.mod-name{font-size:12.5px;font-weight:600;color:var(--v-strong);overflow-wrap:anywhere}
 .mod-meta{margin-left:auto;color:var(--v-muted);font-size:10.5px;white-space:nowrap;padding-right:2px}
-.mod-body{padding:0 8px 8px 8px;display:flex;flex-direction:column;gap:6px}
-.block{border:1px solid var(--v-border);border-left:3px solid var(--tone-color,var(--v-accent));border-radius:7px;background:var(--v-bg);min-width:0;--scope-tone:var(--tone-color,var(--v-accent))}
-.block-head{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:4px 7px 4px 3px;border-radius:6px 6px 0 0}
+.mod-body{padding:2px 6px 6px 6px;display:flex;flex-direction:column;gap:4px}
+.block{border:1px solid var(--v-border);border-left:2px solid var(--tone-color,var(--v-accent));border-radius:4px;background:var(--v-bg);min-width:0;--scope-tone:var(--tone-color,var(--v-accent))}
+.block-head{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:3px 6px 3px 2px;border-radius:4px 4px 0 0;min-height:28px}
 .block-head:hover{background:var(--v-hover)}
-.scope-dot{width:7px;height:7px;border-radius:50%;background:var(--scope-tone);flex:none;margin:0 3px 0 2px;box-shadow:0 0 0 2px var(--tone-soft,var(--v-hover))}
-.block-badges{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
-.block-meta{margin-left:auto;color:var(--v-muted);font-size:10.5px;white-space:nowrap;padding-right:2px}
-.block-body{padding:4px 4px 6px;border-top:1px solid var(--v-border);min-height:0}
-.tree{padding:2px 0}
-.trow{position:relative;display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-height:23px;padding:2px 7px 2px 0;padding-left:var(--pad,8px);border-radius:5px;font-size:12px;min-width:0}
+.scope-dot{width:6px;height:6px;border-radius:3px;background:var(--scope-tone);flex:none;margin:0 3px 0 2px}
+.block-badges{display:flex;align-items:center;gap:3px;flex-wrap:wrap;min-width:0}
+.block-meta{margin-left:auto;color:var(--v-muted);font-size:10px;white-space:nowrap;padding-right:2px}
+.block-body{padding:2px 2px 4px;border-top:1px solid var(--v-border);min-height:0}
+.tree{padding:1px 0}
+.trow{position:relative;display:flex;align-items:center;gap:3px;flex-wrap:wrap;min-height:23px;padding:1px 6px 1px 0;padding-left:var(--pad,6px);border-radius:3px;font-size:11.5px;min-width:0}
 .trow:hover{background:var(--v-hover)}
 .trow.is-hidden{display:none}
-.trow.has-rail::before{content:"";position:absolute;top:0;bottom:0;left:var(--rail,0);width:1px;background:var(--scope-tone);opacity:.3;pointer-events:none}
-.trow.has-rail::after{content:"";position:absolute;left:var(--rail,0);top:50%;width:7px;height:1px;background:var(--scope-tone);opacity:.42;pointer-events:none}
-.node-ic{display:inline-flex;align-items:center;color:var(--scope-tone,var(--v-muted));flex:none}
+.trow.has-rail::before{content:"";position:absolute;top:0;bottom:0;left:var(--rail,0);width:1px;background:var(--v-border);pointer-events:none}
+.trow.has-rail::after{content:"";position:absolute;left:var(--rail,0);top:50%;width:6px;height:1px;background:var(--v-border);pointer-events:none}
+.node-ic{display:inline-flex;align-items:center;color:var(--v-muted);flex:none}
 .node-ic .ic{width:13px;height:13px}
-.lib-name{font-size:11.5px;font-weight:560;color:var(--v-fg);overflow-wrap:anywhere;min-width:0}
-.ver{font-size:11px;color:var(--v-muted);overflow-wrap:anywhere}
-.trow[data-collapsed="1"] .node-ic{opacity:.72}
+.lib-name{font-size:11.5px;font-weight:500;color:var(--v-fg);overflow-wrap:anywhere;min-width:0}
+.ver{font-size:10.5px;color:var(--v-muted);overflow-wrap:anywhere}
+.trow[data-collapsed="1"] .node-ic{opacity:.7}
 .mod-ref{display:inline-flex;align-items:center;gap:4px;min-width:0}
-.mod-ref .muted{font-size:11px}
-.hint-row{display:flex;align-items:center;gap:5px;color:var(--v-muted);font-size:11.5px;padding:4px 6px}
+.mod-ref .muted{font-size:10.5px}
+.hint-row{display:flex;align-items:center;gap:5px;color:var(--v-muted);font-size:11px;padding:3px 5px}
 .hint-row .ic{width:12px;height:12px}
 .trow.raw{color:var(--v-muted)}
 .trow.raw .node-ic{color:var(--v-warning)}
-.raw-tag{font-size:9.5px;font-weight:650;letter-spacing:.3px;text-transform:uppercase;color:var(--v-warning);background:var(--v-warning-soft);padding:0 5px;border-radius:4px}
-.msg-row{font-size:11.5px;color:var(--v-fg);padding:3px 6px;border-radius:5px;overflow-wrap:anywhere}
+.raw-tag{font-size:9px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--v-warning);background:transparent;border:1px solid var(--v-border);padding:0 4px;border-radius:3px}
+.msg-row{font-size:11px;color:var(--v-fg);padding:2px 5px;border-radius:3px;overflow-wrap:anywhere}
 .msg-row:hover{background:var(--v-hover)}
-.status-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px;min-width:0}
-.status-pill{display:inline-flex;align-items:center;gap:4px;padding:0 7px;border-radius:999px;font-size:10.5px;font-weight:680;line-height:1.65;white-space:nowrap}
-.status-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
-.status-pill.st-ok{color:var(--v-success);background:var(--v-success-soft)}
-.status-pill.st-error{color:var(--v-danger);background:var(--v-danger-soft)}
-.status-pill.st-warn{color:var(--v-warning);background:var(--v-warning-soft)}
-.cmd{font-size:10.5px;color:var(--v-muted);overflow-wrap:anywhere}
+.status-line{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:0;min-width:0}
+.status-pill{display:inline-flex;align-items:center;gap:4px;padding:0 5px;border-radius:3px;font-size:10px;font-weight:600;line-height:1.6;white-space:nowrap;border:1px solid var(--v-border);background:transparent;color:var(--v-muted)}
+.status-dot{width:6px;height:6px;border-radius:3px;background:var(--v-muted);flex:none}
+.status-pill.st-ok{color:var(--v-success)}
+.status-pill.st-ok .status-dot{background:var(--v-success)}
+.status-pill.st-error{color:var(--v-danger)}
+.status-pill.st-error .status-dot{background:var(--v-danger)}
+.status-pill.st-warn{color:var(--v-warning)}
+.status-pill.st-warn .status-dot{background:var(--v-warning)}
+.cmd{font-size:10px;color:var(--v-muted);overflow-wrap:anywhere}
 "##;
 
 const DEPS_JS: &str = r##"(function(){
@@ -951,7 +954,7 @@ document.addEventListener('click',(e)=>{
 
 fn retry_action(locale: &str) -> String {
     format!(
-        "<button type=\"button\" class=\"btn\" data-action=\"refresh\">{} {}</button>",
+        "<button type=\"button\" class=\"btn primary\" data-action=\"refresh\">{} {}</button>",
         icon("refresh"),
         html_escape(viewui::text(locale, "Retry", "重试"))
     )
@@ -991,9 +994,9 @@ fn push_forest_html(
         let self_collapsed = has_children && ctx.collapsed.contains(&key);
         let hidden_class = if ancestor_collapsed { " is-hidden" } else { "" };
         let rail_class = if depth > 0 { " has-rail" } else { "" };
-        let pad = 8 + depth * 16;
+        let pad = 6 + depth * 12;
         let style = if depth > 0 {
-            format!(" style=\"--pad:{pad}px;--rail:{}px\"", pad - 8)
+            format!(" style=\"--pad:{pad}px;--rail:{}px\"", pad - 6)
         } else {
             format!(" style=\"--pad:{pad}px\"")
         };
@@ -1076,10 +1079,14 @@ fn block_html(
         );
     }
     for platform in &meta.platforms {
+        let platform_icon = viewui::platform_icon(platform)
+            .map(icon)
+            .unwrap_or_default();
         let _ = write!(
             badges,
-            "<span class=\"chip tone-{}\">{}</span>",
+            "<span class=\"chip tone-{}\">{}{}</span>",
             platform_tone(platform),
+            platform_icon,
             html_escape(platform)
         );
     }
@@ -1690,7 +1697,13 @@ Module empty
         assert!(scope.contains("block tone-blue"));
         assert!(html.contains("badge tone-teal\">main</span>"));
         assert!(html.contains("badge tone-blue\">COMPILE</span>"));
-        assert!(html.contains("chip tone-blue\">jvm</span>"));
+        assert!(
+            html.contains(&format!(
+                "<span class=\"chip tone-blue\">{}jvm</span>",
+                icon("java")
+            )),
+            "jvm chip carries the java glyph"
+        );
         assert!(
             line_containing(&html, "data-toggle=\"scope:0:0\"").contains("aria-expanded=\"true\"")
         );
@@ -1855,6 +1868,40 @@ unparsed inside block
         assert!(
             row_of(&html, "dep:2").contains("data-parent=\"dep:1\""),
             "flat rows keep parent links for JS visibility"
+        );
+    }
+
+    #[test]
+    fn flat_style_has_no_pills_gradients_pink_or_oversized_radii() {
+        assert_eq!(platform_tone("ios"), "indigo");
+        assert_eq!(platform_tone("macosX64"), "indigo");
+        let html = build_page(&DepQuery::All, &sample_snapshot(), &HashSet::new(), "en");
+        assert!(!html.contains("linear-gradient"), "gradients are banned");
+        assert!(!html.contains("999px"), "pill radii are banned");
+        assert!(
+            !html.contains("border-radius:50%"),
+            "percent radii are banned"
+        );
+        assert!(!html.contains("tone-pink"), "pink is banned");
+        assert!(!html.contains("var(--tone-soft"), "no tinted soft blocks");
+        assert!(!html.contains("var(--tone-ink"), "no tinted soft ink");
+        assert!(!html.contains("inset"), "no inset highlight shadows");
+        assert!(
+            !html.contains("box-shadow:") || html.contains("box-shadow:0 1px 2px rgba(0,0,0,.10)")
+        );
+        for (i, _) in html.match_indices("border-radius:") {
+            let rest = &html[i + "border-radius:".len()..];
+            let value = rest.split([';', '}', ' ']).next().unwrap_or("");
+            let px = value
+                .strip_suffix("px")
+                .unwrap_or_else(|| panic!("non-px radius {value}"));
+            let n: u32 = px.parse().unwrap_or_else(|_| panic!("bad radius {value}"));
+            assert!(n <= 6, "radius {value} is too round");
+        }
+        // Error/cancel states keep semantic coloring on the left rule/icon.
+        assert!(
+            html.contains(".state-card.tone-error{border-left-color:var(--v-danger)}")
+                || html.contains("border-left-color:var(--v-danger)")
         );
     }
 
