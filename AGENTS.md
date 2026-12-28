@@ -68,3 +68,36 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 
 - The lead implementation session (the other half of the collaboration, alongside the patrol above) dispatches all code changes to subagents, runs the verification gates, and maintains `[agent]`/`internal-agent` PRs; it may auto-merge `internal-agent` PRs (CI green, numeric order) per maintainer standing grant of 2026-12-19. Full workflow: [docs/agents/lead-dev-workflow.md](docs/agents/lead-dev-workflow.md). Event monitoring: [scripts/watch-prs-issues.ps1](scripts/watch-prs-issues.ps1).
 - Thin entry: project skill `.agents/skills/kt-dev/SKILL.md` auto-triggers on 推进开发/继续批次.
+
+## MCP Tool Development
+
+- Registry reviews are static and adversarial: the registry maintainer audits
+  each `[[contributes.mcpTools]]` declaration against actual CLI behavior
+  (#1128 rejected `task` because publish tasks could be selected; #1145
+  rejected the blacklist because `:app:runJvm` still passed; #1147 approved
+  after the measured build/test allowlist). Never let a tool do more than its
+  static `description` promises.
+- The host confirmation dialog shows only the tool's static manifest
+  `description` (`call.confirm(&metadata.description, None)`); plugin MCP
+  handlers cannot open a dynamic per-call confirmation. Execution tools must
+  validate/reject unsafe parameters before starting the CLI. The `task`
+  allowlist (`compile*`/`test*`/`jar*`/`classes*`/`resolveDependencies*`/
+  `sourcesJar*`/`javadocJar*`/`provide*`/`install*`) may only change with
+  `kotlin show tasks` measurement evidence plus regression tests covering the
+  rejected names alone and in mixed lists.
+- Prefer read-only tools (`readOnly = true`, `destructive = false`: no
+  confirmation, callable in Restricted Mode). Any tool that executes commands
+  or writes must be `readOnly = false, destructive = true` (hidden in
+  Restricted Mode, host confirmation on every call, requires a trusted
+  project).
+- MCP clients get no extra permissions: tools run in the plugin's actor with
+  its own grants and a 5 s command budget raised to 60 s by `host::begin_task`
+  (50 ms cancellation grace); results are capped at 4 MiB. Tool names match
+  `[a-z0-9_]{1,40}` and `springeye_kotlin_toolchain__<name>` must fit 64
+  bytes; the schema must describe an object, at most 256 KiB, with no
+  network/filesystem `$ref`. MCP calls are not user commands/events, so
+  command/event-only APIs are unavailable.
+- Keep `plugin.toml` `[[contributes.mcpTools]]`, `mcp/*.schema.json`,
+  `src/mcp.rs` (`TOOL_NAMES`, dispatch, manifest/schema unit tests) and the
+  bilingual README in sync. Verify real CLI success paths, not only argument
+  validation.
