@@ -14,6 +14,7 @@
 - **查找依赖版本冲突**——新增命令 **Kotlin Toolchain: Find Dependency Conflicts**，离线检查配置文件中同一 Maven 库是否声明了不同版本，并列出各版本所在文件与行号。动态版本与内置 catalog 别名会被跳过。
 - **更多 Kotlin 语法离线检查**——插件自有的 `.kt` 语法诊断在未闭合块注释之外，新增未闭合字符串/字符字面量与括号不配对的错误提示。
 - **更多 MCP 工具**——新增六个面向 AI 代理的工具：只读的 `tasks`（列出任务名）、`outdated`（已保存的过期依赖结果，不联网）、`diagnostics`（离线校验配置文件）、`checks` 与 `commands`（列出可用检查与自定义命令），以及 `check`（运行 `kotlin check`，与 `build`/`test` 一样先确认）。
+- **工具窗与仪表盘新外观**——Kotlin Modules、Dependencies、Kotlin Show 工具窗和 Project Dashboard 换上了跟随 IDE 主题的彩色图标、徽章和卡片。模块操作（打开 `module.yaml`、依赖树、同步和 Show 报表）现在位于模块列表的行内操作菜单中。
 
 ## [0.1.13] - 2026-12-28
 
