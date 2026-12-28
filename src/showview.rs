@@ -703,44 +703,69 @@ fn tab_label(cmd: ShowCommand) -> &'static str {
     }
 }
 
-fn tab_color(cmd: ShowCommand) -> &'static str {
-    match cmd {
-        ShowCommand::Modules => "blue",
-        ShowCommand::Tasks => "amber",
-        ShowCommand::Dependencies => "purple",
-        ShowCommand::Settings => "cyan",
-        ShowCommand::Checks => "green",
-        ShowCommand::CustomCommands => "rose",
-    }
-}
-
-fn product_color(product: &str) -> &'static str {
-    if product.starts_with("jvm") {
-        "blue"
-    } else if product.starts_with("kmp") || product.starts_with("multiplatform") {
-        "purple"
-    } else if product.starts_with("android") {
-        "green"
-    } else if product.starts_with("js") || product.starts_with("wasm") {
-        "amber"
-    } else if product.starts_with("ios") || product.starts_with("macos") {
-        "cyan"
+/// 按 CLI `show modules` 的 product 列（如 `jvm/app`、`android/app`、
+/// `kmp/lib`、`ios/app`、`wasm-js/app`）归类产品类型。
+pub fn product_kind(product: &str) -> &'static str {
+    let p = product.to_lowercase();
+    if p.contains("android") {
+        "android"
+    } else if p.contains("ios") || p.contains("apple") || p.contains("macos") {
+        "apple"
+    } else if p.contains("kmp") || p.contains("kotlin") || p.contains("multiplatform") {
+        "kotlin"
+    } else if p.contains("jvm") || p.contains("java") {
+        "java"
+    } else if p.contains("wasm") || p.contains("js") || p.contains("web") {
+        "web"
+    } else if p.contains("lib") {
+        "library"
     } else {
-        "rose"
+        "cube"
     }
 }
 
-const IC_CUBE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 3.5 7v10L12 21.5 20.5 17V7L12 2.5Z"/><path d="M3.5 7 12 11.5 20.5 7"/><path d="M12 11.5V21.5"/></svg>"#;
-const IC_BOLT: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>"#;
-const IC_TREE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 7.2v9.6M8.2 5h3.3a3 3 0 0 1 3 3v1.8M8.2 19h3.3a3 3 0 0 0 3-3v-1.8"/></svg>"#;
-const IC_SLIDERS: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>"#;
-const IC_SHIELD: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 4 5.5v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10v-6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>"#;
-const IC_TERMINAL: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="m6.5 9 3.5 3-3.5 3M13 15h4.5"/></svg>"#;
-const IC_BRAND: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>"#;
-const IC_REFRESH: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>"#;
-const IC_WARN: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9.5v5M12 17.2v.3"/></svg>"#;
-const IC_CANCEL: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>"#;
-const IC_EMPTY: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>"#;
+fn product_color(kind: &str) -> &'static str {
+    match kind {
+        "android" => "green",
+        "apple" => "cyan",
+        "kotlin" => "purple",
+        "java" => "blue",
+        "web" => "amber",
+        "library" => "purple",
+        _ => "rose",
+    }
+}
+
+fn product_icon_svg(kind: &str) -> &'static str {
+    match kind {
+        "android" => IC_ANDROID,
+        "apple" => IC_APPLE,
+        "kotlin" => IC_KOTLIN,
+        "java" => IC_JAVA,
+        "web" => IC_WEB,
+        "library" => IC_LIBRARY,
+        _ => IC_CUBE,
+    }
+}
+
+const IC_CUBE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 3.5 7v10L12 21.5 20.5 17V7L12 2.5Z"/><path d="M3.5 7 12 11.5 20.5 7"/><path d="M12 11.5V21.5"/></svg>"#;
+const IC_BOLT: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>"#;
+const IC_TREE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 7.2v9.6M8.2 5h3.3a3 3 0 0 1 3 3v1.8M8.2 19h3.3a3 3 0 0 0 3-3v-1.8"/></svg>"#;
+const IC_SLIDERS: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>"#;
+const IC_SHIELD: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 4 5.5v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10v-6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>"#;
+const IC_TERMINAL: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="m6.5 9 3.5 3-3.5 3M13 15h4.5"/></svg>"#;
+const IC_BRAND: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>"#;
+const IC_REFRESH: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>"#;
+const IC_WARN: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9.5v5M12 17.2v.3"/></svg>"#;
+const IC_CANCEL: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>"#;
+const IC_EMPTY: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>"#;
+
+const IC_ANDROID: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13h16v5.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5V13Z"/><path d="M4 13a8 8 0 0 1 16 0"/><path d="m6.5 5.5 1.4 2M17.5 5.5l-1.4 2"/><circle cx="9" cy="10.5" r=".7"/><circle cx="15" cy="10.5" r=".7"/></svg>"#;
+const IC_APPLE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.6c0-2.2 1.8-3.3 1.9-3.4-1-1.5-2.6-1.7-3.2-1.7-1.4-.1-2.7.8-3.4.8-.7 0-1.8-.8-3-.8-1.5 0-2.9.9-3.7 2.3-1.6 2.7-.4 6.8 1.1 9 .8 1.1 1.6 2.3 2.8 2.2 1.1 0 1.5-.7 2.9-.7s1.7.7 2.9.7 2-1.1 2.7-2.2c.8-1.2 1.2-2.4 1.2-2.5-.1 0-2.2-.9-2.2-3.7Z"/><path d="M13.8 5.3c.6-.7 1-1.8.9-2.8-.9.1-2 .6-2.7 1.4-.6.6-1.1 1.7-.9 2.7 1 .1 2-.5 2.7-1.3Z"/></svg>"#;
+const IC_KOTLIN: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 8v8M16 8l-6 4 6 4"/></svg>"#;
+const IC_JAVA: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10h11v5.5a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V10Z"/><path d="M16 11h2.2a2 2 0 0 1 0 4H16"/><path d="M8 3.5c0 1 1 1.5 1 2.5M12 3c0 1 1 1.5 1 2.5"/></svg>"#;
+const IC_WEB: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.4 3.7 5.3 3.7 8.5s-1.3 6.1-3.7 8.5c-2.4-2.4-3.7-5.3-3.7-8.5s1.3-6.1 3.7-8.5Z"/></svg>"#;
+const IC_LIBRARY: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h3.5v16H5zM10.5 4h3.5v16h-3.5z"/><path d="m16.5 5 3.4 14.3"/></svg>"#;
 
 fn tab_icon_svg(cmd: ShowCommand) -> &'static str {
     match cmd {
@@ -755,16 +780,16 @@ fn tab_icon_svg(cmd: ShowCommand) -> &'static str {
 
 const SHOW_CSS: &str = r#"
 :root{
-  --blue:#2563eb; --purple:#7c3aed; --cyan:#0891b2; --amber:#d97706; --green:#16a34a; --rose:#e11d48;
-  --blue-bg:rgba(37,99,235,.12); --purple-bg:rgba(124,58,237,.12); --cyan-bg:rgba(8,145,178,.12);
-  --amber-bg:rgba(217,119,6,.13); --green-bg:rgba(22,163,74,.12); --rose-bg:rgba(225,29,72,.12);
-  --card-shadow:0 1px 2px rgba(15,23,42,.06),0 1px 3px rgba(15,23,42,.04);
+  --semantic-green:#16a34a; --semantic-amber:#d97706; --semantic-red:#dc2626;
+  --dot-blue:#2563eb; --dot-purple:#7c3aed; --dot-cyan:#0891b2; --dot-amber:#d97706; --dot-green:#16a34a; --dot-rose:#e11d48;
+  --hairline:rgba(127,127,127,.24); --hairline-soft:rgba(127,127,127,.14);
+  --tint-1:rgba(127,127,127,.055); --tint-2:rgba(127,127,127,.10);
 }
 [data-theme="dark"]{
-  --blue:#60a5fa; --purple:#a78bfa; --cyan:#22d3ee; --amber:#fbbf24; --green:#4ade80; --rose:#fb7185;
-  --blue-bg:rgba(96,165,250,.16); --purple-bg:rgba(167,139,250,.16); --cyan-bg:rgba(34,211,238,.14);
-  --amber-bg:rgba(251,191,36,.14); --green-bg:rgba(74,222,128,.14); --rose-bg:rgba(251,113,133,.14);
-  --card-shadow:0 1px 2px rgba(0,0,0,.35);
+  --semantic-green:#4ade80; --semantic-amber:#fbbf24; --semantic-red:#f87171;
+  --dot-blue:#60a5fa; --dot-purple:#a78bfa; --dot-cyan:#22d3ee; --dot-amber:#fbbf24; --dot-green:#4ade80; --dot-rose:#fb7185;
+  --hairline:rgba(255,255,255,.16); --hairline-soft:rgba(255,255,255,.09);
+  --tint-1:rgba(255,255,255,.04); --tint-2:rgba(255,255,255,.075);
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
@@ -772,175 +797,188 @@ body{
   background:var(--openidea-bg,#ffffff);
   color:var(--openidea-fg,#1f2328);
   font-family:var(--openidea-font-ui,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif);
-  font-size:var(--openidea-font-size,13px);
+  font-size:12.5px;
   line-height:1.45;
+  font-variant-numeric:tabular-nums;
 }
 .mono{font-family:var(--openidea-font-mono,ui-monospace,SFMono-Regular,Consolas,monospace)}
 .muted{color:var(--openidea-fg-muted,#6b7280)}
 .app{display:flex;flex-direction:column;height:100%;min-height:0}
+/* ---- header: 40px, neutral ── */
 .head{
-  display:flex;align-items:center;gap:10px;padding:10px 14px 8px;
-  border-bottom:1px solid var(--openidea-border,rgba(127,127,127,.22));
-  background:var(--openidea-bg,#ffffff);
+  display:flex;align-items:center;gap:8px;height:40px;padding:0 12px;flex:none;
+  border-bottom:1px solid var(--openidea-border,var(--hairline));background:transparent;
 }
-.brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.brand{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
 .logo{
-  display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:10px;
-  color:var(--openidea-accent,var(--blue));background:var(--blue-bg);
+  display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;
+  color:var(--openidea-accent,var(--dot-blue));background:var(--tint-2);
 }
-.titles{min-width:0}
-.title{font-size:14px;font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));letter-spacing:.1px}
+.logo svg{width:14px;height:14px}
+.titles{min-width:0;display:flex;align-items:baseline;gap:8px}
+.title{font-size:13.5px;font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
 .subtitle{font-size:11.5px;color:var(--openidea-fg-muted,#6b7280);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--openidea-font-mono,ui-monospace,monospace)}
-.head-actions{display:flex;align-items:center;gap:8px}
+.head-actions{display:flex;align-items:center;gap:6px;flex:none}
 .pill{
-  display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;
-  border:1px solid transparent;white-space:nowrap;
+  display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:600;
+  border:1px solid var(--openidea-border,var(--hairline));background:transparent;color:var(--openidea-fg-muted,#6b7280);white-space:nowrap;
 }
-.pill-ready{color:var(--green);background:var(--green-bg);border-color:rgba(22,163,74,.25)}
-.pill-loading{color:var(--blue);background:var(--blue-bg);border-color:rgba(37,99,235,.25)}
-.pill-failed{color:var(--rose);background:var(--rose-bg);border-color:rgba(225,29,72,.25)}
-.pill-cancelled{color:var(--amber);background:var(--amber-bg);border-color:rgba(217,119,6,.25)}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.pill-ready{color:var(--semantic-green)}
+.pill-loading{color:var(--openidea-accent,var(--dot-blue))}
+.pill-failed{color:var(--semantic-red)}
+.pill-cancelled{color:var(--semantic-amber)}
 .icon-btn{
-  display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;
-  border:1px solid var(--openidea-border,rgba(127,127,127,.25));background:transparent;color:var(--openidea-fg,#1f2328);
-  cursor:pointer;transition:background .12s ease,border-color .12s ease;
+  display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:5px;
+  border:1px solid var(--openidea-border,var(--hairline));background:transparent;color:var(--openidea-fg-muted,#6b7280);
+  cursor:pointer;transition:background .12s ease,color .12s ease;
 }
-.icon-btn:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.12))}
+.icon-btn svg{width:14px;height:14px}
+.icon-btn:hover{background:var(--openidea-bg-hover,var(--tint-2));color:var(--openidea-fg,#1f2328)}
 .icon-btn:focus-visible,.tab:focus-visible,.btn:focus-visible,.module-row:focus-visible{
-  outline:2px solid var(--openidea-focus-ring,var(--blue));outline-offset:1px;
+  outline:2px solid var(--openidea-focus-ring,var(--openidea-accent,var(--dot-blue)));outline-offset:-2px;
 }
+/* ---- flat editor-style tab strip: single accent underline, monochrome icons ---- */
 .tabs{
-  display:flex;gap:6px;padding:8px 14px;overflow-x:auto;scrollbar-width:thin;
-  border-bottom:1px solid var(--openidea-border,rgba(127,127,127,.22));
-  background:var(--openidea-bg,#ffffff);flex-wrap:wrap;
+  display:flex;flex-wrap:nowrap;gap:2px;padding:0 10px;height:33px;flex:none;
+  overflow-x:auto;scrollbar-width:none;scroll-snap-type:x proximity;
+  background:transparent;border:0;border-bottom:1px solid var(--openidea-border,var(--hairline));border-radius:0;box-shadow:none;
 }
+.tabs::-webkit-scrollbar{display:none}
 .tab{
-  display:inline-flex;align-items:center;gap:6px;padding:5px 11px 5px 8px;border-radius:999px;
-  border:1px solid transparent;background:transparent;color:var(--openidea-fg-muted,#6b7280);
-  font:inherit;font-size:12.5px;font-weight:550;cursor:pointer;white-space:nowrap;
-  transition:background .12s ease,color .12s ease,border-color .12s ease;
+  flex:0 0 auto;scroll-snap-align:start;
+  display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;
+  border:0;border-radius:4px 4px 0 0;background:transparent;
+  color:var(--openidea-fg-muted,#6b7280);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;
+  transition:background .12s ease,color .12s ease;
 }
-.tab .tab-ic{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:7px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280)}
-.tab:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.1));color:var(--openidea-fg,#1f2328)}
+.tab .tab-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;background:transparent;color:inherit;opacity:.9}
+.tab .tab-ic svg{width:15px;height:15px;stroke-width:1.5}
+.tab:hover{background:var(--openidea-bg-hover,var(--tint-1));color:var(--openidea-fg,#1f2328)}
 .tab.active{
-  background:var(--openidea-bg-selected,rgba(37,99,235,.12));color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));
-  border-color:var(--openidea-border,rgba(127,127,127,.25));box-shadow:inset 0 -2px 0 var(--tab-color,var(--blue));
+  background:transparent;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));font-weight:600;
+  box-shadow:inset 0 -2px 0 var(--openidea-accent,var(--dot-blue));
 }
-.tab.active .tab-ic{background:var(--tab-bg,var(--blue-bg));color:var(--tab-color,var(--blue))}
-.tab[data-tab="modules"]{--tab-color:var(--blue);--tab-bg:var(--blue-bg)}
-.tab[data-tab="tasks"]{--tab-color:var(--amber);--tab-bg:var(--amber-bg)}
-.tab[data-tab="dependencies"]{--tab-color:var(--purple);--tab-bg:var(--purple-bg)}
-.tab[data-tab="settings"]{--tab-color:var(--cyan);--tab-bg:var(--cyan-bg)}
-.tab[data-tab="checks"]{--tab-color:var(--green);--tab-bg:var(--green-bg)}
-.tab[data-tab="commands"]{--tab-color:var(--rose);--tab-bg:var(--rose-bg)}
-.content{flex:1;min-height:0;overflow:auto;padding:12px 14px 18px}
-.content::-webkit-scrollbar,.tabs::-webkit-scrollbar{width:10px;height:10px}
-.content::-webkit-scrollbar-thumb,.tabs::-webkit-scrollbar-thumb{background:var(--openidea-border,rgba(127,127,127,.35));border-radius:999px;border:2px solid transparent;background-clip:content-box}
+.tab.active .tab-ic{opacity:1;color:var(--openidea-accent,var(--dot-blue))}
+.tab[data-tab="modules"],.tab[data-tab="tasks"],.tab[data-tab="dependencies"],
+.tab[data-tab="settings"],.tab[data-tab="checks"],.tab[data-tab="commands"]{--tab-color:var(--openidea-accent,var(--dot-blue))}
+/* ---- content ---- */
+.content{flex:1;min-height:0;overflow:auto;padding:10px 12px 14px}
+.content::-webkit-scrollbar{width:10px;height:10px}
+.content::-webkit-scrollbar-thumb{background:var(--openidea-border,var(--hairline));border-radius:4px;border:2px solid transparent;background-clip:content-box}
 .card{
   background:var(--openidea-bg-elevated,var(--openidea-bg,#ffffff));
-  border:1px solid var(--openidea-border,rgba(127,127,127,.22));
-  border-radius:11px;box-shadow:var(--card-shadow);
+  border:1px solid var(--openidea-border,var(--hairline));border-radius:6px;box-shadow:none;
 }
-.list{display:flex;flex-direction:column;gap:8px}
-.row{display:flex;align-items:center;gap:10px;padding:9px 12px;min-width:0}
-.row:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.08))}
-.module-row{cursor:pointer;border-radius:11px}
-.ic{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9px;flex:none}
-.ic-blue{color:var(--blue);background:var(--blue-bg)}
-.ic-purple{color:var(--purple);background:var(--purple-bg)}
-.ic-cyan{color:var(--cyan);background:var(--cyan-bg)}
-.ic-amber{color:var(--amber);background:var(--amber-bg)}
-.ic-green{color:var(--green);background:var(--green-bg)}
-.ic-rose{color:var(--rose);background:var(--rose-bg)}
-.name{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));word-break:break-word}
+.list{display:flex;flex-direction:column;gap:4px}
+.row{display:flex;align-items:center;gap:8px;min-height:30px;padding:5px 8px;min-width:0}
+.row:hover{background:var(--openidea-bg-hover,var(--tint-1))}
+.module-row{cursor:pointer;border-radius:6px}
+/* monochrome line icons (inherit muted text color; no colored bubbles) */
+.ic{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;flex:none;color:var(--openidea-fg-muted,#6b7280);background:transparent}
+.ic svg{width:16px;height:16px;stroke-width:1.5}
+.module-row:hover .ic,.check-row .ic,.cmd-row .ic{color:var(--openidea-fg,#1f2328)}
+.ic-blue,.ic-purple,.ic-cyan,.ic-amber,.ic-green,.ic-rose{color:var(--openidea-fg-muted,#6b7280);background:transparent}
+.name{font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));word-break:break-word}
+/* neutral tags with a 6px semantic dot (no candy-colored badges) */
 .badge{
-  display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;
-  white-space:nowrap;
+  display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 6px;border-radius:4px;font-size:11px;font-weight:550;
+  white-space:nowrap;letter-spacing:.01em;color:var(--openidea-fg-muted,#6b7280);
+  background:var(--tint-1);border:1px solid var(--openidea-border,var(--hairline-soft));
 }
-.badge-blue{color:var(--blue);background:var(--blue-bg)}
-.badge-purple{color:var(--purple);background:var(--purple-bg)}
-.badge-cyan{color:var(--cyan);background:var(--cyan-bg)}
-.badge-amber{color:var(--amber);background:var(--amber-bg)}
-.badge-green{color:var(--green);background:var(--green-bg)}
-.badge-rose{color:var(--rose);background:var(--rose-bg)}
-.desc{flex:1;min-width:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--dot,var(--openidea-fg-muted));flex:none}
+.badge-blue{--dot:var(--dot-blue)}
+.badge-purple{--dot:var(--dot-purple)}
+.badge-cyan{--dot:var(--dot-cyan)}
+.badge-amber{--dot:var(--dot-amber)}
+.badge-green{--dot:var(--dot-green)}
+.badge-rose{--dot:var(--dot-rose)}
+.desc{flex:1;min-width:0;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--openidea-fg-muted,#6b7280)}
 .open-btn{
-  margin-left:auto;flex:none;font-size:11.5px;font-weight:600;color:var(--blue);
-  padding:2px 8px;border-radius:7px;background:var(--blue-bg);opacity:.85;
+  margin-left:auto;flex:none;font-size:11px;font-weight:600;color:var(--openidea-fg-muted,#6b7280);
+  padding:2px 6px;border-radius:4px;border:1px solid var(--openidea-border,var(--hairline));background:transparent;
 }
-.module-row:hover .open-btn{opacity:1}
-.dot{width:8px;height:8px;border-radius:50%;flex:none}
-.dot-amber{background:var(--amber)}
-.chips{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-start;min-width:0}
-.chip{padding:1px 7px;border-radius:7px;font-size:11px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280);max-width:100%;overflow-wrap:anywhere;word-break:break-word}
-.task-row{display:block;padding:9px 12px}
-.task-head{display:flex;align-items:flex-start;gap:9px;min-width:0}
-.task-name{flex:1;min-width:0;font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));overflow-wrap:anywhere;word-break:break-word}
-.task-deps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;justify-content:flex-start;margin-top:6px;padding-left:17px;min-width:0}
-.task-none{font-size:12px}
-.chip-amber{color:var(--amber);background:var(--amber-bg)}
-.empty,.panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:28px 16px;text-align:center}
-.empty-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
-.panel{flex-direction:row;align-items:flex-start;text-align:left;gap:12px;border-radius:11px;padding:14px 16px;border:1px solid transparent}
-.panel-error{background:var(--rose-bg);border-color:rgba(225,29,72,.3)}
-.panel-error .panel-ic{color:var(--rose)}
-.panel-cancel{background:var(--amber-bg);border-color:rgba(217,119,6,.3)}
-.panel-cancel .panel-ic{color:var(--amber)}
-.panel-ic{display:inline-flex;flex:none;padding-top:2px}
-.panel-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
-.panel-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
-.panel-detail{font-size:12px;word-break:break-word;color:var(--openidea-fg,#1f2328)}
-.panel-lines{margin:0;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.08);font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
-.panel-actions{display:flex;gap:8px}
+.module-row:hover .open-btn{color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));border-color:var(--openidea-fg-muted,#6b7280)}
+.dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--openidea-fg-muted,#6b7280)}
+.dot-amber{background:var(--openidea-fg-muted,#6b7280)}
+.chips{display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-start;min-width:0}
+.chip{
+  padding:1px 6px;border-radius:4px;font-size:11px;color:var(--openidea-fg-muted,#6b7280);
+  background:var(--tint-1);border:1px solid var(--openidea-border,var(--hairline-soft));
+  max-width:100%;overflow-wrap:anywhere;word-break:break-word;
+}
+.chip-amber{color:var(--openidea-fg-muted,#6b7280);background:var(--tint-1)}
+.task-row{display:block;padding:7px 9px;border-radius:6px}
+.task-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.task-name{flex:1;min-width:0;font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));overflow-wrap:anywhere;word-break:break-word}
+.task-deps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-start;margin-top:5px;padding-left:14px;min-width:0}
+.task-none{font-size:11.5px}
+/* ---- empty / error / loading ---- */
+.empty,.panel{display:flex;align-items:flex-start;gap:10px;padding:12px;border-radius:6px}
+.empty{flex-direction:column;align-items:center;text-align:center;gap:6px;padding:22px 14px;border:1px dashed var(--openidea-border,var(--hairline))}
+.empty-title{font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.panel{flex-direction:row;border:1px solid var(--openidea-border,var(--hairline));box-shadow:none;background:var(--tint-1)}
+.panel-error{background:color-mix(in srgb,var(--semantic-red) 7%,transparent);border-color:var(--hairline);border-left:2px solid var(--semantic-red)}
+.panel-error .panel-ic{color:var(--semantic-red)}
+.panel-cancel{background:color-mix(in srgb,var(--semantic-amber) 7%,transparent);border-color:var(--hairline);border-left:2px solid var(--semantic-amber)}
+.panel-cancel .panel-ic{color:var(--semantic-amber)}
+.panel-ic{display:inline-flex;flex:none;padding-top:1px}
+.panel-ic svg{width:16px;height:16px}
+.panel-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+.panel-title{font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.panel-detail{font-size:11.5px;word-break:break-word}
+.panel-lines{margin:0;padding:6px 8px;border-radius:4px;background:var(--tint-1);border:1px solid var(--openidea-border,var(--hairline-soft));font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto}
+.panel-actions{display:flex;gap:6px;margin-top:2px}
 .btn{
-  display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:8px;border:1px solid var(--openidea-border,rgba(127,127,127,.3));
-  background:var(--openidea-bg-elevated,var(--openidea-bg,#fff));color:var(--openidea-fg,#1f2328);font:inherit;font-size:12px;font-weight:600;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border-radius:5px;
+  border:1px solid var(--openidea-border,var(--hairline));background:transparent;color:var(--openidea-fg,#1f2328);
+  font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;
 }
-.btn-primary{background:var(--openidea-accent,var(--blue));border-color:transparent;color:#fff}
-.btn:hover{filter:brightness(1.05)}
-.loading-panel{display:flex;flex-direction:column;align-items:center;gap:10px;padding:26px 16px}
-.loading-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.btn-primary{background:var(--openidea-accent,var(--dot-blue));border-color:var(--openidea-accent,var(--dot-blue));color:#fff}
+.btn:hover{filter:brightness(1.06)}
+.loading-panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 14px}
+.loading-title{font-weight:600;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
 .spinner{
-  width:26px;height:26px;border-radius:50%;border:3px solid var(--blue-bg);border-top-color:var(--blue);
+  width:18px;height:18px;border-radius:50%;border:2px solid var(--tint-2);border-top-color:var(--openidea-accent,var(--dot-blue));
   animation:spin .9s linear infinite;
 }
 @keyframes spin{to{transform:rotate(360deg)}}
-.skeleton{width:min(420px,80%);display:flex;flex-direction:column;gap:8px;margin-top:6px}
-.sk-row{height:12px;border-radius:6px;background:linear-gradient(90deg,rgba(127,127,127,.12),rgba(127,127,127,.22),rgba(127,127,127,.12));background-size:200% 100%;animation:shimmer 1.4s ease-in-out infinite}
+.skeleton{width:min(380px,80%);display:flex;flex-direction:column;gap:6px;margin-top:4px}
+.sk-row{height:9px;border-radius:4px;background:var(--tint-2);animation:pulse 1.3s ease-in-out infinite}
 .sk-row.short{width:62%}
-@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
 @media (prefers-reduced-motion: reduce){
   .spinner,.sk-row{animation:none}
   .tab,.icon-btn{transition:none}
 }
-details.dep-module,details.settings-module,details.messages{padding:0;overflow:hidden;margin-bottom:8px}
+/* ---- details / dependencies / settings ---- */
+details.dep-module,details.settings-module,details.messages{padding:0;overflow:hidden;margin-bottom:6px}
 details>summary{
-  list-style:none;cursor:pointer;display:flex;align-items:center;gap:9px;padding:9px 12px;
+  list-style:none;cursor:pointer;display:flex;align-items:center;gap:7px;min-height:30px;padding:5px 9px;
 }
 details>summary::-webkit-details-marker{display:none}
-details>summary:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.08))}
-details>summary::after{content:"▾";margin-left:auto;color:var(--openidea-fg-muted,#6b7280);font-size:11px;transition:transform .12s ease}
+details>summary:hover{background:var(--openidea-bg-hover,var(--tint-1))}
+details>summary::after{content:"▾";margin-left:auto;color:var(--openidea-fg-muted,#6b7280);font-size:10px;transition:transform .12s ease}
 details:not([open])>summary::after{transform:rotate(-90deg)}
-.dep-block{padding:4px 12px 10px;border-top:1px solid var(--openidea-border,rgba(127,127,127,.16))}
-.block-head{display:flex;flex-wrap:wrap;gap:6px;padding:6px 0}
-.empty-inline{font-size:12px;padding:2px 0 4px}
-.dep-tree{list-style:none;margin:0;padding-left:14px;border-left:1px solid var(--openidea-border,rgba(127,127,127,.28))}
-.content>.dep-module>details>summary,.dep-tree-root{margin:0}
-ul.dep-tree ul{list-style:none;margin:0;padding-left:14px;border-left:1px solid var(--openidea-border,rgba(127,127,127,.22))}
+.dep-block{padding:3px 9px 8px;border-top:1px solid var(--openidea-border,var(--hairline-soft))}
+.block-head{display:flex;flex-wrap:wrap;gap:4px;padding:5px 0}
+.empty-inline{font-size:11.5px;padding:2px 0 3px}
+.dep-tree{list-style:none;margin:0;padding-left:12px;border-left:1px solid var(--openidea-border,var(--hairline-soft))}
+ul.dep-tree ul{list-style:none;margin:0;padding-left:12px;border-left:1px solid var(--openidea-border,var(--hairline-soft))}
 .dep-tree li{padding:1px 0}
-.dep-node{display:inline-block;padding:1px 4px;border-radius:6px;font-size:12px;word-break:break-all}
-.dep-node:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.1))}
-.dep-module-ref{color:var(--purple);font-weight:600}
+.dep-node{display:inline-block;padding:0 3px;border-radius:4px;font-size:11.5px;word-break:break-all;color:var(--openidea-fg,#1f2328)}
+.dep-node:hover{background:var(--openidea-bg-hover,var(--tint-1))}
+.dep-module-ref{color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));font-weight:600}
 .raw-line{font-size:11.5px;color:var(--openidea-fg-muted,#6b7280);padding:1px 0;word-break:break-word}
-.settings-group{padding:2px 12px 10px;border-top:1px solid var(--openidea-border,rgba(127,127,127,.16))}
-.group-title{font-size:11.5px;font-weight:650;color:var(--cyan);padding:6px 0 4px}
+.settings-group{padding:2px 9px 8px;border-top:1px solid var(--openidea-border,var(--hairline-soft))}
+.group-title{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--openidea-fg-muted,#6b7280);padding:6px 0 4px}
 pre.yaml{
-  margin:0;padding:8px 10px;border-radius:9px;background:rgba(127,127,127,.07);
-  font-size:11.5px;line-height:1.5;overflow:auto;max-height:340px;white-space:pre;
+  margin:0;padding:6px 8px;border-radius:4px;background:var(--tint-1);border:1px solid var(--openidea-border,var(--hairline-soft));
+  font-size:11.5px;line-height:1.5;overflow:auto;max-height:320px;white-space:pre;
 }
-.y-key{color:var(--blue)}
+.y-key{color:var(--openidea-accent,var(--dot-blue))}
 .y-val{color:var(--openidea-fg,#1f2328)}
-.y-comment{color:var(--openidea-fg-muted,#6b7280);font-style:italic}
+.y-comment{color:var(--openidea-fg-muted,#6b7280)}
 "#;
 
 const SHOW_JS: &str = r#"
@@ -1017,9 +1055,7 @@ fn page_html(
         s.push_str(tab_key(cmd));
         s.push_str("\" aria-selected=\"");
         s.push_str(if active { "true" } else { "false" });
-        s.push_str("\"><span class=\"tab-ic ic-");
-        s.push_str(tab_color(cmd));
-        s.push_str("\">");
+        s.push_str("\"><span class=\"tab-ic\">");
         s.push_str(tab_icon_svg(cmd));
         s.push_str("</span><span>");
         s.push_str(tab_label(cmd));
@@ -1111,9 +1147,11 @@ fn modules_html(stdout: &str) -> String {
         let desc = rest.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
         let esc_name = escape_html(&name);
         let esc_product = escape_html(&product);
-        let color = product_color(&product);
+        let kind = product_kind(&product);
+        let color = product_color(kind);
+        let icon = product_icon_svg(kind);
         s.push_str(&format!(
-            "<div class=\"row card module-row\" data-open-module=\"{esc_name}\" role=\"button\" tabindex=\"0\" title=\"Open module.yaml\"><span class=\"ic ic-{color}\">{IC_CUBE}</span><span class=\"name mono\">{esc_name}</span>"
+            "<div class=\"row card module-row\" data-open-module=\"{esc_name}\" role=\"button\" tabindex=\"0\" title=\"Open module.yaml\"><span class=\"ic ic-{color} ic-product-{kind}\" data-icon=\"{kind}\">{icon}</span><span class=\"name mono\">{esc_name}</span>"
         ));
         if !product.is_empty() {
             s.push_str(&format!(
@@ -1687,7 +1725,7 @@ settings@jvm:
         assert!(html.contains("task-head"));
         assert!(html.contains("name mono task-name"));
         assert!(html.contains("task-deps"));
-        assert!(html.contains(".task-deps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;justify-content:flex-start"));
+        assert!(html.contains(".task-deps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-start"));
         assert!(!html.contains(".chips{display:flex;flex-wrap:wrap;gap:5px;margin-left:auto"));
         // 长内容不溢出：任务名与单个 chip 允许内部折行。
         assert!(html.contains("overflow-wrap:anywhere"));
@@ -1795,9 +1833,16 @@ settings@jvm:
         assert!(html.contains("kotlin show modules"));
         assert!(html.contains("data-theme=\"dark\""));
         assert!(html.contains("prefers-reduced-motion"));
-        // 六个不同色系的页签图标容器。
+        // 扁平编辑器式标签条：单行不换行、无底轨卡片、激活态单一主强调色
+        // 2px 下划线、图标单色（继承文字色，无彩色图标块）。
+        assert!(!html.contains("tabs-wrap"));
+        assert!(html.contains(".tabs{"));
+        assert!(html.contains("flex-wrap:nowrap"));
+        assert!(html.contains("border-bottom:1px solid var(--openidea-border,var(--hairline))"));
+        assert!(html.contains("box-shadow:inset 0 -2px 0 var(--openidea-accent,var(--dot-blue))"));
+        assert!(html.contains(".tab .tab-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;background:transparent;color:inherit"));
         for color in ["blue", "amber", "purple", "cyan", "green", "rose"] {
-            assert!(html.contains(&format!("tab-ic ic-{color}")), "{color}");
+            assert!(!html.contains(&format!("tab-ic ic-{color}")), "{color}");
         }
         let failed = ShowSnapshot {
             query: ShowCommand::Dependencies,
@@ -2643,5 +2688,95 @@ settings@jvm:
         )
         .unwrap();
         assert_eq!(mock.opened_locations().len(), 1);
+    }
+    #[test]
+    fn modules_report_picks_product_icon_per_kind() {
+        // 0.15.0 盒表列：Name / Type（product）/ Short description。
+        let stdout = "\
+│ Name   │ Type            │ Short description │
+│ app    │ jvm/app         │ java app          │
+│ shared │ kmp/lib         │ kmp lib           │
+│ and    │ android/app     │ android app       │
+│ ios    │ ios/app         │ apple app         │
+│ web    │ wasm-js/app     │ web app           │
+│ util   │ something/lib   │ plain lib         │
+│ misc   │ mystery/product │ unknown product   │
+";
+        let html = render_html(
+            ShowCommand::Modules,
+            &snapshot(ShowCommand::Modules, stdout),
+        );
+        for (kind, product) in [
+            ("java", "jvm/app"),
+            ("kotlin", "kmp/lib"),
+            ("android", "android/app"),
+            ("apple", "ios/app"),
+            ("web", "wasm-js/app"),
+            ("library", "something/lib"),
+            ("cube", "mystery/product"),
+        ] {
+            assert!(
+                html.contains(&format!("ic-product-{kind}\" data-icon=\"{kind}\"")),
+                "{product} should use {kind}"
+            );
+            assert!(html.contains(product), "product badge text kept");
+        }
+        // 各品牌图标是不同的单色线稿 SVG。
+        assert!(html.contains("M4 13h16"));
+        assert!(html.contains("stroke-width=\"1.5\""));
+        // product 徽章仍是中性细边小标签 + 6px 语义小色点（无彩色底块）。
+        assert!(
+            html.contains(".badge::before{content:\"\";width:6px;height:6px;border-radius:50%")
+        );
+        assert!(html.contains(".badge-blue{--dot:var(--dot-blue)}"));
+    }
+
+    #[test]
+    fn flat_restrained_style_has_no_candy_radius_gradient_or_shadow() {
+        let html = render_html(
+            ShowCommand::Modules,
+            &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
+        );
+        let css = &html[html.find("<style>").unwrap()..html.find("</style>").unwrap()];
+        // 无胶囊、无渐变、无浮起阴影、无大圆角。
+        assert!(!css.contains("border-radius:999px"));
+        assert!(!css.contains("linear-gradient"));
+        assert!(!css.contains("radial-gradient"));
+        assert!(!css.contains("box-shadow:0 "));
+        assert!(css.contains("box-shadow:none"));
+        // 所有圆角 ≤ 6px（50% 只用于 6px 小圆点/加载 spinner）。
+        let mut rest = css;
+        while let Some(i) = rest.find("border-radius:") {
+            let after = &rest[i + "border-radius:".len()..];
+            let val: String = after
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_digit() || *c == '.' || *c == 'p' || *c == 'x' || *c == '%'
+                })
+                .collect();
+            if val.ends_with("px") {
+                let n: f32 = val[..val.len() - 2].parse().unwrap();
+                assert!(n <= 6.0, "border-radius {val} must be <= 6px");
+            } else {
+                assert!(
+                    val == "0" || val == "50%",
+                    "only 0/50% dots/spinner allowed, got {val}"
+                );
+            }
+            rest = &after[val.len()..];
+        }
+        // 单一主强调色：激活下划线/加载 spinner/主按钮/聚焦环只走 accent 变量。
+        assert!(css.contains("--openidea-accent,var(--dot-blue)"));
+        // 语义色只用于状态 pill 与错误/取消面板。
+        assert!(css.contains(".pill-ready{color:var(--semantic-green)}"));
+        assert!(css.contains(".pill-failed{color:var(--semantic-red)}"));
+        assert!(css.contains(".panel-error{background:color-mix(in srgb,var(--semantic-red) 7%,transparent);border-color:var(--hairline);border-left:2px solid var(--semantic-red)}"));
+        assert!(css.contains(".ic{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;flex:none;color:var(--openidea-fg-muted,#6b7280);background:transparent}"));
+        // 图标颜色不再各自上色（ic-blue 等一律中性）。
+        assert!(css.contains(".ic-blue,.ic-purple,.ic-cyan,.ic-amber,.ic-green,.ic-rose{color:var(--openidea-fg-muted,#6b7280);background:transparent}"));
+        // tabs 单行横向滚动、无 track/pill 圆角胶囊。
+        assert!(css.contains(".tabs{"));
+        assert!(!css.contains("scrollbar-width:thin") || css.contains("scrollbar-width:none"));
+        assert!(css.contains("scrollbar-width:none"));
     }
 }
