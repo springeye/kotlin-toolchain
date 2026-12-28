@@ -851,7 +851,7 @@ pub fn find_module_yaml(
     }
 }
 
-fn module_id_of(module_dir: &str) -> String {
+pub fn module_id_of(module_dir: &str) -> String {
     module_dir
         .rsplit('/')
         .next()
@@ -860,7 +860,7 @@ fn module_id_of(module_dir: &str) -> String {
         .to_string()
 }
 
-fn format_merge_report(report: &MergeReport) -> String {
+pub fn format_merge_report(report: &MergeReport) -> String {
     let mut parts = Vec::new();
     if !report.settings_added.is_empty() {
         parts.push(format!(
@@ -879,6 +879,80 @@ fn format_merge_report(report: &MergeReport) -> String {
     }
     parts.join("；")
 }
+
+/// Shared write core of the skeleton flow: merge the template's missing
+/// settings/deps into the module.yaml (when the plan carries one), write the
+/// planned files without ever overwriting existing ones, and collect the
+/// report. Used by `kt-generate-module-skeleton` and `kt-new-module`.
+/// Returns `(added, skipped, merged_yaml_text, notes, merge_report)`.
+pub fn write_skeleton_plan(
+    project: &host::Project,
+    module_dir: &str,
+    yaml_path: &str,
+    yaml_text: &str,
+    plan: &Plan,
+) -> Result<SkeletonWriteReport, Error> {
+    let mut merge_report = MergeReport::default();
+    let mut merged_text: Option<String> = None;
+    if let Some(template_yaml) = &plan.module_template_yaml {
+        match merge_module_yaml(yaml_text, template_yaml) {
+            Ok((new_text, report)) => {
+                if new_text != yaml_text {
+                    merged_text = Some(new_text);
+                }
+                merge_report = report;
+            }
+            Err(e) => merge_report.skipped.push(e),
+        }
+    }
+
+    let mut added: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    if plan.dirs_only {
+        for dir in ["src", "test"] {
+            let dir_path = format!("{module_dir}/{dir}");
+            if project.exists(&dir_path).unwrap_or(false) {
+                skipped.push(format!("{dir}/"));
+            } else {
+                let target = format!("{dir}/.gitkeep");
+                let full = format!("{module_dir}/{target}");
+                project.write_file(&full, "")?;
+                added.push(target);
+            }
+        }
+        notes.push("SDK 无空目录操作，用 .gitkeep 占位创建 src/ 与 test/".into());
+    }
+    for file in &plan.files {
+        let full = format!("{module_dir}/{}", file.target);
+        if project.exists(&full).unwrap_or(false) {
+            skipped.push(file.target.clone());
+        } else {
+            project.write_file(&full, &file.content)?;
+            added.push(file.target.clone());
+        }
+    }
+    if let Some(text) = &merged_text {
+        project.write_file(yaml_path, text)?;
+    }
+    if !plan.unsupported_platforms.is_empty() {
+        notes.push(format!(
+            "模板无 actual 正文的平台（未生成）：{}",
+            plan.unsupported_platforms.join(", ")
+        ));
+    }
+    Ok((added, skipped, merged_text, notes, merge_report))
+}
+
+/// Report of [`write_skeleton_plan`]:
+/// `(added, skipped, merged_yaml_text, notes, merge_report)`.
+pub type SkeletonWriteReport = (
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+    Vec<String>,
+    MergeReport,
+);
 
 pub fn generate_skeleton_command(
     ctx: &Invocation,
@@ -933,55 +1007,8 @@ pub fn generate_skeleton_command(
         }
     };
 
-    let mut merge_report = MergeReport::default();
-    let mut merged_text: Option<String> = None;
-    if let Some(template_yaml) = &plan.module_template_yaml {
-        match merge_module_yaml(&yaml_text, template_yaml) {
-            Ok((new_text, report)) => {
-                if new_text != yaml_text {
-                    merged_text = Some(new_text);
-                }
-                merge_report = report;
-            }
-            Err(e) => merge_report.skipped.push(e),
-        }
-    }
-
-    let mut added: Vec<String> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    if plan.dirs_only {
-        for dir in ["src", "test"] {
-            let dir_path = format!("{module_dir}/{dir}");
-            if project.exists(&dir_path).unwrap_or(false) {
-                skipped.push(format!("{dir}/"));
-            } else {
-                let target = format!("{dir}/.gitkeep");
-                let full = format!("{module_dir}/{target}");
-                project.write_file(&full, "")?;
-                added.push(target);
-            }
-        }
-        notes.push("SDK 无空目录操作，用 .gitkeep 占位创建 src/ 与 test/".into());
-    }
-    for file in &plan.files {
-        let full = format!("{module_dir}/{}", file.target);
-        if project.exists(&full).unwrap_or(false) {
-            skipped.push(file.target.clone());
-        } else {
-            project.write_file(&full, &file.content)?;
-            added.push(file.target.clone());
-        }
-    }
-    if let Some(text) = &merged_text {
-        project.write_file(&yaml_path, text)?;
-    }
-    if !plan.unsupported_platforms.is_empty() {
-        notes.push(format!(
-            "模板无 actual 正文的平台（未生成）：{}",
-            plan.unsupported_platforms.join(", ")
-        ));
-    }
+    let (added, skipped, _merged_text, notes, merge_report) =
+        write_skeleton_plan(&project, &module_dir, &yaml_path, &yaml_text, &plan)?;
     let added_desc = if added.is_empty() {
         "（无）".to_string()
     } else {
