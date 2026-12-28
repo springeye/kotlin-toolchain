@@ -179,12 +179,27 @@ fn product_tone(product: &Option<ProductKind>) -> &'static str {
     }
 }
 
-/// 产品图标：库类产品用 library 图标，其余用 module 图标。
+/// 产品图标：按技术/平台语义选择单色线稿品牌图标（KMP 保持 kotlin 图标，
+/// 平台信息由 chips 表达），其余回退 library / module。
 fn product_icon(product: &Option<ProductKind>) -> &'static str {
     match product {
-        Some(ProductKind::JvmLib | ProductKind::Kmp) => "library",
-        Some(ProductKind::Other(ty)) if ty.to_ascii_lowercase().contains("lib") => "library",
-        _ => "module",
+        Some(ProductKind::JvmApp | ProductKind::JvmLib) => "java",
+        Some(ProductKind::Kmp) => "kotlin",
+        Some(ProductKind::Other(ty)) => {
+            let ty = ty.to_ascii_lowercase();
+            if ty.contains("android") {
+                "android"
+            } else if ty.contains("ios") {
+                "apple"
+            } else if ty.contains("wasm") || ty.contains("js") || ty.contains("web") {
+                "web"
+            } else if ty.contains("lib") {
+                "library"
+            } else {
+                "module"
+            }
+        }
+        None => "module",
     }
 }
 
@@ -354,43 +369,47 @@ pub fn render_view(ctx: &Invocation) -> View {
 // ---- 页面构造 ----
 
 const MODULES_CSS: &str = r##"
-.scroll.modules{padding:10px 12px 20px}
-.group{margin:0 0 14px}
+.scroll.modules{padding:8px 10px 14px}
+.group{margin:0 0 12px}
 .group:last-child{margin-bottom:0}
-.group-head{display:flex;align-items:center;gap:6px;margin:2px 2px 6px;color:var(--v-muted)}
-.group-head h2{margin:0;font-size:10.5px;font-weight:680;letter-spacing:.5px;text-transform:uppercase}
-.group-ic{display:inline-flex;color:var(--tone-color,var(--v-muted))}
-.group-ic .ic{width:13px;height:13px}
-.group-list{display:flex;flex-direction:column;gap:6px}
-.mod-card{position:relative;border:1px solid var(--v-border);border-radius:9px;background:var(--v-elev);transition:border-color .12s ease,box-shadow .12s ease,background-color .12s ease}
-.mod-card:hover{border-color:var(--tone-color,var(--v-border));box-shadow:0 2px 8px rgba(0,0,0,.07)}
-.mod-row{display:flex;align-items:flex-start;gap:2px;padding:8px 6px 8px 4px}
-.twisty{margin-top:4px}
-.mod-open{flex:1;min-width:0;display:flex;align-items:flex-start;gap:9px;padding:2px 4px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:6px}
+.group-head{display:flex;align-items:center;gap:5px;margin:0;padding:0 2px 4px;border-bottom:1px solid var(--v-border);color:var(--v-muted)}
+.group-head h2{margin:0;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase}
+.group-ic{display:inline-flex;color:var(--v-muted)}
+.group-ic .ic{width:12px;height:12px}
+.group-list{display:flex;flex-direction:column;border:1px solid var(--v-border);border-radius:6px;background:var(--v-bg)}
+.mod-card{position:relative}
+.mod-card + .mod-card{border-top:1px solid var(--v-border)}
+.mod-card:first-child .mod-row{border-radius:5px 5px 0 0}
+.mod-row{display:flex;align-items:center;gap:2px;padding:4px 5px 4px 3px;min-height:38px}
+.mod-row:hover{background:var(--v-hover)}
+.twisty{margin-top:0}
+.mod-open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:2px 3px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:4px}
 .mod-open:hover .mod-name{color:var(--v-link);text-decoration:underline;text-underline-offset:2px}
-.tile{width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2),inset 0 1px 0 rgba(255,255,255,.25);background:linear-gradient(140deg,rgba(255,255,255,.26),rgba(255,255,255,0) 62%),var(--tone-color,var(--tone-grey))}
-.tile .ic{width:17px;height:17px}
-.mod-body{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
-.mod-title{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
-.mod-name{font-weight:650;font-size:12.5px;color:var(--v-strong);overflow-wrap:anywhere}
-.chips{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
-.mod-path{color:var(--v-muted);font-size:11px;overflow-wrap:anywhere}
+.tile{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--v-muted);background:transparent}
+.tile .ic{width:15px;height:15px}
+.mod-open:hover .tile{color:var(--v-strong)}
+.mod-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.mod-title{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
+.mod-name{font-weight:600;font-size:12.5px;color:var(--v-strong);overflow-wrap:anywhere}
+.chips{display:inline-flex;align-items:center;gap:3px;flex-wrap:wrap}
+.mod-path{color:var(--v-muted);font-size:10.5px;overflow-wrap:anywhere}
 .mod-actions{display:flex;align-items:center;gap:1px;flex:none;margin-left:2px}
-.mod-actions .icon-btn{width:25px;height:25px}
+.mod-actions .icon-btn{width:24px;height:24px}
 .icon-btn[data-action="show-deps"]:hover{color:var(--v-accent)}
-.deps-panel{margin:0 8px 8px 26px;padding:5px 7px;border-radius:7px;border:1px dashed var(--v-border);background:var(--v-bg)}
-.dep-item{display:flex;align-items:baseline;gap:6px;padding:3px 3px;border-radius:5px;min-width:0;flex-wrap:wrap}
+.deps-panel{margin:0 8px 6px 27px;padding:2px 3px;border-radius:4px;border:1px solid var(--v-border);background:var(--v-bg)}
+.dep-item{display:flex;align-items:center;gap:6px;min-height:24px;padding:1px 4px;border-radius:3px;min-width:0;flex-wrap:wrap}
 .dep-item:hover{background:var(--v-hover)}
-.dep-ic{display:inline-flex;align-self:center;color:var(--tone-color,var(--v-muted))}
+.dep-ic{display:inline-flex;align-self:center;color:var(--v-muted)}
 .dep-ic .ic{width:12px;height:12px}
-.dep-label{font-size:11.5px;font-weight:620;color:var(--v-fg);overflow-wrap:anywhere}
-.dep-gav{font-size:11px;color:var(--v-muted);overflow-wrap:anywhere}
-.dep-empty{color:var(--v-muted);font-size:11.5px;padding:2px 3px}
-.dep-empty code{font-family:var(--v-mono);font-size:11px}
-.notice{display:flex;gap:8px;align-items:flex-start;border:1px solid var(--v-warning);background:var(--v-warning-soft);color:var(--v-fg);border-radius:9px;padding:9px 11px;margin-bottom:10px;font-size:12px}
+.dep-label{font-size:11px;font-weight:550;color:var(--v-fg);overflow-wrap:anywhere}
+.dep-gav{font-size:10.5px;color:var(--v-muted);overflow-wrap:anywhere}
+.dep-empty{color:var(--v-muted);font-size:11px;padding:3px 4px}
+.dep-empty code{font-family:var(--v-mono);font-size:10.5px}
+.notice{display:flex;gap:7px;align-items:flex-start;border:1px solid var(--v-border);border-left:2px solid var(--v-warning);background:var(--v-bg);color:var(--v-fg);border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:11.5px}
 .notice-ic{color:var(--v-warning);display:inline-flex;margin-top:1px}
-.notice-title{font-weight:650;color:var(--v-strong);margin-bottom:2px}
-.notice ul{margin:3px 0 0;padding-left:17px;overflow-wrap:anywhere}
+.notice-ic .ic{width:13px;height:13px}
+.notice-title{font-weight:600;color:var(--v-strong);margin-bottom:2px}
+.notice ul{margin:3px 0 0;padding-left:16px;overflow-wrap:anywhere}
 @media (max-width:380px){.deps-panel{margin-left:8px}}
 "##;
 
@@ -484,10 +503,14 @@ fn module_card_html(
     let mut chips = String::new();
     if let Some(platforms) = &m.platforms {
         for platform in platforms {
+            let platform_icon = viewui::platform_icon(platform)
+                .map(icon)
+                .unwrap_or_default();
             let _ = write!(
                 chips,
-                "<span class=\"chip tone-{}\">{}</span>",
+                "<span class=\"chip tone-{}\">{}{}</span>",
                 platform_tone(platform),
+                platform_icon,
                 html_escape(platform)
             );
         }
@@ -525,7 +548,7 @@ fn module_card_html(
     );
     let _ = writeln!(
         out,
-        "<div class=\"mod-row\"><button type=\"button\" class=\"twisty{expanded_class}\" data-action=\"toggle\" data-key=\"{key_attr}\" aria-expanded=\"{expanded_attr}\" aria-label=\"{toggle_title}\" title=\"{toggle_title}\">{chevron}</button><button type=\"button\" class=\"mod-open\" data-action=\"open-module\" data-path=\"{rel_attr}\" title=\"{open_title} · {yaml_rel}\"><span class=\"tile\">{tile_icon}</span><span class=\"mod-body\"><span class=\"mod-title\"><span class=\"mod-name mono\">{name}</span><span class=\"badge\">{kind}</span><span class=\"chips\">{chips}</span></span><span class=\"mod-path mono\">{yaml_rel}</span></span></button>",
+        "<div class=\"mod-row\"><button type=\"button\" class=\"twisty{expanded_class}\" data-action=\"toggle\" data-key=\"{key_attr}\" aria-expanded=\"{expanded_attr}\" aria-label=\"{toggle_title}\" title=\"{toggle_title}\">{chevron}</button><button type=\"button\" class=\"mod-open\" data-action=\"open-module\" data-path=\"{rel_attr}\" title=\"{open_title} · {yaml_rel}\"><span class=\"tile\">{tile_icon}</span><span class=\"mod-body\"><span class=\"mod-title\"><span class=\"mod-name mono\">{name}</span><span class=\"badge\"><span class=\"tdot\"></span>{kind}</span><span class=\"chips\">{chips}</span></span><span class=\"mod-path mono\">{yaml_rel}</span></span></button>",
         chevron = icon("chevron")
     );
     let _ = writeln!(
@@ -652,7 +675,7 @@ pub fn build_page(
         out
     };
     format!(
-        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-blue\">{icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Modules</h1><span class=\"count-pill\">{count_label}</span></div><div class=\"subtitle mono\" title=\"{root}\">{project}</div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"btn\" data-action=\"sync\" title=\"{sync_title}\">{sync_icon}<span>{sync_label}</span></button><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll modules\">{errors_html}{body}</main>\n</div>\n<script>{script}</script>",
+        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-blue\">{icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Modules</h1><span class=\"count-pill\">{count_label}</span></div><div class=\"subtitle mono\" title=\"{root}\">{project}</div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"btn primary\" data-action=\"sync\" title=\"{sync_title}\">{sync_icon}<span>{sync_label}</span></button><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll modules\">{errors_html}{body}</main>\n</div>\n<script>{script}</script>",
         viewui::BASE_CSS,
         MODULES_CSS,
         viewui::sprite(),
@@ -880,7 +903,7 @@ mod tests {
             app_part.contains("data-path=\"app\""),
             "jvm/app in applications"
         );
-        // product 标注与平台 chip 带配色。
+        // product 标注与平台 chip（单色品牌小图标 + 中性标签）。
         let kmp_card = card_of(&html, "module:androidApp");
         assert!(kmp_card.contains("kmp/lib"), "{kmp_card}");
         assert!(
@@ -888,14 +911,27 @@ mod tests {
             "kmp purple tone: {kmp_card}"
         );
         assert!(
-            kmp_card.contains("chip tone-green\">android<"),
+            kmp_card.contains(&format!(
+                "<span class=\"chip tone-green\">{}android</span>",
+                icon("android")
+            )),
             "{kmp_card}"
         );
-        assert!(kmp_card.contains("chip tone-indigo\">ios<"), "{kmp_card}");
+        assert!(
+            kmp_card.contains(&format!(
+                "<span class=\"chip tone-indigo\">{}ios</span>",
+                icon("apple")
+            )),
+            "{kmp_card}"
+        );
+        assert!(kmp_card.contains("#i-kotlin"), "{kmp_card}");
         let app_card = card_of(&html, "module:app");
         assert!(app_card.contains("jvm/app") && app_card.contains("tone-blue"));
+        assert!(app_card.contains("#i-java"), "{app_card}");
+        assert!(app_card.contains("<span class=\"tdot\"></span>"));
         let lib_card = card_of(&html, "module:core");
         assert!(lib_card.contains("jvm/lib") && lib_card.contains("tone-cyan"));
+        assert!(lib_card.contains("#i-java"), "{lib_card}");
     }
 
     #[test]
@@ -1168,6 +1204,154 @@ mod tests {
         let card = card_of(&html, "module:app");
         assert!(card.contains("No <code>$libs.*</code> or <code>$catalog.*</code> dependencies"));
         assert!(card.contains("data-action=\"open-module\" data-path=\"app\""));
+    }
+
+    #[test]
+    fn module_and_platform_icons_follow_tech_semantics() {
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("android/app".into()))),
+            "android"
+        );
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("ios/app".into()))),
+            "apple"
+        );
+        assert_eq!(product_icon(&Some(ProductKind::Kmp)), "kotlin");
+        assert_eq!(product_icon(&Some(ProductKind::JvmApp)), "java");
+        assert_eq!(product_icon(&Some(ProductKind::JvmLib)), "java");
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("wasm-js/app".into()))),
+            "web"
+        );
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("web/lib".into()))),
+            "web"
+        );
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("native/lib".into()))),
+            "library"
+        );
+        assert_eq!(
+            product_icon(&Some(ProductKind::Other("odd/app".into()))),
+            "module"
+        );
+        assert_eq!(product_icon(&None), "module");
+
+        assert_eq!(viewui::platform_icon("android"), Some("android"));
+        assert_eq!(viewui::platform_icon("iosArm64"), Some("apple"));
+        assert_eq!(viewui::platform_icon("macosX64"), Some("apple"));
+        assert_eq!(viewui::platform_icon("jvm"), Some("java"));
+        assert_eq!(viewui::platform_icon("java"), Some("java"));
+        assert_eq!(viewui::platform_icon("wasmJs"), Some("web"));
+        assert_eq!(viewui::platform_icon("js"), Some("web"));
+        assert_eq!(viewui::platform_icon("linuxX64"), None);
+        assert_eq!(viewui::platform_icon("mingwX64"), None);
+
+        let modules = vec![
+            module_of("androidApp", "product: android/app\n"),
+            module_of("iosApp", "product: ios/app\n"),
+            module_of(
+                "shared",
+                "product: {type: kmp/lib, platforms: [android, ios, jvm]}\n",
+            ),
+            module_of("jvmApp", "product: jvm/app\n"),
+            module_of("jvmLib", "product: jvm/lib\n"),
+            module_of("webApp", "product: wasm-js/app\n"),
+            module_of("nativeLib", "product: native/lib\n"),
+            module_of("odd", "product: odd/app\n"),
+            module_of("bare", "dependencies: []\n"),
+        ];
+        let project = crate::model::ToolchainProject {
+            root: "/p/icons".into(),
+            modules,
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        let tile_icon = |key: &str, name: &str, html: &str| {
+            let card = card_of(html, key);
+            let expected = format!(
+                "<span class=\"tile\"><svg class=\"ic\" aria-hidden=\"true\"><use href=\"#i-{name}\"></use></svg></span>"
+            );
+            assert!(card.contains(&expected), "{key} should use {name}: {card}");
+        };
+        tile_icon("module:androidApp", "android", &html);
+        tile_icon("module:iosApp", "apple", &html);
+        let ios_card = card_of(&html, "module:iosApp");
+        assert!(ios_card.contains("tone-indigo"));
+        assert!(!ios_card.contains("tone-pink"));
+        tile_icon("module:shared", "kotlin", &html);
+        let shared = card_of(&html, "module:shared");
+        for (tone, symbol, text) in [
+            ("tone-green", "android", "android"),
+            ("tone-indigo", "apple", "ios"),
+            ("tone-blue", "java", "jvm"),
+        ] {
+            let exact = format!("<span class=\"chip {tone}\">{}{text}</span>", icon(symbol));
+            assert!(shared.contains(&exact), "{shared}");
+        }
+        tile_icon("module:jvmApp", "java", &html);
+        tile_icon("module:jvmLib", "java", &html);
+        tile_icon("module:webApp", "web", &html);
+        tile_icon("module:nativeLib", "library", &html);
+        tile_icon("module:odd", "module", &html);
+        tile_icon("module:bare", "module", &html);
+        assert!(!html.contains("tone-pink"));
+        for symbol in [
+            "i-android",
+            "i-apple",
+            "i-kotlin",
+            "i-java",
+            "i-web",
+            "i-library",
+            "i-module",
+        ] {
+            assert!(
+                html.contains(&format!("<symbol id=\"{symbol}\"")),
+                "sprite is missing {symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn flat_style_has_no_pills_gradients_pink_or_oversized_radii() {
+        let app = module_of("app", "product: jvm/app\n");
+        let project = crate::model::ToolchainProject {
+            root: "/p/flat".into(),
+            modules: vec![app],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        assert!(!html.contains("linear-gradient"), "gradients are banned");
+        assert!(!html.contains("999px"), "pill radii are banned");
+        assert!(
+            !html.contains("border-radius:50%"),
+            "percent radii are banned"
+        );
+        assert!(
+            !html.contains("tone-pink"),
+            "pink is banned in modules view"
+        );
+        assert!(!html.contains("var(--tone-soft"), "no tinted soft blocks");
+        assert!(!html.contains("var(--tone-ink"), "no tinted soft ink");
+        assert!(!html.contains("inset"), "no inset highlight shadows");
+        assert!(
+            !html.contains("box-shadow:") || html.contains("box-shadow:0 1px 2px rgba(0,0,0,.10)")
+        );
+        for (i, _) in html.match_indices("border-radius:") {
+            let rest = &html[i + "border-radius:".len()..];
+            let value = rest.split([';', '}', ' ']).next().unwrap_or("");
+            let px = value
+                .strip_suffix("px")
+                .unwrap_or_else(|| panic!("non-px radius {value}"));
+            let n: u32 = px.parse().unwrap_or_else(|_| panic!("bad radius {value}"));
+            assert!(n <= 6, "radius {value} is too round");
+        }
+        assert!(
+            html.contains("class=\"btn primary\" data-action=\"sync\""),
+            "sync is the single primary accent button"
+        );
     }
 
     #[test]
