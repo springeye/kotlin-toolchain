@@ -471,10 +471,12 @@ dashboard.
   reference or the `module.yaml` dependency line); the Project Structure sync
   status of this project (pending / synced with its module count / failed
   with the reason, or "no sync record yet" for a project never synced in this
-  IDE session); and offline diagnostic counts for `project.yaml` and every
+  IDE session); offline diagnostic counts for `project.yaml` and every
   `module.yaml` (error / warning split, with the first issues listed —
-  clicking an issue opens the file at that line). Clicking a module row opens
-  its `module.yaml` at the `product` line.
+  clicking an issue opens the file at that line); and the offline dependency
+  version conflict count (each conflicting `group:artifact` with its versions
+  and file:line locations — clicking a row opens the conflict location).
+  Clicking a module row opens its `module.yaml` at the `product` line.
 - **Actions**: the buttons run the matching existing commands only when you
   click them — **Sync Project Structure** (the `kt-sync-structure` sync, with
   its usual result notification), **Check CLI Update** (the forced
