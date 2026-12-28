@@ -155,8 +155,10 @@
     <span id="actions-hint" class="bar-hint"></span>
     <button id="act-sync" type="button" class="refresh">Sync Project Structure</button>
     <button id="act-check-update" type="button" class="refresh">Check CLI Update</button>
+    <button id="act-update-wrapper" type="button" class="refresh" disabled>Update Wrapper Scripts</button>
     <button id="act-modules" type="button" class="refresh">Open Module Tree</button>
     <button id="act-deps" type="button" class="refresh">Open Dependency Tree</button>
+    <button id="act-show" type="button" class="refresh">Open Kotlin Show</button>
   </div>
   <div id="content">
     <div class="state" id="state">Loading dashboard…</div>
@@ -195,6 +197,7 @@
       modulesSub: "Declared in the project model",
       modulesSection: "Modules",
       modulesHint: "Click a row to open its module.yaml",
+      outdatedHint: "Click a row to open the dependency entry",
       notToolchainShort: "Not a Kotlin Toolchain project",
       notToolchainTitle: "Not a Kotlin Toolchain project",
       notToolchainBody: "No project.yaml or module.yaml was found in this folder. Open a Kotlin Toolchain project and open the dashboard again.",
@@ -265,6 +268,11 @@
       actCheckUpdate: "Check CLI Update",
       actModules: "Open Module Tree",
       actDeps: "Open Dependency Tree",
+      actShow: "Open Kotlin Show",
+      actUpdateWrapper: "Update Wrapper Scripts",
+      updateWrapperNoWrapper: "No wrapper scripts",
+      updateWrapperUpToDate: "Up to date",
+      updateWrapperHint: "Rewrites kotlin / kotlin.bat after confirmation",
       actionDone: "Done: {text}",
       actionFailed: "Failed: {text}",
       actionBusy: "Running…",
@@ -284,6 +292,7 @@
       modulesSub: "工程模型中声明的模块",
       modulesSection: "模块",
       modulesHint: "点击行打开对应的 module.yaml",
+      outdatedHint: "点击行打开对应的依赖条目",
       notToolchainShort: "不是 Kotlin Toolchain 工程",
       notToolchainTitle: "不是 Kotlin Toolchain 工程",
       notToolchainBody: "此目录下没有找到 project.yaml 或 module.yaml。请打开 Kotlin Toolchain 工程后重新打开仪表盘。",
@@ -354,6 +363,11 @@
       actCheckUpdate: "检查 CLI 更新",
       actModules: "打开模块树",
       actDeps: "打开依赖树",
+      actShow: "打开 Kotlin Show",
+      actUpdateWrapper: "更新 Wrapper 脚本",
+      updateWrapperNoWrapper: "无 wrapper 脚本",
+      updateWrapperUpToDate: "已是最新",
+      updateWrapperHint: "确认后重写 kotlin / kotlin.bat",
       actionDone: "已完成：{text}",
       actionFailed: "失败：{text}",
       actionBusy: "正在执行…",
@@ -427,7 +441,7 @@
     if (typeof text !== "string") return null;
     try {
       var value = JSON.parse(text);
-      if (value && typeof value === "object" && value.version === 2 &&
+      if (value && typeof value === "object" && value.version === 3 &&
           typeof value.projectName === "string" && Array.isArray(value.modules)) {
         return value;
       }
@@ -477,8 +491,10 @@
   var actionButtons = {
     sync: document.getElementById("act-sync"),
     "check-update": document.getElementById("act-check-update"),
+    "update-wrapper": document.getElementById("act-update-wrapper"),
     modules: document.getElementById("act-modules"),
-    deps: document.getElementById("act-deps")
+    deps: document.getElementById("act-deps"),
+    show: document.getElementById("act-show")
   };
 
   var actionTimer = 0;
@@ -512,6 +528,14 @@
     actionButtons["check-update"].textContent = t("actCheckUpdate");
     actionButtons.modules.textContent = t("actModules");
     actionButtons.deps.textContent = t("actDeps");
+    actionButtons.show.textContent = t("actShow");
+    actionButtons["update-wrapper"].textContent = t("actUpdateWrapper");
+    var wrapperReady = !!(snap && snap.wrapper && (snap.wrapper.bat.present || snap.wrapper.sh.present));
+    var updateReady = !!(snap && snap.cli && snap.cli.updateAvailable);
+    actionButtons["update-wrapper"].disabled = !(wrapperReady && updateReady);
+    actionButtons["update-wrapper"].title = !wrapperReady
+      ? t("updateWrapperNoWrapper")
+      : !updateReady ? t("updateWrapperUpToDate") : t("updateWrapperHint");
     updated.className = "updated";
     if (state.action) {
       if (state.action.pending) {
@@ -781,6 +805,7 @@
       section.appendChild(emptyState(t("noOutdatedTitle"), t("noOutdatedBody")));
       return section;
     }
+    head.appendChild(make("span", "hint", t("outdatedHint")));
 
     var table = make("table", "data");
     var thead = document.createElement("thead");
@@ -794,6 +819,13 @@
     var tbody = document.createElement("tbody");
     out.entries.forEach(function (entry) {
       var row = document.createElement("tr");
+      if (entry.line) {
+        row.className = "clickable";
+        row.tabIndex = 0;
+        var target = (entry.targetFile || entry.file) + ":" + entry.line;
+        row.title = target;
+        row.setAttribute("aria-label", target);
+      }
       row.appendChild(tableCell(entry.module || t("catalog"), entry.module ? "strong" : "muted", entry.file));
       var entryText = entry.coordinate && entry.coordinate !== entry.label
         ? entry.label + " (" + entry.coordinate + ")"
@@ -801,6 +833,21 @@
       row.appendChild(tableCell(entryText, "mono"));
       row.appendChild(tableCell(entry.current, "mono"));
       row.appendChild(tableCell(entry.latest, "mono latest strong"));
+      function openEntry() {
+        if (!entry.line) return;
+        send({
+          type: "open-file",
+          file: entry.targetFile || entry.file,
+          line: entry.line
+        });
+      }
+      row.addEventListener("click", openEntry);
+      row.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+          event.preventDefault();
+          openEntry();
+        }
+      });
       tbody.appendChild(row);
     });
     table.appendChild(tbody);
@@ -865,6 +912,8 @@
   actionButtons["check-update"].addEventListener("click", function () { runAction("check-update"); });
   actionButtons.modules.addEventListener("click", function () { runAction("open-view", "modules"); });
   actionButtons.deps.addEventListener("click", function () { runAction("open-view", "deps"); });
+  actionButtons.show.addEventListener("click", function () { runAction("open-view", "show"); });
+  actionButtons["update-wrapper"].addEventListener("click", function () { runAction("update-wrapper"); });
 
   if (typeof api.onChange === "function") {
     api.onChange(function (next) {

@@ -455,20 +455,26 @@ dashboard.
   wrapper script status and the number of outdated dependencies from the saved
   dependency check results; a module table (module id, folder, product type,
   platforms); the outdated dependency list (module or catalog entry, current
-  version → latest stable version); the Project Structure sync status of this
-  project (pending / synced with its module count / failed with the reason,
-  or "no sync record yet" for a project never synced in this IDE session);
-  and offline diagnostic counts for `project.yaml` and every `module.yaml`
-  (error / warning split, with the first issues listed — clicking an issue
-  opens the file at that line). Clicking a module row opens its `module.yaml`
-  at the `product` line.
+  version → latest stable version — clicking a row opens the editable
+  version entry, the `libs.versions.toml` `[versions]` entry for a catalog
+  reference or the `module.yaml` dependency line); the Project Structure sync
+  status of this project (pending / synced with its module count / failed
+  with the reason, or "no sync record yet" for a project never synced in this
+  IDE session); and offline diagnostic counts for `project.yaml` and every
+  `module.yaml` (error / warning split, with the first issues listed —
+  clicking an issue opens the file at that line). Clicking a module row opens
+  its `module.yaml` at the `product` line.
 - **Actions**: the buttons run the matching existing commands only when you
   click them — **Sync Project Structure** (the `kt-sync-structure` sync, with
   its usual result notification), **Check CLI Update** (the forced
-  `kt-check-cli-update` check, which may access the network), **Open Module
-  Tree** and **Open Dependency Tree** (bring the tool window tabs to the
-  front). After an action the page refreshes so the sync status and the CLI
-  cache follow; a failed action is reported, never silent.
+  `kt-check-cli-update` check, which may access the network), **Update
+  Wrapper Scripts** (enabled when the cached check shows a newer stable CLI;
+  runs the `kt-update-wrapper` rewrite of `kotlin` / `kotlin.bat` after its
+  confirm dialog — cancelling leaves the files untouched), **Open Module
+  Tree**, **Open Dependency Tree** and **Open Kotlin Show** (bring the tool
+  window tabs to the front). After an action the page refreshes so the sync
+  status and the CLI cache follow; a failed or cancelled action is reported,
+  never silent.
 - **Read-only and refresh**: **Refresh** rebuilds the page from local project
   files and saved results; it never accesses the network, runs the CLI or
   changes files. The page follows the IDE theme and speaks English or Chinese
