@@ -227,10 +227,14 @@ about newer CLI releases or rewrite existing wrapper scripts.
   invalid-product-type, bad-dependency and related checks, with quick-fixes.
 - **Kotlin syntax diagnostics** (plugin-only offline fallback; the official
   plugin leaves Kotlin syntax to Kotlin support): for `.kt` files an unclosed
-  `/* ... */` block comment is reported as an Error, and a repeated unindented
-  top-level `class` / `interface` / `object` / `fun` declaration as a Warning.
-  Block comments may nest; markers inside line comments, strings, char literals
-  and multi-line raw strings are ignored, and function overloads with different
+  `/* ... */` block comment, an unclosed string literal (a normal string left
+  open at end of line, or a `"""` raw string left open at end of file), an
+  unclosed `'...'` character literal, and unbalanced `()[]{}` brackets are
+  reported as Errors, and a repeated unindented top-level `class` /
+  `interface` / `object` / `fun` declaration as a Warning.
+  Block comments may nest; markers and brackets inside line comments, strings,
+  char literals and multi-line raw strings are ignored, string templates
+  `${...}` are balanced as code, and function overloads with different
   parameter lists are not reported. The check is purely lexical and line-level,
   so it is not a full compiler semantic analysis; no network access or extra
   permission is needed.
