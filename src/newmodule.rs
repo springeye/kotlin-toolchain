@@ -100,9 +100,10 @@ pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
         return Ok(None);
     };
     let root = project.root()?;
+    let prefill = selection_prefill(ctx, &root);
     let Some(raw) = host::input(
         "Module directory (relative to the project root, e.g. feature or libs/shared)",
-        None,
+        prefill.as_deref(),
     )?
     else {
         return Ok(None);
@@ -364,6 +365,24 @@ fn top_level_key(line: &str) -> Option<&str> {
     if key.is_empty() { None } else { Some(key) }
 }
 
+/// projectView 右键启动 `kt-new-module` 时的输入预填值：取第一个选中路径，
+/// 若在工程根之下则转成 `/` 分隔的工程内相对路径。命令面板启动（无选中）
+/// 或选中不在工程根下返回 `None`（输入框留空，与既有行为一致）；这只是
+/// 预填默认值，用户可自由改写。
+pub(crate) fn selection_prefill(ctx: &Invocation, root: &str) -> Option<String> {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    ctx.selected_paths().into_iter().find_map(|p| {
+        let normalized = p.replace('\\', "/");
+        // 恰好以 `root/` 为前缀才预填（"C:/projx" 不得误配 "C:/proj"）。
+        let rel = normalized.strip_prefix(&format!("{root}/"))?;
+        if rel.is_empty() {
+            return None; // 尾部斜杠的工程根本身：没有可预填的子路径
+        }
+        Some(rel.to_string())
+    })
+}
+
 /// 用户输入的模块目录 → 工程根内相对路径（`/` 分隔、词法规范化）。
 /// 规则：去首尾空白；空白输入报错；拒绝绝对路径（`/x`、`\x`、盘符 `C:/x`、
 /// `C:\x`）与含盘符冒号的任何形式；拒绝 `..` 越出工程根；`.` / 仅斜杠 /
@@ -451,6 +470,61 @@ mod tests {
             manifest.contains(&format!("id = \"{COMMAND_ID}\"")),
             "plugin.toml must declare the {COMMAND_ID} command"
         );
+    }
+
+    /// 右键入口（项目视图，单个选中目录）声明一致性：menu/command/when齐全，
+    /// 且命令 id 在 [[contributes.commands]] 声明。
+    #[test]
+    fn project_view_menu_entry_is_declared() {
+        let manifest = include_str!("../plugin.toml");
+        let mut hit = false;
+        for block in manifest.split("[[contributes.menus]]").skip(1) {
+            let block = &block[..block.find("[[").unwrap_or(block.len())];
+            if block.contains("menu = \"projectView.context\"")
+                && block.contains(&format!("command = \"{COMMAND_ID}\""))
+            {
+                hit = true;
+                assert!(
+                    block.contains("when = \"resourceIsDir && resourceSelectionCount == 1\""),
+                    "kt-new-module project-view menu must gate on a single selected dir"
+                );
+            }
+        }
+        assert!(
+            hit,
+            "plugin.toml must declare a projectView.context menu for {COMMAND_ID}"
+        );
+    }
+
+    /// 项目视图右键启动时把选中目录预填进输入框（工程内相对路径）。
+    #[test]
+    fn selection_prefill_maps_selected_dir_under_root() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("C:/proj"));
+        mock.select_paths(&["C:/proj/libs/shared"]);
+        assert_eq!(
+            selection_prefill(&mock.invocation(), "C:/proj").as_deref(),
+            Some("libs/shared")
+        );
+        // 反斜杠 IPC 形式同样归一化。
+        mock.select_paths(&["C:\\proj\\feature"]);
+        assert_eq!(
+            selection_prefill(&mock.invocation(), "C:\\proj").as_deref(),
+            Some("feature")
+        );
+    }
+
+    /// 无选中（命令面板）或选中在工程外：预填为 None，输入框留空。
+    #[test]
+    fn selection_prefill_is_none_without_usable_selection() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("C:/proj"));
+        assert_eq!(selection_prefill(&mock.invocation(), "C:/proj"), None);
+        mock.select_paths(&["D:/elsewhere/mod"]);
+        assert_eq!(selection_prefill(&mock.invocation(), "C:/proj"), None);
+        // 选中即工程根本身：相对路径为空，也不预填。
+        mock.select_paths(&["C:/proj"]);
+        assert_eq!(selection_prefill(&mock.invocation(), "C:/proj"), None);
     }
 
     #[test]

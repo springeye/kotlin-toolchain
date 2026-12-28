@@ -68,7 +68,7 @@
 ### Project Structure 同步
 
 - **自动应用**：IDE 的 Project Structure 视图会自动呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK）。打开或聚焦配置文件（包括 IDE 重启后恢复的配置文件页签）时应用，`project.yaml` / `module.yaml` 保存 2 秒后刷新。外部依赖库不会列出，因为它们的 jar 只有构建后才存在。
-- **通知与手动同步**：每次真正应用了变更的同步都会弹出带模块数与 source 根目录数的通知；自动刷新发现结构没有变化时保持静默。**Kotlin Toolchain: Sync Project Structure** 总会给出结果：成功带统计和 **Sync again** 按钮、没有变化时提示「已是最新」、非 Kotlin Toolchain 工程明确提示「未应用任何内容」，失败时给出原因。
+- **通知与手动同步**：每次真正应用了变更的同步都会弹出带模块数与 source 根目录数的通知；自动刷新发现结构没有变化时保持静默。**Kotlin Toolchain: Sync Project Structure** 总会给出结果：成功带统计和 **Sync again** 按钮、没有变化时提示「已是最新」、非 Kotlin Toolchain 工程明确提示「未应用任何内容」，失败时给出原因。手动命令也可以在 **Kotlin Modules** 工具窗里右键模块节点、或在项目视图里右键单个目录发起。
 - **状态栏（插件自有）**：**Sync** 状态栏项显示 `Sync <N>`（N 为模块数），悬停提示说明同步状态；点击它运行 **Kotlin Toolchain: Sync Project Structure**。同步失败时该项变为 `⚠ Sync`，悬停提示写明原因；根目录没有 `project.yaml` 或 `module.yaml` 的工程隐藏该项。
 
 ## 诊断与 quick fix
@@ -168,7 +168,7 @@
 
 **Kotlin Show** 页签把 `kotlin show` 的结构化输出显示为树，与打印原始 CLI 输出的日志页签命令（**Kotlin Toolchain: Show Modules** 等）互为补充。不需要新权限。
 
-- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，命令会切到 Kotlin Show 页签并显示对应报表。
+- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
 - **三类报表**：模块清单（每个模块的名称、类型与简短描述）、任务列表（每个任务下面挂它的依赖任务）以及依赖图（按模块和解析范围分组，布局与依赖树视图一致）。
 - **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** 按钮就地切换报表；**Refresh** 重新运行 CLI。CLI 失败或无输出时显示错误节点，不会白屏。
 
@@ -196,7 +196,7 @@
 | Publish | 发布工程。 |
 | Init From Template | 从模板初始化工程。 |
 | New Project | 新建工程。 |
-| New Module | 新建模块：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom），输入相对工程根的模块目录（不存在会自动创建），插件写入 `module.yaml`（已有绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型生成最小源码骨架（不支持的类型会提示，登记步骤照常完成）。 |
+| New Module | 新建模块：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom），输入相对工程根的模块目录（不存在会自动创建；在项目视图右键单个目录会预填该目录），插件写入 `module.yaml`（已有绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型生成最小源码骨架（不支持的类型会提示，登记步骤照常完成）。 |
 | Generate Module Skeleton | 项目视图右键模块目录：按模块类型补齐 CLI 模板的最小源码文件（不覆盖已有文件），并为 Ktor / Spring Boot / Android 合并缺失的 settings 与依赖段进 `module.yaml`。 |
 | Add Library from klibs.io（插件自有） | 在 klibs.io 上检索库并写入当前焦点的 `module.yaml` 或 `libs.versions.toml`（没有焦点文件时选模块）。需要 `net:api.klibs.io`。 |
 | Check Outdated Dependencies（插件自有） | 强制刷新当前焦点的 `module.yaml` / `libs.versions.toml`（没有焦点文件时扫描全项目）并报告过期依赖版本。需要 `net:api.klibs.io`。 |

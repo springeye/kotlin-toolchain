@@ -60,13 +60,13 @@ Publish** 命令，它会先让你确认目标仓库。这些工具
 - **项目健康仪表盘**——插件自有功能：在命令面板运行 **Kotlin Toolchain: Project Dashboard**，打开只读的编辑器页签，概览卡展示模块数、wrapper 脚本固定的 CLI 版本与已缓存的最新稳定版、wrapper 脚本状态、过期依赖数，以及 Project Structure 同步状态和 `project.yaml` / `module.yaml` 的离线诊断计数，下方是模块表和过期依赖清单。点击模块行会打开对应的 `module.yaml`，点击过期依赖行会打开可编辑的版本条目；点 **Refresh** 只根据本地文件和已保存的结果重新计算页面，不访问网络、不运行 CLI、也不改动文件；页面上的操作按钮（同步 Project Structure、检查 CLI 更新、确认后更新 Wrapper 脚本、打开模块树/依赖树/Kotlin Show）只在点击时执行对应命令。不需要新权限。
 - **Kotlin Modules 工具窗**——一览工程的模块树。同一个工具窗里还有 **Kotlin Dependencies** 页签显示图形化依赖树、**Kotlin Show** 页签显示 `kotlin show` 结构化报表，右侧只显示一个 Kotlin Toolchain 工具窗图标；默认页签仍是模块树。
 - **依赖树视图**——在命令面板运行 **Kotlin Toolchain: Show Dependency Tree**，或在 **Kotlin Modules** 工具窗里右键一个模块并选择同一命令，切到 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签：按模块和解析范围分组显示 `kotlin show dependencies` 的依赖树，带刷新按钮，运行进度可取消，CLI 失败或超时会弹出错误通知。命令面板默认查看全项目，模块右键菜单只查看该模块；点 **Kotlin Modules** 页签即可回到模块树。
-- **Kotlin Show 视图**——在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，打开 **Kotlin Show** 页签：以树状显示对应的 `kotlin show` 报表（模块清单、任务及其依赖、依赖图），工具栏按钮可在三类报表间切换，另有刷新按钮重跑 CLI。与 `Kotlin Toolchain: Show Modules` 这类日志命令不同，这些命令打开的是结构化视图而不是原始输出。
+- **Kotlin Show 视图**——在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，打开 **Kotlin Show** 页签：以树状显示对应的 `kotlin show` 报表（模块清单、任务及其依赖、依赖图），工具栏按钮可在三类报表间切换，另有刷新按钮重跑 CLI。与 `Kotlin Toolchain: Show Modules` 这类日志命令不同，这些命令打开的是结构化视图而不是原始输出。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
 - **模块文件页签标题**——同时打开多个 `module.yaml` 时，每个页签显示
   `module.yaml (<模块名>)`（例如 `module.yaml (app)`），一眼区分各模块；
   标题优先取模块的 `pomSettings.name`，未声明时回退模块目录名，保存重命名
   后自动更新。悬停页签会提示这是 Kotlin Toolchain 模块配置文件。需要
   OpenIDEA 0.1.63 或更高版本。
-- **Project Structure 同步**——IDE 的 Project Structure 视图自动呈现 Kotlin Toolchain 工程模型：首次打开或聚焦配置文件时即应用 source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带同样统计数字（模块数与 source 根目录数）的结果通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出结果通知：成功带统计（附"再同步一次"按钮）、没有变化时提示"已是最新"、非 Kotlin Toolchain 工程会明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure——它们的 jar 只有构建后才存在，离线映射无法假定。授予可选 `build.read` 权限后才会填入模块 JDK：从 IDE 已知的 JDK 列表解析；未授权或没有匹配项时保持为空，模块声明的 JDK 版本仍会以语言级别的形式呈现。插件自有的 **Sync** 状态栏项常驻显示模块数（如 `Sync 2`），悬停可查看同步状态，同步失败时变为 `⚠ Sync` 并在悬停提示中写明原因；点击该项即运行同一次同步，根目录没有 `project.yaml` 或 `module.yaml` 的工程不显示该项。
+- **Project Structure 同步**——IDE 的 Project Structure 视图自动呈现 Kotlin Toolchain 工程模型：首次打开或聚焦配置文件时即应用 source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带同样统计数字（模块数与 source 根目录数）的结果通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出结果通知：成功带统计（附"再同步一次"按钮）、没有变化时提示"已是最新"、非 Kotlin Toolchain 工程会明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure——它们的 jar 只有构建后才存在，离线映射无法假定。授予可选 `build.read` 权限后才会填入模块 JDK：从 IDE 已知的 JDK 列表解析；未授权或没有匹配项时保持为空，模块声明的 JDK 版本仍会以语言级别的形式呈现。插件自有的 **Sync** 状态栏项常驻显示模块数（如 `Sync 2`），悬停可查看同步状态，同步失败时变为 `⚠ Sync` 并在悬停提示中写明原因；点击该项即运行同一次同步，根目录没有 `project.yaml` 或 `module.yaml` 的工程不显示该项。手动命令也可以在 **Kotlin Modules** 工具窗里右键模块节点、或在项目视图里右键单个目录发起。
 - **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
 - **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）、Convert Project、Jaeger、Generate Keystore、隐藏命令 `kotlin task`、带完整官方选项表的 Run 与 Test、六个 `kotlin show` 报表等整套 `kotlin` CLI 命令都能从 IDE 里调。
 
@@ -77,7 +77,7 @@ Publish** 命令，它会先让你确认目标仓库。这些工具
 ### 新建工程
 
 - **新建项目向导**——官方 CLI 的 5 个模板（Kotlin Multiplatform application、JVM console application、KMP library、Ktor server application、Spring Boot application），生成产物与 CLI 逐文件一致。
-- **新建模块**——运行 **Kotlin Toolchain: New Module**：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom），再输入相对工程根的模块目录（如 `feature` 或 `libs/shared`，目录不存在会自动创建）。插件写入模块的 `module.yaml`（已有的绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型补齐最小源码骨架（规则同下面的生成模块骨架：已有文件保留，不支持的类型只提示）。
+- **新建模块**——运行 **Kotlin Toolchain: New Module**：选七个官方 New File 模板之一（JVM Application、Desktop、Android、KMP Library、JVM Library、iOS、Custom），再输入相对工程根的模块目录（如 `feature` 或 `libs/shared`，目录不存在会自动创建）。也可以在项目视图里右键单个目录选择同一命令，目录输入框会预填选中的目录。插件写入模块的 `module.yaml`（已有的绝不覆盖），工程根有 `project.yaml` 时把模块以 `//dir` 条目登记进 `modules` 列表，并为支持的模块类型补齐最小源码骨架（规则同下面的生成模块骨架：已有文件保留，不支持的类型只提示）。
 - **生成模块骨架**——如果模块已经写好 `module.yaml` 但缺少源码，在项目视图里右键模块目录，选择 **Kotlin Toolchain: Generate Module Skeleton**，即可按模块类型补齐可运行所需的最小文件集（JVM 控制台应用、Ktor 服务、Spring Boot、KMP 库、Android、iOS、Wasm JS），文件内容取自 CLI 0.15.0 模板。已有的文件不会被覆盖，完成后通知会列出新增和跳过的文件。Ktor、Spring Boot 和 Android 还会把缺失的 settings 与依赖条目补进 `module.yaml`，保留你已经写好的值和顺序。没有声明平台的库模块会创建占位的源码与测试目录；其余产品类型目前会提示暂不支持。
 
 每项功能的细节见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)（[英文版](docs/overview.md)）。

@@ -831,6 +831,27 @@ Module ktinit
         assert_eq!(VIEW_ID, "kotlin-show");
     }
 
+    /// Kotlin Modules 树的模块节点右键提供 Show 页签入口（modules/tasks）：
+    /// view/when 齐全；deps 不加（kt-show-dependency-tree 已覆盖且带单模块
+    /// 过滤）。命令忽略节点参数（lib.rs 分发只传 ctx），不会误用 arg。
+    #[test]
+    fn module_tree_context_menu_offers_show_view_tabs() {
+        let toml = include_str!("../plugin.toml");
+        for id in ["kt-show-modules-view", "kt-show-tasks-view"] {
+            let menu = toml
+                .split("[[contributes.menus]]")
+                .skip(1)
+                .find(|block| {
+                    let head = &block[..block.find("[[").unwrap_or(block.len())];
+                    head.contains("menu = \"viewItem.context\"")
+                        && head.contains(&format!("command = \"{id}\""))
+                })
+                .unwrap_or_else(|| panic!("plugin.toml declares a viewItem.context menu for {id}"));
+            assert!(menu.contains("view = \"kotlin-modules\""), "{menu}");
+            assert!(menu.contains("when = \"viewItemKind == module\""), "{menu}");
+        }
+    }
+
     // ---- host integration (mock) ----
 
     fn show_mock(root: &str) -> openidea_plugin::mock::MockHost {

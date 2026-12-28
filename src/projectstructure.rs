@@ -1423,6 +1423,38 @@ mod tests {
 
     // ---- Status bar item (plugin-only) ----
 
+    /// 右键入口声明一致性：Kotlin Modules 树的模块节点与项目视图的单个选中
+    /// 目录都能发起 `kt-sync-structure`。命令只作用于当前工程、忽略菜单传入
+    /// 的参数（sync_command 只读 project root），节点 key / 选中路径不会被
+    /// 误用；项目视图条目限定单个选中目录，普通文件右键不显示。
+    #[test]
+    fn sync_context_menu_entries_are_declared() {
+        let toml = include_str!("../plugin.toml");
+        let id = SYNC_COMMAND_ID;
+        let blocks: Vec<String> = toml
+            .split("[[contributes.menus]]")
+            .skip(1)
+            .map(|block| block[..block.find("[[").unwrap_or(block.len())].to_string())
+            .collect();
+        let find = |menu: &str| {
+            blocks
+                .iter()
+                .find(|b| {
+                    b.contains(&format!("menu = \"{menu}\""))
+                        && b.contains(&format!("command = \"{id}\""))
+                })
+                .unwrap_or_else(|| panic!("plugin.toml declares a {menu} menu for {id}"))
+        };
+        let tree = find("viewItem.context");
+        assert!(tree.contains("view = \"kotlin-modules\""), "{tree}");
+        assert!(tree.contains("when = \"viewItemKind == module\""), "{tree}");
+        let project_view = find("projectView.context");
+        assert!(
+            project_view.contains("when = \"resourceIsDir && resourceSelectionCount == 1\""),
+            "{project_view}"
+        );
+    }
+
     #[test]
     fn status_item_for_phases_text_tooltip_and_command() {
         let synced = status_item_for(&SyncPhase::Synced { modules: 3 });
