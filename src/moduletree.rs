@@ -166,7 +166,8 @@ fn product_tone(product: &Option<ProductKind>) -> &'static str {
             if ty.contains("android") {
                 "green"
             } else if ty.contains("ios") {
-                "pink"
+                // iOS/macOS 用 indigo：粉色在深色主题下偏红，容易被误读成错误色。
+                "indigo"
             } else if ty.contains("wasm") || ty.contains("js") || ty.contains("web") {
                 "amber"
             } else if ty.contains("lib") {
@@ -193,7 +194,8 @@ fn platform_tone(platform: &str) -> &'static str {
     if p.contains("android") {
         "green"
     } else if p.contains("ios") || p.contains("mac") {
-        "pink"
+        // iOS/macOS 用 indigo：粉色在深色主题下偏红，容易被误读成错误色。
+        "indigo"
     } else if p.contains("jvm") || p.contains("java") {
         "blue"
     } else if p.contains("wasm") || p.contains("js") || p.contains("web") {
@@ -889,7 +891,7 @@ mod tests {
             kmp_card.contains("chip tone-green\">android<"),
             "{kmp_card}"
         );
-        assert!(kmp_card.contains("chip tone-pink\">ios<"), "{kmp_card}");
+        assert!(kmp_card.contains("chip tone-indigo\">ios<"), "{kmp_card}");
         let app_card = card_of(&html, "module:app");
         assert!(app_card.contains("jvm/app") && app_card.contains("tone-blue"));
         let lib_card = card_of(&html, "module:core");
@@ -971,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             product_tone(&Some(ProductKind::Other("ios/app".into()))),
-            "pink"
+            "indigo"
         );
         assert_eq!(
             product_tone(&Some(ProductKind::Other("wasm-js/app".into()))),
@@ -979,7 +981,8 @@ mod tests {
         );
         assert_eq!(product_tone(&None), "grey");
         assert_eq!(platform_tone("android"), "green");
-        assert_eq!(platform_tone("ios"), "pink");
+        assert_eq!(platform_tone("ios"), "indigo");
+        assert_eq!(platform_tone("macosX64"), "indigo");
         assert_eq!(platform_tone("jvm"), "blue");
         assert_eq!(platform_tone("wasm"), "amber");
         assert_eq!(platform_tone("linuxX64"), "teal");
