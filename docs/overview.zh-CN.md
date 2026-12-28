@@ -171,7 +171,7 @@
 
 - **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)**、**Show Dependencies (View)**、**Show Settings (View)**、**Show Checks (View)** 或 **Show Custom Commands (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
 - **六类报表**：模块清单（每个模块的名称、类型与简短描述；双击模块行打开对应 `module.yaml`）、任务列表（每个任务下面挂它的依赖任务）、依赖图（按模块和解析范围分组，布局与依赖树视图一致）、每模块生效 settings、可用检查清单和自定义命令清单（没有自定义命令时显示提示节点）。
-- **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** / **Settings** / **Checks** / **Commands** 按钮就地切换报表；**Refresh** 只重新运行当前报表的 CLI。每个报表分别缓存：切换页签即时显示，只有首次打开某报表或点 Refresh 才会运行 CLI；保存 `project.yaml` / `module.yaml` 会让全部报表重新加载。CLI 失败或无输出时显示错误节点，不会白屏。
+- **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** / **Settings** / **Checks** / **Commands** 按钮就地切换报表；**Refresh** 只重新运行当前报表的 CLI。每个报表分别缓存：切换页签即时显示；首次打开某报表或点 Refresh 时先显示加载中提示，CLI 在后台运行、完成后视图自动刷新，切换不会被卡住；保存 `project.yaml` / `module.yaml` 会让全部报表重新加载。CLI 失败或无输出时显示错误节点，不会白屏。
 
 ### 项目健康仪表盘（插件自有功能）
 

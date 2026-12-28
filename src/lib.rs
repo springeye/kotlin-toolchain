@@ -2466,6 +2466,11 @@ impl Plugin for Main {
                         outdated::auto_check_file(&project, &path, &mut self.outdated_notify);
                     }
                 }
+                Event::Timer(id) if id == showview::LOAD_TIMER_ID => {
+                    // Kotlin Show 视图后台加载：render 缓存未命中时调度，
+                    // 这里跑当前报表的 CLI 并刷新视图（渲染永不阻塞）。
+                    showview::load_current_tab(ctx);
+                }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
                     // One-time apply per project (roots not yet synced).
                     let _task =
