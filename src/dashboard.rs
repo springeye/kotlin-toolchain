@@ -24,7 +24,7 @@
 //!   the latter after the command's own confirm dialog);
 //!   `{"type":"open-view","view":"modules"|"dependencies"|"show"}` reveals the
 //!   matching tool window tab.
-//! - plugin → page: the snapshot JSON (`version: 3`) or a small
+//! - plugin → page: the snapshot JSON (`version: 4`) or a small
 //!   `{"kind":"status","ok":<bool>,"text":"..."}` action outcome.
 //!
 //! Restore path: the tab is opened without `params`; a restored or freshly
@@ -34,7 +34,7 @@
 //! needed.
 
 use crate::{
-    cliupdate, completion, depview, diagnostics_check, model, moduletree, outdated,
+    cliupdate, completion, conflicts, depview, diagnostics_check, model, moduletree, outdated,
     projectstructure, quickfix, showview, wrapper, wrappernet,
 };
 use openidea_plugin::views::WebTab;
@@ -53,7 +53,7 @@ pub const TAB_TITLE: &str = "Kotlin Toolchain Dashboard";
 /// Command palette command id (declared in `plugin.toml`).
 pub const COMMAND_ID: &str = "kt-open-dashboard";
 /// Snapshot JSON schema version understood by the page.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 /// Upper bound on `module.yaml` files checked by the offline diagnostics pass
 /// (pure in-memory parsing over already-memoized texts; the cap keeps even a
 /// huge project comfortably inside the host's 500 ms call budget).
@@ -61,6 +61,9 @@ const DIAGNOSTICS_MAX_FILES: usize = 32;
 /// Upper bound on diagnostic entries listed in the snapshot (counts stay
 /// complete; the list keeps the first ones for display).
 const DIAGNOSTICS_MAX_ISSUES: usize = 10;
+/// Upper bound on dependency conflict groups listed in the snapshot (the
+/// `count` field stays complete; the list keeps the first groups).
+const CONFLICTS_MAX_GROUPS: usize = 10;
 
 // ------------------------------------------------------------ snapshot types ---
 
@@ -80,6 +83,9 @@ pub struct DashboardSnapshot {
     pub sync: SyncSnapshot,
     /// Offline diagnostics counts for project.yaml + module.yaml files.
     pub diagnostics: DiagnosticsSnapshot,
+    /// Offline dependency version conflicts (read-only static comparison;
+    /// no network, no CLI).
+    pub conflicts: ConflictsSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +152,40 @@ pub struct DiagnosticEntry {
     /// `"error"`, `"warning"` or `"info"`.
     pub severity: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictsSnapshot {
+    /// Number of conflicting modules found (complete, unlike `items`).
+    pub count: usize,
+    /// Number of dependency config files the comparison ran over
+    /// (memoized reads only).
+    pub files_scanned: usize,
+    /// First conflict groups for display (capped at `CONFLICTS_MAX_GROUPS`).
+    pub items: Vec<ConflictEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictEntry {
+    /// `group:artifact` coordinate declared with two or more versions.
+    pub artifact: String,
+    /// One entry per distinct version, in first-occurrence order.
+    pub versions: Vec<ConflictVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictVersion {
+    pub version: String,
+    /// File the occurrence was found in, relative to the project root.
+    pub file: String,
+    /// 1-based line of the occurrence (for the page and `open-file`).
+    pub line: u32,
+    /// Provenance label: the GAV coordinate, the `$libs.<key>` reference or
+    /// the catalog version key.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +501,7 @@ pub fn build_snapshot(
         }
     }
 
+    let conflicts = collect_conflicts(&config_files, read_dyn, &root, files_scanned);
     let diagnostics = collect_diagnostics(&root, &read_memo, &config_files);
 
     DashboardSnapshot {
@@ -478,6 +519,55 @@ pub fn build_snapshot(
         },
         sync,
         diagnostics,
+        conflicts,
+    }
+}
+
+/// Dependency version conflicts over the already-memoized config texts: a
+/// pure in-memory call into [`crate::conflicts::find_conflicts`] (no extra
+/// file reads, no network, no CLI; the catalog resolution goes through the
+/// same memoized reader). Mirrors the outdated scan's file set, so
+/// `files_scanned` matches that pass.
+fn collect_conflicts(
+    config_files: &[String],
+    read_dyn: &dyn Fn(&str) -> Option<String>,
+    root: &str,
+    files_scanned: usize,
+) -> ConflictsSnapshot {
+    let texts: Vec<(String, String)> = config_files
+        .iter()
+        .filter_map(|path| read_dyn(path).map(|text| (path.clone(), text)))
+        .collect();
+    let found = conflicts::find_conflicts(&texts, read_dyn);
+    let count = found.len();
+    let items = found
+        .iter()
+        .take(CONFLICTS_MAX_GROUPS)
+        .map(|conflict| ConflictEntry {
+            artifact: conflict.module.clone(),
+            versions: conflict
+                .distinct_versions()
+                .iter()
+                .map(|version| {
+                    let occurrence = conflict
+                        .occurrences
+                        .iter()
+                        .find(|occ| occ.version == *version)
+                        .expect("version came from occurrences");
+                    ConflictVersion {
+                        version: occurrence.version.clone(),
+                        file: relative_to(root, &occurrence.file),
+                        line: occurrence.line + 1,
+                        source: occurrence.source.clone(),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    ConflictsSnapshot {
+        count,
+        files_scanned,
+        items,
     }
 }
 
@@ -1002,6 +1092,11 @@ mod tests {
 
         assert!(snapshot.outdated.has_cache);
         assert_eq!(snapshot.outdated.files_scanned, 3);
+        // No conflicts in the fixture: ktor and org.example:lib each appear
+        // with a single concrete version.
+        assert_eq!(snapshot.conflicts.count, 0);
+        assert_eq!(snapshot.conflicts.files_scanned, 3);
+        assert!(snapshot.conflicts.items.is_empty());
         let ktor = snapshot
             .outdated
             .entries
@@ -1033,7 +1128,7 @@ mod tests {
 
         let json = serde_json::to_string(&snapshot).unwrap();
         for field in [
-            "\"version\":3",
+            "\"version\":4",
             "\"projectName\":\"proj\"",
             "\"isToolchainProject\":true",
             "\"updateAvailable\":true",
@@ -1128,6 +1223,80 @@ mod tests {
             "each path must be read once: {:?}",
             counter.borrow()
         );
+    }
+
+    #[test]
+    fn build_snapshot_lists_dependency_conflicts_with_locations() {
+        let read = files(&[
+            ("/proj/project.yaml", "modules: [//app, //lib]\n"),
+            (
+                "/proj/app/module.yaml",
+                "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n  - $libs.shared\n  - $compose.runtime\n",
+            ),
+            (
+                "/proj/lib/module.yaml",
+                "product: jvm/lib\ndependencies:\n  - g:a:2.0.0\n  - g:b:9.9.9\n  - g:dyn:1.+\n",
+            ),
+            (
+                "/proj/libs.versions.toml",
+                "[versions]\nshared = \"3.0.0\"\n\n[libraries]\nshared = { module = \"g:b\", version.ref = \"shared\" }\n",
+            ),
+        ]);
+        let snapshot = build_snapshot(
+            "/proj",
+            &read,
+            &[],
+            "en",
+            None,
+            &outdated::UpdateCache::new(),
+            SyncSnapshot::untracked(),
+        );
+        // g:a (literal 1.0.0 vs 2.0.0) and g:b (catalog 3.0.0 vs literal
+        // 9.9.9) conflict; g:dyn (range) and $compose.runtime are skipped.
+        assert_eq!(snapshot.conflicts.count, 2);
+        assert_eq!(snapshot.conflicts.files_scanned, 3);
+        assert_eq!(snapshot.conflicts.items.len(), 2);
+
+        let on_a = &snapshot.conflicts.items[0];
+        assert_eq!(on_a.artifact, "g:a");
+        let a_versions: Vec<(&str, &str, u32)> = on_a
+            .versions
+            .iter()
+            .map(|v| (v.version.as_str(), v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            a_versions,
+            vec![
+                ("1.0.0", "app/module.yaml", 3),
+                ("2.0.0", "lib/module.yaml", 3)
+            ]
+        );
+
+        let on_b = &snapshot.conflicts.items[1];
+        assert_eq!(on_b.artifact, "g:b");
+        assert_eq!(on_b.versions.len(), 2);
+        assert_eq!(on_b.versions[0].version, "3.0.0");
+        // The catalog occurrence points at the module.yaml reference line;
+        // the source label is the resolved [versions] key.
+        assert_eq!(on_b.versions[0].file, "app/module.yaml");
+        assert_eq!(on_b.versions[0].line, 4);
+        assert_eq!(on_b.versions[0].source, "shared");
+        assert_eq!(on_b.versions[1].version, "9.9.9");
+        assert_eq!(on_b.versions[1].file, "lib/module.yaml");
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        for field in [
+            "\"conflicts\":{\"count\":2",
+            "\"artifact\":\"g:a\"",
+            "\"source\":\"shared\"",
+        ] {
+            assert!(
+                json.contains(field),
+                "snapshot JSON missing {field}: {json}"
+            );
+        }
+        let round_trip: DashboardSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, snapshot);
     }
 
     fn dashboard_mock() -> MockHost {
@@ -1858,6 +2027,15 @@ mod tests {
         assert!(page.contains("actShow"));
         assert!(page.contains("outdatedHint"));
         assert!(page.contains("targetFile"));
+        // Dependency conflicts card + section, bilingual and clickable.
+        assert!(page.contains("conflictsTitle"));
+        assert!(page.contains("conflictsSection"));
+        assert!(page.contains("conflictsHint"));
+        assert!(page.contains("conflictsOk"));
+        assert!(page.contains("noConflictsBody"));
+        assert!(page.contains("snap.conflicts"));
+        assert!(page.contains("value.version === 4"));
+        assert!(page.contains("renderConflicts"));
         assert!(page.contains("dataset.theme"));
     }
 }

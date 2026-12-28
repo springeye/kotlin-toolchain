@@ -258,6 +258,13 @@
       diagnosticsFiles: "Checked {count} config files (project.yaml + module.yaml)",
       diagnosticsHint: "Offline checks only; click a row to open the file",
       diagnosticsSection: "Diagnostics",
+      conflictsTitle: "Dependency conflicts",
+      conflictsBadge: "conflict groups",
+      conflictsOk: "No version conflicts",
+      conflictsFiles: "Compared {count} config files (offline)",
+      conflictsHint: "Click a row to open the conflict location",
+      conflictsSection: "Dependency conflicts",
+      noConflictsBody: "Every Maven library is declared with a single concrete version in the scanned config files.",
       colFile: "File",
       colLine: "Line",
       colSeverity: "Severity",
@@ -353,6 +360,13 @@
       diagnosticsFiles: "已检查 {count} 个配置文件（project.yaml + module.yaml）",
       diagnosticsHint: "仅离线检查；点击行打开对应文件",
       diagnosticsSection: "诊断",
+      conflictsTitle: "依赖冲突",
+      conflictsBadge: "组冲突",
+      conflictsOk: "未发现版本冲突",
+      conflictsFiles: "已对比 {count} 个配置文件（离线）",
+      conflictsHint: "点击行打开冲突位置",
+      conflictsSection: "依赖冲突",
+      noConflictsBody: "扫描的配置文件里，每个 Maven 库都只声明了一个具体版本。",
       colFile: "文件",
       colLine: "行",
       colSeverity: "级别",
@@ -441,7 +455,7 @@
     if (typeof text !== "string") return null;
     try {
       var value = JSON.parse(text);
-      if (value && typeof value === "object" && value.version === 3 &&
+      if (value && typeof value === "object" && value.version === 4 &&
           typeof value.projectName === "string" && Array.isArray(value.modules)) {
         return value;
       }
@@ -669,6 +683,20 @@
     diagCard.appendChild(make("div", "stat-sub", fmt("diagnosticsFiles", "count", diag.filesChecked)));
     grid.appendChild(diagCard);
 
+    var cf = snap.conflicts || { count: 0, filesScanned: 0, items: [] };
+    var cfCard = card(t("conflictsTitle"));
+    var cfRow = make("div", "stat-row");
+    if (cf.count === 0) {
+      cfRow.appendChild(make("span", "stat-value", "0"));
+      cfRow.appendChild(badge(t("conflictsOk"), "ok"));
+    } else {
+      cfRow.appendChild(make("span", "stat-value", String(cf.count)));
+      cfRow.appendChild(badge(fmt("conflictsBadge", "count", cf.count), "warn"));
+    }
+    cfCard.appendChild(cfRow);
+    cfCard.appendChild(make("div", "stat-sub", fmt("conflictsFiles", "count", cf.filesScanned)));
+    grid.appendChild(cfCard);
+
     return grid;
   }
 
@@ -719,6 +747,68 @@
         }
       });
       tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    var wrap = make("div", "table-wrap");
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    return section;
+  }
+
+  function renderConflicts(snap) {
+    var section = make("section", "card section");
+    var head = make("div", "section-head");
+    head.appendChild(make("h2", null, t("conflictsSection")));
+    section.appendChild(head);
+
+    var cf = snap.conflicts || { count: 0, filesScanned: 0, items: [] };
+    if (!snap.isToolchainProject) {
+      section.appendChild(emptyState(t("notToolchainTitle"), t("notToolchainBody")));
+      return section;
+    }
+    if (!cf.items || !cf.items.length) {
+      section.appendChild(emptyState(t("conflictsOk"), t("noConflictsBody")));
+      return section;
+    }
+    if (cf.count > cf.items.length) {
+      head.appendChild(make("span", "hint", fmt("conflictsBadge", "count", cf.count)));
+    }
+    head.appendChild(make("span", "hint", t("conflictsHint")));
+
+    var table = make("table", "data");
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    [t("colEntry"), t("colCurrent"), t("colFile"), t("colLine")].forEach(function (label) {
+      headRow.appendChild(make("th", "", label));
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    cf.items.forEach(function (group) {
+      (group.versions || []).forEach(function (ver) {
+        var row = document.createElement("tr");
+        row.className = "clickable";
+        row.tabIndex = 0;
+        var target = ver.file + ":" + ver.line;
+        row.title = target;
+        row.setAttribute("aria-label", target);
+        row.appendChild(tableCell(group.artifact, "mono strong"));
+        row.appendChild(tableCell(ver.version, "mono latest strong"));
+        row.appendChild(tableCell(ver.file, "mono"));
+        row.appendChild(tableCell(String(ver.line)));
+        function openConflict() {
+          send({ type: "open-file", file: ver.file, line: ver.line });
+        }
+        row.addEventListener("click", openConflict);
+        row.addEventListener("keydown", function (event) {
+          if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+            event.preventDefault();
+            openConflict();
+          }
+        });
+        tbody.appendChild(row);
+      });
     });
     table.appendChild(tbody);
     var wrap = make("div", "table-wrap");
@@ -878,6 +968,7 @@
     content.appendChild(renderOverview(snap));
     content.appendChild(renderModules(snap));
     content.appendChild(renderOutdated(snap));
+    content.appendChild(renderConflicts(snap));
     content.appendChild(renderDiagnostics(snap));
   }
 
