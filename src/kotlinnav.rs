@@ -2,8 +2,11 @@
 //!
 //! - `declarations`：扫描 `class/interface/object/fun Name` 声明（名字 + span）。
 //! - `definition_at`：`at` 位置的词命中本文件已知声明 → 定义 location。
-//! - `check_kotlin`：轻量语法级诊断（P10 移除后已于 2026-12-27 恢复）：未闭合
-//!   块注释（Error）与无缩进顶层声明重复（Warning），纯词法/逐行扫描。
+//! - `check_kotlin`：轻量语法级诊断（P10 移除后已于 2026-12-27 恢复，
+//!   2026-12-28 扩充）：未闭合块注释 / 未闭合字符串（含跨行 raw 字符串）/
+//!   未闭合字符字面量 / 括号不配对（均 Error）与无缩进顶层声明重复
+//!   （Warning），纯词法/逐行扫描；字符串模板 `${...}` 内的表达式按代码
+//!   配平，注释与字面量内容不参与判定。
 //! - LSP-first 包装（`definition_at_lsp` / `hover_at_lsp`）见下方。
 
 use openidea_plugin::{Diagnostic, Location, Position, Range, Severity};
@@ -534,17 +537,317 @@ enum LexState {
         open_line: u32,
         open_col: u32,
     },
-    RawString,
+    /// raw 字符串可跨行；记录起始 `"""` 位置用于文件尾未闭合报告。
+    RawString {
+        open_line: u32,
+        open_col: u32,
+    },
+}
+
+/// 括号配平事件：开/闭括号（`()[]{}`）及其位置（行、UTF-16 列）。只在
+/// 代码语境（含字符串模板 `${...}` 内的表达式）产生；注释与字面量内容
+/// 不产生。
+enum DelimEvent {
+    Open(u8, u32, u32),
+    Close(u8, u32, u32),
+}
+
+/// 一条待上报的词法诊断：定位（行、UTF-16 列）、range 宽度、code 与
+/// 完整 message。
+struct LexDiag {
+    line: u32,
+    col: u32,
+    len: u32,
+    code: &'static str,
+    message: String,
+}
+
+/// 字节下标 → UTF-16 列（与行内其他定位口径一致）。
+fn col_of(line: &str, byte_idx: usize) -> u32 {
+    line[..byte_idx].chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// 从 `start`（已越过开头的 `"""`）扫描行内 raw 字符串，返回闭合引号串
+/// 之后的最开下标；行尾仍未闭合返回 `None`。连续引号串 ≥3 视为闭合
+/// （Kotlin 语义：最后 3 个引号是分隔符、前 n-3 个是内容），避免
+/// `"""a""""` 被误报。
+fn scan_raw_oneline(bytes: &[u8], buf: &mut [u8], start: usize) -> Option<usize> {
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+            }
+            for b in &mut buf[i..j] {
+                *b = b' ';
+            }
+            if j - i >= 3 {
+                return Some(j);
+            }
+            i = j;
+        } else {
+            buf[i] = b' ';
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 从 `start`（`'` 的位置）扫描字符字面量（`\\x` 转义跳过下一字节），
+/// 返回闭引号之后的最开下标；行尾未闭合返回 `Err`（Kotlin 字符字面量
+/// 不跨行）。
+fn scan_char_literal(bytes: &[u8], buf: &mut [u8], start: usize) -> Result<usize, ()> {
+    buf[start] = b' ';
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            buf[i] = b' ';
+            i += 1;
+            if i < bytes.len() {
+                buf[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        let closing = bytes[i] == b'\'';
+        buf[i] = b' ';
+        i += 1;
+        if closing {
+            return Ok(i);
+        }
+    }
+    Err(())
+}
+
+/// 从 `start`（`"` 的位置）扫描普通字符串到行内闭合。返回闭合引号之后
+/// 的最开下标；到行尾仍未闭合（含 `${` 模板未闭合）返回 `Err`——Kotlin
+/// 普通字符串不跨行。`Err` 时把本次字符串期间入账的括号事件整体回退：
+/// 未闭合字符串内部的括号不再重复报。
+fn scan_normal_string(
+    line: &str,
+    bytes: &[u8],
+    buf: &mut [u8],
+    start: usize,
+    line_no: u32,
+    events: &mut Vec<DelimEvent>,
+) -> Result<usize, ()> {
+    let ev_base = events.len();
+    buf[start] = b' ';
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                buf[i] = b' ';
+                i += 1;
+                if i < bytes.len() {
+                    buf[i] = b' ';
+                    i += 1;
+                }
+            }
+            b'"' => {
+                buf[i] = b' ';
+                return Ok(i + 1);
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                buf[i] = b' ';
+                buf[i + 1] = b' ';
+                events.push(DelimEvent::Open(b'{', line_no, col_of(line, i + 1)));
+                match scan_template_code(line, bytes, buf, i + 2, line_no, events) {
+                    Ok(next) => i = next,
+                    Err(()) => {
+                        events.truncate(ev_base);
+                        return Err(());
+                    }
+                }
+            }
+            _ => {
+                buf[i] = b' ';
+                i += 1;
+            }
+        }
+    }
+    events.truncate(ev_base);
+    Err(())
+}
+
+/// 扫描字符串模板 `${ ... }` 内的表达式（`start` 指向 `{` 之后）。表达式
+/// 按"代码"处理：配平的花括号事件照常入账（含模板自身的一对），嵌套
+/// 字符串/字符字面量/单行 raw 字符串/块注释（可嵌套）按各自规则消费。
+/// 返回模板闭 `}` 之后的最开下标；行尾模板未闭合返回 `Err`，并把本模板
+/// 期间入账的括号事件（含 `${` 自身）回退。
+fn scan_template_code(
+    line: &str,
+    bytes: &[u8],
+    buf: &mut [u8],
+    start: usize,
+    line_no: u32,
+    events: &mut Vec<DelimEvent>,
+) -> Result<usize, ()> {
+    let ev_base = events.len() - 1; // `${` 的 Open 事件一并回退
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                buf[i] = b' ';
+                events.push(DelimEvent::Open(b'{', line_no, col_of(line, i)));
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                buf[i] = b' ';
+                events.push(DelimEvent::Close(b'}', line_no, col_of(line, i)));
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            b'"' if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' => {
+                // 模板内不能跨行，raw 字符串只按单行扫描。
+                match scan_raw_oneline(bytes, buf, i) {
+                    Some(next) => i = next,
+                    None => {
+                        events.truncate(ev_base);
+                        return Err(());
+                    }
+                }
+            }
+            b'"' => match scan_normal_string(line, bytes, buf, i, line_no, events) {
+                Ok(next) => i = next,
+                Err(()) => {
+                    events.truncate(ev_base);
+                    return Err(());
+                }
+            },
+            b'\'' => match scan_char_literal(bytes, buf, i) {
+                Ok(next) => i = next,
+                Err(()) => {
+                    events.truncate(ev_base);
+                    return Err(());
+                }
+            },
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                // 模板表达式内允许块注释（可嵌套）；未闭合按整串未闭合。
+                let mut d = 1u32;
+                buf[i] = b' ';
+                buf[i + 1] = b' ';
+                i += 2;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        d += 1;
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        d -= 1;
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                        if d == 0 {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        buf[i] = b' ';
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    events.truncate(ev_base);
+                    return Err(());
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                // 行注释吞掉行尾：模板必然未闭合，整串按未闭合报。
+                events.truncate(ev_base);
+                return Err(());
+            }
+            _ => {
+                buf[i] = b' ';
+                i += 1;
+            }
+        }
+    }
+    events.truncate(ev_base);
+    Err(())
+}
+
+/// 括号事件配平，返回不配对的诊断（未排序）。栈中剩余的开括号报
+/// `unclosed-delimiter`；找不到可配对开括号的闭括号报
+/// `unmatched-delimiter`；交叉嵌套（如 `{ ( }`）按最近可配对者结算，
+/// 其上的悬空开括号逐个报。
+fn resolve_delimiters(events: &[DelimEvent]) -> Vec<LexDiag> {
+    let mut stack: Vec<(u8, u32, u32)> = Vec::new();
+    let mut out = Vec::new();
+    for ev in events {
+        match *ev {
+            DelimEvent::Open(c, l, col) => stack.push((c, l, col)),
+            DelimEvent::Close(c, l, col) => {
+                let want = match c {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                match stack.iter().rposition(|(oc, _, _)| *oc == want) {
+                    Some(pos) => {
+                        for (oc, ol, ocol) in stack.drain(pos + 1..) {
+                            out.push(LexDiag {
+                                line: ol,
+                                col: ocol,
+                                len: 1,
+                                code: "unclosed-delimiter",
+                                message: format!("Unclosed delimiter `{}`", oc as char),
+                            });
+                        }
+                        stack.pop();
+                    }
+                    None => out.push(LexDiag {
+                        line: l,
+                        col,
+                        len: 1,
+                        code: "unmatched-delimiter",
+                        message: format!("Unmatched closing `{}`", c as char),
+                    }),
+                }
+            }
+        }
+    }
+    for (oc, ol, ocol) in stack {
+        out.push(LexDiag {
+            line: ol,
+            col: ocol,
+            len: 1,
+            code: "unclosed-delimiter",
+            message: format!("Unclosed delimiter `{}`", oc as char),
+        });
+    }
+    out
+}
+
+/// 一次词法扫描的产出：两类跨行状态的文件尾残留位置、行内未闭合
+/// 字面量与括号不配对诊断、以及每行净化文本（供声明扫描使用）。
+struct LexScan {
+    unclosed_block: Option<(u32, u32)>,
+    unclosed_raw_string: Option<(u32, u32)>,
+    diags: Vec<LexDiag>,
+    cleaned: Vec<Option<String>>,
 }
 
 /// 扫描整份 Kotlin 源码，返回：
 /// - 最外层未闭合块注释的起始 `(line, utf16_col)`（已闭合或无则 `None`）；
-/// - 每行的"净化"文本：行注释、块注释、字符串/字符字面量与 raw 字符串内容
-///   替换为空格（字节长度不变，名字/列号仍可定位）。**行首已处于块注释或
-///   raw 字符串内部的行**返回 `None`（该行不参与声明扫描）。
-fn lex_kotlin(text: &str) -> (Option<(u32, u32)>, Vec<Option<String>>) {
+/// - 文件尾仍未闭合的 raw 字符串起始 `"""` 位置（无则 `None`）；
+/// - 字面量未闭合（普通字符串/字符字面量在行尾未闭合）与括号不配对
+///   诊断（未排序）；
+/// - 每行的"净化"文本：行注释、块注释、字符串/字符字面量与 raw 字符串
+///   内容替换为空格（字节长度不变，名字/列号仍可定位）。**行首已处于
+///   块注释或 raw 字符串内部的行**返回 `None`（该行不参与声明扫描）。
+fn lex_kotlin(text: &str) -> LexScan {
     let mut state = LexState::Normal;
-    let mut unclosed: Option<(u32, u32)> = None;
+    let mut diags: Vec<LexDiag> = Vec::new();
+    let mut events: Vec<DelimEvent> = Vec::new();
     let mut out = Vec::new();
     for (line_no, line) in source_lines(text).into_iter().enumerate() {
         let line_no = line_no as u32;
@@ -573,17 +876,21 @@ fn lex_kotlin(text: &str) -> (Option<(u32, u32)>, Vec<Option<String>>) {
                         i += 1;
                     }
                 }
-                LexState::RawString => {
-                    if bytes[i] == b'"'
-                        && i + 2 < bytes.len()
-                        && bytes[i + 1] == b'"'
-                        && bytes[i + 2] == b'"'
-                    {
-                        buf[i] = b' ';
-                        buf[i + 1] = b' ';
-                        buf[i + 2] = b' ';
-                        i += 3;
-                        state = LexState::Normal;
+                LexState::RawString { .. } => {
+                    if bytes[i] == b'"' {
+                        // 连续引号串 ≥3 视为闭合（Kotlin 语义：最后 3 个
+                        // 是分隔符、前面的引号是内容）；内容全部空格化。
+                        let mut j = i;
+                        while j < bytes.len() && bytes[j] == b'"' {
+                            j += 1;
+                        }
+                        for b in &mut buf[i..j] {
+                            *b = b' ';
+                        }
+                        if j - i >= 3 {
+                            state = LexState::Normal;
+                        }
+                        i = j;
                     } else {
                         buf[i] = b' ';
                         i += 1;
@@ -610,71 +917,63 @@ fn lex_kotlin(text: &str) -> (Option<(u32, u32)>, Vec<Option<String>>) {
                     b'"' => {
                         if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                             // raw 字符串可跨行，内部不处理转义。
+                            let col = col_of(line, i);
                             buf[i] = b' ';
                             buf[i + 1] = b' ';
                             buf[i + 2] = b' ';
                             i += 3;
-                            state = LexState::RawString;
+                            state = LexState::RawString {
+                                open_line: line_no,
+                                open_col: col,
+                            };
                         } else {
-                            // 普通字符串不跨行；`\"` / `\\` 等转义跳过下一字节。
-                            buf[i] = b' ';
-                            i += 1;
-                            while i < bytes.len() {
-                                if bytes[i] == b'\\' {
-                                    buf[i] = b' ';
-                                    i += 1;
-                                    if i < bytes.len() {
-                                        buf[i] = b' ';
-                                        i += 1;
-                                    }
-                                    continue;
-                                }
-                                let closing = bytes[i] == b'"';
-                                buf[i] = b' ';
-                                i += 1;
-                                if closing {
-                                    break;
+                            // 普通字符串不跨行；`\\` 转义跳过下一字节，
+                            // `${` 模板按代码扫描（见 scan_normal_string）。
+                            let col = col_of(line, i);
+                            match scan_normal_string(line, bytes, &mut buf, i, line_no, &mut events)
+                            {
+                                Ok(next) => i = next,
+                                Err(()) => {
+                                    diags.push(LexDiag {
+                                        line: line_no,
+                                        col,
+                                        len: 1,
+                                        code: "unclosed-string-literal",
+                                        message: String::from("Unclosed string literal"),
+                                    });
+                                    i = bytes.len();
                                 }
                             }
                         }
                     }
                     b'\'' => {
-                        // 字符字面量不跨行，`\'` / `\\` 转义跳过下一字节。
-                        buf[i] = b' ';
-                        i += 1;
-                        while i < bytes.len() {
-                            if bytes[i] == b'\\' {
-                                buf[i] = b' ';
-                                i += 1;
-                                if i < bytes.len() {
-                                    buf[i] = b' ';
-                                    i += 1;
-                                }
-                                continue;
-                            }
-                            let closing = bytes[i] == b'\'';
-                            buf[i] = b' ';
-                            i += 1;
-                            if closing {
-                                break;
+                        // 字符字面量不跨行；未闭合（含行尾悬空 `'`）报错。
+                        let col = col_of(line, i);
+                        match scan_char_literal(bytes, &mut buf, i) {
+                            Ok(next) => i = next,
+                            Err(()) => {
+                                diags.push(LexDiag {
+                                    line: line_no,
+                                    col,
+                                    len: 1,
+                                    code: "unclosed-char-literal",
+                                    message: String::from("Unclosed character literal"),
+                                });
+                                i = bytes.len();
                             }
                         }
+                    }
+                    b'(' | b'[' | b'{' => {
+                        events.push(DelimEvent::Open(bytes[i], line_no, col_of(line, i)));
+                        i += 1;
+                    }
+                    b')' | b']' | b'}' => {
+                        events.push(DelimEvent::Close(bytes[i], line_no, col_of(line, i)));
+                        i += 1;
                     }
                     _ => i += 1,
                 },
             }
-        }
-        if let LexState::BlockComment {
-            open_line,
-            open_col,
-            ..
-        } = state
-        {
-            unclosed = Some((open_line, open_col));
-        } else if matches!(state, LexState::RawString) {
-            // 未闭合 raw 字符串不是本模块的规则；跨行期间仍保持状态。
-        } else {
-            unclosed = None;
         }
         if hidden_line {
             out.push(None);
@@ -685,7 +984,32 @@ fn lex_kotlin(text: &str) -> (Option<(u32, u32)>, Vec<Option<String>>) {
             ));
         }
     }
-    (unclosed, out)
+    let unclosed_block = if let LexState::BlockComment {
+        open_line,
+        open_col,
+        ..
+    } = state
+    {
+        Some((open_line, open_col))
+    } else {
+        None
+    };
+    let unclosed_raw_string = if let LexState::RawString {
+        open_line,
+        open_col,
+    } = state
+    {
+        Some((open_line, open_col))
+    } else {
+        None
+    };
+    diags.extend(resolve_delimiters(&events));
+    LexScan {
+        unclosed_block,
+        unclosed_raw_string,
+        diags,
+        cleaned: out,
+    }
 }
 
 /// 函数声明的参数列表（空白归一化：去掉全部空白）。找不到成对括号（例如参数
@@ -722,23 +1046,58 @@ fn normalized_fun_params(line: &str, name_end: usize) -> Option<String> {
 /// 1. `unclosed-block-comment`（Error）：`/* ... */` 到文件结束仍未闭合，在
 ///    最外层 `/*` 起始处报一条（range 覆盖 `/*` 两列）。注释可嵌套；行注释、
 ///    普通字符串、字符字面量、raw 字符串（可跨行）内的标记忽略。
-/// 2. `duplicate-declaration`（Warning）：无缩进的顶层声明重名，从第 2 次起
+/// 2. `unclosed-string-literal`（Error）：普通字符串到行尾未闭合（起始 `"`
+///    处报）；raw 字符串 `"""` 到文件结束未闭合（起始 `"""` 处报，range 覆盖
+///    三列）。结尾引号连串按 Kotlin 语义（最后 3 个引号闭合，如
+///    `"""a""""` 的内容是 `a"`），避免多余引号误报。
+/// 3. `unclosed-char-literal`（Error）：`'...'` 到行尾未闭合（起始 `'` 处报）。
+/// 4. `unclosed-delimiter` / `unmatched-delimiter`（Error）：`()[]{}` 嵌套
+///    不配对——到文件结束仍开着的开括号在起始处报；无处配对的多余闭括号
+///    在该闭括号处报；交叉嵌套按最近可配对者结算其上的悬空开括号。只统计
+///    代码 token：注释与字面量内容不计；字符串模板 `${...}` 内的表达式按
+///    代码配平（嵌套字符串/字符/raw 字符串正确处理）。未闭合字符串内部的
+///    括号不重复报（同一根因只报未闭合字符串）。
+/// 5. `duplicate-declaration`（Warning）：无缩进的顶层声明重名，从第 2 次起
 ///    报。类型声明（class/interface/object，含 `fun interface`）同名即重复；
 ///    `fun` 仅当名字与空白归一化后的参数列表都相同才重复（合法重载不报）。
 ///    块注释或 raw 字符串内部的行、行注释与字符串里的假声明不参与判定。
 pub fn check_kotlin(text: &str) -> Vec<Diagnostic> {
-    let (unclosed, cleaned) = lex_kotlin(text);
-    let mut out = Vec::new();
-    if let Some((line, col)) = unclosed {
-        out.push(
-            Diagnostic::new(
-                Range::new(Position::new(line, col), Position::new(line, col + 2)),
-                Severity::Error,
-                "Unclosed block comment",
-            )
-            .code("unclosed-block-comment"),
-        );
+    let scan = lex_kotlin(text);
+    let mut lex: Vec<LexDiag> = Vec::new();
+    if let Some((line, col)) = scan.unclosed_block {
+        lex.push(LexDiag {
+            line,
+            col,
+            len: 2,
+            code: "unclosed-block-comment",
+            message: String::from("Unclosed block comment"),
+        });
     }
+    if let Some((line, col)) = scan.unclosed_raw_string {
+        lex.push(LexDiag {
+            line,
+            col,
+            len: 3,
+            code: "unclosed-string-literal",
+            message: String::from("Unclosed string literal"),
+        });
+    }
+    lex.extend(scan.diags);
+    lex.sort_by_key(|d| (d.line, d.col));
+    let mut out: Vec<Diagnostic> = lex
+        .into_iter()
+        .map(|d| {
+            Diagnostic::new(
+                Range::new(
+                    Position::new(d.line, d.col),
+                    Position::new(d.line, d.col + d.len),
+                ),
+                Severity::Error,
+                d.message,
+            )
+            .code(d.code)
+        })
+        .collect();
 
     let originals = source_lines(text);
     let mut seen_types: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -748,7 +1107,7 @@ pub fn check_kotlin(text: &str) -> Vec<Diagnostic> {
         if original.starts_with([' ', '\t']) {
             continue;
         }
-        let Some(Some(cleaned_line)) = cleaned.get(idx) else {
+        let Some(Some(cleaned_line)) = scan.cleaned.get(idx) else {
             continue; // 行内处于块注释/raw 字符串，默认不扫描
         };
         let Some((name, _start, end, kind)) = decl_after_keyword_kind(cleaned_line) else {
@@ -844,7 +1203,7 @@ mod tests {
     #[test]
     fn unclosed_nested_block_comment_reports_outermost_start() {
         // 两个 `/*` 只报最外层一条；位置为最外层 `/*` 的两列。
-        let diags = check_kotlin("fun main() {\n    /* outer /* inner */\n}\n");
+        let diags = check_kotlin("val a = 1\n    /* outer /* inner */\nval b = 2\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code.as_deref(), Some("unclosed-block-comment"));
         assert_eq!(diags[0].range.start, Position::new(1, 4));
@@ -952,6 +1311,160 @@ mod tests {
         let diags = check_kotlin("class 问候\nclass 问候\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert!(diags[0].message.contains("`问候`"), "{}", diags[0].message);
+    }
+
+    // ---- 离线词法诊断扩充（2026-12-28）：未闭合字符串/字符/括号配平 ----
+
+    #[test]
+    fn unclosed_normal_string_is_reported_at_opening_quote() {
+        let diags = check_kotlin("val s = \"abc\nfun main() {}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-string-literal"));
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.start, Position::new(0, 8));
+        assert_eq!(diags[0].range.end, Position::new(0, 9));
+    }
+
+    #[test]
+    fn closed_and_escaped_strings_are_clean() {
+        let text = "val a = \"it's ok\"\nval b = \"a \\\" b\"\nval c = \"\\\\\"\nval d = \"${'$'}\"\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn unclosed_raw_string_is_reported_at_opening_triple() {
+        let diags = check_kotlin("val s = \"\"\"\nmulti\nline\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-string-literal"));
+        assert_eq!(diags[0].range.start, Position::new(0, 8));
+        assert_eq!(diags[0].range.end, Position::new(0, 11));
+    }
+
+    #[test]
+    fn raw_string_trailing_quotes_follow_kotlin_rule() {
+        // `"""x"""`、`"""y""""`（内容 y"）、`"""z"""""`（内容 z""）均合法。
+        let text = "val a = \"\"\"x\"\"\"\nval b = \"\"\"y\"\"\"\"\nval c = \"\"\"z\"\"\"\"\"\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn unclosed_char_literal_is_reported() {
+        let diags = check_kotlin("val c = 'a\nfun main() {}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-char-literal"));
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.start, Position::new(0, 8));
+        // 行尾悬空 `'` 也只报一条。
+        let diags2 = check_kotlin("val f = 1 '\n");
+        assert_eq!(diags2.len(), 1, "{diags2:?}");
+        assert_eq!(diags2[0].code.as_deref(), Some("unclosed-char-literal"));
+    }
+
+    #[test]
+    fn char_literal_forms_are_clean() {
+        let text = "val a = 'x'\nval b = '\\n'\nval c = '\\u1234'\nval d = '\\''\nval e = '\\\\'\nval f = '\"'\nval g = ' '\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn unclosed_delimiter_reports_at_opening() {
+        let diags = check_kotlin("fun main() {\n    f(1, 2\n}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-delimiter"));
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.start, Position::new(1, 5));
+        // 多层未闭合逐个报。
+        let diags2 = check_kotlin("val x = f(g(\n");
+        let codes: Vec<&str> = diags2.iter().map(|d| d.code.as_deref().unwrap()).collect();
+        assert_eq!(
+            codes,
+            vec!["unclosed-delimiter", "unclosed-delimiter"],
+            "{diags2:?}"
+        );
+    }
+
+    #[test]
+    fn unmatched_closing_delimiter_reports_at_closer() {
+        let diags = check_kotlin("fun main() {}\n}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unmatched-delimiter"));
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.start, Position::new(1, 0));
+        assert_eq!(diags[0].message, "Unmatched closing `}`");
+    }
+
+    #[test]
+    fn cross_nested_delimiters_report_hanging_opens() {
+        // `{ ( } )`：`}` 配到 `{`，其上的 `(` 报 unclosed；随后的 `)` 报 unmatched。
+        let diags = check_kotlin("{ ( } )\n");
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-delimiter"));
+        assert_eq!(diags[0].range.start, Position::new(0, 2));
+        assert_eq!(diags[1].code.as_deref(), Some("unmatched-delimiter"));
+        assert_eq!(diags[1].range.start, Position::new(0, 6));
+    }
+
+    #[test]
+    fn delimiters_inside_literals_and_comments_are_ignored() {
+        let text = "/* ) ( } */\n// }\nval s = \"})\"\nval c = '}'\nval r = \"\"\"\n} ( )\n\"\"\"\nfun main() {}\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+    }
+
+    #[test]
+    fn string_templates_balance_as_code() {
+        let text = "val a = \"x ${f(\"y\")} z\"\nval b = \"${list.map { it }}\"\nval c = \"${ \"}\" }\"\nfun main() { println(\"${g(1)}\") }\n";
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
+        // 模板表达式里的假声明（`Foo::class`）不进 duplicate-declaration。
+        let diags = check_kotlin(
+            "val d = \"${Foo::class.simpleName}\"\nval e = \"${Bar::class.simpleName}\"\n",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn unclosed_string_suppresses_inner_delimiter_cascade() {
+        // `${` 开到行尾：只报未闭合字符串，模板内的 `{`/`(` 不再单独报。
+        let diags = check_kotlin("val s = \"${f(1\nfun main() {}\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-string-literal"));
+    }
+
+    #[test]
+    fn mixed_error_lines_are_sorted_by_position() {
+        let diags = check_kotlin("val c = 'a\nval s = \"b\n");
+        let lines: Vec<u32> = diags.iter().map(|d| d.range.start.line).collect();
+        assert_eq!(lines, vec![0, 1], "{diags:?}");
+        assert_eq!(diags[0].code.as_deref(), Some("unclosed-char-literal"));
+        assert_eq!(diags[1].code.as_deref(), Some("unclosed-string-literal"));
+    }
+
+    #[test]
+    fn legitimate_kotlin_sample_has_no_new_diagnostics() {
+        let text = concat!(
+            "@file:Suppress(\"unused\")\n",
+            "package demo\n",
+            "\n",
+            "import kotlin.math.abs\n",
+            "\n",
+            "/** 文档注释：/* 嵌套 */ 正常 */\n",
+            "class Greeter<T>(private val prefix: String) {\n",
+            "    fun greet(name: String): String {\n",
+            "        val raw = \"\"\"\n",
+            "        |hello (name) { [x] }\n",
+            "        |\"quote\" and 'apos'\n",
+            "        \"\"\".trimMargin()\n",
+            "        return \"$prefix, ${name.uppercase()} (${abs(-1)})\"\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "    val g = Greeter<String>(\"Hi\")\n",
+            "    val items = listOf(1, 2, 3).map { it * 2 }\n",
+            "    println(g.greet(\"${items.joinToString()}\"))\n",
+            "    if ('{' in g.greet(\"x\")) { println(\"contains brace: }\") }\n",
+            "}\n",
+        );
+        assert!(check_kotlin(text).is_empty(), "{:?}", check_kotlin(text));
     }
 
     // ---- 计划二 Task 4：LSP-first 语义（先 LSP 后自研） ----
