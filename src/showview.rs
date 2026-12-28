@@ -244,10 +244,16 @@ fn set_collapsed(root: &str, key: &str, collapsed: bool) {
     }
 }
 
-/// 一次 CLI 调用的快照（按报表分 key 存 storage）。
+/// 一次 CLI 调用的快照（按报表分 key 存 storage）。`args` 记录生成快照
+/// 时的 CLI 参数：加载命中要求参数与当前 `query.cli_args()` 一致，插件
+/// 升级改变参数（如 dependencies 补 `--all-modules`）后旧快照自动失效，不
+/// 会在新版本里继续展示旧参数的错误结果。旧格式 JSON 无 `args` 字段 →
+/// serde 默认空 Vec → 永不命中，下次加载自动重新生成。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShowSnapshot {
     pub query: ShowCommand,
+    #[serde(default)]
+    pub args: Vec<String>,
     pub ok: bool,
     pub stdout: String,
     pub stderr: String,
@@ -261,7 +267,7 @@ fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
         .ok()
         .flatten()?;
     let snap: ShowSnapshot = serde_json::from_str(&json).ok()?;
-    (snap.query == query).then_some(snap)
+    (snap.query == query && snap.args == query.cli_args()).then_some(snap)
 }
 
 fn save_cache(root: &str, snap: &ShowSnapshot) {
@@ -365,11 +371,13 @@ pub fn load_current_tab(ctx: &Invocation) {
 fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
     let task = host::begin_task("Kotlin Toolchain: running kotlin show", true);
     task.report(0, None, Some(&query.status_text()));
-    let outcome = project.run_process(cli::KOTLIN_PROGRAM, &query.cli_args(), None);
+    let args = query.cli_args();
+    let outcome = project.run_process(cli::KOTLIN_PROGRAM, &args, None);
     let cancelled = task.is_cancelled() || matches!(outcome, Err(Error::Cancelled));
     let snap = if cancelled {
         ShowSnapshot {
             query,
+            args,
             ok: false,
             stdout: String::new(),
             stderr: String::new(),
@@ -380,6 +388,7 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
         match outcome {
             Ok(out) => ShowSnapshot {
                 query,
+                args,
                 ok: out.status == Some(0),
                 stdout: out.stdout,
                 stderr: out.stderr,
@@ -388,6 +397,7 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
             },
             Err(e) => ShowSnapshot {
                 query,
+                args,
                 ok: false,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -938,6 +948,7 @@ settings@jvm:
     fn snapshot(query: ShowCommand, stdout: &str) -> ShowSnapshot {
         ShowSnapshot {
             query,
+            args: query.cli_args(),
             ok: true,
             stdout: stdout.to_string(),
             stderr: String::new(),
@@ -1123,6 +1134,7 @@ settings@jvm:
         // CLI 失败 → 错误节点 + stderr 明细子节点，不 panic。
         let failed = ShowSnapshot {
             query: ShowCommand::Tasks,
+            args: ShowCommand::Tasks.cli_args(),
             ok: false,
             stdout: String::new(),
             stderr: "ERROR: No Kotlin project found.\n".into(),
@@ -1142,6 +1154,7 @@ settings@jvm:
         // spawn 层取消 → 取消节点。
         let cancelled = ShowSnapshot {
             query: ShowCommand::Dependencies,
+            args: ShowCommand::Dependencies.cli_args(),
             ok: false,
             stdout: String::new(),
             stderr: String::new(),
@@ -1176,6 +1189,7 @@ settings@jvm:
         assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
         let failed = ShowSnapshot {
             query: ShowCommand::Dependencies,
+            args: ShowCommand::Dependencies.cli_args(),
             ok: false,
             stdout: String::new(),
             stderr: "boom".into(),
@@ -1773,5 +1787,50 @@ settings@jvm:
         )
         .unwrap();
         assert_eq!(mock.opened_locations().len(), 2);
+    }
+    #[test]
+    fn load_cache_requires_matching_cli_args_and_fails_on_legacy_snapshots() {
+        let _mock = show_mock("/p/argcache");
+        // 旧版本生成的失败快照：query 仍是 dependencies，但 args 是旧参数
+        // （无 --all-modules）——不得命中，必须重新生成。
+        let stale = ShowSnapshot {
+            query: ShowCommand::Dependencies,
+            args: vec!["show".into(), "dependencies".into()],
+            ok: false,
+            stdout: String::new(),
+            stderr: "ERROR: Please specify the module(s) to inspect".into(),
+            error: None,
+            cancelled: false,
+        };
+        save_cache("/p/argcache", &stale);
+        assert!(load_cache("/p/argcache", ShowCommand::Dependencies).is_none());
+
+        // 参数一致（含 --all-modules）→ 命中。
+        let fresh = ShowSnapshot {
+            query: ShowCommand::Dependencies,
+            args: ShowCommand::Dependencies.cli_args(),
+            ok: true,
+            stdout: SAMPLE_DEPS.into(),
+            stderr: String::new(),
+            error: None,
+            cancelled: false,
+        };
+        save_cache("/p/argcache", &fresh);
+        assert_eq!(
+            load_cache("/p/argcache", ShowCommand::Dependencies),
+            Some(fresh)
+        );
+
+        // 旧格式 JSON 无 args 字段：serde 默认空 Vec → 永不命中，加载会
+        // 自动重新生成新快照，无需手动清存储。
+        let legacy = "{\"query\":\"dependencies\",\"ok\":false,\"stdout\":\"\",\"stderr\":\"ERROR\",\"error\":null,\"cancelled\":false}".to_string();
+        let _ = host::storage::set(
+            &cache_storage_key("/p/argcache", ShowCommand::Dependencies),
+            &legacy,
+        );
+        let parsed: Option<ShowSnapshot> = serde_json::from_str(&legacy).ok();
+        assert!(parsed.is_some(), "legacy JSON must still deserialize");
+        assert!(parsed.unwrap().args.is_empty());
+        assert!(load_cache("/p/argcache", ShowCommand::Dependencies).is_none());
     }
 }
