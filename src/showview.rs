@@ -50,7 +50,7 @@
 
 use crate::cli;
 use crate::depview;
-use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent};
+use openidea_plugin::views::{Body, View, ViewEvent};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -331,24 +331,6 @@ pub fn render_view(ctx: &Invocation) -> View {
     build_view(query, &snap, &collapsed)
 }
 
-/// Loading 占位视图：与正式视图同 7 按钮工具栏（切换/刷新随时可用），
-/// 状态行与树节点标明正在加载的报表。
-fn loading_view(query: ShowCommand) -> View {
-    let status = format!("loading {}…", query.status_text());
-    View::new(Body::Tree(vec![
-        TreeItem::new("loading", &format!("加载中：{}…", query.status_text()))
-            .detail("the CLI runs in the background; the view refreshes when done"),
-    ]))
-    .button(Button::new(TAB_MODULES_BUTTON, "Modules"))
-    .button(Button::new(TAB_TASKS_BUTTON, "Tasks"))
-    .button(Button::new(TAB_DEPS_BUTTON, "Dependencies"))
-    .button(Button::new(TAB_SETTINGS_BUTTON, "Settings"))
-    .button(Button::new(TAB_CHECKS_BUTTON, "Checks"))
-    .button(Button::new(TAB_COMMANDS_BUTTON, "Commands"))
-    .button(Button::new(REFRESH_BUTTON, "Refresh").icon("refresh"))
-    .status(&status)
-}
-
 /// 定时器回调（lib.rs `Event::Timer(LOAD_TIMER_ID)`）：当前页签报表缓存
 /// 仍缺失才跑 CLI（begin_task 进度 + 可取消 + 失败/取消通知 + 写缓存），
 /// 然后 `refresh_view` 让视图换成本报表的树。触发时缓存已存在（如用户
@@ -468,9 +450,9 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
             }
         }
         ViewEvent::Activate(key) => {
-            // Modules 报表的模块行双击 → 打开该模块的 module.yaml（与模块
-            // 树 moduletree.rs 同通道）。依赖页签的 `module:<序号>` 节点为
-            // 纯数字，不命中；无模块文件语义的其余报表直接忽略。
+            // 旧 Tree 通道兼容：Modules 报表的模块行双击
+            // （`module:<name>`）→ 打开该模块的 module.yaml。依赖页签的数字
+            // 序号节点不命中；无模块文件语义的其余报表直接忽略。
             let name = match key.strip_prefix(MODULE_ROW_PREFIX) {
                 Some(name)
                     if load_tab(&root) == ShowCommand::Modules
@@ -483,17 +465,41 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
             let Some(name) = name else {
                 return Ok(());
             };
-            if let Some(project) = ctx.project() {
-                let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
-                let project_model = crate::model::read_project(&root, &read);
-                if let Some(m) = project_model.modules.iter().find(|m| m.id == name) {
-                    let yaml = if m.path.is_empty() {
-                        format!("{root}/module.yaml")
-                    } else {
-                        format!("{root}/{}/module.yaml", m.path)
-                    };
-                    let _ = host::open_location(&yaml, 0, 0);
+            open_module(ctx, &root, name);
+        }
+        ViewEvent::Message(text) => {
+            // HTML 页面脚本 openidea.postMessage(JSON.stringify({...})) →
+            // 宿主回 Message。坏 JSON / 未知 type 静默忽略。
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Ok(());
+            };
+            let Some(kind) = msg.get("type").and_then(|v| v.as_str()) else {
+                return Ok(());
+            };
+            match kind {
+                "tab" => {
+                    if let Some(cmd) = msg
+                        .get("tab")
+                        .and_then(|v| v.as_str())
+                        .and_then(tab_from_key)
+                    {
+                        save_tab(&root, cmd);
+                        host::refresh_view(view);
+                    }
                 }
+                "refresh" => {
+                    // 只失效当前页签报表的快照，其它报表切回时仍然即时。
+                    let _ = host::storage::delete(&cache_storage_key(&root, load_tab(&root)));
+                    host::refresh_view(view);
+                }
+                "open-module" => {
+                    if load_tab(&root) == ShowCommand::Modules
+                        && let Some(name) = msg.get("name").and_then(|v| v.as_str())
+                    {
+                        open_module(ctx, &root, name);
+                    }
+                }
+                _ => {}
             }
         }
         ViewEvent::Collapse(key) => {
@@ -507,6 +513,23 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
         _ => {}
     }
     Ok(())
+}
+
+/// 打开指定模块 id 对应的 module.yaml（HTML 模块行 / 旧 Activate 共用）；
+/// 未知模块名静默忽略。
+fn open_module(ctx: &Invocation, root: &str, name: &str) {
+    if let Some(project) = ctx.project() {
+        let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
+        let project_model = crate::model::read_project(root, &read);
+        if let Some(m) = project_model.modules.iter().find(|m| m.id == name) {
+            let yaml = if m.path.is_empty() {
+                format!("{root}/module.yaml")
+            } else {
+                format!("{root}/{}/module.yaml", m.path)
+            };
+            let _ = host::open_location(&yaml, 0, 0);
+        }
+    }
 }
 
 // ---- 输出解析（0.15.0 实测格式）----
@@ -615,7 +638,395 @@ pub fn parse_tasks(stdout: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-// ---- 视图 body 构造 ----
+// ---- 视图 body 构造（HTML 富页面：Body::Html）----
+//
+// 原生 Tree 改成自包含 HTML 页面（宿主在沙盒 iframe 里渲染 Body::Html，
+// CSP 允许内联样式/脚本与 data: 图片，自动注入 data-theme 与
+// --openidea-* CSS 变量）。页面内所有来自 CLI 的文本先经 escape_html；
+// 页签/刷新/打开模块经 `openidea.postMessage` → 宿主回 `ViewEvent::Message`
+// （见 handle）。旧的 Tree 事件（Button/Activate）仍保留兼容。
+
+/// 六个报表（页签顺序）。
+const ALL_COMMANDS: [ShowCommand; 6] = [
+    ShowCommand::Modules,
+    ShowCommand::Tasks,
+    ShowCommand::Dependencies,
+    ShowCommand::Settings,
+    ShowCommand::Checks,
+    ShowCommand::CustomCommands,
+];
+
+/// HTML 文本/属性转义（`& < > " '`）。
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 页签 key（消息协议 `{"type":"tab","tab":"<key>"}` 与按钮 id 共用词）。
+pub fn tab_key(cmd: ShowCommand) -> &'static str {
+    match cmd {
+        ShowCommand::Modules => "modules",
+        ShowCommand::Tasks => "tasks",
+        ShowCommand::Dependencies => "dependencies",
+        ShowCommand::Settings => "settings",
+        ShowCommand::Checks => "checks",
+        ShowCommand::CustomCommands => "commands",
+    }
+}
+
+/// 页签 key → 报表子命令；未知词返回 None。
+pub fn tab_from_key(key: &str) -> Option<ShowCommand> {
+    ALL_COMMANDS
+        .iter()
+        .copied()
+        .find(|cmd| tab_key(*cmd) == key)
+}
+
+fn tab_label(cmd: ShowCommand) -> &'static str {
+    match cmd {
+        ShowCommand::Modules => "Modules",
+        ShowCommand::Tasks => "Tasks",
+        ShowCommand::Dependencies => "Dependencies",
+        ShowCommand::Settings => "Settings",
+        ShowCommand::Checks => "Checks",
+        ShowCommand::CustomCommands => "Commands",
+    }
+}
+
+fn tab_color(cmd: ShowCommand) -> &'static str {
+    match cmd {
+        ShowCommand::Modules => "blue",
+        ShowCommand::Tasks => "amber",
+        ShowCommand::Dependencies => "purple",
+        ShowCommand::Settings => "cyan",
+        ShowCommand::Checks => "green",
+        ShowCommand::CustomCommands => "rose",
+    }
+}
+
+fn product_color(product: &str) -> &'static str {
+    if product.starts_with("jvm") {
+        "blue"
+    } else if product.starts_with("kmp") || product.starts_with("multiplatform") {
+        "purple"
+    } else if product.starts_with("android") {
+        "green"
+    } else if product.starts_with("js") || product.starts_with("wasm") {
+        "amber"
+    } else if product.starts_with("ios") || product.starts_with("macos") {
+        "cyan"
+    } else {
+        "rose"
+    }
+}
+
+const IC_CUBE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 3.5 7v10L12 21.5 20.5 17V7L12 2.5Z"/><path d="M3.5 7 12 11.5 20.5 7"/><path d="M12 11.5V21.5"/></svg>"#;
+const IC_BOLT: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>"#;
+const IC_TREE: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M6 7.2v9.6M8.2 5h3.3a3 3 0 0 1 3 3v1.8M8.2 19h3.3a3 3 0 0 0 3-3v-1.8"/></svg>"#;
+const IC_SLIDERS: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>"#;
+const IC_SHIELD: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 4 5.5v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10v-6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>"#;
+const IC_TERMINAL: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="m6.5 9 3.5 3-3.5 3M13 15h4.5"/></svg>"#;
+const IC_BRAND: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>"#;
+const IC_REFRESH: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>"#;
+const IC_WARN: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9.5v5M12 17.2v.3"/></svg>"#;
+const IC_CANCEL: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>"#;
+const IC_EMPTY: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>"#;
+
+fn tab_icon_svg(cmd: ShowCommand) -> &'static str {
+    match cmd {
+        ShowCommand::Modules => IC_CUBE,
+        ShowCommand::Tasks => IC_BOLT,
+        ShowCommand::Dependencies => IC_TREE,
+        ShowCommand::Settings => IC_SLIDERS,
+        ShowCommand::Checks => IC_SHIELD,
+        ShowCommand::CustomCommands => IC_TERMINAL,
+    }
+}
+
+const SHOW_CSS: &str = r#"
+:root{
+  --blue:#2563eb; --purple:#7c3aed; --cyan:#0891b2; --amber:#d97706; --green:#16a34a; --rose:#e11d48;
+  --blue-bg:rgba(37,99,235,.12); --purple-bg:rgba(124,58,237,.12); --cyan-bg:rgba(8,145,178,.12);
+  --amber-bg:rgba(217,119,6,.13); --green-bg:rgba(22,163,74,.12); --rose-bg:rgba(225,29,72,.12);
+  --card-shadow:0 1px 2px rgba(15,23,42,.06),0 1px 3px rgba(15,23,42,.04);
+}
+[data-theme="dark"]{
+  --blue:#60a5fa; --purple:#a78bfa; --cyan:#22d3ee; --amber:#fbbf24; --green:#4ade80; --rose:#fb7185;
+  --blue-bg:rgba(96,165,250,.16); --purple-bg:rgba(167,139,250,.16); --cyan-bg:rgba(34,211,238,.14);
+  --amber-bg:rgba(251,191,36,.14); --green-bg:rgba(74,222,128,.14); --rose-bg:rgba(251,113,133,.14);
+  --card-shadow:0 1px 2px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  background:var(--openidea-bg,#ffffff);
+  color:var(--openidea-fg,#1f2328);
+  font-family:var(--openidea-font-ui,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif);
+  font-size:var(--openidea-font-size,13px);
+  line-height:1.45;
+}
+.mono{font-family:var(--openidea-font-mono,ui-monospace,SFMono-Regular,Consolas,monospace)}
+.muted{color:var(--openidea-fg-muted,#6b7280)}
+.app{display:flex;flex-direction:column;height:100%;min-height:0}
+.head{
+  display:flex;align-items:center;gap:10px;padding:10px 14px 8px;
+  border-bottom:1px solid var(--openidea-border,rgba(127,127,127,.22));
+  background:var(--openidea-bg,#ffffff);
+}
+.brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.logo{
+  display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:10px;
+  color:var(--openidea-accent,var(--blue));background:var(--blue-bg);
+}
+.titles{min-width:0}
+.title{font-size:14px;font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));letter-spacing:.1px}
+.subtitle{font-size:11.5px;color:var(--openidea-fg-muted,#6b7280);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--openidea-font-mono,ui-monospace,monospace)}
+.head-actions{display:flex;align-items:center;gap:8px}
+.pill{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;
+  border:1px solid transparent;white-space:nowrap;
+}
+.pill-ready{color:var(--green);background:var(--green-bg);border-color:rgba(22,163,74,.25)}
+.pill-loading{color:var(--blue);background:var(--blue-bg);border-color:rgba(37,99,235,.25)}
+.pill-failed{color:var(--rose);background:var(--rose-bg);border-color:rgba(225,29,72,.25)}
+.pill-cancelled{color:var(--amber);background:var(--amber-bg);border-color:rgba(217,119,6,.25)}
+.icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;
+  border:1px solid var(--openidea-border,rgba(127,127,127,.25));background:transparent;color:var(--openidea-fg,#1f2328);
+  cursor:pointer;transition:background .12s ease,border-color .12s ease;
+}
+.icon-btn:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.12))}
+.icon-btn:focus-visible,.tab:focus-visible,.btn:focus-visible,.module-row:focus-visible{
+  outline:2px solid var(--openidea-focus-ring,var(--blue));outline-offset:1px;
+}
+.tabs{
+  display:flex;gap:6px;padding:8px 14px;overflow-x:auto;scrollbar-width:thin;
+  border-bottom:1px solid var(--openidea-border,rgba(127,127,127,.22));
+  background:var(--openidea-bg,#ffffff);flex-wrap:wrap;
+}
+.tab{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 11px 5px 8px;border-radius:999px;
+  border:1px solid transparent;background:transparent;color:var(--openidea-fg-muted,#6b7280);
+  font:inherit;font-size:12.5px;font-weight:550;cursor:pointer;white-space:nowrap;
+  transition:background .12s ease,color .12s ease,border-color .12s ease;
+}
+.tab .tab-ic{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:7px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280)}
+.tab:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.1));color:var(--openidea-fg,#1f2328)}
+.tab.active{
+  background:var(--openidea-bg-selected,rgba(37,99,235,.12));color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));
+  border-color:var(--openidea-border,rgba(127,127,127,.25));box-shadow:inset 0 -2px 0 var(--tab-color,var(--blue));
+}
+.tab.active .tab-ic{background:var(--tab-bg,var(--blue-bg));color:var(--tab-color,var(--blue))}
+.tab[data-tab="modules"]{--tab-color:var(--blue);--tab-bg:var(--blue-bg)}
+.tab[data-tab="tasks"]{--tab-color:var(--amber);--tab-bg:var(--amber-bg)}
+.tab[data-tab="dependencies"]{--tab-color:var(--purple);--tab-bg:var(--purple-bg)}
+.tab[data-tab="settings"]{--tab-color:var(--cyan);--tab-bg:var(--cyan-bg)}
+.tab[data-tab="checks"]{--tab-color:var(--green);--tab-bg:var(--green-bg)}
+.tab[data-tab="commands"]{--tab-color:var(--rose);--tab-bg:var(--rose-bg)}
+.content{flex:1;min-height:0;overflow:auto;padding:12px 14px 18px}
+.content::-webkit-scrollbar,.tabs::-webkit-scrollbar{width:10px;height:10px}
+.content::-webkit-scrollbar-thumb,.tabs::-webkit-scrollbar-thumb{background:var(--openidea-border,rgba(127,127,127,.35));border-radius:999px;border:2px solid transparent;background-clip:content-box}
+.card{
+  background:var(--openidea-bg-elevated,var(--openidea-bg,#ffffff));
+  border:1px solid var(--openidea-border,rgba(127,127,127,.22));
+  border-radius:11px;box-shadow:var(--card-shadow);
+}
+.list{display:flex;flex-direction:column;gap:8px}
+.row{display:flex;align-items:center;gap:10px;padding:9px 12px;min-width:0}
+.row:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.08))}
+.module-row{cursor:pointer;border-radius:11px}
+.ic{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9px;flex:none}
+.ic-blue{color:var(--blue);background:var(--blue-bg)}
+.ic-purple{color:var(--purple);background:var(--purple-bg)}
+.ic-cyan{color:var(--cyan);background:var(--cyan-bg)}
+.ic-amber{color:var(--amber);background:var(--amber-bg)}
+.ic-green{color:var(--green);background:var(--green-bg)}
+.ic-rose{color:var(--rose);background:var(--rose-bg)}
+.name{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));word-break:break-word}
+.badge{
+  display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;
+  white-space:nowrap;
+}
+.badge-blue{color:var(--blue);background:var(--blue-bg)}
+.badge-purple{color:var(--purple);background:var(--purple-bg)}
+.badge-cyan{color:var(--cyan);background:var(--cyan-bg)}
+.badge-amber{color:var(--amber);background:var(--amber-bg)}
+.badge-green{color:var(--green);background:var(--green-bg)}
+.badge-rose{color:var(--rose);background:var(--rose-bg)}
+.desc{flex:1;min-width:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.open-btn{
+  margin-left:auto;flex:none;font-size:11.5px;font-weight:600;color:var(--blue);
+  padding:2px 8px;border-radius:7px;background:var(--blue-bg);opacity:.85;
+}
+.module-row:hover .open-btn{opacity:1}
+.dot{width:8px;height:8px;border-radius:50%;flex:none}
+.dot-amber{background:var(--amber)}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin-left:auto;justify-content:flex-end}
+.chip{padding:1px 7px;border-radius:7px;font-size:11px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280)}
+.chip-amber{color:var(--amber);background:var(--amber-bg)}
+.empty,.panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:28px 16px;text-align:center}
+.empty-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.panel{flex-direction:row;align-items:flex-start;text-align:left;gap:12px;border-radius:11px;padding:14px 16px;border:1px solid transparent}
+.panel-error{background:var(--rose-bg);border-color:rgba(225,29,72,.3)}
+.panel-error .panel-ic{color:var(--rose)}
+.panel-cancel{background:var(--amber-bg);border-color:rgba(217,119,6,.3)}
+.panel-cancel .panel-ic{color:var(--amber)}
+.panel-ic{display:inline-flex;flex:none;padding-top:2px}
+.panel-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.panel-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.panel-detail{font-size:12px;word-break:break-word;color:var(--openidea-fg,#1f2328)}
+.panel-lines{margin:0;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.08);font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
+.panel-actions{display:flex;gap:8px}
+.btn{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:8px;border:1px solid var(--openidea-border,rgba(127,127,127,.3));
+  background:var(--openidea-bg-elevated,var(--openidea-bg,#fff));color:var(--openidea-fg,#1f2328);font:inherit;font-size:12px;font-weight:600;cursor:pointer;
+}
+.btn-primary{background:var(--openidea-accent,var(--blue));border-color:transparent;color:#fff}
+.btn:hover{filter:brightness(1.05)}
+.loading-panel{display:flex;flex-direction:column;align-items:center;gap:10px;padding:26px 16px}
+.loading-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
+.spinner{
+  width:26px;height:26px;border-radius:50%;border:3px solid var(--blue-bg);border-top-color:var(--blue);
+  animation:spin .9s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+.skeleton{width:min(420px,80%);display:flex;flex-direction:column;gap:8px;margin-top:6px}
+.sk-row{height:12px;border-radius:6px;background:linear-gradient(90deg,rgba(127,127,127,.12),rgba(127,127,127,.22),rgba(127,127,127,.12));background-size:200% 100%;animation:shimmer 1.4s ease-in-out infinite}
+.sk-row.short{width:62%}
+@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+@media (prefers-reduced-motion: reduce){
+  .spinner,.sk-row{animation:none}
+  .tab,.icon-btn{transition:none}
+}
+details.dep-module,details.settings-module,details.messages{padding:0;overflow:hidden;margin-bottom:8px}
+details>summary{
+  list-style:none;cursor:pointer;display:flex;align-items:center;gap:9px;padding:9px 12px;
+}
+details>summary::-webkit-details-marker{display:none}
+details>summary:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.08))}
+details>summary::after{content:"▾";margin-left:auto;color:var(--openidea-fg-muted,#6b7280);font-size:11px;transition:transform .12s ease}
+details:not([open])>summary::after{transform:rotate(-90deg)}
+.dep-block{padding:4px 12px 10px;border-top:1px solid var(--openidea-border,rgba(127,127,127,.16))}
+.block-head{display:flex;flex-wrap:wrap;gap:6px;padding:6px 0}
+.empty-inline{font-size:12px;padding:2px 0 4px}
+.dep-tree{list-style:none;margin:0;padding-left:14px;border-left:1px solid var(--openidea-border,rgba(127,127,127,.28))}
+.content>.dep-module>details>summary,.dep-tree-root{margin:0}
+ul.dep-tree ul{list-style:none;margin:0;padding-left:14px;border-left:1px solid var(--openidea-border,rgba(127,127,127,.22))}
+.dep-tree li{padding:1px 0}
+.dep-node{display:inline-block;padding:1px 4px;border-radius:6px;font-size:12px;word-break:break-all}
+.dep-node:hover{background:var(--openidea-bg-hover,rgba(127,127,127,.1))}
+.dep-module-ref{color:var(--purple);font-weight:600}
+.raw-line{font-size:11.5px;color:var(--openidea-fg-muted,#6b7280);padding:1px 0;word-break:break-word}
+.settings-group{padding:2px 12px 10px;border-top:1px solid var(--openidea-border,rgba(127,127,127,.16))}
+.group-title{font-size:11.5px;font-weight:650;color:var(--cyan);padding:6px 0 4px}
+pre.yaml{
+  margin:0;padding:8px 10px;border-radius:9px;background:rgba(127,127,127,.07);
+  font-size:11.5px;line-height:1.5;overflow:auto;max-height:340px;white-space:pre;
+}
+.y-key{color:var(--blue)}
+.y-val{color:var(--openidea-fg,#1f2328)}
+.y-comment{color:var(--openidea-fg-muted,#6b7280);font-style:italic}
+"#;
+
+const SHOW_JS: &str = r#"
+(function(){
+  function post(msg){
+    try {
+      if (window.openidea && typeof window.openidea.postMessage === 'function') {
+        window.openidea.postMessage(JSON.stringify(msg));
+      }
+    } catch (e) {}
+  }
+  function target(ev){
+    var el = ev.target;
+    if (!el || typeof el.closest !== 'function') return null;
+    return el.closest('[data-tab],[data-refresh],[data-open-module]');
+  }
+  function activate(el){
+    if (el.hasAttribute('data-tab')) { post({type:'tab', tab: el.getAttribute('data-tab')}); }
+    else if (el.hasAttribute('data-refresh')) { post({type:'refresh'}); }
+    else if (el.hasAttribute('data-open-module')) { post({type:'open-module', name: el.getAttribute('data-open-module')}); }
+  }
+  document.addEventListener('click', function(ev){
+    var el = target(ev);
+    if (!el) return;
+    if (el.hasAttribute('data-open-module') && ev.detail > 1) return;
+    activate(el);
+  });
+  document.addEventListener('dblclick', function(ev){
+    var el = target(ev);
+    if (el && el.hasAttribute('data-open-module')) activate(el);
+  });
+  document.addEventListener('keydown', function(ev){
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    var el = target(ev);
+    if (!el) return;
+    ev.preventDefault();
+    activate(el);
+  });
+})();
+"#;
+
+fn page_html(
+    query: ShowCommand,
+    status_kind: &str,
+    status_label: &str,
+    subtitle: &str,
+    body: &str,
+) -> String {
+    let mut s = String::with_capacity(4096 + body.len());
+    s.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>");
+    s.push_str(SHOW_CSS);
+    s.push_str("</style></head><body><div class=\"app\">");
+    // 页头：图标块 + 标题 + 当前状态 pill + Refresh。
+    s.push_str("<header class=\"head\"><div class=\"brand\"><span class=\"logo\">");
+    s.push_str(IC_BRAND);
+    s.push_str("</span><div class=\"titles\"><div class=\"title\">Kotlin Show</div><div class=\"subtitle\">");
+    s.push_str(&escape_html(subtitle));
+    s.push_str("</div></div></div><div class=\"head-actions\"><span class=\"pill pill-");
+    s.push_str(status_kind);
+    s.push_str("\">");
+    s.push_str(status_label);
+    s.push_str("</span><button type=\"button\" class=\"icon-btn refresh-btn\" data-refresh title=\"Refresh\" aria-label=\"Refresh\">");
+    s.push_str(IC_REFRESH);
+    s.push_str("</button></div></header>");
+    // 六个彩色 pill 页签。
+    s.push_str("<nav class=\"tabs\" role=\"tablist\">");
+    for cmd in ALL_COMMANDS {
+        let active = cmd == query;
+        s.push_str("<button type=\"button\" class=\"tab");
+        if active {
+            s.push_str(" active");
+        }
+        s.push_str("\" role=\"tab\" data-tab=\"");
+        s.push_str(tab_key(cmd));
+        s.push_str("\" aria-selected=\"");
+        s.push_str(if active { "true" } else { "false" });
+        s.push_str("\"><span class=\"tab-ic ic-");
+        s.push_str(tab_color(cmd));
+        s.push_str("\">");
+        s.push_str(tab_icon_svg(cmd));
+        s.push_str("</span><span>");
+        s.push_str(tab_label(cmd));
+        s.push_str("</span></button>");
+    }
+    s.push_str("</nav><main class=\"content\">");
+    s.push_str(body);
+    s.push_str("</main></div><script>");
+    s.push_str(SHOW_JS);
+    s.push_str("</script></body></html>");
+    s
+}
 
 fn first_nonempty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|l| !l.is_empty())
@@ -639,257 +1050,412 @@ fn failure_detail(snap: &ShowSnapshot) -> String {
     "无输出".to_string()
 }
 
-fn push_dep_forest(
-    items: &mut Vec<TreeItem>,
-    parent_key: &str,
-    nodes: &[depview::DepNode],
-    collapsed: &HashSet<String>,
-    seq: &mut usize,
-) {
+fn empty_state_html(title: &str, detail: &str) -> String {
+    format!(
+        "<div class=\"empty\"><span class=\"ic ic-cyan\">{IC_EMPTY}</span><div class=\"empty-title\">{}</div><div class=\"muted\">{}</div></div>",
+        escape_html(title),
+        escape_html(detail)
+    )
+}
+
+fn error_panel_html(title: &str, detail: &str, lines: &[String]) -> String {
+    let mut s = String::new();
+    s.push_str("<div class=\"panel panel-error\"><span class=\"panel-ic\">");
+    s.push_str(IC_WARN);
+    s.push_str("</span><div class=\"panel-body\"><div class=\"panel-title\">");
+    s.push_str(&escape_html(title));
+    s.push_str("</div><div class=\"panel-detail mono\">");
+    s.push_str(&escape_html(detail));
+    s.push_str("</div>");
+    if !lines.is_empty() {
+        s.push_str("<pre class=\"panel-lines mono\">");
+        for line in lines {
+            s.push_str(&escape_html(line));
+            s.push('\n');
+        }
+        s.push_str("</pre>");
+    }
+    s.push_str("<div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>Retry</button></div>");
+    s.push_str("</div></div>");
+    s
+}
+
+fn cancelled_panel_html() -> String {
+    format!(
+        "<div class=\"panel panel-cancel\"><span class=\"panel-ic\">{IC_CANCEL}</span><div class=\"panel-body\"><div class=\"panel-title\">show 报表加载已取消</div><div class=\"muted\">点击 Refresh 重试</div><div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>Retry</button></div></div></div>"
+    )
+}
+
+fn loading_body_html(query: ShowCommand) -> String {
+    format!(
+        "<div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">加载中：{}…</div><div class=\"muted\">kotlin show 在后台运行，完成后自动刷新</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div>",
+        escape_html(&query.status_text())
+    )
+}
+
+fn modules_html(stdout: &str) -> String {
+    let rows = parse_box_table(stdout);
+    if rows.is_empty() {
+        return empty_state_html("没有模块输出", "kotlin show modules returned no rows");
+    }
+    let mut s = String::from("<div class=\"list\">");
+    for cells in &rows {
+        let name = cells.first().cloned().unwrap_or_default();
+        let rest: Vec<String> = cells.get(1..).map(|r| r.to_vec()).unwrap_or_default();
+        let product = rest.first().cloned().unwrap_or_default();
+        let desc = rest.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
+        let esc_name = escape_html(&name);
+        let esc_product = escape_html(&product);
+        let color = product_color(&product);
+        s.push_str(&format!(
+            "<div class=\"row card module-row\" data-open-module=\"{esc_name}\" role=\"button\" tabindex=\"0\" title=\"Open module.yaml\"><span class=\"ic ic-{color}\">{IC_CUBE}</span><span class=\"name mono\">{esc_name}</span>"
+        ));
+        if !product.is_empty() {
+            s.push_str(&format!(
+                "<span class=\"badge badge-{color}\">{esc_product}</span>"
+            ));
+        }
+        if !desc.is_empty() {
+            s.push_str(&format!(
+                "<span class=\"muted desc\">{}</span>",
+                escape_html(&desc)
+            ));
+        }
+        s.push_str("<span class=\"open-btn\">Open</span></div>");
+    }
+    s.push_str("</div>");
+    s
+}
+
+fn tasks_html(stdout: &str) -> String {
+    let tasks = parse_tasks(stdout);
+    if tasks.is_empty() {
+        return empty_state_html("没有任务输出", "kotlin show tasks returned no rows");
+    }
+    let mut s = String::from("<div class=\"list\">");
+    for (task, deps) in &tasks {
+        s.push_str("<div class=\"row card task-row\"><span class=\"dot dot-amber\"></span><span class=\"name mono\">");
+        s.push_str(&escape_html(task));
+        s.push_str("</span>");
+        if deps.is_empty() {
+            s.push_str("<span class=\"muted\">no dependencies</span>");
+        } else {
+            s.push_str("<span class=\"chips\">");
+            for dep in deps {
+                s.push_str(&format!(
+                    "<span class=\"chip chip-amber mono\">{}</span>",
+                    escape_html(dep)
+                ));
+            }
+            s.push_str("</span>");
+        }
+        s.push_str("</div>");
+    }
+    s.push_str("</div>");
+    s
+}
+
+fn push_dep_html(out: &mut String, nodes: &[depview::DepNode]) {
     for node in nodes {
-        let key = format!("dep:{}", *seq);
-        *seq += 1;
-        let mut item = TreeItem::new(&key, &node.label).parent(parent_key);
+        let cls = if node.label.starts_with("Module ") {
+            "dep-node dep-module-ref mono"
+        } else {
+            "dep-node mono"
+        };
+        out.push_str(&format!(
+            "<li><span class=\"{cls}\">{}</span>",
+            escape_html(&node.label)
+        ));
         if !node.children.is_empty() {
-            item = item.expandable(!collapsed.contains(&key));
+            out.push_str("<ul>");
+            push_dep_html(out, &node.children);
+            out.push_str("</ul>");
         }
-        items.push(item);
-        if !node.children.is_empty() {
-            push_dep_forest(items, &key, &node.children, collapsed, seq);
-        }
+        out.push_str("</li>");
     }
 }
 
-/// 依赖页签的树：模块 → 解析范围块 → 依赖层级（复用 depview 解析结果）。
-pub fn dependency_items(stdout: &str, collapsed: &HashSet<String>) -> (Vec<TreeItem>, Vec<String>) {
+fn dependencies_html(stdout: &str) -> String {
     let report = depview::parse_dependencies(stdout);
-    let mut items: Vec<TreeItem> = Vec::new();
-    let mut seq = 0usize;
-    for (mi, section) in report.modules.iter().enumerate() {
-        let module_key = format!("module:{mi}");
-        let mut module_item = TreeItem::new(&module_key, &section.name);
-        if !section.blocks.is_empty() || !section.loose_lines.is_empty() {
-            module_item = module_item.expandable(!collapsed.contains(&module_key));
-        }
-        items.push(module_item);
-        for (bi, block) in section.blocks.iter().enumerate() {
-            let block_key = format!("scope:{mi}:{bi}");
-            let mut block_item = TreeItem::new(&block_key, &depview::block_label(&block.metadata))
-                .parent(&module_key)
-                .detail(&block.metadata.join(" · "));
-            if !block.roots.is_empty() || !block.loose_lines.is_empty() {
-                block_item = block_item.expandable(!collapsed.contains(&block_key));
+    let mut out = String::new();
+    for sec in &report.modules {
+        out.push_str("<details class=\"card dep-module\" open><summary>");
+        out.push_str(&format!(
+            "<span class=\"ic ic-purple\">{IC_TREE}</span><span class=\"name mono\">{}</span><span class=\"badge badge-purple\">{} scopes</span></summary>",
+            escape_html(&sec.name),
+            sec.blocks.len()
+        ));
+        for block in &sec.blocks {
+            out.push_str("<div class=\"dep-block\"><div class=\"block-head\">");
+            for meta in &block.metadata {
+                let (cls, text) = if let Some(v) = meta.strip_prefix("scope = ") {
+                    ("badge-amber", format!("scope {v}"))
+                } else if let Some(v) = meta.strip_prefix("platforms = ") {
+                    ("badge-cyan", v.to_string())
+                } else {
+                    ("badge-blue", meta.clone())
+                };
+                out.push_str(&format!(
+                    "<span class=\"badge {cls}\">{}</span>",
+                    escape_html(&text)
+                ));
             }
-            items.push(block_item);
-            push_dep_forest(&mut items, &block_key, &block.roots, collapsed, &mut seq);
-            for (k, line) in block.loose_lines.iter().enumerate() {
-                items.push(
-                    TreeItem::new(&format!("raw:{mi}:{bi}:{k}"), line)
-                        .parent(&block_key)
-                        .detail("unparsed output"),
-                );
+            out.push_str("</div>");
+            if block.roots.is_empty() && block.loose_lines.is_empty() {
+                out.push_str("<div class=\"muted empty-inline\">没有依赖</div>");
             }
+            if !block.roots.is_empty() {
+                out.push_str("<ul class=\"dep-tree\">");
+                push_dep_html(&mut out, &block.roots);
+                out.push_str("</ul>");
+            }
+            for line in &block.loose_lines {
+                out.push_str(&format!(
+                    "<div class=\"raw-line mono\">{}</div>",
+                    escape_html(line)
+                ));
+            }
+            out.push_str("</div>");
         }
-        for (k, line) in section.loose_lines.iter().enumerate() {
-            items.push(
-                TreeItem::new(&format!("raw:{mi}:section:{k}"), line)
-                    .parent(&module_key)
-                    .detail("unparsed output"),
-            );
+        for line in &sec.loose_lines {
+            out.push_str(&format!(
+                "<div class=\"raw-line mono\">{}</div>",
+                escape_html(line)
+            ));
         }
+        out.push_str("</details>");
     }
-    (items, report.messages)
+    if !report.messages.is_empty() {
+        out.push_str("<details class=\"card messages\" open><summary><span class=\"ic ic-amber\">");
+        out.push_str(IC_WARN);
+        out.push_str(
+            "</span><span class=\"name\">Messages</span></summary><div class=\"dep-block\">",
+        );
+        for line in &report.messages {
+            out.push_str(&format!(
+                "<div class=\"raw-line mono\">{}</div>",
+                escape_html(line)
+            ));
+        }
+        out.push_str("</div></details>");
+    }
+    if out.is_empty() {
+        return empty_state_html("没有依赖输出", "kotlin show dependencies returned nothing");
+    }
+    out
 }
 
-/// 由 CLI 输出构造视图树。`ok=false` 或输出为空 → 错误节点树（不 panic）。
-pub fn build_items(snap: &ShowSnapshot, collapsed: &HashSet<String>) -> Vec<TreeItem> {
-    if snap.cancelled {
-        return vec![TreeItem::new("cancelled", "show 报表加载已取消").detail("点击刷新重试")];
+/// settings 的单行轻量着色：先按原文切分 key / value / 注释，再逐段转义。
+fn settings_line_html(line: &str) -> String {
+    let (code, comment) = match line.find(" # ") {
+        Some(i) => (&line[..i], Some(&line[i..])),
+        None => (line, None),
+    };
+    let code_html = match code.find(':') {
+        Some(i) if !code.starts_with('-') => {
+            let (k, v) = (&code[..i], &code[i..]);
+            format!(
+                "<span class=\"y-key\">{}</span><span class=\"y-val\">{}</span>",
+                escape_html(k),
+                escape_html(v)
+            )
+        }
+        _ => format!("<span class=\"y-val\">{}</span>", escape_html(code)),
+    };
+    match comment {
+        Some(c) => format!(
+            "{code_html}<span class=\"y-comment\">{}</span>",
+            escape_html(c)
+        ),
+        None => code_html,
     }
-    if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
-        let detail = failure_detail(snap);
-        let mut error = TreeItem::new(
-            "error",
-            &format!("kotlin show {} 失败或无输出", snap.query.subcommand()),
-        )
-        .detail(&detail);
-        let lines: Vec<&str> = snap
-            .stderr
+}
+
+fn settings_html(stdout: &str) -> String {
+    let (sections, messages) = parse_settings(stdout);
+    let mut out = String::new();
+    for (name, groups) in &sections {
+        out.push_str("<details class=\"card settings-module\" open><summary>");
+        out.push_str(&format!(
+            "<span class=\"ic ic-cyan\">{IC_SLIDERS}</span><span class=\"name mono\">{}</span></summary>",
+            escape_html(name)
+        ));
+        for (group, lines) in groups {
+            out.push_str(&format!(
+                "<div class=\"settings-group\"><div class=\"group-title mono\">{}</div><pre class=\"yaml mono\">",
+                escape_html(group)
+            ));
+            for line in lines {
+                out.push_str(&settings_line_html(line));
+                out.push('\n');
+            }
+            out.push_str("</pre></div>");
+        }
+        out.push_str("</details>");
+    }
+    if !messages.is_empty() {
+        out.push_str("<details class=\"card messages\" open><summary><span class=\"ic ic-amber\">");
+        out.push_str(IC_WARN);
+        out.push_str(
+            "</span><span class=\"name\">Messages</span></summary><pre class=\"yaml mono\">",
+        );
+        for line in &messages {
+            out.push_str(&escape_html(line));
+            out.push('\n');
+        }
+        out.push_str("</pre></details>");
+    }
+    if out.is_empty() {
+        return empty_state_html(
+            "没有 settings 输出",
+            "kotlin show settings returned nothing",
+        );
+    }
+    out
+}
+
+fn checks_html(stdout: &str) -> String {
+    let rows = parse_box_table(stdout);
+    if rows.is_empty() {
+        return empty_state_html("没有可用检查", "kotlin show checks returned no rows");
+    }
+    let mut s = String::from("<div class=\"list\">");
+    for cells in &rows {
+        let name = cells.first().cloned().unwrap_or_default();
+        let provider = cells.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
+        s.push_str(&format!(
+            "<div class=\"row card check-row\"><span class=\"ic ic-green\">{IC_SHIELD}</span><span class=\"name mono\">{}</span>",
+            escape_html(&name)
+        ));
+        if !provider.is_empty() {
+            s.push_str(&format!(
+                "<span class=\"badge badge-green\">{}</span>",
+                escape_html(&provider)
+            ));
+        }
+        s.push_str("</div>");
+    }
+    s.push_str("</div>");
+    s
+}
+
+fn commands_html(stdout: &str) -> String {
+    if stdout.contains("No custom commands found") {
+        return format!(
+            "<div class=\"empty\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><div class=\"empty-title\">No custom commands found in the project.</div><div class=\"muted\">kotlin show commands returned no entries</div></div>"
+        );
+    }
+    let rows = parse_box_table(stdout);
+    let mut s = String::from("<div class=\"list\">");
+    if rows.is_empty() {
+        for line in stdout
             .lines()
             .map(str::trim_end)
             .filter(|l| !l.trim().is_empty())
-            .collect();
-        if lines.len() > 1 {
-            error = error.expandable(true);
+        {
+            s.push_str(&format!(
+                "<div class=\"row card cmd-row\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span></div>",
+                escape_html(line)
+            ));
         }
-        let mut items = vec![error];
-        for (i, line) in lines.iter().enumerate() {
-            items.push(
-                TreeItem::new(&format!("error:{i}"), line)
-                    .parent("error")
-                    .icon("error"),
-            );
-        }
-        return items;
-    }
-    let items = match snap.query {
-        ShowCommand::Modules => parse_box_table(&snap.stdout)
-            .iter()
-            .map(|cells| {
-                let label = cells.first().cloned().unwrap_or_default();
-                let detail = cells
-                    .get(1..)
-                    .map(|rest| rest.join(" · "))
-                    .unwrap_or_default();
-                // key 带模块名：Activate 时据此打开对应 module.yaml。
-                TreeItem::new(&format!("{MODULE_ROW_PREFIX}{label}"), &label)
-                    .detail(&detail)
-                    .icon("module")
-            })
-            .collect(),
-        ShowCommand::Tasks => parse_tasks(&snap.stdout)
-            .iter()
-            .enumerate()
-            .flat_map(|(i, (task, deps))| {
-                let key = format!("task:{i}");
-                let mut item = TreeItem::new(&key, task);
-                if !deps.is_empty() {
-                    item = item.expandable(true);
-                }
-                let mut items = vec![item];
-                for (j, dep) in deps.iter().enumerate() {
-                    items.push(TreeItem::new(&format!("task:{i}:{j}"), dep).parent(&key));
-                }
-                items
-            })
-            .collect(),
-        ShowCommand::Dependencies => dependency_items(&snap.stdout, collapsed).0,
-        ShowCommand::Settings => {
-            let (sections, messages) = parse_settings(&snap.stdout);
-            settings_items(&sections, &messages, collapsed)
-        }
-        ShowCommand::Checks => parse_box_table(&snap.stdout)
-            .iter()
-            .enumerate()
-            .map(|(i, cells)| {
-                let label = cells.first().cloned().unwrap_or_default();
-                let detail = cells
-                    .get(1..)
-                    .map(|rest| rest.join(" · "))
-                    .unwrap_or_default();
-                TreeItem::new(&format!("check:{i}"), &label)
-                    .detail(&detail)
-                    .icon("library")
-            })
-            .collect(),
-        ShowCommand::CustomCommands => {
-            // 0.15.0 空态实测：整段输出只有一行 "No custom commands found
-            // in the project."。有自定义命令时按盒式表格解析（与 checks 同
-            // 一 `--format` 家族）；解析不出表格的行原样保留。
-            if snap.stdout.contains("No custom commands found") {
-                vec![
-                    TreeItem::new("none", "无自定义命令")
-                        .detail("kotlin show commands returned no entries"),
-                ]
-            } else {
-                let rows = parse_box_table(&snap.stdout);
-                if rows.is_empty() {
-                    snap.stdout
-                        .lines()
-                        .map(|l| l.trim_end())
-                        .filter(|l| !l.trim().is_empty())
-                        .enumerate()
-                        .map(|(i, line)| TreeItem::new(&format!("cmd:{i}"), line))
-                        .collect()
-                } else {
-                    rows.iter()
-                        .enumerate()
-                        .map(|(i, cells)| {
-                            let label = cells.first().cloned().unwrap_or_default();
-                            let detail = cells
-                                .get(1..)
-                                .map(|rest| rest.join(" · "))
-                                .unwrap_or_default();
-                            TreeItem::new(&format!("cmd:{i}"), &label).detail(&detail)
-                        })
-                        .collect()
-                }
-            }
-        }
-    };
-    if items.is_empty() {
-        return vec![TreeItem::new("empty", "没有输出").detail("kotlin show returned no rows")];
-    }
-    items
-}
-
-/// settings 页签的树：模块分段 → 配置组 → YAML 行。messages（组外行）
-/// 放在尾部 Messages 分组，原样保留。
-fn settings_items(
-    sections: &[SettingsSection],
-    messages: &[String],
-    collapsed: &HashSet<String>,
-) -> Vec<TreeItem> {
-    let mut items: Vec<TreeItem> = Vec::new();
-    for (si, (name, groups)) in sections.iter().enumerate() {
-        let module_key = format!("settings:{si}");
-        let mut module_item = TreeItem::new(&module_key, name);
-        if !groups.is_empty() {
-            module_item = module_item.expandable(!collapsed.contains(&module_key));
-        }
-        items.push(module_item);
-        for (gi, (group, lines)) in groups.iter().enumerate() {
-            let group_key = format!("settings:{si}:{gi}");
-            let mut group_item = TreeItem::new(&group_key, group).parent(&module_key);
-            if !lines.is_empty() {
-                group_item = group_item.expandable(!collapsed.contains(&group_key));
-            }
-            items.push(group_item);
-            for (li, line) in lines.iter().enumerate() {
-                items.push(
-                    TreeItem::new(&format!("settings:{si}:{gi}:{li}"), line).parent(&group_key),
-                );
-            }
-        }
-    }
-    if !messages.is_empty() {
-        let messages_key = "settings-messages";
-        items.push(
-            TreeItem::new(messages_key, "Messages")
-                .detail("lines outside any module section")
-                .expandable(!collapsed.contains(messages_key)),
-        );
-        for (i, line) in messages.iter().enumerate() {
-            items.push(TreeItem::new(&format!("settings-msg:{i}"), line).parent(messages_key));
-        }
-    }
-    items
-}
-
-/// 由查询与快照构造完整视图（工具栏页签切换 + refresh 按钮 + 状态行）。
-pub fn build_view(query: ShowCommand, snap: &ShowSnapshot, collapsed: &HashSet<String>) -> View {
-    let status = if snap.cancelled {
-        format!("{} cancelled", query.status_text())
-    } else if !snap.ok || snap.error.is_some() {
-        format!("{} failed", query.status_text())
     } else {
-        query.status_text()
+        for cells in &rows {
+            let name = cells.first().cloned().unwrap_or_default();
+            let detail = cells.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
+            s.push_str(&format!(
+                "<div class=\"row card cmd-row\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span>",
+                escape_html(&name)
+            ));
+            if !detail.is_empty() {
+                s.push_str(&format!(
+                    "<span class=\"muted desc mono\">{}</span>",
+                    escape_html(&detail)
+                ));
+            }
+            s.push_str("</div>");
+        }
+    }
+    s.push_str("</div>");
+    if rows.is_empty() && !stdout.lines().any(|l| !l.trim().is_empty()) {
+        return empty_state_html(
+            "没有自定义命令输出",
+            "kotlin show commands returned nothing",
+        );
+    }
+    s
+}
+
+/// 由查询与快照构造完整 HTML 视图（Loading 以外的三种状态：Ready /
+/// Failed / Cancelled 页面）。`_collapsed` 保留参数兼容旧调用方（HTML
+/// 页面里折叠由 `<details>` 原生处理）。
+pub fn build_view(query: ShowCommand, snap: &ShowSnapshot, _collapsed: &HashSet<String>) -> View {
+    let html = if snap.cancelled {
+        page_html(
+            query,
+            "cancelled",
+            "Cancelled",
+            &format!("{} cancelled", query.status_text()),
+            &cancelled_panel_html(),
+        )
+    } else if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
+        let detail = failure_detail(snap);
+        let lines: Vec<String> = snap
+            .stderr
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let title = format!("kotlin show {} 失败或无输出", snap.query.subcommand());
+        page_html(
+            query,
+            "failed",
+            "Failed",
+            &format!("{} failed", query.status_text()),
+            &error_panel_html(&title, &detail, &lines),
+        )
+    } else {
+        let body = match query {
+            ShowCommand::Modules => modules_html(&snap.stdout),
+            ShowCommand::Tasks => tasks_html(&snap.stdout),
+            ShowCommand::Dependencies => dependencies_html(&snap.stdout),
+            ShowCommand::Settings => settings_html(&snap.stdout),
+            ShowCommand::Checks => checks_html(&snap.stdout),
+            ShowCommand::CustomCommands => commands_html(&snap.stdout),
+        };
+        page_html(query, "ready", "Ready", &query.status_text(), &body)
     };
-    View::new(Body::Tree(build_items(snap, collapsed)))
-        .button(Button::new(TAB_MODULES_BUTTON, "Modules"))
-        .button(Button::new(TAB_TASKS_BUTTON, "Tasks"))
-        .button(Button::new(TAB_DEPS_BUTTON, "Dependencies"))
-        .button(Button::new(TAB_SETTINGS_BUTTON, "Settings"))
-        .button(Button::new(TAB_CHECKS_BUTTON, "Checks"))
-        .button(Button::new(TAB_COMMANDS_BUTTON, "Commands"))
-        .button(Button::new(REFRESH_BUTTON, "Refresh").icon("refresh"))
-        .status(&status)
+    View::new(Body::Html(html))
+}
+
+/// Loading 占位页面：页头 + 6 个彩色页签 + Refresh + 旋转图标/骨架动画
+/// （`prefers-reduced-motion` 降级）；页签/刷新随时可点。
+fn loading_view(query: ShowCommand) -> View {
+    View::new(Body::Html(page_html(
+        query,
+        "loading",
+        "Loading",
+        &format!("loading {}…", query.status_text()),
+        &loading_body_html(query),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use openidea_plugin::Plugin;
+
+    /// 取 View 的 HTML body（断言页面内容用）。
+    fn html_of(view: View) -> String {
+        match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected Html body, got {other:?}"),
+        }
+    }
+
+    /// 用 build_view 渲染快照的 HTML。
+    fn render_html(query: ShowCommand, snap: &ShowSnapshot) -> String {
+        html_of(build_view(query, snap, &HashSet::new()))
+    }
 
     // CLI 0.15.0 实测样本（2026-12-28，临时工程 `kotlin init --from-template
     // jvm-cli` 生成；字节级取自原始输出，仅截去 JVM 启动 WARNING 头）。
@@ -1082,56 +1648,60 @@ settings@jvm:
     }
 
     #[test]
-    fn build_items_modules_tree_with_type_detail() {
-        let items = build_items(
+    fn modules_report_renders_cards_with_badge_and_open_action() {
+        let html = render_html(
+            ShowCommand::Modules,
             &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
-            &HashSet::new(),
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].label, "ktinit");
-        assert_eq!(items[0].detail.as_deref(), Some("jvm/app"));
+        assert!(html.starts_with("<!doctype html>"), "full html document");
+        assert!(html.contains("Kotlin Show"));
+        assert!(html.contains("ktinit"));
+        assert!(html.contains("jvm/app"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
+        assert!(html.contains("badge-blue"));
+        assert!(html.contains("module-row"));
+        assert!(html.contains("\"type\":\"tab\"") || html.contains("type:'tab'"));
     }
 
     #[test]
-    fn build_items_tasks_expandable_with_dep_children() {
-        let items = build_items(&snapshot(ShowCommand::Tasks, SAMPLE_TASKS), &HashSet::new());
-        assert_eq!(items.len(), 12, "4 tasks + 1+4+0+3 dep children");
-        assert!(items[0].expandable && items[0].expanded);
-        assert_eq!(items[1].parent.as_deref(), Some("task:0"));
-        // 无依赖任务不可展开。
-        let no_deps = items.iter().find(|i| i.key == "task:2").unwrap();
-        assert!(!no_deps.expandable);
+    fn tasks_report_renders_task_rows_and_dependency_chips() {
+        let html = render_html(
+            ShowCommand::Tasks,
+            &snapshot(ShowCommand::Tasks, SAMPLE_TASKS),
+        );
+        assert!(html.contains(":ktinit:classesJvm"));
+        assert!(html.contains("chip chip-amber mono"));
+        assert!(html.contains(":ktinit:compileJvm"));
+        assert!(html.contains("no dependencies"));
+        assert!(html.contains("dot-amber"));
     }
 
     #[test]
-    fn build_items_dependencies_nested_tree_reuses_depview_parser() {
-        let items = build_items(
+    fn dependencies_report_renders_module_cards_badges_and_nested_tree() {
+        let html = render_html(
+            ShowCommand::Dependencies,
             &snapshot(ShowCommand::Dependencies, SAMPLE_DEPS),
-            &HashSet::new(),
         );
-        let module = items.iter().find(|i| i.key == "module:0").unwrap();
-        assert_eq!(module.label, "ktinit");
-        let scope = items.iter().find(|i| i.key == "scope:0:0").unwrap();
-        assert_eq!(scope.label, "main · COMPILE · [jvm]");
-        let leaf = items
-            .iter()
-            .find(|i| i.label == "org.jetbrains:annotations:13.0")
-            .unwrap();
-        let stdlib = items
-            .iter()
-            .find(|i| i.label == "org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
-            .unwrap();
-        assert_eq!(leaf.parent.as_deref(), Some(stdlib.key.as_str()));
-        let root_dep = items
-            .iter()
-            .find(|i| i.label.starts_with("ktinit:main:"))
-            .unwrap();
-        assert_eq!(stdlib.parent.as_deref(), Some(root_dep.key.as_str()));
+        assert!(html.contains("dep-module"));
+        assert!(html.contains("ktinit"));
+        assert!(html.contains("scope COMPILE"));
+        assert!(html.contains("[jvm]"));
+        assert!(html.contains("badge-amber"));
+        assert!(html.contains("badge-blue"));
+        assert!(html.contains("org.jetbrains:annotations:13.0"));
+        assert!(html.contains("org.jetbrains.kotlin:kotlin-stdlib:2.5.0"));
+        // 嵌套层级：最内层依赖在嵌套的 <ul> 里（至少两层 ul）。
+        let inner = html.find("org.jetbrains:annotations:13.0").unwrap();
+        let before = &html[..inner];
+        assert!(
+            before.matches("<ul>").count() >= 2,
+            "nested <ul> levels around inner dependency"
+        );
     }
 
     #[test]
-    fn build_items_error_node_on_failure_empty_and_cancel() {
-        // CLI 失败 → 错误节点 + stderr 明细子节点，不 panic。
+    fn failure_empty_and_cancel_render_panels_not_panics() {
+        // CLI 失败 → 错误面板（状态色 + 标题含子命令 + 明细 + stderr 行 + Retry）。
         let failed = ShowSnapshot {
             query: ShowCommand::Tasks,
             args: ShowCommand::Tasks.cli_args(),
@@ -1141,17 +1711,19 @@ settings@jvm:
             error: None,
             cancelled: false,
         };
-        let items = build_items(&failed, &HashSet::new());
-        assert_eq!(items[0].key, "error");
-        assert!(items[0].label.contains("tasks"));
-        assert_eq!(
-            items[0].detail.as_deref(),
-            Some("ERROR: No Kotlin project found.")
-        );
-        // 成功但无输出 → 同样错误节点。
+        let html = render_html(ShowCommand::Tasks, &failed);
+        assert!(html.contains("panel-error"));
+        assert!(html.contains("pill-failed"));
+        assert!(html.contains("kotlin show tasks 失败或无输出"));
+        assert!(html.contains("ERROR: No Kotlin project found."));
+        assert!(html.contains("data-refresh"));
+        assert!(html.contains("Retry"));
+        // 成功但无输出 → 同样错误面板。
         let empty = snapshot(ShowCommand::Modules, "   \n");
-        assert_eq!(build_items(&empty, &HashSet::new())[0].key, "error");
-        // spawn 层取消 → 取消节点。
+        let html = render_html(ShowCommand::Modules, &empty);
+        assert!(html.contains("panel-error"));
+        assert!(html.contains("kotlin show modules 失败或无输出"));
+        // spawn 层取消 → 取消面板（琥珀状态色 + Retry）。
         let cancelled = ShowSnapshot {
             query: ShowCommand::Dependencies,
             args: ShowCommand::Dependencies.cli_args(),
@@ -1161,32 +1733,46 @@ settings@jvm:
             error: None,
             cancelled: true,
         };
-        let items = build_items(&cancelled, &HashSet::new());
-        assert_eq!(items[0].key, "cancelled");
-        assert!(items[0].label.contains("取消"));
+        let html = render_html(ShowCommand::Dependencies, &cancelled);
+        assert!(html.contains("panel-cancel"));
+        assert!(html.contains("pill-cancelled"));
+        assert!(html.contains("取消"));
+        assert!(html.contains("kotlin show dependencies --all-modules cancelled"));
+        assert!(html.contains("data-refresh"));
     }
 
     #[test]
-    fn build_view_has_tab_buttons_refresh_and_status() {
+    fn build_view_html_has_header_six_tabs_refresh_and_status_pills() {
         let view = build_view(
             ShowCommand::Modules,
             &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
             &HashSet::new(),
         );
-        let ids: Vec<&str> = view.toolbar.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                TAB_MODULES_BUTTON,
-                TAB_TASKS_BUTTON,
-                TAB_DEPS_BUTTON,
-                TAB_SETTINGS_BUTTON,
-                TAB_CHECKS_BUTTON,
-                TAB_COMMANDS_BUTTON,
-                REFRESH_BUTTON
-            ]
+        assert!(
+            view.toolbar.is_empty(),
+            "HTML page owns its controls; no native toolbar"
         );
-        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
+        let html = html_of(view);
+        for key in [
+            "modules",
+            "tasks",
+            "dependencies",
+            "settings",
+            "checks",
+            "commands",
+        ] {
+            assert!(html.contains(&format!("data-tab=\"{key}\"")), "{key}");
+        }
+        assert!(html.contains("data-refresh"));
+        assert!(html.contains("class=\"tab active\" role=\"tab\" data-tab=\"modules\""));
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains("kotlin show modules"));
+        assert!(html.contains("data-theme=\"dark\""));
+        assert!(html.contains("prefers-reduced-motion"));
+        // 六个不同色系的页签图标容器。
+        for color in ["blue", "amber", "purple", "cyan", "green", "rose"] {
+            assert!(html.contains(&format!("tab-ic ic-{color}")), "{color}");
+        }
         let failed = ShowSnapshot {
             query: ShowCommand::Dependencies,
             args: ShowCommand::Dependencies.cli_args(),
@@ -1196,11 +1782,9 @@ settings@jvm:
             error: None,
             cancelled: false,
         };
-        let view = build_view(ShowCommand::Dependencies, &failed, &HashSet::new());
-        assert_eq!(
-            view.status.as_deref(),
-            Some("kotlin show dependencies --all-modules failed")
-        );
+        let html = render_html(ShowCommand::Dependencies, &failed);
+        assert!(html.contains("kotlin show dependencies --all-modules failed"));
+        assert!(html.contains("pill-failed"));
     }
 
     // ---- plugin.toml / lib.rs 接线一致性 ----
@@ -1363,17 +1947,22 @@ settings@jvm:
         assert!(mock.process_runs().is_empty());
         assert!(mock.tasks().is_empty());
         assert_eq!(mock.timers().get(LOAD_TIMER_ID), Some(&LOAD_DELAY_MS));
-        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
-        match view.body {
-            Body::Tree(items) => {
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].key, "loading");
-                assert!(items[0].label.contains("kotlin show modules"));
-            }
-            other => panic!("expected loading tree, got {other:?}"),
+        let html = html_of(view);
+        assert!(html.contains("pill-loading"));
+        assert!(html.contains("loading kotlin show modules…"));
+        assert!(html.contains("spinner"));
+        // Loading 页面保留完整页签与刷新入口（切换/刷新随时可用）。
+        for key in [
+            "modules",
+            "tasks",
+            "dependencies",
+            "settings",
+            "checks",
+            "commands",
+        ] {
+            assert!(html.contains(&format!("data-tab=\"{key}\"")), "{key}");
         }
-        // Loading 视图保留完整工具栏（切换/刷新随时可用）。
-        assert_eq!(view.toolbar.len(), 7);
+        assert!(html.contains("data-refresh"));
 
         // 定时器触发（lib.rs Event::Timer 接线）：跑 1 次 CLI → 写缓存 →
         // refresh_view → 之后渲染返回真实树。
@@ -1391,16 +1980,17 @@ settings@jvm:
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1);
-        match view.body {
-            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
-            other => panic!("expected tree, got {other:?}"),
-        }
-        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
+        let html = html_of(view);
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
+        assert!(html.contains("Kotlin Show"));
 
-        // 已缓存报表渲染：直接树、不再调度、不再跑 CLI。
+        // 已缓存报表渲染：直接完整页面、不再调度、不再跑 CLI。
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1);
-        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
+        let html = html_of(view);
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
     }
 
     #[test]
@@ -1441,7 +2031,9 @@ settings@jvm:
         .unwrap();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1, "switch must not block on the CLI");
-        assert_eq!(view.status.as_deref(), Some("loading kotlin show tasks…"));
+        let html = html_of(view);
+        assert!(html.contains("loading kotlin show tasks…"));
+        assert!(html.contains("pill-loading"));
         fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 2);
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
@@ -1455,11 +2047,9 @@ settings@jvm:
         .unwrap();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 2);
-        assert_eq!(view.status.as_deref(), Some("kotlin show modules"));
-        match view.body {
-            Body::Tree(items) => assert_eq!(items[0].label, "ktinit"),
-            other => panic!("expected tree, got {other:?}"),
-        }
+        let html = html_of(view);
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
 
         // Refresh 只重跑**当前页签**（Modules）：render → Loading + 定时器
         // → timer 重跑（共 3）；Tasks 缓存仍在（切回去不跑）。
@@ -1470,7 +2060,7 @@ settings@jvm:
         )
         .unwrap();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        assert!(html_of(view).contains("loading kotlin show modules…"));
         fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 3);
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
@@ -1483,7 +2073,9 @@ settings@jvm:
         .unwrap();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 3, "Tasks cache survived Modules refresh");
-        assert_eq!(view.status.as_deref(), Some("kotlin show tasks"));
+        let html = html_of(view);
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains(":ktinit:classesJvm"));
     }
 
     #[test]
@@ -1572,7 +2164,7 @@ settings@jvm:
         }
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(*calls.borrow(), 1);
-        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        assert!(html_of(view).contains("loading kotlin show modules…"));
         fire_load_timer(&mut m, &mock);
         assert_eq!(*calls.borrow(), 2);
 
@@ -1596,23 +2188,18 @@ settings@jvm:
             })
         });
         let mut m = crate::Main::default();
-        // 第一步：Loading 占位（无 CLI）。
+        // 第一步：Loading 页面（无 CLI）。
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        assert_eq!(view.status.as_deref(), Some("loading kotlin show modules…"));
+        assert!(html_of(view).contains("loading kotlin show modules…"));
         // 第二步：timer 里跑 CLI → 失败快照缓存 + 错误通知 + refresh；
-        // 之后渲染显示错误节点。
+        // 之后渲染显示错误面板。
         fire_load_timer(&mut m, &mock);
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
-        match view.body {
-            Body::Tree(items) => {
-                assert_eq!(items[0].key, "error");
-                assert_eq!(
-                    items[0].detail.as_deref(),
-                    Some("ERROR: No Kotlin project found.")
-                );
-            }
-            other => panic!("expected tree, got {other:?}"),
-        }
+        let html = html_of(view);
+        assert!(html.contains("panel-error"));
+        assert!(html.contains("pill-failed"));
+        assert!(html.contains("kotlin show modules 失败或无输出"));
+        assert!(html.contains("ERROR: No Kotlin project found."));
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Error);
@@ -1622,22 +2209,16 @@ settings@jvm:
     }
 
     #[test]
-    fn collapse_state_is_persisted_and_applied() {
-        let mut collapsed = HashSet::new();
-        collapsed.insert("scope:0:0".to_string());
-        let items = build_items(
+    fn dependencies_html_keeps_all_levels_without_collapse_state() {
+        // HTML 页面的折叠由原生 <details> 处理；渲染始终包含完整层级。
+        let html = render_html(
+            ShowCommand::Dependencies,
             &snapshot(ShowCommand::Dependencies, SAMPLE_DEPS),
-            &collapsed,
         );
-        let scope = items.iter().find(|i| i.key == "scope:0:0").unwrap();
-        assert!(scope.expandable);
-        assert!(!scope.expanded);
-        // 子节点仍保留以便重新展开。
-        assert!(
-            items
-                .iter()
-                .any(|i| i.parent.as_deref() == Some("scope:0:0"))
-        );
+        assert!(html.contains("main"));
+        assert!(html.contains("ktinit:main:org.jetbrains.kotlin:kotlin-stdlib:2.5.0"));
+        assert!(html.contains("org.jetbrains.kotlin:kotlin-stdlib:2.5.0"));
+        assert!(html.contains("org.jetbrains:annotations:13.0"));
     }
     // ---- 补全三类报表（settings / checks / commands，0.15.0 实测格式）----
 
@@ -1667,44 +2248,49 @@ settings@jvm:
     }
 
     #[test]
-    fn build_items_settings_module_group_tree() {
-        let items = build_items(
+    fn settings_report_renders_module_cards_groups_and_colored_yaml() {
+        let html = render_html(
+            ShowCommand::Settings,
             &snapshot(ShowCommand::Settings, SAMPLE_SETTINGS),
-            &HashSet::new(),
         );
-        let app = items.iter().find(|i| i.key == "settings:0").unwrap();
-        assert_eq!(app.label, "app");
-        assert!(app.expandable && app.expanded);
-        let group = items.iter().find(|i| i.key == "settings:0:0").unwrap();
-        assert_eq!(group.parent.as_deref(), Some("settings:0"));
-        assert!(group.label.ends_with("jvm"), "{}", group.label);
-        let line = items.iter().find(|i| i.key == "settings:0:0:0").unwrap();
-        assert_eq!(line.label, "kotlin:");
-        assert_eq!(line.parent.as_deref(), Some("settings:0:0"));
-        let lib = items.iter().find(|i| i.key == "settings:1").unwrap();
-        assert_eq!(lib.label, "lib");
+        assert!(html.contains("settings-module"));
+        assert!(html.contains(">app<"));
+        assert!(html.contains(">lib<"));
+        assert!(html.contains("settings@jvm"));
+        assert!(html.contains("<pre class=\"yaml mono\">"));
+        // YAML 轻量着色：key / value / 注释 span。
+        assert!(html.contains("<span class=\"y-key\">kotlin</span>"));
+        assert!(html.contains("<span class=\"y-key\">version</span>"));
+        assert!(html.contains("<span class=\"y-val\">: 2.5.0"));
+        assert!(html.contains("<span class=\"y-key\">junit</span>"));
+        assert!(html.contains(": junit-5"));
+        assert!(html.contains("<span class=\"y-comment\">"));
     }
 
     #[test]
-    fn build_items_checks_parses_measured_table() {
-        let items = build_items(
+    fn checks_report_renders_rows_with_provider_badge() {
+        let html = render_html(
+            ShowCommand::Checks,
             &snapshot(ShowCommand::Checks, SAMPLE_CHECKS),
-            &HashSet::new(),
         );
-        assert_eq!(items.len(), 1, "header row skipped, one data row");
-        assert_eq!(items[0].label, "tests");
-        assert_eq!(items[0].detail.as_deref(), Some("(builtin)"));
+        assert!(html.contains("check-row"));
+        assert!(html.contains("tests"));
+        assert!(html.contains("(builtin)"));
+        assert!(html.contains("badge-green"));
+        assert!(html.contains("ic-green"));
+        assert!(!html.contains("Check name"), "header row skipped");
     }
 
     #[test]
-    fn build_items_commands_empty_and_table_and_loose_lines() {
-        // 实测空态：固定节点，不报错。
-        let items = build_items(
+    fn commands_report_renders_empty_state_table_and_loose_lines() {
+        // 实测空态：友好空状态，保留原文本（可搜索）。
+        let html = render_html(
+            ShowCommand::CustomCommands,
             &snapshot(ShowCommand::CustomCommands, SAMPLE_COMMANDS_EMPTY),
-            &HashSet::new(),
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].label, "无自定义命令");
+        assert!(html.contains("No custom commands found in the project."));
+        assert!(html.contains("ic-rose"));
+        assert!(html.contains("class=\"empty\""));
         // 有自定义命令时（同一 --format 家族的盒式表格）按表解析。
         let table2 = "╭────────┬────────────────╮
 │ Name   │ Invoked task   │
@@ -1712,29 +2298,109 @@ settings@jvm:
 │ hello  │ :app:sayHello  │
 ╰────────┴────────────────╯
 ";
-        let items = build_items(
+        let html = render_html(
+            ShowCommand::CustomCommands,
             &snapshot(ShowCommand::CustomCommands, table2),
-            &HashSet::new(),
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].label, "hello");
-        assert_eq!(items[0].detail.as_deref(), Some(":app:sayHello"));
+        assert!(html.contains("cmd-row"));
+        assert!(html.contains("hello"));
+        assert!(html.contains(":app:sayHello"));
         // 解析不出表格的行原样保留。
-        let items = build_items(
+        let html = render_html(
+            ShowCommand::CustomCommands,
             &snapshot(ShowCommand::CustomCommands, "hello -> :app:sayHello\n"),
-            &HashSet::new(),
         );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].label, "hello -> :app:sayHello");
+        assert!(html.contains("hello -&gt; :app:sayHello"));
     }
 
     #[test]
-    fn modules_rows_carry_module_name_keys_for_activation() {
-        let items = build_items(
+    fn modules_rows_carry_module_name_data_attributes_for_open_action() {
+        let html = render_html(
+            ShowCommand::Modules,
             &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
-            &HashSet::new(),
         );
-        assert_eq!(items[0].key, format!("{MODULE_ROW_PREFIX}ktinit"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
+        assert!(html.contains("role=\"button\""));
+        assert!(html.contains("tabindex=\"0\""));
+    }
+
+    #[test]
+    fn html_escapes_cli_text_everywhere() {
+        let evil = "<script>alert(\"x&'y\")</script>";
+        // modules：模块名/产品/描述全转义（含属性上下文）。
+        let modules =
+            format!("│ Name │ Type │ Short description │\n│ {evil} │ {evil} │ {evil} │\n");
+        let html = render_html(
+            ShowCommand::Modules,
+            &snapshot(ShowCommand::Modules, &modules),
+        );
+        assert!(
+            !html.contains("<script>alert"),
+            "raw script tag must not appear"
+        );
+        assert!(html.contains("&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;"));
+        assert!(html.contains(
+            "data-open-module=\"&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;\""
+        ));
+        // tasks：任务名与依赖转义。
+        let tasks = format!("task {evil} -> {evil}\n");
+        let html = render_html(ShowCommand::Tasks, &snapshot(ShowCommand::Tasks, &tasks));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;"));
+        // dependencies：坐标与消息转义。
+        let deps =
+            format!("Dependencies of module {evil}:\n\nModule {evil}\n│ - main\n╰─── {evil}\n");
+        let html = render_html(
+            ShowCommand::Dependencies,
+            &snapshot(ShowCommand::Dependencies, &deps),
+        );
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;"));
+        // settings：YAML 行（含注释）转义。
+        let settings = format!("Module: app\n\nsettings@jvm:\n  key: {evil}  # {evil}\n");
+        let html = render_html(
+            ShowCommand::Settings,
+            &snapshot(ShowCommand::Settings, &settings),
+        );
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;"));
+        // checks / commands：行文本转义。
+        let checks = format!("│ Check name │ ID │\n│ {evil} │ {evil} │\n");
+        let html = render_html(ShowCommand::Checks, &snapshot(ShowCommand::Checks, &checks));
+        assert!(!html.contains("<script>alert"));
+        let html = render_html(
+            ShowCommand::CustomCommands,
+            &snapshot(ShowCommand::CustomCommands, &format!("{evil}\n")),
+        );
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn loading_page_has_header_tabs_refresh_skeleton_and_status() {
+        let html = html_of(loading_view(ShowCommand::Tasks));
+        assert!(html.contains("Kotlin Show"));
+        assert!(html.contains("pill-loading"));
+        assert!(html.contains("loading kotlin show tasks…"));
+        for key in [
+            "modules",
+            "tasks",
+            "dependencies",
+            "settings",
+            "checks",
+            "commands",
+        ] {
+            assert!(html.contains(&format!("data-tab=\"{key}\"")), "{key}");
+        }
+        assert!(html.contains("class=\"tab active\" role=\"tab\" data-tab=\"tasks\""));
+        assert!(html.contains("data-refresh"));
+        assert!(html.contains("spinner"));
+        assert!(html.contains("sk-row"));
+        assert!(html.contains("prefers-reduced-motion"));
+        // 刷新/页签经 openidea.postMessage 发 JSON 消息。
+        assert!(html.contains("window.openidea"));
+        assert!(html.contains("postMessage"));
+        assert!(html.contains("data-tab"));
     }
 
     #[test]
@@ -1832,5 +2498,124 @@ settings@jvm:
         assert!(parsed.is_some(), "legacy JSON must still deserialize");
         assert!(parsed.unwrap().args.is_empty());
         assert!(load_cache("/p/argcache", ShowCommand::Dependencies).is_none());
+    }
+    #[test]
+    fn message_protocol_tab_refresh_open_module_and_bad_payloads() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = show_mock("/p/showmsg");
+        mock.add_file("/p/showmsg/lib/module.yaml", "product: jvm/lib\n");
+        mock.add_file(
+            "/p/showmsg/project.yaml",
+            "modules:\n  - //app\n  - //lib\n",
+        );
+        mock.add_file("/p/showmsg/app/module.yaml", "product: jvm/app\n");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            let stdout = if args == ["show", "modules"] {
+                SAMPLE_MODULES
+            } else {
+                SAMPLE_TASKS
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showmsg", ShowCommand::Modules);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 1);
+
+        // {"type":"tab"} → save_tab + refresh_view（不清缓存）。
+        let refreshed_before = mock.refreshed_views().len();
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"tab\",\"tab\":\"tasks\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(load_tab("/p/showmsg"), ShowCommand::Tasks);
+        assert_eq!(
+            mock.refreshed_views().len(),
+            refreshed_before + 1,
+            "tab message refreshes the view once"
+        );
+        assert_eq!(*calls.borrow(), 1, "tab message itself never runs the CLI");
+
+        // 切回已缓存 Modules：渲染即时出完整页面、不跑 CLI。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"tab\",\"tab\":\"modules\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+        let html = html_of(view);
+        assert!(html.contains("pill-ready"));
+        assert!(html.contains("data-open-module=\"ktinit\""));
+
+        // {"type":"refresh"} → 只清当前报表缓存 + refresh_view；再渲染是
+        // Loading，timer 触发后重跑 1 次。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"refresh\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(load_cache("/p/showmsg", ShowCommand::Modules).is_none());
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert!(html_of(view).contains("loading kotlin show modules…"));
+        fire_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 2);
+
+        // {"type":"open-module"}（Modules 页签）→ 打开对应 module.yaml。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"open-module\",\"name\":\"lib\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let opened = mock.opened_locations();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, "/p/showmsg/lib/module.yaml");
+
+        // 未知模块名静默忽略。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"open-module\",\"name\":\"nope\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.opened_locations().len(), 1);
+
+        // 坏 JSON / 未知 type / 未知 tab 词全部静默忽略（不报错、不刷新）。
+        let refreshed_before = mock.refreshed_views().len();
+        for bad in [
+            "not json",
+            "{}",
+            "{\"type\":\"nope\"}",
+            "{\"type\":\"tab\",\"tab\":\"whatever\"}",
+            "{\"type\":\"open-module\"}",
+        ] {
+            m.handle(VIEW_ID, ViewEvent::Message(bad.into()), &mock.invocation())
+                .unwrap();
+        }
+        assert_eq!(mock.refreshed_views().len(), refreshed_before);
+        assert_eq!(load_tab("/p/showmsg"), ShowCommand::Modules);
+
+        // 非 Modules 页签时 open-module 忽略（保留旧 Activate 的页签守卫）。
+        save_tab("/p/showmsg", ShowCommand::Tasks);
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message("{\"type\":\"open-module\",\"name\":\"app\"}".into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.opened_locations().len(), 1);
     }
 }
