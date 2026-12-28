@@ -488,17 +488,19 @@ mod tests {
     #[test]
     fn plugin_toml_declares_one_grouped_tool_window_with_two_tabs() {
         // 与 runconfigs 的 plugin.toml 同步测试同思路：声明段的 id 必须等于
-        // render/handle 分派用的常量；两个视图共享同一个 group，宿主把它们
-        // 合并成一个右侧工具窗（页签：Kotlin Modules / Kotlin Dependencies），
-        // 第一个成员（模块树）是默认页签、决定工具窗的标题/图标/位置。
+        // render/handle 分派用的常量；三个视图共享同一个 group，宿主把它们
+        // 合并成一个右侧工具窗（页签：Kotlin Modules / Kotlin Dependencies /
+        // Kotlin Show），第一个成员（模块树）是默认页签、决定工具窗的
+        // 标题/图标/位置。
         let views = view_declarations();
         assert_eq!(
             views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
-            vec![VIEW_ID, crate::depview::VIEW_ID],
-            "declared views must match moduletree::VIEW_ID + depview::VIEW_ID"
+            vec![VIEW_ID, crate::depview::VIEW_ID, crate::showview::VIEW_ID],
+            "declared views must match moduletree + depview + showview VIEW_IDs"
         );
         assert_eq!(views[0].title, "Kotlin Modules");
         assert_eq!(views[1].title, "Kotlin Dependencies");
+        assert_eq!(views[2].title, "Kotlin Show");
         for v in &views {
             assert_eq!(v.location, "right", "{}", v.id);
         }

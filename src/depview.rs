@@ -1222,8 +1222,12 @@ unparsed inside block
         let views = crate::moduletree::view_declarations();
         assert_eq!(
             views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
-            vec![crate::moduletree::VIEW_ID, VIEW_ID],
-            "one grouped tool window holds exactly the two tree views as tabs"
+            vec![
+                crate::moduletree::VIEW_ID,
+                VIEW_ID,
+                crate::showview::VIEW_ID
+            ],
+            "one grouped tool window holds the three tree views as tabs"
         );
         let viewer = &views[1];
         assert_eq!(viewer.title, "Kotlin Dependencies");

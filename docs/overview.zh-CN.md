@@ -145,7 +145,7 @@
 
 ### Kotlin Modules 工具窗
 
-工具窗里每个树一个页签——**Kotlin Modules**（默认页签）与 **Kotlin Dependencies**——因此右侧只显示一个 Kotlin Toolchain 工具窗图标。两个视图共享同一个视图组，页签栏替换工具窗标题；切回模块树只需点一下 **Kotlin Modules** 页签。
+工具窗里每个树一个页签——**Kotlin Modules**（默认页签）、**Kotlin Dependencies** 与 **Kotlin Show**——因此右侧只显示一个 Kotlin Toolchain 工具窗图标。所有视图共享同一个视图组，页签栏替换工具窗标题；切回模块树只需点一下 **Kotlin Modules** 页签。
 
 - **只读模块树**：应用模块挂工程根、库模块独立分组、IDE 模块图标、工具栏 refresh 按钮。
 - **点击打开**：双击打开模块 `module.yaml` 并停靠 `product` 行。
@@ -156,6 +156,14 @@
 - **从命令面板或模块打开**：**Kotlin Toolchain: Show Dependency Tree** 切到 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签，显示全项目的依赖（`kotlin show dependencies --all-modules`）；单模块查询时状态行会显示模块名。在 **Kotlin Modules** 工具窗里右键一个模块并选择同一命令，则只显示这个模块的依赖（`kotlin show dependencies -m <模块>`）。点 **Kotlin Modules** 页签即可回到模块树。
 - **树的布局**：先列模块，再列每个解析范围（`main` / `test`、`COMPILE` / `RUNTIME` 以及 `[jvm]` 这样的平台列表），每个范围下面按 CLI 输出逐级显示依赖。依赖树之外的警告和其他行保留在 **Messages** 分组里；解析范围里无法识别的行也会原样作为子节点显示，不会丢弃。
 - **刷新、取消与报错**：工具栏的刷新按钮会重新运行 `kotlin show dependencies`；运行期间会显示可取消的进度项；退出码非零、超时或找不到程序时，会弹出带原因的错误通知，视图里同时显示错误节点和 CLI 输出。执行命令会清掉旧结果并重新运行 CLI；再次打开视图会复用上次结果，点刷新按钮也会重新运行。保存 `project.yaml` 或 `module.yaml` 会清掉缓存。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
+
+### Kotlin Show 视图
+
+**Kotlin Show** 页签把 `kotlin show` 的结构化输出显示为树，与打印原始 CLI 输出的日志页签命令（**Kotlin Toolchain: Show Modules** 等）互为补充。不需要新权限。
+
+- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)** 或 **Show Dependencies (View)**，命令会切到 Kotlin Show 页签并显示对应报表。
+- **三类报表**：模块清单（每个模块的名称、类型与简短描述）、任务列表（每个任务下面挂它的依赖任务）以及依赖图（按模块和解析范围分组，布局与依赖树视图一致）。
+- **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** 按钮就地切换报表；**Refresh** 重新运行 CLI。CLI 失败或无输出时显示错误节点，不会白屏。
 
 ### 项目健康仪表盘（插件自有功能）
 
@@ -198,6 +206,7 @@
 | Run / Test | 运行或测试，带完整官方选项表（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）。 |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | 六个 `kotlin show` 报表，各自按官方选项表打开日志 tab。 |
 | Show Dependency Tree | 打开 Kotlin Modules 工具窗里的图形化 **Kotlin Dependencies** 页签，查看全项目或从 Kotlin Modules 树右键选中的单个模块（见上文「依赖树视图」）；运行 `kotlin show dependencies`。 |
+| Show Modules (View) / Show Tasks (View) / Show Dependencies (View) | 打开 Kotlin Modules 工具窗的 **Kotlin Show** 页签，以树状显示对应的 `kotlin show` 报表（模块 / 任务 / 依赖，见上文「Kotlin Show 视图」）。 |
 | 自定义命令 | 运行自定义 `kotlin do` 命令。 |
 | Install Kotlin LSP | 半自动安装 JetBrains Kotlin LSP。 |
 | 快速运行/测试（编辑器与项目视图菜单） | 从右键菜单直接运行/测试当前模块。 |
