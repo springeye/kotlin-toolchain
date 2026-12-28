@@ -221,8 +221,8 @@ about newer CLI releases or rewrite existing wrapper scripts.
   Structure** always shows a result: success counts with **Sync again**,
   "already up to date", a clear "nothing was applied" message outside Kotlin
   Toolchain projects, or the failure reason. The command is also offered by
-  right-clicking a module in the **Kotlin Modules** tree or a single directory
-  in the project view.
+  the header sync button and module action menu in the **Kotlin Modules**
+  view, or by right-clicking a single directory in the project view.
 - **Status bar (plugin-only)**: a **Sync** status bar item shows `Sync <N>`
   (N = number of modules) with the sync state in its tooltip; clicking it runs
   **Kotlin Toolchain: Sync Project Structure**. A failed sync changes the item
@@ -391,43 +391,50 @@ upgrades wrappers.
 
 ### Kotlin Modules tool window
 
-The tool window has one tab per tree — **Kotlin Modules** (the default tab),
+The tool window has one tab per view — **Kotlin Modules** (the default tab),
 **Kotlin Dependencies** and **Kotlin Show** — so the right sidebar shows a
-single Kotlin Toolchain icon. All trees share one view group, so the tab bar
+single Kotlin Toolchain icon. All views share one view group, so the tab bar
 replaces the tool window title and switching between them takes one click on
 a tab.
 
-- **Read-only module tree**: app modules under the project root, libraries
-  grouped separately, IDE module icons, a refresh button.
-- **Open on click**: double-click opens the module's `module.yaml` docked at
-  its `product` line.
-- **Dependencies** (`$libs.*` / `$catalog.*`) expand lazily and resolve to
-  their catalog Maven coordinates.
+- **Module page**: the header shows the module count, a **Sync Project
+  Structure** button and a refresh icon; Applications and Libraries groups
+  list module cards colored by product type (product badge and platform
+  chips). An empty project shows a state card instead of a blank page.
+- **Open and actions**: click a module card to open its `module.yaml` docked
+  at its `product` line; the per-module action menu offers **Show Dependency
+  Tree**, **Sync Project Structure**, **Show Modules (View)** and **Show Tasks
+  (View)**.
+- **Dependencies** (`$libs.*` / `$catalog.*`): each module expands in place
+  without a full page redraw and shows its catalog references with resolved
+  Maven coordinates; the expanded state is persisted.
 
 ### Dependency tree view
 
 - **Open from the command palette or a module**: **Kotlin Toolchain: Show
   Dependency Tree** switches to the **Kotlin Dependencies** tab of the
   **Kotlin Modules** tool window for the whole project (`kotlin show
-  dependencies --all-modules`); the status line shows the module name for a
-  single-module query. Right-click a module in the **Kotlin Modules** tree
-  and choose the same command to show only that module (`kotlin show
-  dependencies -m <module>`). Click the **Kotlin Modules** tab to return to
-  the module tree.
-- **Tree layout**: modules come first, then one node per resolution scope
-  (`main` / `test`, `COMPILE` / `RUNTIME`, platforms such as `[jvm]`), and
-  under each scope the dependency levels as printed by the CLI. Warnings and
-  other lines outside the dependency tree stay visible in a **Messages**
-  group, and lines inside a scope that cannot be parsed are kept as child
-  items instead of being dropped.
-- **Refresh, cancellation and errors**: the toolbar refresh button runs
+  dependencies --all-modules`); the header badge shows the query scope and
+  the status pill shows the CLI command. Use the **Show Dependency Tree**
+  action on a module in the **Kotlin Modules** view to show only that module
+  (`kotlin show dependencies -m <module>`). Click the **Kotlin Modules** tab
+  to return to the module view.
+- **Layout**: module cards come first, then one block per resolution scope
+  with colored badges (`main` / `test`, `COMPILE` / `RUNTIME`, platforms such
+  as `[jvm]`), and under each scope the dependency levels as printed by the
+  CLI in flat rows with colored guide lines and library icons; versions are
+  shown muted in monospace. Warnings and other lines outside the dependency
+  tree stay visible in a collapsible **Messages** card, and lines inside a
+  scope that cannot be parsed are kept as raw rows instead of being dropped.
+  Modules, scopes and tree nodes collapse locally and remember their state.
+- **Refresh, cancellation and errors**: the header refresh button runs
   `kotlin show dependencies` again; the CLI run shows a progress item you can
   cancel; a non-zero exit, timeout or missing program shows an error
-  notification with the reason and an error node with the CLI output in the
-  view. Running the command clears the old result and runs the CLI again;
-  reopening the view reuses the last result, and the refresh button reruns it.
-  Saving `project.yaml` or `module.yaml` clears the cached result. No new
-  permission is needed (`process:kotlin` and `storage` already exist).
+  notification with the reason and an error card with the CLI output plus a
+  Retry button. Running the command clears the old result and runs the CLI
+  again; reopening the view reuses the last result, and the refresh button
+  reruns it. Saving `project.yaml` or `module.yaml` clears the cached result.
+  No new permission is needed (`process:kotlin` and `storage` already exist).
 
 ### Kotlin Show view
 
@@ -439,8 +446,8 @@ that print the raw CLI output. No new permission is needed.
   (View)**, **Show Dependencies (View)**, **Show Settings (View)**,
   **Show Checks (View)** or **Show Custom Commands (View)** from the
   command palette; the command switches to the Kotlin Show tab with that
-  report. The modules and tasks views are also offered by right-clicking
-  a module in the **Kotlin Modules** tree.
+  report. The modules and tasks views are also offered by the module
+  action menu in the **Kotlin Modules** view.
 - **Six reports**: modules (name, type and short description per module;
   double-click a module row to open its `module.yaml`), tasks (each task
   with its dependencies as children), the dependency graph (grouped by module
@@ -535,7 +542,7 @@ dashboard.
 | Run Task | The hidden `kotlin task` command with repeatable task names. |
 | Run / Test | Run or test with the full official option tables (`-m`/`-p`/`-d`/`-v`, `--main-class`, `--jvm-args`, `--port`, `--include-classes`/`--exclude-classes`, `--include-tag`/`--exclude-tag`, `--format`, ...). |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | The six `kotlin show` reports, each opening a log tab with its official option table. |
-| Show Dependency Tree | Open the graphical **Kotlin Dependencies** tab of the Kotlin Modules tool window for the whole project or one module picked from the Kotlin Modules tree (see the dependency tree view section above); runs `kotlin show dependencies`. |
+| Show Dependency Tree | Open the graphical **Kotlin Dependencies** tab of the Kotlin Modules tool window for the whole project or one module picked from the Kotlin Modules view (see the dependency tree view section above); runs `kotlin show dependencies`. |
 | Show Modules (View) / Show Tasks (View) / Show Dependencies (View) / Show Settings (View) / Show Checks (View) / Show Custom Commands (View) | Open the **Kotlin Show** tab of the Kotlin Modules tool window with the matching `kotlin show` report as a tree (all six reports; see the Kotlin Show view section above). |
 | Custom commands | Run custom `kotlin do` commands. |
 | Install Kotlin LSP | Semi-automatic JetBrains Kotlin LSP installation. |
