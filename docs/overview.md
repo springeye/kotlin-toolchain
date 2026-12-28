@@ -37,10 +37,10 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Project dashboard** — a plugin-only read-only editor tab with the project's
   health overview, modules, CLI and wrapper status, cached outdated dependency
   list, Project Structure sync status and offline diagnostic counts.
-- **MCP tools for AI agents** — ten tools in the IDE's built-in MCP server:
-  read-only `structure`, `dependencies`, `tasks`, `outdated`, `diagnostics` and
-  `versions`, plus confirmed execution tools `build`, `test`, `check` and
-  `task`.
+- **MCP tools for AI agents** — twelve tools in the IDE's built-in MCP
+  server: read-only `structure`, `dependencies`, `tasks`, `checks`, `commands`,
+  `outdated`, `diagnostics` and `versions`, plus confirmed execution tools
+  `build`, `test`, `check` and `task`.
 - **No telemetry** — network requests are read-only and run only when you
   explicitly trigger the wrapper version fetch, the klibs.io search, or a
   dependency update check, plus the CLI update check on project open (24-hour
@@ -289,12 +289,14 @@ about newer CLI releases or rewrite existing wrapper scripts.
 
 ## MCP tools (AI agents)
 
-When the IDE's built-in MCP server is on, the plugin adds ten tools to it
+When the IDE's built-in MCP server is on, the plugin adds twelve tools to it
 (shown as `springeye_kotlin_toolchain__<name>`):
 
 - `structure` (read-only) — lists the project's modules: id, folder, product type and target platforms.
 - `dependencies` (read-only) — returns the dependency tree text of one module (`module` argument) or of every module when it is omitted; runs `kotlin show dependencies -m <module>` or `--all-modules`.
 - `tasks` (read-only) — lists the task names of the project's task graph by running `kotlin show tasks` (no options, no arguments); the names the `task` tool accepts come from this list.
+- `checks` (read-only) — lists the checks available in the project (or one module with `module`) by running `kotlin show checks`; it reports which checks exist and never runs any check.
+- `commands` (read-only) — lists the custom commands defined in the project (or one module with `module`) by running `kotlin show commands`; it only lists the definitions and never runs any command.
 - `outdated` (read-only) — reports the saved results of the latest outdated-dependency check from local plugin storage; it never accesses the network and, when nothing has been checked yet, points at the IDE command **Kotlin Toolchain: Check Outdated Dependencies**.
 - `diagnostics` (read-only) — validates `project.yaml` and every `module.yaml` offline (the same offline rules the editor diagnostics use) and reports each problem with file, line and severity; no CLI run, no network.
 - `build` — runs `kotlin build` (the whole project, or one module with `module`), waits for completion, and returns the exit code plus the last 50 lines of stdout and stderr.
