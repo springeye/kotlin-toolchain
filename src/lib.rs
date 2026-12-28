@@ -136,7 +136,8 @@ mod fileicons;
 mod projectstructure;
 
 // 「新建 module.yaml 模板文件」（round3 #5，近似官方 fileTemplates 单文件
-// 形态）：pick 选 7 个官方模板骨架 → pick_directory 选目录 → project.write。
+// 形态）：pick 选 7 个官方模板骨架 → input 输入模块目录（相对工程根，
+// 自动创建）→ project.write。
 mod newmodule;
 
 // 右键模块目录生成可运行的最小源码骨架（项目视图右键

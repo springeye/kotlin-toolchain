@@ -13,7 +13,9 @@
 //! 在本机与官方 .ft 副本逐字节比对，副本缺失（CI）时警告跳过。
 //!
 //! 交互形态（SDK 能力核实结论）：`host::pick`（列表选择，7 形态）→
-//! `host::pick_directory`（目录选择对话框，初始 = 项目根）→
+//! `host::input`（一行文本输入，无预填，无 capability；`None` = 取消）输入
+//! 模块目录（相对工程根，如 `feature` 或 `libs/shared`，目录不存在则由
+//! `Project::write_file` 写 module.yaml 时自动创建）→
 //! `Project::write_file`（project.write 授权已 required，自动建父目录）→
 //! 登记 `project.yaml` 的 `modules` 列表（`//<相对目录>`，文本级追加，
 //! 复用 quickfix 登记语义：已存在不重复、保持注释与顺序）→ 复用
@@ -21,7 +23,6 @@
 //! 的 `product` 类型提示后仍完成登记）→ `host::open_location` 打开新文件。
 //! pick 系列的等待不占调用 wall-clock 预算（SDK host.rs:2609 注释），命令
 //! 交互无 500ms 风险。已存在 `module.yaml` 时明确报错不覆盖（防误写）。
-
 use crate::diagnostics_check::parse_project_modules;
 use crate::skeleton::{PlanResult, module_id_of, plan_skeleton, write_skeleton_plan};
 use openidea_plugin::{Error, Invocation, NotificationLevel, PickItem, host};
@@ -78,11 +79,13 @@ pub const TEMPLATES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// `kt-new-module`：pick 模板形态 → pick 目标目录 → 写 `<dir>/module.yaml`
+/// `kt-new-module`：pick 模板形态 → input 输入模块目录（相对工程根，
+/// 不存在则写 module.yaml 时自动创建）→ 写 `<dir>/module.yaml`
 /// → 登记 `project.yaml` 的 `modules` 列表 → 生成源码骨架 → 打开新文件。
-/// 任一交互取消（`None`）静默结束、不改任何文件。登记与骨架失败均明确
-/// 报告（module.yaml 已写入的半完成状态不会静默）；骨架不覆盖已有文件，
-/// 不支持的 `product` 类型提示后仍完成 module.yaml 与 project.yaml 登记。
+/// 任一交互取消（`None`）静默结束、不改任何文件；空白/非法目录输入明确
+/// 报错终止。登记与骨架失败均明确报告（module.yaml 已写入的半完成状态
+/// 不会静默）；骨架不覆盖已有文件，不支持的 `product` 类型提示后仍完成
+/// module.yaml 与 project.yaml 登记。
 pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
     let project = ctx
         .project()
@@ -97,9 +100,15 @@ pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
         return Ok(None);
     };
     let root = project.root()?;
-    let Some(dir) = host::pick_directory("Directory for the new module", Some(&root))? else {
+    let Some(raw) = host::input(
+        "Module directory (relative to the project root, e.g. feature or libs/shared)",
+        None,
+    )?
+    else {
         return Ok(None);
     };
+    let rel = module_dir_rel(&raw)?;
+    let dir = format!("{}/{}", root.trim_end_matches('/'), rel);
     let template = template_for(&key)
         .ok_or_else(|| Error::Invalid(format!("unknown module template {key:?}")))?
         .to_string();
@@ -107,33 +116,20 @@ pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
     let mut parts = vec![format!("created {target} from the {key} template")];
     let mut notes: Vec<String> = Vec::new();
 
-    // 1) 登记进 project.yaml（有 project.yaml 才做；模块在工程根 / 工程根
-    //    外 / 读取或写入失败都只提示，不让 module.yaml 的成果回滚）。
+    // 1) 登记进 project.yaml（有 project.yaml 才做；读取或写入失败只提示，
+    //    不让 module.yaml 的成果回滚）。rel 已校验为根内非空相对路径。
     let py_path = format!("{}/project.yaml", root.trim_end_matches('/'));
     if project.exists(&py_path)? {
-        match rel_within_root(&root, &dir) {
-            Some(rel) if rel.is_empty() => {
-                notes.push(
-                    "module directory is the project root; project.yaml needs no module entry"
-                        .into(),
-                );
+        match register_module_in_project_yaml(&project, &py_path, &rel) {
+            Ok(RegisterOutcome::Added) => {
+                parts.push(format!("added //{rel} to project.yaml"));
             }
-            Some(rel) => match register_module_in_project_yaml(&project, &py_path, &rel) {
-                Ok(RegisterOutcome::Added) => {
-                    parts.push(format!("added //{rel} to project.yaml"));
-                }
-                Ok(RegisterOutcome::AlreadyListed) => {
-                    notes.push(format!("project.yaml already lists //{rel}"));
-                }
-                Err(e) => notes.push(format!(
-                    "module.yaml written, but the project.yaml update failed: {e}"
-                )),
-            },
-            None => notes.push(
-                "module directory is outside the project root; module.yaml was written but \
-                 project.yaml was not updated"
-                    .into(),
-            ),
+            Ok(RegisterOutcome::AlreadyListed) => {
+                notes.push(format!("project.yaml already lists //{rel}"));
+            }
+            Err(e) => notes.push(format!(
+                "module.yaml written, but the project.yaml update failed: {e}"
+            )),
         }
     } else {
         notes.push(
@@ -143,16 +139,10 @@ pub fn new_module_command(ctx: &Invocation) -> Result<Option<String>, Error> {
     }
 
     // 2) 源码骨架：复用 Generate Module Skeleton 的模板与写入逻辑。
-    let module_id = module_id_of(dir.trim_end_matches('/'));
+    let module_id = module_id_of(&dir);
     match plan_skeleton(&module_id, &template, &target) {
         Ok(PlanResult::Supported(plan)) => {
-            match write_skeleton_plan(
-                &project,
-                dir.trim_end_matches('/'),
-                &target,
-                &template,
-                &plan,
-            ) {
+            match write_skeleton_plan(&project, &dir, &target, &template, &plan) {
                 Ok((added, skipped, _merged, mut plan_notes, report)) => {
                     if !added.is_empty() {
                         parts.push(format!(
@@ -374,16 +364,48 @@ fn top_level_key(line: &str) -> Option<&str> {
     if key.is_empty() { None } else { Some(key) }
 }
 
-/// 模块目录相对工程根的路径（`/` 分隔、词法规范化）。在根内 →
-/// `Some(rel)`（根本身 → `Some("")`）；在根外 → `None`。
-fn rel_within_root(root: &str, dir: &str) -> Option<String> {
-    let norm = |p: &str| normalize_rel(&p.replace('\\', "/"));
-    let root = norm(root);
-    let dir = norm(dir);
-    if dir == root {
-        return Some(String::new());
+/// 用户输入的模块目录 → 工程根内相对路径（`/` 分隔、词法规范化）。
+/// 规则：去首尾空白；空白输入报错；拒绝绝对路径（`/x`、`\x`、盘符 `C:/x`、
+/// `C:\x`）与含盘符冒号的任何形式；拒绝 `..` 越出工程根；`.` / 仅斜杠 /
+/// 规范化后为空报错；重复与尾部斜杠规范化（`\\` 同 `/` 接受并规范化）。
+fn module_dir_rel(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid(
+            "module directory is empty; enter a path relative to the project root, \
+             e.g. feature or libs/shared"
+                .into(),
+        ));
     }
-    dir.strip_prefix(&format!("{root}/")).map(str::to_string)
+    if trimmed.starts_with(['/', '\\']) || trimmed.contains(':') {
+        return Err(Error::Invalid(format!(
+            "{trimmed:?} is not a relative path; enter a module directory relative to \
+             the project root, e.g. feature or libs/shared"
+        )));
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let Some(popped) = segs.pop() else {
+                    return Err(Error::Invalid(format!(
+                        "{trimmed:?} escapes the project root; enter a module directory \
+                         inside the project"
+                    )));
+                };
+                let _ = popped;
+            }
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{trimmed:?} does not name a module directory; enter a path relative to \
+             the project root, e.g. feature or libs/shared"
+        )));
+    }
+    Ok(segs.join("/"))
 }
 
 /// 交互流程外可测的写入核心：拼目标路径（统一 `/`，mock 与真实宿主的
@@ -568,16 +590,16 @@ mod tests {
         assert!(err.to_string().contains("unknown module template"), "{err}");
     }
 
-    /// 全流程（pick → pick_directory → 写入）经 mock 预置答案驱动，走
+    /// 全流程（pick → input 目录 → 写入）经 mock 预置答案驱动，走
     /// Main 的真实分派。
     #[test]
     fn full_flow_creates_file_and_reports() {
         use openidea_plugin::Plugin;
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        // 第一个答案给 pick（模板 key），第二个给 pick_directory（目标目录）。
+        // 第一个答案给 pick（模板 key），第二个给 input（相对目录输入）。
         mock.answer_next_prompt(Some(&["kotlin-desktop"]));
-        mock.answer_next_prompt(Some(&["/proj/feature"]));
+        mock.answer_next_prompt(Some(&["feature"]));
         let mut main = crate::Main::default();
         let out = main
             .run_command(COMMAND_ID, &mock.invocation(), None)
@@ -612,9 +634,9 @@ mod tests {
         );
     }
 
-    /// 用户在目录选择处取消（None）→ 同样静默结束，不改任何文件。
+    /// 用户在目录输入处取消（None）→ 同样静默结束，不改任何文件。
     #[test]
-    fn dismissed_directory_pick_leaves_no_file() {
+    fn dismissed_directory_input_leaves_no_file() {
         use openidea_plugin::Plugin;
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
@@ -633,6 +655,8 @@ mod tests {
         );
     }
 
+    /// `dir` = 用户在 input 框输入的相对目录原文（mock 与 `host::input`
+    /// 共用同一 answers 队列，第二问即目录输入）。
     fn run_flow(mock: &MockHost, key: &str, dir: &str) -> String {
         use openidea_plugin::Plugin;
         mock.answer_next_prompt(Some(&[key]));
@@ -648,7 +672,7 @@ mod tests {
     fn full_flow_registers_and_generates() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        let out = run_flow(&mock, "kotlin-jvm-application", "feature");
         let project = project_of(&mock);
         assert!(out.contains("created /proj/feature/module.yaml"), "{out}");
         assert!(out.contains("added //feature to project.yaml"), "{out}");
@@ -678,12 +702,12 @@ mod tests {
         );
     }
 
-    /// 嵌套目录 → 多段 `//libs/shared` 条目。
+    /// 嵌套目录输入 → 多段 `//libs/shared` 条目（目录自动创建）。
     #[test]
     fn nested_directory_uses_multi_segment_rel() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj/libs/shared");
+        let out = run_flow(&mock, "kotlin-jvm-application", "libs/shared");
         assert!(out.contains("added //libs/shared to project.yaml"), "{out}");
         assert_eq!(
             project_of(&mock).read_file("/proj/project.yaml").unwrap(),
@@ -697,7 +721,7 @@ mod tests {
         let mock = project_mock();
         let py = "modules:\n  - //feature # hand-written\n";
         mock.add_file("/proj/project.yaml", py);
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        let out = run_flow(&mock, "kotlin-jvm-application", "feature");
         assert!(out.contains("already lists //feature"), "{out}");
         assert_eq!(
             project_of(&mock).read_file("/proj/project.yaml").unwrap(),
@@ -710,7 +734,7 @@ mod tests {
     fn empty_modules_list_gets_entry() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\nname: demo\n");
-        run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        run_flow(&mock, "kotlin-jvm-application", "feature");
         assert_eq!(
             project_of(&mock).read_file("/proj/project.yaml").unwrap(),
             "modules:\n  - //feature\nname: demo\n"
@@ -722,7 +746,7 @@ mod tests {
     fn missing_modules_key_appends_section() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "name: demo\n");
-        run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        run_flow(&mock, "kotlin-jvm-application", "feature");
         assert_eq!(
             project_of(&mock).read_file("/proj/project.yaml").unwrap(),
             "name: demo\n\nmodules:\n  - //feature\n"
@@ -734,28 +758,49 @@ mod tests {
     fn inline_flow_list_gets_item() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules: [app] # team list\n");
-        run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        run_flow(&mock, "kotlin-jvm-application", "feature");
         assert_eq!(
             project_of(&mock).read_file("/proj/project.yaml").unwrap(),
             "modules: [app, //feature] # team list\n"
         );
     }
 
-    /// 模块目录在工程根 → 无需登记条目，照常写 module.yaml 与骨架。
+    /// 空白 / 仅点号等不构成目录的输入 → 明确报错，零文件改动。
     #[test]
-    fn module_at_project_root_skips_registration() {
-        let mock = project_mock();
-        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj");
-        assert!(out.contains("project root"), "{out}");
-        assert!(!out.contains("added //"), "must not register: {out}");
+    fn blank_or_dot_input_is_rejected() {
+        use openidea_plugin::Plugin;
+        for raw in ["", "   ", ".", "./", "/"] {
+            let mock = project_mock();
+            let py = "modules:\n  - //app\n";
+            mock.add_file("/proj/project.yaml", py);
+            mock.answer_next_prompt(Some(&["kotlin-jvm-application"]));
+            mock.answer_next_prompt(Some(&[raw]));
+            let mut main = crate::Main::default();
+            let err = main
+                .run_command(COMMAND_ID, &mock.invocation(), None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("relative to the project root")
+                    || err.to_string().contains("does not name a module directory"),
+                "raw={raw:?} err={err}"
+            );
+            assert_eq!(
+                project_of(&mock).read_file("/proj/project.yaml").unwrap(),
+                py
+            );
+            assert!(
+                project_of(&mock)
+                    .read_file("/proj/feature/module.yaml")
+                    .is_err()
+            );
+        }
     }
 
     /// 无 project.yaml（单模块工程）→ 跳过登记并提示，不报错失败。
     #[test]
     fn no_project_yaml_skips_registration() {
         let mock = project_mock();
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        let out = run_flow(&mock, "kotlin-jvm-application", "feature");
         assert!(out.contains("no project.yaml at the project root"), "{out}");
         assert!(
             project_of(&mock)
@@ -765,44 +810,101 @@ mod tests {
         assert!(project_of(&mock).read_file("/proj/project.yaml").is_err());
     }
 
-    /// 目录在工程根外 → 写 module.yaml 即被宿主拒绝（project.write 的
-    /// 路径边界），命令报错、project.yaml 不动。
+    /// 绝对路径 / `..` 越界输入 → 明确报错，零文件改动。
     #[test]
-    fn directory_outside_root_is_rejected() {
+    fn absolute_or_escaping_input_is_rejected() {
         use openidea_plugin::Plugin;
+        for raw in [
+            "/elsewhere/mod",
+            "\\elsewhere\\mod",
+            "C:/x",
+            "C:\\x",
+            "../out",
+            "a/../../out",
+        ] {
+            let mock = project_mock();
+            let py = "modules:\n  - //app\n";
+            mock.add_file("/proj/project.yaml", py);
+            mock.answer_next_prompt(Some(&["kotlin-jvm-application"]));
+            mock.answer_next_prompt(Some(&[raw]));
+            let mut main = crate::Main::default();
+            let err = main
+                .run_command(COMMAND_ID, &mock.invocation(), None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not a relative path")
+                    || err.to_string().contains("escapes the project root"),
+                "raw={raw:?} err={err}"
+            );
+            assert_eq!(
+                project_of(&mock).read_file("/proj/project.yaml").unwrap(),
+                py
+            );
+            assert!(
+                project_of(&mock)
+                    .read_file("/proj/feature/module.yaml")
+                    .is_err()
+            );
+        }
+    }
+
+    /// 反斜杠输入按 Windows 习惯接受并规范化为 `/`。
+    #[test]
+    fn backslash_input_is_normalized() {
         let mock = project_mock();
-        let py = "modules:\n  - //app\n";
-        mock.add_file("/proj/project.yaml", py);
-        mock.answer_next_prompt(Some(&["kotlin-jvm-application"]));
-        mock.answer_next_prompt(Some(&["/elsewhere/mod"]));
-        let mut main = crate::Main::default();
-        let err = main
-            .run_command(COMMAND_ID, &mock.invocation(), None)
-            .unwrap_err();
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        let out = run_flow(&mock, "kotlin-jvm-application", "libs\\shared");
+        assert!(out.contains("added //libs/shared to project.yaml"), "{out}");
         assert!(
-            err.to_string().contains("outside the project root"),
-            "{err}"
+            out.contains("created /proj/libs/shared/module.yaml"),
+            "{out}"
         );
-        assert_eq!(
-            project_of(&mock).read_file("/proj/project.yaml").unwrap(),
-            py
+        assert!(
+            project_of(&mock)
+                .read_file("/proj/libs/shared/module.yaml")
+                .is_ok()
         );
     }
 
-    /// rel_within_root 纯逻辑：根外 → None；根本身 → 空串（宿主路径边界
-    /// 之上的一层防御，正常流程到不了 None 分支）。
+    /// 目录已存在（无 module.yaml）→ 照常写入 module.yaml + 骨架。
     #[test]
-    fn rel_within_root_lexical_cases() {
+    fn existing_directory_without_module_yaml_is_filled() {
+        let mock = project_mock();
+        mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
+        mock.add_file("/proj/feature/notes.txt", "pre-existing\n");
+        let out = run_flow(&mock, "kotlin-jvm-application", "feature");
+        assert!(out.contains("created /proj/feature/module.yaml"), "{out}");
+        assert!(out.contains("added //feature to project.yaml"), "{out}");
         assert_eq!(
-            rel_within_root("/proj", "/proj/libs/shared").as_deref(),
-            Some("libs/shared")
+            project_of(&mock)
+                .read_file("/proj/feature/notes.txt")
+                .unwrap(),
+            "pre-existing\n"
         );
-        assert_eq!(rel_within_root("/proj", "/proj").as_deref(), Some(""));
-        assert_eq!(
-            rel_within_root("/proj", "/proj/./x/../y").as_deref(),
-            Some("y")
-        );
-        assert_eq!(rel_within_root("/proj", "/elsewhere"), None);
+    }
+
+    /// module_dir_rel 纯逻辑：规范化与各类非法输入。
+    #[test]
+    fn module_dir_rel_lexical_cases() {
+        let ok = |raw: &str, want: &str| {
+            assert_eq!(module_dir_rel(raw).unwrap(), want, "raw={raw:?}");
+        };
+        ok("feature", "feature");
+        ok("  feature  ", "feature");
+        ok("libs/shared", "libs/shared");
+        ok("libs\\shared", "libs/shared");
+        ok("libs//shared/", "libs/shared");
+        ok("a/./b/../c", "a/c");
+        assert!(module_dir_rel("").is_err());
+        assert!(module_dir_rel("   ").is_err());
+        assert!(module_dir_rel(".").is_err());
+        assert!(module_dir_rel("./").is_err());
+        assert!(module_dir_rel("/x").is_err());
+        assert!(module_dir_rel("\\x").is_err());
+        assert!(module_dir_rel("C:/x").is_err());
+        assert!(module_dir_rel("C:\\x").is_err());
+        assert!(module_dir_rel("../out").is_err());
+        assert!(module_dir_rel("a/../../out").is_err());
     }
 
     /// 目录下已有 module.yaml → 命令整体报错，不覆盖。
@@ -812,7 +914,7 @@ mod tests {
         let mock = project_mock();
         mock.add_file("/proj/feature/module.yaml", "product: jvm/app\n");
         mock.answer_next_prompt(Some(&["kotlin-jvm-application"]));
-        mock.answer_next_prompt(Some(&["/proj/feature"]));
+        mock.answer_next_prompt(Some(&["feature"]));
         let mut main = crate::Main::default();
         let err = main
             .run_command(COMMAND_ID, &mock.invocation(), None)
@@ -832,7 +934,7 @@ mod tests {
     fn custom_template_registers_without_sources() {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
-        let out = run_flow(&mock, "kotlin-custom", "/proj/feature");
+        let out = run_flow(&mock, "kotlin-custom", "feature");
         assert!(out.contains("暂不支持"), "{out}");
         assert!(out.contains("added //feature to project.yaml"), "{out}");
         let project = project_of(&mock);
@@ -853,7 +955,7 @@ mod tests {
         let mock = project_mock();
         mock.add_file("/proj/project.yaml", "modules:\n  - //app\n");
         mock.add_file("/proj/feature/src/main.kt", "fun main() { /* mine */ }\n");
-        let out = run_flow(&mock, "kotlin-jvm-application", "/proj/feature");
+        let out = run_flow(&mock, "kotlin-jvm-application", "feature");
         assert!(out.contains("skipped existing: src/main.kt"), "{out}");
         assert_eq!(
             project_of(&mock)
