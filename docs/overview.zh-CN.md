@@ -16,7 +16,7 @@
 - **CLI 新版本提醒与 wrapper 一键升级**：插件自有功能，打开工程时后台检查（24 小时缓存），发现新版弹出带 **Open release** 与 **Update wrapper** 按钮的通知，确认后把 `kotlin.bat` / `kotlin` 重写为新版本 pin 与 sha256；状态栏 **CLI** 项显示当前版本或可用更新。
 - **悬停查看依赖信息**：插件自有功能，在 `module.yaml` 与 `libs.versions.toml` 的依赖坐标上显示信息卡，内容来自已保存的检查结果：最新稳定版、发布日期和 klibs.io 链接。
 - **项目健康仪表盘**：插件自有的只读编辑器页签，展示工程模块、CLI 与 wrapper 状态，以及已缓存的过期依赖清单。
-- **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的六个工具——只读的 `structure`、`dependencies`、`versions`，以及确认后才执行的 `build`、`test`、`task`。
+- **面向 AI 代理的 MCP 工具**：IDE 内置 MCP 服务器里的十个工具——只读的 `structure`、`dependencies`、`tasks`、`outdated`、`diagnostics`、`versions`，以及确认后才执行的 `build`、`test`、`check`、`task`。
 - **无遥测**：网络请求均为只读，且只在你主动触发 wrapper 版本获取、klibs.io 检索或依赖版本检查时才会发生，另外打开工程时的 CLI 新版本检查（24 小时缓存）、手动强制刷新以及 MCP 的 `versions` 工具（读取同一份缓存，只请求缺失或过期条目）也属于只读请求。
 
 ## 编辑
@@ -95,25 +95,30 @@
 
 ## MCP 工具（面向 AI 代理）
 
-打开 IDE 内置的 MCP 服务器后，本插件会添加六个工具（显示为
+打开 IDE 内置的 MCP 服务器后，本插件会添加十个工具（显示为
 `springeye_kotlin_toolchain__<工具名>`）：
 
 - `structure`（只读）——列出工程的模块：id、目录、产品类型和目标平台。
 - `dependencies`（只读）——返回指定模块（传入 `module`）的依赖树文本，不传时返回全部模块；底层运行 `kotlin show dependencies -m <模块>` 或 `--all-modules`。
+- `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名（无选项、无参数）；`task` 工具接受的任务名就来自这份列表。
+- `outdated`（只读）——从插件本地存储读取最近一次过期依赖检查的保存结果；不联网，还没有保存结果时提示先运行 IDE 命令 **Kotlin Toolchain: Check Outdated Dependencies**。
+- `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套离线规则），按文件、行号、严重级别列出问题；不运行 CLI、不联网。
 - `build`——运行 `kotlin build`（整个工程，或传入 `module` 只构建该模块），等它结束后返回退出码以及 stdout、stderr 的最后 50 行。
 - `test`——同上，对应 `kotlin test`。
 - `task`——用 `kotlin task <任务名…>` 运行一个或多个构建或测试任务（任务名来自 `kotlin show tasks`，例如 `:app:compileJvm`），返回退出码和最后 50 行输出。只放行已知的构建/测试任务名；其余一律拒绝——包括启动应用（`runJvm`）和发布、部署类任务。需要发布时请使用 IDE 的 **Kotlin Toolchain: Publish** 命令，它会先让你确认目标仓库。
+- `check`——运行 `kotlin check`（整个工程，或传入 `module` 只检查该模块），返回退出码和最后 50 行输出；确认、受信任工程与取消行为与 `build`/`test` 相同。
 - `versions`（只读）——报告工程使用的 CLI 版本（取 wrapper 里的版本 pin，没有时回退到 CLI 版本探测）和渠道上最新的稳定版。24 小时缓存仍新鲜时不发起请求；缓存缺失或过期时复用 CLI 新版本检查的有界查询，失败时给出原因。
 
 调用怎么执行：沿用插件本来就有的权限，MCP 服务器不会追加任何权限，
-插件也没有声明新权限。`build`、`test`、`task` 声明为会写入的工具
+插件也没有声明新权限。`build`、`test`、`check`、`task` 声明为会写入的工具
 （`readOnly = false`）并需要确认（`destructive = true`）：在受限模式下隐藏并
 拒绝调用，需要受信任的工程，运行前会在工程窗口里向你确认（IDE 设置为无需
 确认即可运行工具时跳过对话框；没有可询问的窗口时调用失败）。
-`structure`、`dependencies`、`versions` 为只读工具，在受限模式下仍可用。
+`structure`、`dependencies`、`tasks`、`outdated`、`diagnostics`、`versions` 为
+只读工具，在受限模式下仍可用。
 参数按每个工具的 JSON Schema 校验；输入不合法时错误信息会指出期望的值。
-`build`、`test`、`task` 在可取消的后台任务里运行，持续报告进度，超过 30 分钟
-自动停止，MCP 客户端取消调用时会停掉 CLI 进程。输出为纯文本；出错时写明原因
+`build`、`test`、`check`、`task` 在可取消的后台任务里运行，持续报告进度，
+超过 30 分钟自动停止，MCP 客户端取消调用时会停掉 CLI 进程。输出为纯文本；出错时写明原因
 （不是 Kotlin Toolchain 工程、未知模块并列出可用模块 id、缺少 CLI 权限、CLI
 退出码与其输出末尾、读不到最新稳定版）。没有任何工具会写源文件或配置文件、
 删除文件、发布或升级 wrapper。

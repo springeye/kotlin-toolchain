@@ -139,9 +139,10 @@ patterns = ["module.yaml"]
 
 # Built-in MCP server tools (API 1.4, host >= 0.1.63; exported through
 # `mcp-provider.call` by src/mcp.rs). Safe subset only: read-only structure /
-# dependencies / versions plus build / test / task execution. No tool writes,
-# deletes, or upgrades files; the task tool only allows the measured
-# build/test task allowlist (registry #1145). The host requires no extra capability
+# dependencies / tasks / outdated / diagnostics / versions plus build / test /
+# check / task execution. No tool writes, deletes, or upgrades files; the task
+# tool only allows the measured build/test task allowlist (registry #1145).
+# The host requires no extra capability
 # for mcpTools; the tools reuse the plugin's existing grants. readOnly = false
 # tools are hidden and uncallable in Restricted Mode; destructive = true makes
 # the host ask the project window's confirmation on every call (brave mode
@@ -166,6 +167,27 @@ readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
+name = "tasks"
+description = "List the task names of this project's task graph by running `kotlin show tasks`. Read-only; takes no arguments. Use it to pick the task names accepted by the `task` tool."
+inputSchema = "mcp/tasks.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "outdated"
+description = "Report the saved results of the latest outdated-dependency check (each library coordinate and its newest stable release) from local plugin storage. Read-only; takes no arguments, never accesses the network and never refreshes the results; when nothing has been checked yet it tells you to run the IDE command palette command \"Kotlin Toolchain: Check Outdated Dependencies\" first."
+inputSchema = "mcp/outdated.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "diagnostics"
+description = "Validate this project's project.yaml and every module.yaml offline (structure, values and module references, the same rules the editor diagnostics use) and report each problem with its file, line and severity. Read-only; takes no arguments, does not run the CLI and does not access the network."
+inputSchema = "mcp/diagnostics.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
 name = "build"
 description = "Run `kotlin build` for the whole project or one module, wait for it to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
 inputSchema = "mcp/build.schema.json"
@@ -176,6 +198,13 @@ destructive = true
 name = "test"
 description = "Run `kotlin test` for the whole project or one module, wait for it to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
 inputSchema = "mcp/test.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "check"
+description = "Run `kotlin check` for the whole project or one module, wait for it to finish, and return the exit code plus the last 50 lines of output. Asks for confirmation first unless the IDE is set to run tools without confirmation. Can be cancelled."
+inputSchema = "mcp/check.schema.json"
 readOnly = false
 destructive = true
 

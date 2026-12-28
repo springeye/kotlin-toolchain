@@ -37,9 +37,10 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 - **Project dashboard** — a plugin-only read-only editor tab with the project's
   health overview, modules, CLI and wrapper status, cached outdated dependency
   list, Project Structure sync status and offline diagnostic counts.
-- **MCP tools for AI agents** — six tools in the IDE's built-in MCP server:
-  read-only `structure`, `dependencies` and `versions`, plus confirmed
-  execution tools `build`, `test` and `task`.
+- **MCP tools for AI agents** — ten tools in the IDE's built-in MCP server:
+  read-only `structure`, `dependencies`, `tasks`, `outdated`, `diagnostics` and
+  `versions`, plus confirmed execution tools `build`, `test`, `check` and
+  `task`.
 - **No telemetry** — network requests are read-only and run only when you
   explicitly trigger the wrapper version fetch, the klibs.io search, or a
   dependency update check, plus the CLI update check on project open (24-hour
@@ -288,28 +289,33 @@ about newer CLI releases or rewrite existing wrapper scripts.
 
 ## MCP tools (AI agents)
 
-When the IDE's built-in MCP server is on, the plugin adds six tools to it
+When the IDE's built-in MCP server is on, the plugin adds ten tools to it
 (shown as `springeye_kotlin_toolchain__<name>`):
 
 - `structure` (read-only) — lists the project's modules: id, folder, product type and target platforms.
 - `dependencies` (read-only) — returns the dependency tree text of one module (`module` argument) or of every module when it is omitted; runs `kotlin show dependencies -m <module>` or `--all-modules`.
+- `tasks` (read-only) — lists the task names of the project's task graph by running `kotlin show tasks` (no options, no arguments); the names the `task` tool accepts come from this list.
+- `outdated` (read-only) — reports the saved results of the latest outdated-dependency check from local plugin storage; it never accesses the network and, when nothing has been checked yet, points at the IDE command **Kotlin Toolchain: Check Outdated Dependencies**.
+- `diagnostics` (read-only) — validates `project.yaml` and every `module.yaml` offline (the same offline rules the editor diagnostics use) and reports each problem with file, line and severity; no CLI run, no network.
 - `build` — runs `kotlin build` (the whole project, or one module with `module`), waits for completion, and returns the exit code plus the last 50 lines of stdout and stderr.
 - `test` — the same for `kotlin test` (the whole project, or one module with `module`).
 - `task` — runs one or more build or test task names with `kotlin task <names...>` (task names come from `kotlin show tasks`, for example `:app:compileJvm`) and returns the exit code plus the last 50 lines of output. Only the known build/test task names are allowed; anything else — including launching the app (`runJvm`) and publishing or deployment tasks — is rejected; to publish, use the IDE's **Kotlin Toolchain: Publish** command, which asks you to confirm the target repository.
+- `check` — runs `kotlin check` (the whole project, or one module with `module`) and returns the exit code plus the last 50 lines of output, with the same confirmation, trusted-project and cancellation behavior as `build`/`test`.
 - `versions` (read-only) — reports the CLI version the project uses (the wrapper pin, or the CLI probe fallback) and the newest stable release. A fresh 24-hour cache makes no request; when the cache is missing or expired it uses the same bounded metadata check as the CLI update check and reports the reason if it fails.
 
 How calls run: the plugin's existing permissions apply; the MCP server grants
-no extra permissions and no new plugin permission is declared. `build`, `test`
-and `task` are writing tools (`readOnly = false`) with confirmation
+no extra permissions and no new plugin permission is declared. `build`, `test`,
+`check` and `task` are writing tools (`readOnly = false`) with confirmation
 (`destructive = true`): they are hidden and refused in Restricted Mode, need a
 trusted project, and ask for confirmation in the project window before running
 (the IDE setting to run tools without confirmation skips the dialog; a call
-with no window to ask fails). `structure`, `dependencies` and `versions` are
-read-only and stay available in Restricted Mode. Arguments are checked against
+with no window to ask fails). `structure`, `dependencies`, `tasks`, `outdated`,
+`diagnostics` and `versions` are read-only and stay available in Restricted
+Mode. Arguments are checked against
 per-tool JSON schemas; invalid input gets a message naming the expected value.
-`build`, `test` and `task` run in a cancellable background task, stream
-progress, stop after 30 minutes, and stop the CLI process when the MCP client
-cancels the call. Output is plain text; errors explain the cause (not a Kotlin
+`build`, `test`, `check` and `task` run in a cancellable background task,
+stream progress, stop after 30 minutes, and stop the CLI process when the MCP
+client cancels the call. Output is plain text; errors explain the cause (not a Kotlin
 Toolchain project, unknown module with the list of module ids, missing CLI
 permission, CLI exit code and the end of its output, unavailable latest
 version). No tool writes source or configuration files, deletes, publishes, or
