@@ -17,6 +17,7 @@ The Chinese version of this file lives in
 - **Find dependency version conflicts** — the new **Kotlin Toolchain: Find Dependency Conflicts** command checks your config files offline for Maven libraries declared with different versions and lists each version with its file and line. Dynamic versions and built-in catalog aliases are skipped.
 - **More Kotlin syntax checks offline** — the plugin's built-in `.kt` syntax fallback now also flags unclosed string or character literals and unbalanced brackets as errors, in addition to unclosed block comments.
 - **More MCP tools** — six new AI-agent tools: read-only `tasks`, `outdated`, `diagnostics`, `checks` and `commands` (list task names, saved outdated results without network, offline config validation, available checks and custom commands), plus `check`, which runs `kotlin check` with the same confirmation as `build`/`test`.
+- **New look for the tool windows and dashboard** — the Kotlin Modules, Dependencies and Kotlin Show tool windows and the Project Dashboard now use coloured icons, badges and cards that follow the IDE theme. Module actions (open `module.yaml`, dependency tree, sync and the Show reports) are now in a row action menu in the module list.
 
 ## [0.1.13] - 2026-12-28
 
