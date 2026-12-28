@@ -1,42 +1,44 @@
 //! Kotlin Modules 页签（`[[contributes.views]]` id = `kotlin-modules`；与
-//! Batch 7 依赖树 `kotlin-dependency-tree` 共享 `group = "kotlin-toolchain"`，
-//! 宿主的视图组把它们合并为右侧同一个工具窗的两个页签，模块树是第一个
-//! 成员即默认页签），阶段一：只读树——项目 → 模块（product 标注）→ 库模块
-//! 独立分组（官方 JetBrains 插件的模块面板形态；竞品实证 OpenIDEA views
-//! 可行）。
-//! 阶段二：节点图标（IDE 内置名）、工具栏 refresh、Activate 定位 product
-//! 行、依赖子节点懒加载（Expand/Collapse 事件驱动，状态存 host storage）。
+//! Kotlin Dependencies `kotlin-dependency-tree`、Kotlin Show `kotlin-show`
+//! 共享 `group = "kotlin-toolchain"`，宿主合并为右侧同一个工具窗的三个页签，
+//! 模块视图是第一个成员即默认页签）。
 //!
-//! 数据协议（SDK 07f28f1 核实）：宿主拉取式调 `Views::render(view)`，
-//! 返回 `View::new(Body::Tree(items))`；`TreeItem` 平铺、`parent` 挂接父
-//! key；节点双击回 `ViewEvent::Activate(key)`——用 `host::open_location`
-//! 打开对应 module.yaml 并停靠 product 行（line/col 0-based，宿主
-//! api/mod.rs:4483 → runtimeUi.tsx:1061 实证生效）；`ViewEvent::Expand/
-//! Collapse(key)` 回传展开/收起——模块子节点（依赖引用）仅在展开态输出，
-//! 状态经 `host::storage` 持久（Main 是 unit struct，不用实例字段）；
-//! `ViewEvent::Button("refresh")` → `host::refresh_view` 重拉。展开态节点
-//! 重 render 输出子节点后需再收 Collapse 才回收。
+//! 页面形态：`Body::Html`（宿主沙盒 iframe，CSP 仅内联脚本/样式与 data: 图片，
+//! 注入 `data-theme` 与 `--openidea-*` 主题变量）。顶部标题栏含模块图标、
+//! 模块数量 pill、刷新图标按钮与 Sync Project Structure 按钮；正文按
+//! Libraries / Applications 分组列出模块卡片（按 product 类型着色图标块、
+//! product badge、platforms 彩色 chip），行内 Open（点击主区域也可）打开
+//! `module.yaml` 并停靠 product 行；右侧 kebab 菜单提供原 `viewItem.context`
+//! 右键入口的等价操作（Show Dependency Tree / Sync Project Structure /
+//! Show Modules (View) / Show Tasks (View)）。
 //!
-//! Select 联动（Activate → 原生 Project 树定位）经核实不可行：
-//! `host::select_in_project_view` 要求插件声明原生 projectViewPane
-//! （宿主 api/mod.rs:1472 project_view_pane，view=="project" 仅在插件有
-//! panes 声明时放行）——本插件只有 HTML views，无 pane，调用必 Err。
-//! 节点级 run 入口同理不可行：`ViewEvent` 无上下文菜单/节点 action 通道，
-//! `TreeItem` 无 actions 字段——按红线不做 hack（工具栏全局 run 语义
-//! 不对齐官方 per-module producer，也不做）。
+//! 依赖子项（`$libs.*`/`$catalog.*`）挂每个模块卡片下方：本地 JS 展开/收起
+//! （不整页重绘、不跳滚动），并通过 `openidea.postMessage` fire-and-forget
+//! 写入现有 `EXPANDED_KEY` storage；渲染时按 storage 展开态输出初始可见性，
+//! 未展开模块的引用列表也预渲染在隐藏面板中（故 render 阶段读取各模块
+//! `module.yaml`，仅在存在引用时再读 catalog，单趟、无逐引用放大）。
 //!
-//! 求值时机即 render 调用（宿主拉取才执行），无后台轮询，天然守 500ms
-//! 调用预算；展开态的依赖解析为单趟（每展开模块 1 次 module.yaml 读 +
-//! 2 次 catalog 读，毫秒级），无逐引用重读放大（8fdcfc8 教训同型）。
+//! 消息协议（`ViewEvent::Message` → `handle_message`，坏 JSON/未知类型忽略）：
+//! `{"type":"open-module","path":"<模块相对路径>"}`、
+//! `{"type":"show-deps","path":"<模块相对路径>"}`、
+//! `{"type":"sync"}`、`{"type":"show-view","view":"modules"|"tasks"}`、
+//! `{"type":"toggle","key":"module:<相对路径>","expanded":true|false}`、
+//! `{"type":"refresh"}`。旧 `Activate`/`Expand`/`Collapse`/`Button` 事件保持
+//! 兼容（lib.rs 继续处理）。
 
-use crate::model::{ProductKind, ToolchainProject};
-use openidea_plugin::host;
+use crate::model::{self, ProductKind, ToolchainModule, ToolchainProject};
+use crate::viewui::{self, html_escape, icon};
+use openidea_plugin::views::{Body, View};
+use openidea_plugin::{Error, Invocation, host};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 /// plugin.toml 里声明的 view id（render/handle 按此分派）。
 pub const VIEW_ID: &str = "kotlin-modules";
 
-/// 根节点 key；模块节点 key 前缀（后接模块相对路径，`.` = 项目根自身）。
+/// 根节点 key（旧树语义，storage 兼容；仅旧测试引用）；模块节点 key 前缀
+/// （后接模块相对路径，`.` = 项目根自身）。
+#[cfg(test)]
 const ROOT_KEY: &str = "root";
 const MODULE_PREFIX: &str = "module:";
 /// 依赖引用子节点 key 前缀（`dep:<模块相对路径>:<序号>`）。
@@ -45,11 +47,6 @@ pub const DEPS_PREFIX: &str = "dep:";
 /// 展开态的 storage 键：JSON 数组（展开的节点 key 列表）。Main 是 unit
 /// struct，视图状态走 `host::storage` 持久，render/handle 都从这里读。
 const EXPANDED_KEY: &str = "kotlin-toolchain/modules-view-expanded";
-
-/// 节点图标（IDE 内置图标名，icons.tsx IconName union 确认："module"
-/// 768/1538、"library" 1536；refresh 按钮名见 SDK views.rs:18 文档）。
-const ICON_MODULE: &str = "module";
-const ICON_LIBRARY: &str = "library";
 
 /// 一个依赖引用子节点：`$libs.<key>`/`$catalog.<key>` 原样引用 + 解析出的
 /// GAV（catalog 里查得到时）。
@@ -136,26 +133,104 @@ pub fn dep_refs_with_lines(
     out
 }
 
-/// Product 一句话摘要：类型 + 平台列表（有则附）。
-pub fn product_label(product: &Option<ProductKind>, platforms: &Option<Vec<String>>) -> String {
-    let kind = match product {
-        None => return "no product".to_string(),
-        Some(k) => match k {
-            ProductKind::JvmApp => "jvm/app",
-            ProductKind::JvmLib => "jvm/lib",
-            ProductKind::Kmp => "kmp/lib",
-            ProductKind::Other(ty) => return ty.clone(),
-        },
-    };
-    match platforms {
-        Some(list) if !list.is_empty() => format!("{kind} · {}", list.join(", ")),
-        _ => kind.to_string(),
+/// Product 类型标签（不含平台）：`jvm/app` / `jvm/lib` / `kmp/lib` / 原始类型
+/// / `no product`。
+pub fn product_kind_label(product: &Option<ProductKind>) -> String {
+    match product {
+        None => "no product".to_string(),
+        Some(ProductKind::JvmApp) => "jvm/app".to_string(),
+        Some(ProductKind::JvmLib) => "jvm/lib".to_string(),
+        Some(ProductKind::Kmp) => "kmp/lib".to_string(),
+        Some(ProductKind::Other(ty)) => ty.clone(),
     }
 }
 
-/// 是否模块节点 key（懒加载依赖解析只针对模块节点）。
-pub fn is_module_key(key: &str) -> bool {
-    key.starts_with(MODULE_PREFIX)
+/// Product 一句话摘要：类型 + 平台列表（有则附）。
+pub fn product_label(product: &Option<ProductKind>, platforms: &Option<Vec<String>>) -> String {
+    let kind = product_kind_label(product);
+    match platforms {
+        Some(list) if !list.is_empty() => format!("{kind} · {}", list.join(", ")),
+        _ => kind,
+    }
+}
+
+/// 产品类型对应的配色 tone（viewui 的 `.tone-*` 类名）。
+fn product_tone(product: &Option<ProductKind>) -> &'static str {
+    match product {
+        None => "grey",
+        Some(ProductKind::JvmApp) => "blue",
+        Some(ProductKind::JvmLib) => "cyan",
+        Some(ProductKind::Kmp) => "purple",
+        Some(ProductKind::Other(ty)) => {
+            let ty = ty.to_ascii_lowercase();
+            if ty.contains("android") {
+                "green"
+            } else if ty.contains("ios") {
+                "pink"
+            } else if ty.contains("wasm") || ty.contains("js") || ty.contains("web") {
+                "amber"
+            } else if ty.contains("lib") {
+                "cyan"
+            } else {
+                "grey"
+            }
+        }
+    }
+}
+
+/// 产品图标：库类产品用 library 图标，其余用 module 图标。
+fn product_icon(product: &Option<ProductKind>) -> &'static str {
+    match product {
+        Some(ProductKind::JvmLib | ProductKind::Kmp) => "library",
+        Some(ProductKind::Other(ty)) if ty.to_ascii_lowercase().contains("lib") => "library",
+        _ => "module",
+    }
+}
+
+/// 平台 chip 配色。
+fn platform_tone(platform: &str) -> &'static str {
+    let p = platform.to_ascii_lowercase();
+    if p.contains("android") {
+        "green"
+    } else if p.contains("ios") || p.contains("mac") {
+        "pink"
+    } else if p.contains("jvm") || p.contains("java") {
+        "blue"
+    } else if p.contains("wasm") || p.contains("js") || p.contains("web") {
+        "amber"
+    } else if p.contains("linux")
+        || p.contains("windows")
+        || p.contains("mingw")
+        || p.contains("native")
+    {
+        "teal"
+    } else {
+        "grey"
+    }
+}
+
+/// 模块相对路径（根模块用 `.`）。
+fn module_rel(m: &ToolchainModule) -> &str {
+    if m.path.is_empty() {
+        "."
+    } else {
+        m.path.as_str()
+    }
+}
+
+/// 模块卡片的 `data-key` / storage key。
+fn module_key(m: &ToolchainModule) -> String {
+    format!("{MODULE_PREFIX}{}", module_rel(m))
+}
+
+/// 模块 `module.yaml` 相对工程根的展示路径。
+fn module_yaml_rel(m: &ToolchainModule) -> String {
+    let rel = module_rel(m);
+    if rel == "." {
+        "module.yaml".to_string()
+    } else {
+        format!("{rel}/module.yaml")
+    }
 }
 
 /// 从树节点 key 反推该模块 module.yaml 的绝对路径（`Activate` 打开用）。
@@ -170,108 +245,508 @@ pub fn module_yaml_of(key: &str, root: &str) -> Option<String> {
     Some(format!("{root}/{path}"))
 }
 
-/// 构建只读树：根（项目名）→ 应用模块直接挂根，库模块（kmp/lib、jvm/lib）
-/// 挂 Libraries 分组（官方形态；分组仅在有库模块时出现）。全展开——阶段一
-/// 语义的包装（无依赖子节点、无收起态），既有测试的稳定入口。
-#[cfg(test)]
-pub fn tree_items(p: &ToolchainProject) -> Vec<openidea_plugin::views::TreeItem> {
-    let expanded: HashSet<String> = p
-        .modules
-        .iter()
-        .map(|m| {
-            format!(
-                "{MODULE_PREFIX}{}",
-                if m.path.is_empty() {
-                    "."
-                } else {
-                    m.path.as_str()
-                }
-            )
-        })
-        .chain([ROOT_KEY.to_string(), "libraries".to_string()])
-        .collect();
-    tree_items_expanded(p, &expanded, &HashMap::new())
+/// 规范化消息里的模块路径/节点 key：接受原始相对路径、`.`、`module:<rel>`
+/// 或空串（根模块）；绝对路径、盘符与 `..` 段一律拒绝。
+fn normalize_module_rel(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix(MODULE_PREFIX).unwrap_or(raw);
+    if raw.is_empty() || raw == "." {
+        return Some(".".to_string());
+    }
+    let rel = raw.trim_start_matches("./");
+    if rel.is_empty() {
+        return Some(".".to_string());
+    }
+    if rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains(':')
+        || rel
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(rel.to_string())
 }
 
-/// 展开态核心：`expanded` 里的节点显示为展开；展开的模块节点输出依赖
-/// 引用子节点（`deps` 按模块相对路径预解析，`.` = 根模块）。分组/根节点
-/// 的子节点（分组结构）恒输出。
-pub fn tree_items_expanded(
+/// 取消息里的第一个字符串字段。
+fn message_str<'a>(msg: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| msg.get(*k).and_then(|v| v.as_str()))
+}
+
+// ---- 数据准备 ----
+
+/// 读取所有模块的 `module.yaml` 解析 catalog 引用（供隐藏面板本地展开即用）；
+/// 只有存在引用时才读两个 catalog 文件，每个模块一次读 + catalog 至多两次读。
+fn resolve_module_deps(
+    p: &ToolchainProject,
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> HashMap<String, Vec<DepRef>> {
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for m in &p.modules {
+        let rel = module_rel(m);
+        let path = if rel == "." {
+            format!("{root}/module.yaml")
+        } else {
+            format!("{root}/{rel}/module.yaml")
+        };
+        if let Some(text) = read(&path) {
+            texts.push((rel.to_string(), text));
+        }
+    }
+    if !texts
+        .iter()
+        .any(|(_, text)| !model::parse_catalog_keys(text).is_empty())
+    {
+        return HashMap::new();
+    }
+    let mut gav: Vec<(String, String)> = Vec::new();
+    for (name, is_toml) in [
+        (crate::quickfix::CATALOG_TOML_NAME, true),
+        (crate::quickfix::CATALOG_YAML_NAME, false),
+    ] {
+        let Some(text) = read(&format!("{root}/{name}")) else {
+            continue;
+        };
+        let extract = if is_toml {
+            crate::quickfix::catalog_gav_toml(&text)
+        } else {
+            crate::quickfix::catalog_gav_yaml(&text)
+        };
+        for (k, g) in extract {
+            if !gav.iter().any(|(ek, _)| ek == &k) {
+                gav.push((k, g));
+            }
+        }
+    }
+    let mut deps = HashMap::new();
+    for (rel, text) in texts {
+        let refs = dep_refs(&text, &rel, &gav);
+        if !refs.is_empty() {
+            deps.insert(rel, refs);
+        }
+    }
+    deps
+}
+
+/// 视图渲染（宿主拉取式）：读 project 模型 + storage 展开态，输出 HTML 页面。
+pub fn render_view(ctx: &Invocation) -> View {
+    let Some(project) = ctx.project() else {
+        return View::message("打开一个 Kotlin Toolchain 工程以查看模块树");
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
+    let model = model::read_project(&root, &read);
+    let expanded = expanded_keys();
+    let deps = resolve_module_deps(&model, &root, &read);
+    View::new(Body::Html(build_page(
+        &model,
+        &expanded,
+        &deps,
+        &host::locale(),
+    )))
+}
+
+// ---- 页面构造 ----
+
+const MODULES_CSS: &str = r##"
+.scroll.modules{padding:10px 12px 20px}
+.group{margin:0 0 14px}
+.group:last-child{margin-bottom:0}
+.group-head{display:flex;align-items:center;gap:6px;margin:2px 2px 6px;color:var(--v-muted)}
+.group-head h2{margin:0;font-size:10.5px;font-weight:680;letter-spacing:.5px;text-transform:uppercase}
+.group-ic{display:inline-flex;color:var(--tone-color,var(--v-muted))}
+.group-ic .ic{width:13px;height:13px}
+.group-list{display:flex;flex-direction:column;gap:6px}
+.mod-card{position:relative;border:1px solid var(--v-border);border-radius:9px;background:var(--v-elev);transition:border-color .12s ease,box-shadow .12s ease,background-color .12s ease}
+.mod-card:hover{border-color:var(--tone-color,var(--v-border));box-shadow:0 2px 8px rgba(0,0,0,.07)}
+.mod-row{display:flex;align-items:flex-start;gap:2px;padding:8px 6px 8px 4px}
+.twisty{margin-top:4px}
+.mod-open{flex:1;min-width:0;display:flex;align-items:flex-start;gap:9px;padding:2px 4px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:6px}
+.mod-open:hover .mod-name{color:var(--v-link);text-decoration:underline;text-underline-offset:2px}
+.tile{width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;flex:none;color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2),inset 0 1px 0 rgba(255,255,255,.25);background:linear-gradient(140deg,rgba(255,255,255,.26),rgba(255,255,255,0) 62%),var(--tone-color,var(--tone-grey))}
+.tile .ic{width:17px;height:17px}
+.mod-body{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.mod-title{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.mod-name{font-weight:650;font-size:12.5px;color:var(--v-strong);overflow-wrap:anywhere}
+.chips{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.mod-path{color:var(--v-muted);font-size:11px;overflow-wrap:anywhere}
+.mod-actions{display:flex;align-items:center;gap:1px;flex:none;margin-left:2px}
+.mod-actions .icon-btn{width:25px;height:25px}
+.icon-btn[data-action="show-deps"]:hover{color:var(--v-accent)}
+.deps-panel{margin:0 8px 8px 26px;padding:5px 7px;border-radius:7px;border:1px dashed var(--v-border);background:var(--v-bg)}
+.dep-item{display:flex;align-items:baseline;gap:6px;padding:3px 3px;border-radius:5px;min-width:0;flex-wrap:wrap}
+.dep-item:hover{background:var(--v-hover)}
+.dep-ic{display:inline-flex;align-self:center;color:var(--tone-color,var(--v-muted))}
+.dep-ic .ic{width:12px;height:12px}
+.dep-label{font-size:11.5px;font-weight:620;color:var(--v-fg);overflow-wrap:anywhere}
+.dep-gav{font-size:11px;color:var(--v-muted);overflow-wrap:anywhere}
+.dep-empty{color:var(--v-muted);font-size:11.5px;padding:2px 3px}
+.dep-empty code{font-family:var(--v-mono);font-size:11px}
+.notice{display:flex;gap:8px;align-items:flex-start;border:1px solid var(--v-warning);background:var(--v-warning-soft);color:var(--v-fg);border-radius:9px;padding:9px 11px;margin-bottom:10px;font-size:12px}
+.notice-ic{color:var(--v-warning);display:inline-flex;margin-top:1px}
+.notice-title{font-weight:650;color:var(--v-strong);margin-bottom:2px}
+.notice ul{margin:3px 0 0;padding-left:17px;overflow-wrap:anywhere}
+@media (max-width:380px){.deps-panel{margin-left:8px}}
+"##;
+
+const MODULES_JS: &str = r##"(function(){
+const post=(m)=>{try{if(window.openidea&&typeof window.openidea.postMessage==='function')window.openidea.postMessage(JSON.stringify(m));}catch(e){}};
+const closeMenus=(except)=>{document.querySelectorAll('.menu').forEach((m)=>{if(m!==except&&!m.hidden){m.hidden=true;const w=m.closest('.menu-wrap');const b=w&&w.querySelector('[data-menu-toggle]');if(b)b.setAttribute('aria-expanded','false');}});};
+document.addEventListener('click',(e)=>{
+  const t=e.target instanceof Element?e.target:null;
+  if(!t)return;
+  const menuBtn=t.closest('[data-menu-toggle]');
+  if(menuBtn){
+    e.preventDefault();e.stopPropagation();
+    const wrap=menuBtn.closest('.menu-wrap');
+    const menu=wrap&&wrap.querySelector('.menu');
+    if(!menu)return;
+    const open=menu.hidden;
+    closeMenus(menu);
+    menu.hidden=!open;
+    menuBtn.setAttribute('aria-expanded',open?'true':'false');
+    return;
+  }
+  const el=t.closest('[data-action]');
+  if(el){
+    const action=el.dataset.action||'';
+    if(action==='toggle'){
+      e.preventDefault();e.stopPropagation();
+      const key=el.dataset.key||'';
+      const on=el.getAttribute('aria-expanded')!=='true';
+      el.setAttribute('aria-expanded',on?'true':'false');
+      el.classList.toggle('expanded',on);
+      const card=el.closest('.mod-card');
+      const panel=card&&card.querySelector('.deps-panel');
+      if(panel)panel.hidden=!on;
+      post({type:'toggle',key:key,expanded:on});
+      return;
+    }
+    closeMenus(null);
+    if(action==='open-module'){post({type:'open-module',path:el.dataset.path||''});return;}
+    if(action==='show-deps'){post({type:'show-deps',path:el.dataset.path||''});return;}
+    if(action==='show-view'){post({type:'show-view',view:el.dataset.view||''});return;}
+    if(action==='sync'){post({type:'sync'});return;}
+    if(action==='refresh'){
+      el.classList.add('spinning');
+      post({type:'refresh'});
+      setTimeout(()=>el.classList.remove('spinning'),700);
+      return;
+    }
+  }
+  if(!t.closest('.menu-wrap'))closeMenus(null);
+});
+document.addEventListener('keydown',(e)=>{
+  if(e.key==='Escape'){closeMenus(null);return;}
+  if(e.key==='Enter'||e.key===' '){
+    const t=e.target instanceof Element?e.target:null;
+    const el=t&&t.closest('[data-action]');
+    if(el&&el.tagName!=='BUTTON'){e.preventDefault();el.click();}
+  }
+});
+const scroller=document.querySelector('.scroll');
+if(scroller)scroller.addEventListener('scroll',()=>closeMenus(null),{passive:true});
+})();"##;
+
+fn module_card_html(
+    m: &ToolchainModule,
+    expanded: &HashSet<String>,
+    deps: &HashMap<String, Vec<DepRef>>,
+    locale: &str,
+) -> String {
+    let zh = viewui::is_zh(locale);
+    let rel = module_rel(m);
+    let key = module_key(m);
+    let key_attr = html_escape(&key);
+    let rel_attr = html_escape(rel);
+    let name = html_escape(&m.id);
+    let yaml_rel = html_escape(&module_yaml_rel(m));
+    let tone = product_tone(&m.product);
+    let kind = html_escape(&product_kind_label(&m.product));
+    let product_text = html_escape(&product_label(&m.product, &m.platforms));
+    let tile_icon = icon(product_icon(&m.product));
+    let is_open = expanded.contains(&key);
+    let refs = deps.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+    let toggle_title = if zh {
+        format!("显示依赖（{} 项）", refs.len())
+    } else {
+        format!("Show dependencies ({})", refs.len())
+    };
+    let toggle_title = html_escape(&toggle_title);
+    let open_title = html_escape(viewui::text(locale, "Open module.yaml", "打开 module.yaml"));
+    let actions_title = html_escape(viewui::text(locale, "Module actions", "模块操作"));
+
+    let mut chips = String::new();
+    if let Some(platforms) = &m.platforms {
+        for platform in platforms {
+            let _ = write!(
+                chips,
+                "<span class=\"chip tone-{}\">{}</span>",
+                platform_tone(platform),
+                html_escape(platform)
+            );
+        }
+    }
+
+    let mut deps_html = String::new();
+    if refs.is_empty() {
+        let hint = viewui::text(
+            locale,
+            "No <code>$libs.*</code> or <code>$catalog.*</code> dependencies in module.yaml.",
+            "module.yaml 中没有 <code>$libs.*</code> 或 <code>$catalog.*</code> 引用。",
+        );
+        let _ = write!(deps_html, "<div class=\"dep-empty\">{}</div>", hint);
+    } else {
+        for dep in refs {
+            let _ = writeln!(
+                deps_html,
+                "<div class=\"dep-item\" data-key=\"{}\"><span class=\"dep-ic tone-cyan\">{}</span><span class=\"dep-label mono\">{}</span><span class=\"dep-gav mono\">{}</span></div>",
+                html_escape(&dep.key),
+                icon("link"),
+                html_escape(&dep.label),
+                html_escape(&dep.detail)
+            );
+        }
+    }
+
+    let hidden_attr = if is_open { "" } else { " hidden" };
+    let expanded_class = if is_open { " expanded" } else { "" };
+    let expanded_attr = if is_open { "true" } else { "false" };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<article class=\"mod-card tone-{tone}\" data-key=\"{key_attr}\" data-product=\"{product_text}\">"
+    );
+    let _ = writeln!(
+        out,
+        "<div class=\"mod-row\"><button type=\"button\" class=\"twisty{expanded_class}\" data-action=\"toggle\" data-key=\"{key_attr}\" aria-expanded=\"{expanded_attr}\" aria-label=\"{toggle_title}\" title=\"{toggle_title}\">{chevron}</button><button type=\"button\" class=\"mod-open\" data-action=\"open-module\" data-path=\"{rel_attr}\" title=\"{open_title} · {yaml_rel}\"><span class=\"tile\">{tile_icon}</span><span class=\"mod-body\"><span class=\"mod-title\"><span class=\"mod-name mono\">{name}</span><span class=\"badge\">{kind}</span><span class=\"chips\">{chips}</span></span><span class=\"mod-path mono\">{yaml_rel}</span></span></button>",
+        chevron = icon("chevron")
+    );
+    let _ = writeln!(
+        out,
+        "<div class=\"mod-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"show-deps\" data-path=\"{rel_attr}\" title=\"Show Dependency Tree\" aria-label=\"Show Dependency Tree\">{tree}</button><div class=\"menu-wrap\"><button type=\"button\" class=\"icon-btn\" data-menu-toggle aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"{actions_title}\" aria-label=\"{actions_title}\">{dots}</button><div class=\"menu\" role=\"menu\" hidden><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-deps\" data-path=\"{rel_attr}\">{tree} Show Dependency Tree</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"sync\">{sync} Sync Project Structure</button><div class=\"menu-sep\" role=\"separator\"></div><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"modules\">{module} Show Modules (View)</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"tasks\">{tasks} Show Tasks (View)</button></div></div></div></div>",
+        tree = icon("tree"),
+        dots = icon("dots"),
+        sync = icon("sync"),
+        module = icon("module"),
+        tasks = icon("tasks")
+    );
+    let _ = writeln!(
+        out,
+        "<div class=\"deps-panel\" data-deps-for=\"{key_attr}\"{hidden_attr}>{deps_html}</div>"
+    );
+    let _ = writeln!(out, "</article>");
+    out
+}
+
+/// 由项目模型、展开态与依赖引用表构造模块页 HTML（纯函数，便于测试）。
+pub fn build_page(
     p: &ToolchainProject,
     expanded: &HashSet<String>,
     deps: &HashMap<String, Vec<DepRef>>,
-) -> Vec<openidea_plugin::views::TreeItem> {
-    use openidea_plugin::views::TreeItem;
-
+    locale: &str,
+) -> String {
+    let zh = viewui::is_zh(locale);
     let project_name = std::path::Path::new(&p.root)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.root.clone());
+    let module_count = p.modules.len();
+    let count_label = if zh {
+        format!("{module_count} 个模块")
+    } else if module_count == 1 {
+        "1 module".to_string()
+    } else {
+        format!("{module_count} modules")
+    };
+    let refresh_title = html_escape(viewui::text(locale, "Refresh", "刷新"));
+    let sync_title = html_escape(viewui::text(
+        locale,
+        "Sync Project Structure",
+        "同步 Project Structure",
+    ));
 
-    let mut items = vec![
-        TreeItem::new(ROOT_KEY, &project_name)
-            .icon(ICON_MODULE)
-            .detail("Kotlin Toolchain project")
-            .expandable(expanded.contains(ROOT_KEY)),
-    ];
-
-    let (mut apps, mut libs) = (Vec::new(), Vec::new());
+    let (mut libs, mut apps) = (Vec::new(), Vec::new());
     for m in &p.modules {
-        let is_lib = matches!(m.product, Some(ProductKind::Kmp | ProductKind::JvmLib));
-        if is_lib {
+        if matches!(m.product, Some(ProductKind::Kmp | ProductKind::JvmLib)) {
             libs.push(m);
         } else {
             apps.push(m);
         }
     }
 
-    let push_module =
-        |items: &mut Vec<TreeItem>, parent: &str, m: &crate::model::ToolchainModule| {
-            let rel = if m.path.is_empty() {
-                "."
-            } else {
-                m.path.as_str()
-            };
-            let key = format!("{MODULE_PREFIX}{rel}");
-            items.push(
-                TreeItem::new(&key, &m.id)
-                    .parent(parent)
-                    .icon(ICON_MODULE)
-                    .detail(&product_label(&m.product, &m.platforms))
-                    .expandable(expanded.contains(&key)),
-            );
-            // 展开的模块把依赖引用列作子节点（收起态不输出，展开后经
-            // refresh_view 重拉才出现）。
-            if expanded.contains(&key) {
-                if let Some(refs) = deps.get(rel) {
-                    for r in refs {
-                        items.push(
-                            TreeItem::new(&r.key, &r.label)
-                                .parent(&key)
-                                .icon(ICON_LIBRARY)
-                                .detail(&r.detail),
-                        );
-                    }
+    let render_group = |title_en: &str,
+                        title_zh: &str,
+                        tone: &str,
+                        group_icon: &str,
+                        modules: &[&ToolchainModule]|
+     -> String {
+        if modules.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "<section class=\"group\" data-group=\"{}\">",
+            html_escape(title_en.to_ascii_lowercase().as_str())
+        );
+        let _ = writeln!(
+            out,
+            "<div class=\"group-head\"><span class=\"group-ic tone-{tone}\">{}</span><h2>{}</h2><span class=\"count-pill\">{}</span></div><div class=\"group-list\">",
+            icon(group_icon),
+            html_escape(viewui::text(locale, title_en, title_zh)),
+            modules.len()
+        );
+        for m in modules {
+            out.push_str(&module_card_html(m, expanded, deps, locale));
+        }
+        out.push_str("</div></section>\n");
+        out
+    };
+
+    let libs_html = render_group("Libraries", "库模块", "purple", "library", &libs);
+    let apps_html = render_group("Applications", "应用程序", "blue", "module", &apps);
+
+    let body = if module_count == 0 {
+        let title = viewui::text(
+            locale,
+            "No Kotlin Toolchain modules found",
+            "未找到 Kotlin Toolchain 模块",
+        );
+        let detail = viewui::text(
+            locale,
+            "Add modules to project.yaml or a root module.yaml, then refresh.",
+            "请在 project.yaml 或根目录 module.yaml 中登记模块，然后刷新。",
+        );
+        let actions = format!(
+            "<button type=\"button\" class=\"btn\" data-action=\"sync\">{} {}</button>",
+            icon("sync"),
+            sync_title
+        );
+        viewui::state_card("tone-muted", "empty", title, detail, &actions)
+    } else {
+        format!("{libs_html}{apps_html}")
+    };
+
+    let errors_html = if p.errors.is_empty() {
+        String::new()
+    } else {
+        let mut out = String::new();
+        let title = viewui::text(locale, "Project issues", "工程问题");
+        let _ = writeln!(
+            out,
+            "<div class=\"notice\"><span class=\"notice-ic\">{}</span><div><div class=\"notice-title\">{}</div><ul>",
+            icon("warning"),
+            html_escape(title)
+        );
+        for err in &p.errors {
+            let _ = writeln!(out, "<li>{}</li>", html_escape(err));
+        }
+        out.push_str("</ul></div></div>\n");
+        out
+    };
+    format!(
+        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-blue\">{icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Modules</h1><span class=\"count-pill\">{count_label}</span></div><div class=\"subtitle mono\" title=\"{root}\">{project}</div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"btn\" data-action=\"sync\" title=\"{sync_title}\">{sync_icon}<span>{sync_label}</span></button><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll modules\">{errors_html}{body}</main>\n</div>\n<script>{script}</script>",
+        viewui::BASE_CSS,
+        MODULES_CSS,
+        viewui::sprite(),
+        icon = icon("module"),
+        root = html_escape(&p.root),
+        project = html_escape(&project_name),
+        sync_title = sync_title,
+        sync_icon = icon("sync"),
+        sync_label = sync_title,
+        refresh_title = refresh_title,
+        refresh_icon = icon("refresh"),
+        script = MODULES_JS
+    )
+}
+
+// ---- 消息处理 ----
+
+fn open_module_from_message(ctx: &Invocation, raw: &str) -> Result<(), Error> {
+    let Some(project) = ctx.project() else {
+        return Ok(());
+    };
+    let Some(rel) = normalize_module_rel(raw) else {
+        return Ok(());
+    };
+    let root = project.root().ok().unwrap_or_default();
+    let Some(yaml) = module_yaml_of(&format!("{MODULE_PREFIX}{rel}"), &root) else {
+        return Ok(());
+    };
+    let Some(text) = project.read_file(&yaml.replace('\\', "/")).ok() else {
+        return Ok(());
+    };
+    let line = model::parse_module_yaml(&text, "module.yaml")
+        .ok()
+        .and_then(|m| m.product_span.map(|s| s.line));
+    let _ = host::open_location(&yaml, line.unwrap_or(0), 0);
+    Ok(())
+}
+
+/// 处理页面脚本发来的 JSON 消息（坏 JSON / 未知 type 静默忽略）。
+pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Error> {
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Ok(());
+    };
+    let Some(kind) = msg.get("type").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    match kind {
+        "open-module" => {
+            if let Some(raw) = message_str(&msg, &["path", "key", "id", "name"]) {
+                let _ = open_module_from_message(ctx, raw);
+            }
+        }
+        "show-deps" => {
+            if let Some(raw) = message_str(&msg, &["path", "key"])
+                && let Some(rel) = normalize_module_rel(raw)
+            {
+                let key = format!("{MODULE_PREFIX}{rel}");
+                if let Err(e) = crate::depview::command(ctx, Some(&key)) {
+                    eprintln!("[kc-modules] show-deps action failed: {e}");
                 }
             }
-        };
-
-    // 库模块分组先于 app 模块输出，顺序稳定（read_project 的发现顺序内部分别保序）。
-    if !libs.is_empty() {
-        items.push(
-            TreeItem::new("libraries", "Libraries")
-                .parent(ROOT_KEY)
-                .icon(ICON_LIBRARY)
-                .expandable(expanded.contains("libraries")),
-        );
-        for m in &libs {
-            push_module(&mut items, "libraries", m);
         }
+        "sync" => {
+            if let Err(e) = crate::projectstructure::sync_command(ctx) {
+                eprintln!("[kc-modules] sync action failed: {e}");
+            }
+        }
+        "show-view" => {
+            let cmd = match msg.get("view").and_then(|v| v.as_str()) {
+                Some("modules") => Some(crate::showview::ShowCommand::Modules),
+                Some("tasks") => Some(crate::showview::ShowCommand::Tasks),
+                _ => None,
+            };
+            if let Some(cmd) = cmd
+                && let Err(e) = crate::showview::command(ctx, cmd)
+            {
+                eprintln!("[kc-modules] show-view action failed: {e}");
+            }
+        }
+        "toggle" => {
+            if let Some(key) = msg
+                .get("key")
+                .and_then(|v| v.as_str())
+                .filter(|k| !k.is_empty())
+            {
+                let expanded = match msg.get("expanded").and_then(|v| v.as_bool()) {
+                    Some(value) => value,
+                    None => !expanded_keys().contains(key),
+                };
+                set_expanded(key, expanded);
+            }
+        }
+        "refresh" => host::refresh_view(view),
+        _ => {}
     }
-    for m in &apps {
-        push_module(&mut items, ROOT_KEY, m);
-    }
-    items
+    Ok(())
 }
 
 /// plugin.toml 中一条 `[[contributes.views]]` 声明的关键字段（测试用）。
@@ -348,9 +823,21 @@ pub(crate) fn view_declarations() -> Vec<ViewDecl> {
 mod tests {
     use super::*;
     use crate::model::{parse_module_yaml, read_project};
+    use openidea_plugin::views::Views;
 
     fn module_of(dir: &str, yaml: &str) -> crate::model::ToolchainModule {
         parse_module_yaml(yaml, &format!("{dir}/module.yaml")).expect("parse")
+    }
+
+    fn card_of<'a>(html: &'a str, key: &str) -> &'a str {
+        let marker = format!("data-key=\"{key}\"");
+        let hit = html.find(&marker).unwrap_or_else(|| panic!("no {key}"));
+        let start = html[..hit].rfind("<article").unwrap_or(hit);
+        let end = html[start..]
+            .find("</article>")
+            .map(|i| start + i + "</article>".len())
+            .unwrap_or(html.len());
+        &html[start..end]
     }
 
     #[test]
@@ -368,48 +855,45 @@ mod tests {
             catalog_keys: vec![],
             errors: vec![],
         };
-        let items = tree_items(&project);
-        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
         assert!(
-            labels.contains(&"Libraries"),
-            "library group present: {labels:?}"
+            html.contains("data-group=\"libraries\""),
+            "library group present"
         );
-        let libraries = items
-            .iter()
-            .find(|i| i.key == "libraries")
-            .expect("libraries node");
-        // 分组节点之下只挂库模块（kmp/lib 与 jvm/lib）。
-        let lib_children: Vec<&str> = items
-            .iter()
-            .filter(|i| i.parent.as_deref() == Some("libraries"))
-            .map(|i| i.label.as_str())
-            .collect();
-        assert_eq!(
-            lib_children.len(),
-            2,
-            "two library modules: {lib_children:?}"
-        );
-        let _ = libraries;
-        // app 直接挂根。
-        let root_children: Vec<&str> = items
-            .iter()
-            .filter(|i| i.parent.as_deref() == Some(ROOT_KEY))
-            .map(|i| i.label.as_str())
-            .collect();
+        let lib_start = html.find("data-group=\"libraries\"").unwrap();
+        let apps_start = html.find("data-group=\"applications\"").unwrap();
         assert!(
-            root_children.contains(&"app"),
-            "jvm/app under root: {root_children:?}"
+            lib_start < apps_start,
+            "libraries render before applications"
+        );
+        let lib_part = &html[lib_start..apps_start];
+        assert!(lib_part.contains("androidApp"), "kmp lib group");
+        assert!(lib_part.contains("core"), "jvm lib group");
+        assert!(
+            !lib_part.contains("data-path=\"app\""),
+            "app not in libraries"
+        );
+        let app_part = &html[apps_start..];
+        assert!(
+            app_part.contains("data-path=\"app\""),
+            "jvm/app in applications"
+        );
+        // product 标注与平台 chip 带配色。
+        let kmp_card = card_of(&html, "module:androidApp");
+        assert!(kmp_card.contains("kmp/lib"), "{kmp_card}");
+        assert!(
+            kmp_card.contains("tone-purple"),
+            "kmp purple tone: {kmp_card}"
         );
         assert!(
-            !root_children.contains(&"androidApp"),
-            "kmp/lib not under root"
+            kmp_card.contains("chip tone-green\">android<"),
+            "{kmp_card}"
         );
-        // product 标注带平台。
-        let kmp = items
-            .iter()
-            .find(|i| i.label == "androidApp")
-            .expect("kmp node");
-        assert_eq!(kmp.detail.as_deref(), Some("kmp/lib · android, ios"));
+        assert!(kmp_card.contains("chip tone-pink\">ios<"), "{kmp_card}");
+        let app_card = card_of(&html, "module:app");
+        assert!(app_card.contains("jvm/app") && app_card.contains("tone-blue"));
+        let lib_card = card_of(&html, "module:core");
+        assert!(lib_card.contains("jvm/lib") && lib_card.contains("tone-cyan"));
     }
 
     #[test]
@@ -421,20 +905,15 @@ mod tests {
             catalog_keys: vec![],
             errors: vec![],
         };
-        let items = tree_items(&project);
-        assert!(items.iter().all(|i| i.key != "libraries"));
-        assert_eq!(
-            items
-                .iter()
-                .find(|i| i.key == ROOT_KEY)
-                .map(|i| i.label.as_str()),
-            Some("only")
-        );
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        assert!(!html.contains("data-group=\"libraries\""));
+        assert!(html.contains("data-group=\"applications\""));
+        assert!(html.contains("only"), "project name in header");
+        assert!(html.contains("1 module"));
     }
 
     #[test]
     fn root_single_module_uses_dot_key_and_opens_root_module_yaml() {
-        // 单模块工程（根目录 module.yaml，path 为空）→ key 用 "."。
         let text = "product: jvm/app\n";
         let m = crate::model::ToolchainModule {
             id: "demo".into(),
@@ -450,15 +929,11 @@ mod tests {
             catalog_keys: vec![],
             errors: vec![],
         };
-        let items = tree_items(&project);
-        // 根节点与单模块 label 同名（都是目录名）：必须按 parent 区分。
-        let node = items
-            .iter()
-            .find(|i| i.label == "demo" && i.parent.as_deref() == Some(ROOT_KEY))
-            .expect("module node");
-        assert_eq!(node.key, "module:.");
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        assert!(html.contains("data-path=\".\""), "root module path attr");
+        assert!(html.contains("module.yaml"));
         assert_eq!(
-            module_yaml_of(&node.key, "/p/demo").as_deref(),
+            module_yaml_of("module:.", "/p/demo").as_deref(),
             Some("/p/demo/module.yaml")
         );
     }
@@ -486,12 +961,33 @@ mod tests {
     }
 
     #[test]
+    fn product_and_platform_tones_cover_the_requested_palette() {
+        assert_eq!(product_tone(&Some(ProductKind::JvmApp)), "blue");
+        assert_eq!(product_tone(&Some(ProductKind::JvmLib)), "cyan");
+        assert_eq!(product_tone(&Some(ProductKind::Kmp)), "purple");
+        assert_eq!(
+            product_tone(&Some(ProductKind::Other("android/app".into()))),
+            "green"
+        );
+        assert_eq!(
+            product_tone(&Some(ProductKind::Other("ios/app".into()))),
+            "pink"
+        );
+        assert_eq!(
+            product_tone(&Some(ProductKind::Other("wasm-js/app".into()))),
+            "amber"
+        );
+        assert_eq!(product_tone(&None), "grey");
+        assert_eq!(platform_tone("android"), "green");
+        assert_eq!(platform_tone("ios"), "pink");
+        assert_eq!(platform_tone("jvm"), "blue");
+        assert_eq!(platform_tone("wasm"), "amber");
+        assert_eq!(platform_tone("linuxX64"), "teal");
+        assert_eq!(platform_tone("unknown"), "grey");
+    }
+
+    #[test]
     fn plugin_toml_declares_one_grouped_tool_window_with_two_tabs() {
-        // 与 runconfigs 的 plugin.toml 同步测试同思路：声明段的 id 必须等于
-        // render/handle 分派用的常量；三个视图共享同一个 group，宿主把它们
-        // 合并成一个右侧工具窗（页签：Kotlin Modules / Kotlin Dependencies /
-        // Kotlin Show），第一个成员（模块树）是默认页签、决定工具窗的
-        // 标题/图标/位置。
         let views = view_declarations();
         assert_eq!(
             views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
@@ -518,7 +1014,7 @@ mod tests {
 
     #[test]
     fn read_project_feeds_tree_end_to_end() {
-        // 端到端：mock read 供 project.yaml + 两个 module.yaml → 树完整形态。
+        // 端到端：mock read 供 project.yaml + 两个 module.yaml → 页面完整形态。
         let root = "/p/e2e";
         let files: Vec<(&str, String)> = vec![
             ("project.yaml", "modules: [//app, //shared]\n".into()),
@@ -532,20 +1028,19 @@ mod tests {
                 .map(|(_, t)| t.clone())
         };
         let project = read_project(root, &read);
-        let items = tree_items(&project);
-        let libs = items
-            .iter()
-            .find(|i| i.key == "libraries")
-            .expect("libraries");
-        let lib_mod = items
-            .iter()
-            .find(|i| i.parent.as_deref() == Some("libraries"))
-            .expect("lib module");
-        assert_eq!(lib_mod.label, "shared");
-        let _ = libs;
-        let app = items.iter().find(|i| i.label == "app").expect("app node");
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        let lib_start = html.find("data-group=\"libraries\"").unwrap();
+        let apps_start = html.find("data-group=\"applications\"").unwrap();
+        let lib_part = &html[lib_start..apps_start];
+        assert!(
+            lib_part.contains("data-key=\"module:shared\""),
+            "{lib_part}"
+        );
+        assert!(lib_part.contains("shared"));
+        let app_card = card_of(&html, "module:app");
+        assert!(app_card.contains("app/module.yaml"));
         assert_eq!(
-            module_yaml_of(&app.key, root).as_deref(),
+            module_yaml_of("module:app", root).as_deref(),
             Some("/p/e2e/app/module.yaml")
         );
     }
@@ -555,18 +1050,8 @@ mod tests {
     use std::collections::HashMap as TestHashMap;
     use std::collections::HashSet as TestHashSet;
 
-    fn module_node<'a>(
-        items: &'a [openidea_plugin::views::TreeItem],
-        rel: &str,
-    ) -> &'a openidea_plugin::views::TreeItem {
-        items
-            .iter()
-            .find(|i| i.key == format!("module:{rel}") && i.parent.is_some())
-            .expect("module node")
-    }
-
     #[test]
-    fn collapsed_module_has_no_dep_children_and_expanded_shows_them() {
+    fn collapsed_module_hides_dep_panel_and_expanded_shows_it() {
         let app = module_of("app", "product: jvm/app\ndependencies:\n  - $libs.ktor\n");
         let project = crate::model::ToolchainProject {
             root: "/p/demo".into(),
@@ -581,35 +1066,32 @@ mod tests {
             dep_refs("dependencies:\n  - $libs.ktor\n", "app", &gav),
         );
 
-        // 收起：模块节点无子节点、不显示展开态。
+        // 收起：面板 hidden 属性存在，但子项已预渲染供本地展开。
         let collapsed = TestHashSet::new();
-        let items = tree_items_expanded(&project, &collapsed, &deps);
-        let node = module_node(&items, "app");
-        assert!(!node.expanded, "collapsed module");
+        let html = build_page(&project, &collapsed, &deps, "en");
+        let card = card_of(&html, "module:app");
         assert!(
-            !items
-                .iter()
-                .any(|i| i.parent.as_deref() == Some("module:app")),
-            "no dep children when collapsed"
+            card.contains("class=\"deps-panel\" data-deps-for=\"module:app\" hidden"),
+            "{card}"
         );
+        assert!(
+            card.contains("data-action=\"toggle\" data-key=\"module:app\" aria-expanded=\"false\"")
+        );
+        assert!(card.contains("$libs.ktor"), "dep item pre-rendered: {card}");
+        assert!(card.contains("io.ktor:ktor-core:3.2.0"), "{card}");
+        assert!(card.contains("data-key=\"dep:app:0\""), "{card}");
 
-        // 展开：输出一个依赖子节点，label 原样引用、detail 是解析出的 GAV。
+        // 展开：去掉 hidden，twisty aria-expanded=true。
         let mut expanded = TestHashSet::new();
         expanded.insert("module:app".to_string());
-        expanded.insert(ROOT_KEY.to_string());
-        let items = tree_items_expanded(&project, &expanded, &deps);
-        let node = module_node(&items, "app");
-        assert!(node.expanded, "expanded module");
-        assert_eq!(node.icon.as_deref(), Some(ICON_MODULE));
-        let dep = items
-            .iter()
-            .find(|i| i.parent.as_deref() == Some("module:app"))
-            .expect("dep child");
-        assert_eq!(dep.label, "$libs.ktor");
-        assert_eq!(dep.detail.as_deref(), Some("io.ktor:ktor-core:3.2.0"));
-        assert_eq!(dep.key, "dep:app:0");
-        assert_eq!(dep.icon.as_deref(), Some(ICON_LIBRARY));
-        let _ = &project;
+        let html = build_page(&project, &expanded, &deps, "en");
+        let card = card_of(&html, "module:app");
+        assert!(
+            card.contains("class=\"deps-panel\" data-deps-for=\"module:app\">"),
+            "{card}"
+        );
+        assert!(card.contains("twisty expanded"));
+        assert!(card.contains("aria-expanded=\"true\""));
     }
 
     #[test]
@@ -643,30 +1125,403 @@ mod tests {
         assert!(expanded_keys().is_empty(), "bad JSON treated as empty");
         crate::host::storage::set(EXPANDED_KEY, "[]").unwrap();
         assert!(expanded_keys().is_empty());
+        set_expanded("module:app", true);
+        assert!(expanded_keys().contains("module:app"));
+        set_expanded("module:app", false);
+        assert!(!expanded_keys().contains("module:app"));
     }
 
     #[test]
-    fn root_and_library_group_expand_state_follows_input() {
+    fn page_has_header_sync_refresh_empty_deps_and_actions() {
         let app = module_of("app", "product: jvm/app\n");
-        let lib = module_of("shared", "product: kmp/lib\n");
-        let project = crate::model::ToolchainProject {
-            root: "/p/g".into(),
-            modules: vec![app, lib],
+        let empty = crate::model::ToolchainProject {
+            root: "/p/empty".into(),
+            modules: vec![],
             catalog_keys: vec![],
             errors: vec![],
         };
-        let mut expanded = TestHashSet::new();
-        expanded.insert(ROOT_KEY.to_string());
-        expanded.insert("libraries".to_string());
-        let items = tree_items_expanded(&project, &expanded, &TestHashMap::new());
-        let root = items.iter().find(|i| i.key == ROOT_KEY).expect("root");
-        assert!(root.expanded && root.icon.as_deref() == Some(ICON_MODULE));
-        let libs = items.iter().find(|i| i.key == "libraries").expect("libs");
-        assert!(libs.expanded && libs.icon.as_deref() == Some(ICON_LIBRARY));
+        let html = build_page(&empty, &HashSet::new(), &HashMap::new(), "en");
+        assert!(html.contains("Kotlin Modules"));
+        assert!(html.contains("0 modules"));
+        assert!(html.contains("No Kotlin Toolchain modules found"));
+        assert!(html.contains("data-action=\"refresh\""));
+        assert!(html.contains("data-action=\"sync\""));
 
-        let empty = TestHashSet::new();
-        let items = tree_items_expanded(&project, &empty, &TestHashMap::new());
-        let root = items.iter().find(|i| i.key == ROOT_KEY).expect("root");
-        assert!(!root.expanded, "collapsed root when not in set");
+        let project = crate::model::ToolchainProject {
+            root: "/p/demo".into(),
+            modules: vec![app],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "en");
+        assert!(html.contains("Kotlin Modules"));
+        assert!(html.contains("Sync Project Structure"));
+        assert!(html.contains("data-action=\"show-deps\""));
+        assert!(html.contains("data-action=\"show-view\" data-view=\"modules\""));
+        assert!(html.contains("data-action=\"show-view\" data-view=\"tasks\""));
+        assert!(html.contains("Show Dependency Tree"));
+        assert!(html.contains("Show Modules (View)"));
+        assert!(html.contains("Show Tasks (View)"));
+        let card = card_of(&html, "module:app");
+        assert!(card.contains("No <code>$libs.*</code> or <code>$catalog.*</code> dependencies"));
+        assert!(card.contains("data-action=\"open-module\" data-path=\"app\""));
+    }
+
+    #[test]
+    fn page_localizes_empty_state_and_deps_hint_in_chinese() {
+        let app = module_of("app", "product: jvm/app\n");
+        let project = crate::model::ToolchainProject {
+            root: "/p/demo".into(),
+            modules: vec![app],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let html = build_page(&project, &HashSet::new(), &HashMap::new(), "zh-CN");
+        assert!(html.contains("1 个模块"));
+        assert!(!html.contains("库模块"));
+        assert!(html.contains("应用程序"));
+        assert!(
+            html.contains(
+                "module.yaml 中没有 <code>$libs.*</code> 或 <code>$catalog.*</code> 引用。"
+            )
+        );
+    }
+
+    #[test]
+    fn page_escapes_html_in_module_and_dependency_fields() {
+        let evil = crate::model::ToolchainModule {
+            id: "<script>alert(\"id\")</script>&".into(),
+            path: "evil\" onmouseover=\"x".into(),
+            product: Some(ProductKind::Other("<img src=x onerror=1>".into())),
+            platforms: Some(vec!["jvm\"<&>".into()]),
+            product_span: None,
+        };
+        let project = crate::model::ToolchainProject {
+            root: "/p/<root>&\"".into(),
+            modules: vec![evil],
+            catalog_keys: vec![],
+            errors: vec!["bad <yaml> & \"quote\"".into()],
+        };
+        let mut deps = TestHashMap::new();
+        deps.insert(
+            "evil\" onmouseover=\"x".to_string(),
+            vec![DepRef {
+                key: "dep:evil:0".into(),
+                label: "$libs.<script>alert('x')</script>&".into(),
+                detail: "\" onload=\"boom\" <b>".into(),
+            }],
+        );
+        let html = build_page(&project, &HashSet::new(), &deps, "en");
+        assert!(
+            !html.contains("<script>alert"),
+            "raw script tag leaked: {html}"
+        );
+        assert!(!html.contains("<img src=x"), "raw img tag leaked");
+        assert!(!html.contains("onmouseover=\"x\""), "unquoted attr leaked");
+        assert!(!html.contains("<b>"), "raw dep detail tag leaked");
+        assert!(html.contains("&lt;script&gt;alert(&quot;id&quot;)&lt;/script&gt;&amp;"));
+        assert!(html.contains("data-path=\"evil&quot; onmouseover=&quot;x\""));
+        assert!(html.contains("$libs.&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;"));
+        assert!(html.contains("&quot; onload=&quot;boom&quot; &lt;b&gt;"));
+        assert!(html.contains("bad &lt;yaml&gt; &amp; &quot;quote&quot;"));
+    }
+
+    // ---- host integration (mock) ----
+
+    fn modules_mock(root: &str) -> openidea_plugin::mock::MockHost {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "storage",
+            "process:kotlin",
+            "events",
+        ]);
+        mock.set_project_root(Some(root));
+        mock.add_file(
+            &format!("{root}/project.yaml"),
+            "modules:\n  - //app\n  - //shared\n",
+        );
+        mock.add_file(
+            &format!("{root}/app/module.yaml"),
+            "product: jvm/app\ndependencies:\n  - $libs.ktor\n",
+        );
+        mock.add_file(&format!("{root}/shared/module.yaml"), "product: kmp/lib\n");
+        mock.add_file(
+            &format!("{root}/libs.versions.toml"),
+            "[libraries]\nktor = { module = \"io.ktor:ktor-core\", version = \"3.2.0\" }\n",
+        );
+        mock
+    }
+
+    #[test]
+    fn render_view_renders_html_and_reads_expanded_deps_from_storage() {
+        use openidea_plugin::views::Views;
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/mod");
+        crate::host::storage::delete(EXPANDED_KEY).unwrap();
+        let mut m = crate::Main::default();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            openidea_plugin::views::Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("Kotlin Modules"));
+        assert!(html.contains("data-key=\"module:app\""));
+        assert!(html.contains("data-key=\"module:shared\""));
+        let app_card = card_of(&html, "module:app");
+        assert!(app_card.contains("$libs.ktor"), "deps pre-rendered");
+        assert!(app_card.contains("io.ktor:ktor-core:3.2.0"), "{app_card}");
+        assert!(app_card.contains("data-deps-for=\"module:app\" hidden"));
+        assert!(html.contains("tone-blue") && html.contains("tone-purple"));
+
+        crate::host::storage::set(EXPANDED_KEY, "[\"module:app\"]").unwrap();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            openidea_plugin::views::Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(card_of(&html, "module:app").contains("data-deps-for=\"module:app\">"));
+    }
+
+    #[test]
+    fn render_view_empty_project_shows_empty_state() {
+        use openidea_plugin::views::Views;
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "project.structure",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/p/none"));
+        mock.add_file("/p/none/project.yaml", "modules: []\n");
+        let mut m = crate::Main::default();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        match view.body {
+            openidea_plugin::views::Body::Html(html) => {
+                assert!(html.contains("No Kotlin Toolchain modules found"));
+                assert!(html.contains("0 modules"));
+            }
+            other => panic!("expected html, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn message_open_module_opens_yaml_at_product_line() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/open");
+        mock.add_file("/p/open/app/module.yaml", "# c\nproduct: jvm/app\n");
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"open-module","path":"app"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let locs = mock.opened_locations();
+        assert_eq!(locs.len(), 1, "{locs:?}");
+        assert_eq!(locs[0].0, "/p/open/app/module.yaml");
+        assert_eq!(locs[0].1, 1, "product key is on line 2 (0-based 1)");
+
+        // Root module path "." resolves to the root module.yaml.
+        mock.add_file("/p/open/module.yaml", "product: jvm/app\n");
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"open-module","path":"."}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let locs = mock.opened_locations();
+        assert_eq!(locs.last().unwrap().0, "/p/open/module.yaml");
+
+        // Path traversal / unknown files are ignored.
+        let before = mock.opened_locations().len();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"open-module","path":"../secret"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.opened_locations().len(), before);
+    }
+
+    #[test]
+    fn message_show_deps_runs_dependency_command_for_module() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/deps");
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"show-deps","path":"app"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::depview::load_query("/p/deps"),
+            crate::depview::DepQuery::Module { id: "app".into() }
+        );
+        assert_eq!(
+            mock.revealed_views(),
+            vec![crate::depview::VIEW_ID.to_string()]
+        );
+        assert!(
+            mock.refreshed_views()
+                .contains(&crate::depview::VIEW_ID.to_string())
+        );
+    }
+
+    #[test]
+    fn message_sync_runs_project_structure_sync() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/sync");
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(r#"{"type":"sync"}"#.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(
+            mock.project_structure().is_some(),
+            "structure contribution applied"
+        );
+        let notes = mock.project_notifications();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.notification.body.contains("synced"));
+        crate::projectstructure::reset_sync_state_for_tests();
+    }
+
+    #[test]
+    fn message_show_view_opens_modules_and_tasks_views() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/view");
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"show-view","view":"tasks"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::showview::load_tab("/p/view"),
+            crate::showview::ShowCommand::Tasks
+        );
+        assert!(
+            mock.refreshed_views()
+                .contains(&crate::showview::VIEW_ID.to_string())
+        );
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"show-view","view":"modules"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::showview::load_tab("/p/view"),
+            crate::showview::ShowCommand::Modules
+        );
+        // Unknown view is ignored.
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"show-view","view":"bogus"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::showview::load_tab("/p/view"),
+            crate::showview::ShowCommand::Modules
+        );
+    }
+
+    #[test]
+    fn message_toggle_updates_storage_without_refresh_and_bad_json_is_ignored() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/toggle");
+        crate::host::storage::delete(EXPANDED_KEY).unwrap();
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"toggle","key":"module:app","expanded":true}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(expanded_keys().contains("module:app"));
+        assert!(
+            !mock.refreshed_views().contains(&VIEW_ID.to_string()),
+            "local toggle must not trigger a full page refresh"
+        );
+        // Missing expanded flag flips the current state.
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(
+                r#"{"type":"toggle","key":"module:app"}"#.to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(!expanded_keys().contains("module:app"));
+
+        // Bad JSON / unknown type / non-string type are ignored.
+        for bad in [
+            "not json",
+            "{}",
+            r#"{"type":"nope"}"#,
+            r#"{"type":"toggle","key":123}"#,
+        ] {
+            m.handle(
+                VIEW_ID,
+                openidea_plugin::views::ViewEvent::Message(bad.to_string()),
+                &mock.invocation(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn message_refresh_requests_host_rerender() {
+        let _guard = crate::projectstructure::sync_state_test_lock()
+            .lock()
+            .unwrap();
+        let mock = modules_mock("/p/refresh");
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            openidea_plugin::views::ViewEvent::Message(r#"{"type":"refresh"}"#.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
     }
 }

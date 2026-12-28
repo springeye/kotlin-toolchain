@@ -117,9 +117,12 @@ mod codevision;
 // P1：Kotlin Modules 工具窗（只读模块树，[[contributes.views]]）。
 mod moduletree;
 
-// Batch 7：`kotlin show dependencies` 图形化依赖树视图（原生树视图，
-// [[contributes.views]] + 命令面板 + Kotlin Modules 树右键）。
+// Batch 7：`kotlin show dependencies` 图形化依赖树视图（HTML 页面，
+// [[contributes.views]] + 命令面板 + Kotlin Modules 行内入口）。
 mod depview;
+
+// HTML 工具窗视图共享渲染辅助：转义、主题样式表、内联 SVG 图标。
+mod viewui;
 
 // 插件自有增强：项目健康 web 仪表盘（编辑器区 web tab，[[contributes.webTabs]]
 // + kt-open-dashboard；只读 + Refresh，点模块行打开 module.yaml）。
@@ -174,7 +177,7 @@ use openidea_plugin::{
     host,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
-    views::{self, Body, View, ViewEvent, Viewport},
+    views::{self, View, ViewEvent, Viewport},
 };
 use std::collections::HashMap;
 
@@ -1918,64 +1921,15 @@ impl views::Views for Main {
         if view != moduletree::VIEW_ID {
             return Ok(View::message(&format!("unknown view: {view}")));
         }
-        let Some(project) = ctx.project() else {
-            return Ok(View::message("打开一个 Kotlin Toolchain 工程以查看模块树"));
-        };
-        let root = project.root().ok().unwrap_or_default();
-        let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
-        let model = model::read_project(&root, &read);
-        let expanded = moduletree::expanded_keys();
-        let mut deps: std::collections::HashMap<String, Vec<moduletree::DepRef>> =
-            std::collections::HashMap::new();
-        if expanded.iter().any(|k| moduletree::is_module_key(k)) {
-            // catalog GAV 表：libs.versions.toml（Gradle 形态）与 catalog.yaml（Amper 形态）
-            // 各一次读，首键去重。
-            let mut gav: Vec<(String, String)> = Vec::new();
-            for (name, is_toml) in [
-                (quickfix::CATALOG_TOML_NAME, true),
-                (quickfix::CATALOG_YAML_NAME, false),
-            ] {
-                let Some(text) = read(&format!("{root}/{name}")) else {
-                    continue;
-                };
-                let extract = if is_toml {
-                    quickfix::catalog_gav_toml(&text)
-                } else {
-                    quickfix::catalog_gav_yaml(&text)
-                };
-                for (k, g) in extract {
-                    if !gav.iter().any(|(ek, _)| ek == &k) {
-                        gav.push((k, g));
-                    }
-                }
-            }
-            for key in expanded.iter().filter(|k| moduletree::is_module_key(k)) {
-                let rel = key.strip_prefix("module:").unwrap_or(".");
-                let (deps_rel, dir) = if rel == "." { (".", "") } else { (rel, rel) };
-                let path = if dir.is_empty() {
-                    format!("{root}/module.yaml")
-                } else {
-                    format!("{root}/{dir}/module.yaml")
-                };
-                if let Some(text) = read(&path) {
-                    deps.insert(
-                        deps_rel.to_string(),
-                        moduletree::dep_refs(&text, deps_rel, &gav),
-                    );
-                }
-            }
-        }
-        Ok(View::new(Body::Tree(moduletree::tree_items_expanded(
-            &model, &expanded, &deps,
-        )))
-        .button(views::Button::new("refresh", "Refresh").icon("refresh")))
+        Ok(moduletree::render_view(ctx))
     }
 
-    /// 树事件：双击模块节点 → 打开 module.yaml 并停靠 product 行（0-based
-    /// 行号，宿主实测生效）；展开/收起 → storage 更新 + refresh 重拉（展开
-    /// 的模块重 render 时输出依赖引用子节点）；refresh 按钮 → 重拉。
-    /// Select 联动与节点级 run 经核实 SDK 无通道（moduletree.rs 头注释），
-    /// 不做。
+    /// 模块视图事件：HTML 页面消息（open-module / show-deps / sync /
+    /// show-view / toggle / refresh）转交 [`moduletree::handle_message`]；
+    /// 旧树事件保持兼容：双击模块节点 → 打开 module.yaml 并停靠 product 行
+    /// （0-based 行号，宿主实测生效）；展开/收起 → storage 更新 + refresh
+    /// 重拉；refresh 按钮 → 重拉。Select 联动与节点级 run 经核实 SDK 无通道
+    /// （moduletree.rs 头注释），不做。
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if view == dashboard::TAB_ID {
             return dashboard::handle(view, event, ctx, &mut self.cli_update_notify);
@@ -2013,6 +1967,7 @@ impl views::Views for Main {
                 host::refresh_view(view);
             }
             ViewEvent::Button(id) if id == "refresh" => host::refresh_view(view),
+            ViewEvent::Message(text) => moduletree::handle_message(view, &text, ctx)?,
             _ => {}
         }
         Ok(())

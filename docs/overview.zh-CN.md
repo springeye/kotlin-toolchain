@@ -69,7 +69,7 @@
 ### Project Structure 同步
 
 - **自动应用**：IDE 的 Project Structure 视图会自动呈现 Kotlin Toolchain 工程模型（source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK）。打开或聚焦配置文件（包括 IDE 重启后恢复的配置文件页签）时应用，`project.yaml` / `module.yaml` 保存 2 秒后刷新。外部依赖库不会列出，因为它们的 jar 只有构建后才存在。
-- **通知与手动同步**：每次真正应用了变更的同步都会弹出带模块数与 source 根目录数的通知；自动刷新发现结构没有变化时保持静默。**Kotlin Toolchain: Sync Project Structure** 总会给出结果：成功带统计和 **Sync again** 按钮、没有变化时提示「已是最新」、非 Kotlin Toolchain 工程明确提示「未应用任何内容」，失败时给出原因。手动命令也可以在 **Kotlin Modules** 工具窗里右键模块节点、或在项目视图里右键单个目录发起。
+- **通知与手动同步**：每次真正应用了变更的同步都会弹出带模块数与 source 根目录数的通知；自动刷新发现结构没有变化时保持静默。**Kotlin Toolchain: Sync Project Structure** 总会给出结果：成功带统计和 **Sync again** 按钮、没有变化时提示「已是最新」、非 Kotlin Toolchain 工程明确提示「未应用任何内容」，失败时给出原因。手动命令也可以通过 **Kotlin Modules** 视图顶部的同步按钮或模块操作菜单、或在项目视图里右键单个目录发起。
 - **状态栏（插件自有）**：**Sync** 状态栏项显示 `Sync <N>`（N 为模块数），悬停提示说明同步状态；点击它运行 **Kotlin Toolchain: Sync Project Structure**。同步失败时该项变为 `⚠ Sync`，悬停提示写明原因；根目录没有 `project.yaml` 或 `module.yaml` 的工程隐藏该项。
 
 ## 诊断与 quick fix
@@ -153,23 +153,23 @@
 
 ### Kotlin Modules 工具窗
 
-工具窗里每个树一个页签——**Kotlin Modules**（默认页签）、**Kotlin Dependencies** 与 **Kotlin Show**——因此右侧只显示一个 Kotlin Toolchain 工具窗图标。所有视图共享同一个视图组，页签栏替换工具窗标题；切回模块树只需点一下 **Kotlin Modules** 页签。
+工具窗里每个视图一个页签——**Kotlin Modules**（默认页签）、**Kotlin Dependencies** 与 **Kotlin Show**——因此右侧只显示一个 Kotlin Toolchain 工具窗图标。所有视图共享同一个视图组，页签栏替换工具窗标题；切回模块视图只需点一下 **Kotlin Modules** 页签。
 
-- **只读模块树**：应用模块挂工程根、库模块独立分组、IDE 模块图标、工具栏 refresh 按钮。
-- **点击打开**：双击打开模块 `module.yaml` 并停靠 `product` 行。
-- **依赖**（`$libs.*` / `$catalog.*`）懒加载展开并解析为 catalog Maven 坐标。
+- **模块页面**：顶部显示模块数量、**Sync Project Structure** 按钮和刷新图标；应用程序与库模块分组列出按产品类型着色的模块卡片（产品徽标与平台小标签）。空工程显示状态卡片而不是空白页。
+- **打开与操作**：点击模块卡片打开对应 `module.yaml` 并停靠 `product` 行；模块操作菜单提供 **Show Dependency Tree**、**Sync Project Structure**、**Show Modules (View)** 与 **Show Tasks (View)**。
+- **依赖**（`$libs.*` / `$catalog.*`）：每个模块就地展开（不整页重绘），显示 catalog 引用及解析出的 Maven 坐标；展开状态会持久保存。
 
 ### 依赖树视图
 
-- **从命令面板或模块打开**：**Kotlin Toolchain: Show Dependency Tree** 切到 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签，显示全项目的依赖（`kotlin show dependencies --all-modules`）；单模块查询时状态行会显示模块名。在 **Kotlin Modules** 工具窗里右键一个模块并选择同一命令，则只显示这个模块的依赖（`kotlin show dependencies -m <模块>`）。点 **Kotlin Modules** 页签即可回到模块树。
-- **树的布局**：先列模块，再列每个解析范围（`main` / `test`、`COMPILE` / `RUNTIME` 以及 `[jvm]` 这样的平台列表），每个范围下面按 CLI 输出逐级显示依赖。依赖树之外的警告和其他行保留在 **Messages** 分组里；解析范围里无法识别的行也会原样作为子节点显示，不会丢弃。
-- **刷新、取消与报错**：工具栏的刷新按钮会重新运行 `kotlin show dependencies`；运行期间会显示可取消的进度项；退出码非零、超时或找不到程序时，会弹出带原因的错误通知，视图里同时显示错误节点和 CLI 输出。执行命令会清掉旧结果并重新运行 CLI；再次打开视图会复用上次结果，点刷新按钮也会重新运行。保存 `project.yaml` 或 `module.yaml` 会清掉缓存。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
+- **从命令面板或模块打开**：**Kotlin Toolchain: Show Dependency Tree** 切到 **Kotlin Modules** 工具窗的 **Kotlin Dependencies** 页签，显示全项目的依赖（`kotlin show dependencies --all-modules`）；顶部徽标显示查询范围，状态标签显示 CLI 命令行。在 **Kotlin Modules** 视图里使用模块的 **Show Dependency Tree** 操作，则只显示这个模块的依赖（`kotlin show dependencies -m <模块>`）。点 **Kotlin Modules** 页签即可回到模块视图。
+- **布局**：先列模块卡片，再列每个解析范围（`main` / `test`、`COMPILE` / `RUNTIME` 以及 `[jvm]` 这样的平台列表，带彩色徽标），每个范围下面把 CLI 输出的依赖层级显示为平铺树行，带彩色连接线和库图标；版本以等宽灰色显示。依赖树之外的警告和其他行保留在可折叠的 **Messages** 卡片里；解析范围里无法识别的行也会原样显示为原始行，不会丢弃。模块、解析范围和树节点都可就地折叠并记住折叠状态。
+- **刷新、取消与报错**：顶部刷新按钮会重新运行 `kotlin show dependencies`；运行期间会显示可取消的进度项；退出码非零、超时或找不到程序时，会弹出带原因的错误通知，视图里同时显示错误卡片、CLI 输出和 Retry 按钮。执行命令会清掉旧结果并重新运行 CLI；再次打开视图会复用上次结果，点刷新按钮也会重新运行。保存 `project.yaml` 或 `module.yaml` 会清掉缓存。不需要新权限（沿用已有的 `process:kotlin` 和 `storage`）。
 
 ### Kotlin Show 视图
 
 **Kotlin Show** 页签把 `kotlin show` 的结构化输出显示为树，与打印原始 CLI 输出的日志页签命令（**Kotlin Toolchain: Show Modules** 等）互为补充。不需要新权限。
 
-- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)**、**Show Dependencies (View)**、**Show Settings (View)**、**Show Checks (View)** 或 **Show Custom Commands (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 工具窗里右键模块节点直接打开。
+- **打开**：在命令面板运行 **Kotlin Toolchain: Show Modules (View)**、**Show Tasks (View)**、**Show Dependencies (View)**、**Show Settings (View)**、**Show Checks (View)** 或 **Show Custom Commands (View)**，命令会切到 Kotlin Show 页签并显示对应报表。modules 和 tasks 两个视图也可以在 **Kotlin Modules** 视图的模块操作菜单里直接打开。
 - **六类报表**：模块清单（每个模块的名称、类型与简短描述；双击模块行打开对应 `module.yaml`）、任务列表（每个任务下面挂它的依赖任务）、依赖图（按模块和解析范围分组，布局与依赖树视图一致）、每模块生效 settings、可用检查清单和自定义命令清单（没有自定义命令时显示提示节点）。
 - **切换与刷新**：工具栏的 **Modules** / **Tasks** / **Dependencies** / **Settings** / **Checks** / **Commands** 按钮就地切换报表；**Refresh** 只重新运行当前报表的 CLI。每个报表分别缓存：切换页签即时显示；首次打开某报表或点 Refresh 时先显示加载中提示，CLI 在后台运行、完成后视图自动刷新，切换不会被卡住；保存 `project.yaml` / `module.yaml` 会让全部报表重新加载。CLI 失败或无输出时显示错误节点，不会白屏。
 
@@ -214,7 +214,7 @@
 | Run Task | 隐藏命令 `kotlin task`，task 名可重复。 |
 | Run / Test | 运行或测试，带完整官方选项表（`-m`/`-p`/`-d`/`-v`、`--main-class`、`--jvm-args`、`--port`、`--include-classes`/`--exclude-classes`、`--include-tag`/`--exclude-tag`、`--format` 等）。 |
 | Show Modules / Settings / Dependencies / Tasks / Checks / Custom Commands | 六个 `kotlin show` 报表，各自按官方选项表打开日志 tab。 |
-| Show Dependency Tree | 打开 Kotlin Modules 工具窗里的图形化 **Kotlin Dependencies** 页签，查看全项目或从 Kotlin Modules 树右键选中的单个模块（见上文「依赖树视图」）；运行 `kotlin show dependencies`。 |
+| Show Dependency Tree | 打开 Kotlin Modules 工具窗里的图形化 **Kotlin Dependencies** 页签，查看全项目或从 Kotlin Modules 视图行内操作选中的单个模块（见上文「依赖树视图」）；运行 `kotlin show dependencies`。 |
 | Show Modules (View) / Show Tasks (View) / Show Dependencies (View) / Show Settings (View) / Show Checks (View) / Show Custom Commands (View) | 打开 Kotlin Modules 工具窗的 **Kotlin Show** 页签，以树状显示对应的 `kotlin show` 报表（六个报表全覆盖，见上文「Kotlin Show 视图」）。 |
 | 自定义命令 | 运行自定义 `kotlin do` 命令。 |
 | Install Kotlin LSP | 半自动安装 JetBrains Kotlin LSP。 |
