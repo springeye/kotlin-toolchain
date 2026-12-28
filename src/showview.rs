@@ -871,8 +871,13 @@ body{
 .module-row:hover .open-btn{opacity:1}
 .dot{width:8px;height:8px;border-radius:50%;flex:none}
 .dot-amber{background:var(--amber)}
-.chips{display:flex;flex-wrap:wrap;gap:5px;margin-left:auto;justify-content:flex-end}
-.chip{padding:1px 7px;border-radius:7px;font-size:11px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280)}
+.chips{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-start;min-width:0}
+.chip{padding:1px 7px;border-radius:7px;font-size:11px;background:rgba(127,127,127,.12);color:var(--openidea-fg-muted,#6b7280);max-width:100%;overflow-wrap:anywhere;word-break:break-word}
+.task-row{display:block;padding:9px 12px}
+.task-head{display:flex;align-items:flex-start;gap:9px;min-width:0}
+.task-name{flex:1;min-width:0;font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328));overflow-wrap:anywhere;word-break:break-word}
+.task-deps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;justify-content:flex-start;margin-top:6px;padding-left:17px;min-width:0}
+.task-none{font-size:12px}
 .chip-amber{color:var(--amber);background:var(--amber-bg)}
 .empty,.panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:28px 16px;text-align:center}
 .empty-title{font-weight:650;color:var(--openidea-fg-strong,var(--openidea-fg,#1f2328))}
@@ -1134,20 +1139,22 @@ fn tasks_html(stdout: &str) -> String {
     }
     let mut s = String::from("<div class=\"list\">");
     for (task, deps) in &tasks {
-        s.push_str("<div class=\"row card task-row\"><span class=\"dot dot-amber\"></span><span class=\"name mono\">");
+        // 两行卡片布局：第一行琥珀圆点 + 任务名（占满宽度、可优雅断行），
+        // 第二行依赖 chips 左对齐、可换行、单个 chip 内部可折行。
+        s.push_str("<div class=\"card task-row\"><div class=\"task-head\"><span class=\"dot dot-amber\"></span><span class=\"name mono task-name\">");
         s.push_str(&escape_html(task));
-        s.push_str("</span>");
+        s.push_str("</span></div>");
         if deps.is_empty() {
-            s.push_str("<span class=\"muted\">no dependencies</span>");
+            s.push_str("<div class=\"task-deps\"><span class=\"muted task-none\">no dependencies</span></div>");
         } else {
-            s.push_str("<span class=\"chips\">");
+            s.push_str("<div class=\"task-deps\">");
             for dep in deps {
                 s.push_str(&format!(
                     "<span class=\"chip chip-amber mono\">{}</span>",
                     escape_html(dep)
                 ));
             }
-            s.push_str("</span>");
+            s.push_str("</div>");
         }
         s.push_str("</div>");
     }
@@ -1674,6 +1681,25 @@ settings@jvm:
         assert!(html.contains(":ktinit:compileJvm"));
         assert!(html.contains("no dependencies"));
         assert!(html.contains("dot-amber"));
+        // 两行卡片布局：task-head（圆点+任务名）与左对齐可换行的
+        // task-deps；chips 不再右浮（防回归：无 margin-left:auto）。
+        assert!(html.contains("class=\"card task-row\""));
+        assert!(html.contains("task-head"));
+        assert!(html.contains("name mono task-name"));
+        assert!(html.contains("task-deps"));
+        assert!(html.contains(".task-deps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;justify-content:flex-start"));
+        assert!(!html.contains(".chips{display:flex;flex-wrap:wrap;gap:5px;margin-left:auto"));
+        // 长内容不溢出：任务名与单个 chip 允许内部折行。
+        assert!(html.contains("overflow-wrap:anywhere"));
+        // 超长任务名/依赖 chip 仍被完整渲染。
+        let long_name = format!(":{}:{}", "a".repeat(120), "b".repeat(120));
+        let long_dep = format!("provideJdk{}-auto-distributions-any", "x".repeat(160));
+        let stdout = format!("task {long_name} -> {long_dep}\n");
+        let html = render_html(ShowCommand::Tasks, &snapshot(ShowCommand::Tasks, &stdout));
+        assert!(html.contains(&long_name));
+        assert!(html.contains(&long_dep));
+        assert!(html.contains("task-name"));
+        assert!(html.contains("chip chip-amber mono"));
     }
 
     #[test]
