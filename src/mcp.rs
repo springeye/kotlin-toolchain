@@ -1983,6 +1983,118 @@ mod tests {
         );
     }
 
+    /// Minimal HttpClient serving one stable version per module; everything
+    /// unknown answers 9.9.9.
+    struct StaticVersionsClient;
+
+    impl crate::klibs::HttpClient for StaticVersionsClient {
+        fn request(
+            &self,
+            _method: &str,
+            url: &str,
+            _body: Option<&str>,
+        ) -> crate::outdated::KResult<crate::klibs::RawResponse> {
+            let path = url.strip_prefix(crate::klibs::API_BASE).unwrap_or(url);
+            let rest = path.strip_prefix("/package/").unwrap_or(path);
+            let rest = rest.strip_suffix("/versions").unwrap_or(rest);
+            let latest = match rest {
+                "g/only-a" => "2.0.0",
+                "g/only-b" => "3.0.0",
+                _ => "9.9.9",
+            };
+            let body = format!(
+                r#"[{{"id":1,"groupId":"g","artifactId":"a","version":"{latest}","releasedAtMillis":1,"targetGroups":{{"JVM":["17"]}}}}]"#
+            );
+            Ok(crate::klibs::RawResponse {
+                status: 200,
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    /// Registry #1202 regression (review of registry PR #1202): both
+    /// projects go through the real `check_files` scan/write path; after
+    /// project B's first successful scan the MCP `outdated` tool in B reports
+    /// only B's referenced modules, and A still reports only its own.
+    #[test]
+    fn outdated_mcp_returns_only_second_projects_scanned_dependencies() {
+        let mock = mock_project("/p/a");
+        // A previously checked module sits in the global cache: it is a
+        // relevant cache hit for both projects' scans.
+        let now: u64 = 1_700_000_000_000;
+        let mut warm = crate::outdated::UpdateCache::new();
+        warm.insert(
+            "g:hit".into(),
+            crate::outdated::UpdateInfo {
+                latest_stable: Some("5.0.0".into()),
+                released_at_millis: None,
+                checked_at_ms: now,
+            },
+        );
+        crate::outdated::save_cache(&warm);
+
+        let read = |_p: &str| None;
+        let client = StaticVersionsClient;
+        let files_a = vec![(
+            "/p/a/app/module.yaml".to_string(),
+            "dependencies:\n  - g:only-a:1.0.0\n  - g:hit:1.0.0\n".to_string(),
+        )];
+        let summary_a =
+            crate::outdated::check_files(&files_a, &client, false, true, now, &read, Some("/p/a"));
+        assert!(summary_a.files_scanned > 0);
+        let bucket_a = crate::outdated::load_project_cache("/p/a").expect("bucket A saved");
+        assert!(bucket_a.contains_key("g:only-a"), "{bucket_a:?}");
+        assert!(bucket_a.contains_key("g:hit"), "{bucket_a:?}");
+
+        // Project B scans second: first successful scan of B.
+        mock.set_project_root(Some("/p/b"));
+        let files_b = vec![(
+            "/p/b/app/module.yaml".to_string(),
+            "dependencies:\n  - g:only-b:1.0.0\n  - g:hit:1.0.0\n".to_string(),
+        )];
+        let summary_b =
+            crate::outdated::check_files(&files_b, &client, false, true, now, &read, Some("/p/b"));
+        assert!(summary_b.files_scanned > 0);
+
+        // The MCP tool in B reports only B's modules.
+        let out_b = call(&mock, "outdated", "{}").unwrap();
+        assert!(out_b.contains("g:only-b"), "{out_b}");
+        assert!(
+            out_b.contains("g:hit"),
+            "relevant cache hit reported: {out_b}"
+        );
+        assert!(
+            !out_b.contains("g:only-a"),
+            "A's module must not leak into B's output: {out_b}"
+        );
+        assert!(
+            !out_b.contains("2.0.0"),
+            "A's fetched version must not appear in B: {out_b}"
+        );
+
+        // Switching back, A still reports only its own modules.
+        mock.set_project_root(Some("/p/a"));
+        let out_a = call(&mock, "outdated", "{}").unwrap();
+        assert!(out_a.contains("g:only-a"), "{out_a}");
+        assert!(!out_a.contains("g:only-b"), "{out_a}");
+
+        // Storage holds exactly one bucket per project, each with its own
+        // referenced modules only.
+        let raw = openidea_plugin::host::storage::get(crate::outdated::PER_PROJECT_CACHE_KEY)
+            .ok()
+            .flatten()
+            .expect("per-project key present");
+        let map: crate::outdated::ProjectCacheMap = serde_json::from_str(&raw).unwrap();
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert!(!map["/p/a"].contains_key("g:only-b"));
+        assert!(!map["/p/b"].contains_key("g:only-a"));
+        assert!(map["/p/b"].contains_key("g:only-b") && map["/p/b"].contains_key("g:hit"));
+        assert!(
+            mock.requests().is_empty(),
+            "the fake client makes no host request"
+        );
+    }
+
     #[test]
     fn diagnostics_reports_offline_problems_or_a_clean_result() {
         // A clean single-module project reports nothing.

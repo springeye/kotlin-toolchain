@@ -104,7 +104,7 @@
 - `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名（无选项、无参数）；`task` 工具接受的任务名就来自这份列表。
 - `checks`（只读）——运行 `kotlin show checks` 列出工程（或传入 `module` 时的单个模块）可用的检查；只报告有哪些检查，绝不执行任何检查。
 - `commands`（只读）——运行 `kotlin show commands` 列出工程（或单个模块）定义的自定义命令；只列出定义，绝不执行任何命令。
-- `outdated`（只读）——按当前项目从插件本地存储读取最近一次过期依赖检查的保存结果（结果按项目分开保存，一个项目看不到另一个项目的结果）；不联网，当前项目还没有保存结果时提示先运行 IDE 命令 **Kotlin Toolchain: Check Outdated Dependencies**。
+- `outdated`（只读）——按当前项目从插件本地存储读取最近一次过期依赖检查的保存结果（每个项目只保存它自己引用的库的结果，一个项目看不到另一个项目的结果）；不联网，当前项目还没有保存结果时提示先运行 IDE 命令 **Kotlin Toolchain: Check Outdated Dependencies**。
 - `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套离线规则），按文件、行号、严重级别列出问题；不运行 CLI、不联网。
 - `build`——运行 `kotlin build`（整个工程，或传入 `module` 只构建该模块），等它结束后返回退出码以及 stdout、stderr 的最后 50 行。
 - `test`——同上，对应 `kotlin test`。
