@@ -6,7 +6,7 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The Chinese version of this file lives in
 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
-## [Unreleased]
+## [0.1.15] - 2026-12-29
 
 ### Fixed
 
