@@ -920,15 +920,17 @@ fn format_versions(current: &str, latest: Result<String, String>) -> String {
 
 // -------------------------------------------------------------- outdated ----
 
-/// Reports the saved outdated-dependency check results from plugin storage
-/// (`outdated::load_cache`). Read-only by design: no network request, no
-/// storage write; an empty cache points at the IDE command instead of
-/// silently returning nothing.
+/// Reports the saved outdated-dependency check results for the *calling
+/// project* only (from the per-project buckets in plugin storage). Read-only
+/// by design: no network request, no storage write; a project that has never
+/// been checked points at the IDE command instead of silently returning
+/// nothing.
 fn outdated(ctx: &Invocation) -> Result<String, Error> {
     // Needs an open project window like every other tool, but reads only the
     // plugin's saved check results (never the network, never the CLI).
-    project_for(ctx, "outdated")?;
-    let cache = crate::outdated::load_cache();
+    let project = project_for(ctx, "outdated")?;
+    let root = root_of(&project, "outdated")?;
+    let cache = crate::outdated::load_project_cache(&root).unwrap_or_default();
     Ok(format_outdated_cache(&cache))
 }
 
@@ -1927,8 +1929,20 @@ mod tests {
         );
         assert!(out.contains("Check Outdated Dependencies"), "{out}");
 
+        // A global-cache entry alone (lookup channel) does NOT leak into the
+        // per-project MCP channel.
         let payload = r#"{"org.example:tool": {"latest_stable": "2.5.0", "released_at_millis": null, "checked_at_ms": 1798436000000}}"#;
         openidea_plugin::host::storage::set(crate::outdated::CACHE_KEY, payload).unwrap();
+        let out = call(&mock, "outdated", "{}").unwrap();
+        assert!(
+            out.contains("No saved outdated-dependency check results yet"),
+            "global-key entries must not surface for /proj: {out}"
+        );
+
+        // A per-project bucket for /proj is what the tool reports.
+        let buckets = format!(r#"{{"/proj": {payload}}}"#);
+        openidea_plugin::host::storage::set(crate::outdated::PER_PROJECT_CACHE_KEY, &buckets)
+            .unwrap();
         let before = mock.storage();
         let out = call(&mock, "outdated", "{}").unwrap();
         assert!(out.contains("org.example:tool"), "{out}");
@@ -1941,6 +1955,32 @@ mod tests {
         );
         assert!(mock.tasks().is_empty(), "the cache read needs no task");
         assert_eq!(mock.storage(), before, "the cache read writes nothing");
+    }
+
+    /// Registry #1187 (review 6530879193): project A's saved results must not
+    /// appear in project B's outdated tool output.
+    #[test]
+    fn outdated_scopes_results_to_the_calling_project() {
+        let mock = mock_project("/p/a");
+        let entry = r#"{"latest_stable": "3.0.0", "released_at_millis": null, "checked_at_ms": 1798436000000}"#;
+        let buckets = format!(r#"{{"/p/a": {{"g:only-in-a": {entry}}}}}"#);
+        openidea_plugin::host::storage::set(crate::outdated::PER_PROJECT_CACHE_KEY, &buckets)
+            .unwrap();
+
+        let out = call(&mock, "outdated", "{}").unwrap();
+        assert!(out.contains("g:only-in-a"), "{out}");
+
+        // Same storage environment, same mock, now acting as project B.
+        mock.set_project_root(Some("/p/b"));
+        let out = call(&mock, "outdated", "{}").unwrap();
+        assert!(
+            !out.contains("g:only-in-a"),
+            "project B must not see project A's results: {out}"
+        );
+        assert!(
+            out.contains("No saved outdated-dependency check results yet"),
+            "project B gets the empty state: {out}"
+        );
     }
 
     #[test]

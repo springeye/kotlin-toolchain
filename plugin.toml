@@ -197,7 +197,7 @@ destructive = false
 [[contributes.mcpTools]]
 
 name = "outdated"
-description = "Report the saved results of the latest outdated-dependency check (each library coordinate and its newest stable release) from local plugin storage. Read-only; takes no arguments, never accesses the network and never refreshes the results; when nothing has been checked yet it tells you to run the IDE command palette command \"Kotlin Toolchain: Check Outdated Dependencies\" first."
+description = "Report the saved results of the latest outdated-dependency check (each library coordinate and its newest stable release) for the current project, from local plugin storage; results are saved per project, so one project never sees another project's results. Read-only; takes no arguments, never accesses the network and never refreshes the results; when the current project has not been checked yet it tells you to run the IDE command palette command \"Kotlin Toolchain: Check Outdated Dependencies\" first."
 inputSchema = "mcp/outdated.schema.json"
 readOnly = true
 destructive = false
