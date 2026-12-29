@@ -64,6 +64,23 @@ const STATUS_NEUTRAL_TOOLTIP: &str =
 
 /// Storage key of the `group:artifact -> UpdateInfo` JSON map.
 pub const CACHE_KEY: &str = "kotlin-toolchain/outdated-cache";
+/// Per-project buckets of saved check results, keyed by normalized project
+/// root. The MCP `outdated` tool reads only this key so one project's results
+/// never surface in another project's session; the global key above keeps
+/// serving the inlay/hover/code-action lookup channel.
+pub const PER_PROJECT_CACHE_KEY: &str = "kotlin-toolchain/outdated-cache-per-project";
+/// `normalized project root -> UpdateCache`
+pub type ProjectCacheMap = BTreeMap<String, UpdateCache>;
+
+/// Normalizes a project root for use as a per-project cache key: backslashes
+/// become forward slashes and trailing slashes are dropped.
+pub fn normalize_root(root: &str) -> String {
+    let mut s = root.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
 /// Cache lifetime: 24 hours.
 pub const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -292,6 +309,73 @@ pub fn save_cache(cache: &UpdateCache) -> bool {
         },
         Err(e) => {
             eprintln!("[kc-outdated] save_cache serialize failed entries={entries}: {e}");
+            false
+        }
+    }
+}
+
+/// Reads the per-project bucket for `root`, if any. Returns `None` when the
+/// project has never been scanned (or storage denied / malformed JSON).
+pub fn load_project_cache(root: &str) -> Option<UpdateCache> {
+    let key = normalize_root(root);
+    match host::storage::get(PER_PROJECT_CACHE_KEY) {
+        Ok(Some(json)) => match serde_json::from_str::<ProjectCacheMap>(&json) {
+            Ok(map) => map.get(&key).cloned(),
+            Err(e) => {
+                eprintln!(
+                    "[kc-outdated] load_project_cache parse failed ({} bytes): {e}",
+                    json.len()
+                );
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[kc-outdated] load_project_cache storage get failed: {e}");
+            None
+        }
+    }
+}
+
+/// Persists the per-project bucket for `root` (whole-map read-modify-write).
+/// Best effort like `save_cache`: failures stay silent to the UI but logged.
+pub fn save_project_cache(root: &str, cache: &UpdateCache) -> bool {
+    let key = normalize_root(root);
+    let mut map: ProjectCacheMap = match host::storage::get(PER_PROJECT_CACHE_KEY) {
+        Ok(Some(json)) => match serde_json::from_str(&json) {
+            Ok(map) => map,
+            Err(e) => {
+                eprintln!(
+                    "[kc-outdated] save_project_cache parse failed ({} bytes): {e}",
+                    json.len()
+                );
+                ProjectCacheMap::new()
+            }
+        },
+        Ok(None) => ProjectCacheMap::new(),
+        Err(e) => {
+            eprintln!("[kc-outdated] save_project_cache storage get failed: {e}");
+            return false;
+        }
+    };
+    map.insert(key, cache.clone());
+    let entries = map.len();
+    match serde_json::to_string(&map) {
+        Ok(json) => match host::storage::set(PER_PROJECT_CACHE_KEY, &json) {
+            Ok(()) => {
+                eprintln!(
+                    "[kc-outdated] save_project_cache ok projects={entries} bytes={}",
+                    json.len()
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("[kc-outdated] save_project_cache failed projects={entries}: {e}");
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("[kc-outdated] save_project_cache serialize failed: {e}");
             false
         }
     }
@@ -1344,6 +1428,7 @@ pub fn check_files(
     cancellable: bool,
     now_ms: u64,
     read: &dyn Fn(&str) -> Option<String>,
+    project_root: Option<&str>,
 ) -> ScanSummary {
     let mut cache = load_cache();
     let mut per_file: Vec<(String, Vec<VersionRef>)> = Vec::new();
@@ -1388,6 +1473,14 @@ pub fn check_files(
         modules_updated = fetch_modules(&mut cache, &modules, client, now_ms, Some(&task));
         if modules_updated > 0 {
             cache_saved = save_cache(&cache);
+            // Per-project bucket for the MCP channel; only when new network
+            // results were actually saved, mirroring the global key.
+            #[allow(clippy::collapsible_if)] // matches the surrounding guard style
+            if cache_saved {
+                if let Some(root) = project_root {
+                    save_project_cache(root, &cache);
+                }
+            }
         }
     }
     let mut outdated = 0usize;
@@ -1443,7 +1536,16 @@ pub fn auto_check_file(project: &Project, path: &str, notify_state: &mut NotifyS
     let client = klibs::NetClient {
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
-    let summary = check_files(&files, &client, false, false, unix_ms().unwrap_or(0), &read);
+    let project_root = project.root().ok().map(|r| normalize_root(&r));
+    let summary = check_files(
+        &files,
+        &client,
+        false,
+        false,
+        unix_ms().unwrap_or(0),
+        &read,
+        project_root.as_deref(),
+    );
     if notify_state.should_notify_auto(&summary.outdated_items) {
         let body = format_outdated_notification(summary.outdated, &summary.outdated_items);
         eprintln!(
@@ -1555,7 +1657,16 @@ pub fn check_updates_command(
         timeout_ms: REQUEST_TIMEOUT_MS,
     };
     let read = |p: &str| project.read_file(p).ok();
-    let summary = check_files(&files, &client, true, true, unix_ms().unwrap_or(0), &read);
+    let project_root = project.root().ok().map(|r| normalize_root(&r));
+    let summary = check_files(
+        &files,
+        &client,
+        true,
+        true,
+        unix_ms().unwrap_or(0),
+        &read,
+        project_root.as_deref(),
+    );
     if update_status {
         publish_status(summary.outdated);
     }
@@ -3462,6 +3573,77 @@ mod tests {
         );
         assert!(save_cache(&cache));
         assert_eq!(load_cache(), cache);
+    }
+
+    /// A scan with a project root also fills that project's per-project
+    /// bucket; the lookup channel (global key) keeps its entries.
+    #[test]
+    fn check_files_writes_the_per_project_bucket() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n";
+        let files = vec![("/proj/app/module.yaml".to_string(), text.to_string())];
+        let mut client = FakeClient::new();
+        client.versions(
+            "g",
+            "a",
+            versions_json(&[("1.5.0", Some(2)), ("1.0.0", Some(1))]),
+        );
+        let read = |_p: &str| None;
+        let summary = check_files(
+            &files,
+            &client,
+            true,
+            true,
+            1700000000000,
+            &read,
+            Some("/proj"),
+        );
+        assert_eq!(summary.outdated, 1);
+
+        let bucket = load_project_cache("/proj").expect("bucket saved for /proj");
+        assert_eq!(
+            bucket.get("g:a").and_then(|e| e.latest_stable.as_deref()),
+            Some("1.5.0")
+        );
+        // Root normalization: same project, different spelling.
+        assert_eq!(load_project_cache("/proj/"), Some(bucket.clone()));
+        assert_eq!(load_project_cache("\\proj\\"), Some(bucket));
+        assert!(
+            load_project_cache("/other").is_none(),
+            "other projects have no bucket"
+        );
+        // Lookup channel unchanged.
+        assert!(load_cache().contains_key("g:a"));
+    }
+
+    /// Without a project root (unit-test / edge channel) the per-project key
+    /// stays untouched.
+    #[test]
+    fn check_files_without_project_root_writes_no_bucket() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let text = "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n";
+        let files = vec![("/proj/app/module.yaml".to_string(), text.to_string())];
+        let mut client = FakeClient::new();
+        client.versions(
+            "g",
+            "a",
+            versions_json(&[("1.5.0", Some(2)), ("1.0.0", Some(1))]),
+        );
+        let read = |_p: &str| None;
+        let summary = check_files(&files, &client, true, true, 1700000000000, &read, None);
+        assert_eq!(summary.outdated, 1);
+        assert!(
+            load_cache().contains_key("g:a"),
+            "global lookup cache still saved"
+        );
+        let _ = openidea_plugin::host::storage::get(PER_PROJECT_CACHE_KEY);
+        assert!(
+            openidea_plugin::host::storage::get(PER_PROJECT_CACHE_KEY)
+                .ok()
+                .flatten()
+                .is_none(),
+            "no per-project bucket written"
+        );
     }
 
     /// H1 guard: the cache write and read path also works while a

@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Fixed
+
+- **Outdated MCP tool now per-project** — the `outdated` MCP tool no longer shows another project's saved check results; each project gets its own results and an empty state before its first check.
+
 ## [0.1.14] - 2026-12-28
 
 ### Added
