@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-29
+
 ### Fixed
 
 - **Outdated MCP tool no longer leaks other projects' libraries** — each project's saved outdated results now contain only the libraries that project references, even after scanning another project first.
