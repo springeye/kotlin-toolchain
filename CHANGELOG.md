@@ -6,6 +6,12 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The Chinese version of this file lives in
 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Outdated MCP tool no longer leaks other projects' libraries** — each project's saved outdated results now contain only the libraries that project references, even after scanning another project first.
+
 ## [0.1.15] - 2026-12-29
 
 ### Fixed

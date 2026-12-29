@@ -65,9 +65,11 @@ const STATUS_NEUTRAL_TOOLTIP: &str =
 /// Storage key of the `group:artifact -> UpdateInfo` JSON map.
 pub const CACHE_KEY: &str = "kotlin-toolchain/outdated-cache";
 /// Per-project buckets of saved check results, keyed by normalized project
-/// root. The MCP `outdated` tool reads only this key so one project's results
-/// never surface in another project's session; the global key above keeps
-/// serving the inlay/hover/code-action lookup channel.
+/// root. Each bucket holds a snapshot of the modules the project itself
+/// references (including relevant cache hits), so the MCP `outdated` tool
+/// reads only this key and one project's results never surface in another
+/// project's session; the global key above keeps serving the
+/// inlay/hover/code-action lookup channel.
 pub const PER_PROJECT_CACHE_KEY: &str = "kotlin-toolchain/outdated-cache-per-project";
 /// `normalized project root -> UpdateCache`
 pub type ProjectCacheMap = BTreeMap<String, UpdateCache>;
@@ -337,8 +339,10 @@ pub fn load_project_cache(root: &str) -> Option<UpdateCache> {
     }
 }
 
-/// Persists the per-project bucket for `root` (whole-map read-modify-write).
-/// Best effort like `save_cache`: failures stay silent to the UI but logged.
+/// Persists the per-project bucket for `root` (whole-map read-modify-write):
+/// `cache` must be the snapshot of the modules the project itself references
+/// (see [`project_snapshot`]), never the global cache. Best effort like
+/// `save_cache`: failures stay silent to the UI but logged.
 pub fn save_project_cache(root: &str, cache: &UpdateCache) -> bool {
     let key = normalize_root(root);
     let mut map: ProjectCacheMap = match host::storage::get(PER_PROJECT_CACHE_KEY) {
@@ -1417,10 +1421,31 @@ pub fn fetch_modules(
 
 // --------------------------------------------------------------- scanning ---
 
+/// Builds the per-project snapshot for one scan: only the distinct modules
+/// referenced by the scanned files (`all_refs` entries with a resolved
+/// `module`) that exist in the merged `cache` — fresh hits, stale hits and
+/// entries fetched during this scan alike. Unreferenced global entries
+/// (e.g. another project's libraries) never enter the snapshot.
+pub fn project_snapshot(all_refs: &[VersionRef], cache: &UpdateCache) -> UpdateCache {
+    let mut snapshot = UpdateCache::new();
+    for r in all_refs {
+        let Some(module) = r.module.as_deref() else {
+            continue;
+        };
+        if let Some(info) = cache.get(module) {
+            snapshot.insert(module.to_string(), info.clone());
+        }
+    }
+    snapshot
+}
+
 /// Scans `files` with the given texts, refreshing stale (or, with `force`,
 /// all) module versions through `client`, and returns the outdated count.
 /// Starts a cancellable or background non-cancellable task only when at
-/// least one module needs a network lookup.
+/// least one module needs a network lookup. With a `project_root`, saves a
+/// per-project snapshot of exactly the referenced modules (including cache
+/// hits) whenever at least one config file was scanned — even when every
+/// module was a fresh cache hit and nothing was fetched.
 pub fn check_files(
     files: &[(String, String)],
     client: &dyn HttpClient,
@@ -1473,15 +1498,18 @@ pub fn check_files(
         modules_updated = fetch_modules(&mut cache, &modules, client, now_ms, Some(&task));
         if modules_updated > 0 {
             cache_saved = save_cache(&cache);
-            // Per-project bucket for the MCP channel; only when new network
-            // results were actually saved, mirroring the global key.
-            #[allow(clippy::collapsible_if)] // matches the surrounding guard style
-            if cache_saved {
-                if let Some(root) = project_root {
-                    save_project_cache(root, &cache);
-                }
-            }
         }
+    }
+    // Per-project bucket for the MCP channel: whenever this scan covered at
+    // least one config file, save the snapshot of the referenced modules
+    // (new fetches and cache hits alike). Even a cache-hit-only scan or an
+    // empty-refs scan rewrites the bucket, replacing any stale bucket left
+    // by older plugin versions. The global cache above keeps its own rules.
+    if files_scanned > 0
+        && let Some(root) = project_root
+    {
+        let snapshot = project_snapshot(&all_refs, &cache);
+        save_project_cache(root, &snapshot);
     }
     let mut outdated = 0usize;
     let mut outdated_items: Vec<(String, String)> = Vec::new();
@@ -3644,6 +3672,167 @@ mod tests {
                 .is_none(),
             "no per-project bucket written"
         );
+    }
+
+    /// Snapshot builder keeps only the referenced modules present in the
+    /// cache: fresh and stale hits alike; unrelated global entries drop out.
+    #[test]
+    fn project_snapshot_only_keeps_referenced_modules() {
+        let refs = module_refs("dependencies:\n  - g:b:1.0.0\n  - g:missing:1.0.0\n");
+        let mut cache = UpdateCache::new();
+        cache.insert("g:a".into(), info(Some("2.0.0"), 100));
+        cache.insert("g:b".into(), info(Some("3.0.0"), 100));
+        let snapshot = project_snapshot(&refs, &cache);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot.get("g:b").and_then(|e| e.latest_stable.as_deref()),
+            Some("3.0.0")
+        );
+        assert!(!snapshot.contains_key("g:a"), "unreferenced entry dropped");
+        assert!(
+            !snapshot.contains_key("g:missing"),
+            "no cache entry, no slot"
+        );
+
+        // A stale (past-TTL) cached hit stays in the snapshot: it is a real
+        // answer for a referenced module.
+        let mut stale = fresh_cache_with("g:b", "3.0.0");
+        stale.insert("g:a".into(), info(Some("9.0.0"), 100));
+        let stale_refs = module_refs("dependencies:\n  - g:b:1.0.0\n");
+        let now = unix_ms().unwrap_or(0) + CACHE_TTL_MS + 1;
+        assert!(!cache_is_fresh(&stale["g:b"], now));
+        assert_eq!(project_snapshot(&stale_refs, &stale).len(), 1);
+
+        // Refs with no resolved module contribute nothing.
+        let unresolved = vec![VersionRef {
+            label: "unused".into(),
+            module: None,
+            current: "1.0.0".into(),
+            line: 0,
+            version_start: 0,
+            version_end: 5,
+            hint_col: 7,
+            catalog: None,
+        }];
+        assert!(project_snapshot(&unresolved, &stale).is_empty());
+    }
+
+    /// Registry #1202: project B's first successful scan must not copy
+    /// project A's entries into B's bucket — the bucket holds exactly the
+    /// modules B's scanned files reference, fetched or cache-hit.
+    #[test]
+    fn check_files_writes_project_snapshot_from_its_own_references() {
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let module_a = "product: jvm/app\ndependencies:\n  - g:only-a:1.0.0\n  - g:hit:1.0.0\n";
+        let module_b = "product: jvm/app\ndependencies:\n  - g:only-b:1.0.0\n  - g:hit:1.0.0\n";
+        let mut client = FakeClient::new();
+        client.versions(
+            "g",
+            "only-a",
+            versions_json(&[("2.0.0", Some(2)), ("1.0.0", Some(1))]),
+        );
+        client.versions(
+            "g",
+            "only-b",
+            versions_json(&[("3.0.0", Some(3)), ("1.0.0", Some(1))]),
+        );
+        // g:hit was already checked earlier (fresh cache entry, no fetch).
+        let mut warm = fresh_cache_with("g:hit", "5.0.0");
+        warm.insert("g:stale-a".into(), info(Some("9.0.0"), 100));
+        warm.insert("g:old-a".into(), info(Some("8.0.0"), 100));
+        save_cache(&warm);
+
+        let read = |_p: &str| None;
+        // Project A scans first.
+        let files_a = vec![("/p/a/module.yaml".to_string(), module_a.to_string())];
+        let summary_a = check_files(
+            &files_a,
+            &client,
+            false,
+            true,
+            unix_ms().unwrap_or(0),
+            &read,
+            Some("/p/a"),
+        );
+        assert_eq!(summary_a.outdated, 2);
+        let bucket_a = load_project_cache("/p/a").expect("bucket A saved");
+        assert_eq!(
+            bucket_a
+                .get("g:only-a")
+                .and_then(|e| e.latest_stable.as_deref()),
+            Some("2.0.0")
+        );
+        assert!(
+            bucket_a.contains_key("g:hit"),
+            "relevant cache hit included"
+        );
+        assert!(!bucket_a.contains_key("g:stale-a"));
+        assert!(!bucket_a.contains_key("g:old-a"));
+
+        // Project B scans second; the global cache now also holds g:only-a.
+        let files_b = vec![("/p/b/module.yaml".to_string(), module_b.to_string())];
+        let summary_b = check_files(
+            &files_b,
+            &client,
+            false,
+            true,
+            unix_ms().unwrap_or(0),
+            &read,
+            Some("/p/b"),
+        );
+        assert_eq!(summary_b.outdated, 2);
+        let bucket_b = load_project_cache("/p/b").expect("bucket B saved");
+        assert!(
+            !bucket_b.contains_key("g:only-a"),
+            "A's freshly fetched module must not leak into B: {bucket_b:?}"
+        );
+        assert!(
+            !bucket_b.contains_key("g:stale-a") && !bucket_b.contains_key("g:old-a"),
+            "no other global entry leaks into B: {bucket_b:?}"
+        );
+        assert_eq!(
+            bucket_b
+                .get("g:only-b")
+                .and_then(|e| e.latest_stable.as_deref()),
+            Some("3.0.0")
+        );
+        assert!(bucket_b.contains_key("g:hit"));
+        // Bucket A keeps exactly A's references.
+        let bucket_a = load_project_cache("/p/a").expect("bucket A intact");
+        assert!(!bucket_a.contains_key("g:only-b"));
+        // Global lookup channel unchanged (serves both projects).
+        let global = load_cache();
+        assert!(global.contains_key("g:only-a") && global.contains_key("g:only-b"));
+    }
+
+    /// A cache-hit-only scan (no network, nothing fetched) still writes the
+    /// project snapshot, so the MCP bucket reflects the current references.
+    #[test]
+    fn check_files_cache_hit_only_scan_writes_the_project_bucket() {
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        save_cache(&fresh_cache_with("g:hit", "5.0.0"));
+        let files = vec![(
+            "/p/b/module.yaml".to_string(),
+            "dependencies:\n  - g:hit:1.0.0\n".to_string(),
+        )];
+        let read = |_p: &str| None;
+        let summary = check_files(
+            &files,
+            &FakeClient::new(),
+            false,
+            true,
+            unix_ms().unwrap_or(0),
+            &read,
+            Some("/p/b"),
+        );
+        assert_eq!(summary.modules_updated, 0, "everything was a cache hit");
+        let bucket = load_project_cache("/p/b").expect("bucket saved without fetches");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(
+            bucket.get("g:hit").and_then(|e| e.latest_stable.as_deref()),
+            Some("5.0.0")
+        );
+        assert!(mock.tasks().is_empty(), "no fetch, no task");
     }
 
     /// H1 guard: the cache write and read path also works while a

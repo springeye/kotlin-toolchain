@@ -35,7 +35,7 @@ Kotlin Toolchain 工程。它们在服务器的工具列表里显示为
 - `tasks`（只读）——运行 `kotlin show tasks` 列出工程任务图的任务名，用于挑选 `task` 工具接受的任务名。
 - `checks`（只读）——运行 `kotlin show checks` 列出工程（或传入 `module` 时的单个模块）可用的检查；只报告有哪些检查，绝不执行任何检查。
 - `commands`（只读）——运行 `kotlin show commands` 列出工程（或单个模块）定义的自定义命令；只列出定义，绝不执行任何命令。
-- `outdated`（只读）——按当前项目从插件本地存储读取最近一次过期依赖检查的保存结果（每个依赖及其最新稳定版；结果按项目分开保存，一个项目看不到另一个项目的结果）。它不会联网；当前项目还没有保存结果时会提示先在 IDE 里运行 **Kotlin Toolchain: Check Outdated Dependencies**。
+- `outdated`（只读）——按当前项目从插件本地存储读取最近一次过期依赖检查的保存结果（每个依赖及其最新稳定版；每个项目只保存它自己引用的库的结果，一个项目看不到另一个项目的结果）。它不会联网；当前项目还没有保存结果时会提示先在 IDE 里运行 **Kotlin Toolchain: Check Outdated Dependencies**。
 - `diagnostics`（只读）——离线校验 `project.yaml` 和所有 `module.yaml`（与编辑器诊断同一套规则），按文件、行号、严重级别列出问题；不运行 CLI。
 - `build`——对整个工程或指定模块运行 `kotlin build`，返回退出码和最后 50 行输出。
 - `test`——对整个工程或指定模块运行 `kotlin test`，返回退出码和最后 50 行输出。
