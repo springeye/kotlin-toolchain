@@ -71,6 +71,19 @@ OpenIDEA plugin for the Kotlin Toolchain (Rust→wasm, SDK: openidea-plugin). Go
 
 ## MCP Tool Development
 
+- Registry review history for project-scoped data: #1187 (v0.1.14, results
+  keyed per project) and #1202 (v0.1.15, the per-project `outdated` bucket
+  copied the global cache and leaked project A's entries into project B
+  after B's first successful scan).
+- Project-scoped MCP data must be built from the calling project's own
+  references (including relevant cache hits), never by copying a shared or
+  global cache wholesale into a per-project view. Regression tests must
+  exercise the real scan/write/read path across two projects, not just a
+  preloaded bucket read.
+- Every MCP-related review finding or pitfall (including the ones above)
+  must be recorded in this section so future MCP features do not repeat the
+  same mistake (maintainer request, 2026-12-29).
+
 - Registry reviews are static and adversarial: the registry maintainer audits
   each `[[contributes.mcpTools]]` declaration against actual CLI behavior
   (#1128 rejected `task` because publish tasks could be selected; #1145
