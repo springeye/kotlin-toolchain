@@ -3,7 +3,7 @@
 本文件是 [CHANGELOG.md](CHANGELOG.md) 的中文主版。格式沿用
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [未发布]
+## [0.1.15] - 2026-12-29
 
 ### 修复
 
