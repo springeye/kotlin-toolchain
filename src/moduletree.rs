@@ -52,25 +52,6 @@ const EXPANDED_KEY_PREFIX: &str = "kotlin-toolchain/modules-view-expanded/";
 /// 旧版全局单键（迁移源）：首个按新键读取的 root 继承其内容后删除。
 const LEGACY_EXPANDED_KEY: &str = "kotlin-toolchain/modules-view-expanded";
 
-/// 最近一次进入渲染/消息处理的工程根：`lib.rs` 的旧 `Expand`/`Collapse`
-/// 事件通道调 [`set_expanded`] 时不带 root，用它兜底定位分键。仅旧通道
-/// 兼容用；新代码一律走带 root 的 [`expanded_keys_for`] / [`set_expanded_for`]。
-static LAST_ROOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn note_last_root(root: &str) {
-    if let Ok(mut slot) = LAST_ROOT.lock() {
-        *slot = Some(String::from(root));
-    }
-}
-
-fn last_root() -> String {
-    LAST_ROOT
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .unwrap_or_default()
-}
-
 /// storage 键按 root 归一（与 showview 同语义：反斜杠归一、去尾分隔符）。
 fn root_key(root: &str) -> String {
     root.replace('\\', "/").trim_end_matches('/').to_owned()
@@ -117,12 +98,6 @@ pub fn set_expanded_for(root: &str, key: &str, expanded: bool) {
     if let Ok(json) = serde_json::to_string(&list) {
         let _ = host::storage::set(&storage_key, &json);
     }
-}
-
-/// 兼容入口：`lib.rs` 旧 `Expand`/`Collapse` 通道不带 root，落到
-/// [`last_root`] 记录的工程根（render/handle_message 入口都会刷新记录）。
-pub fn set_expanded(key: &str, expanded: bool) {
-    set_expanded_for(&last_root(), key, expanded);
 }
 
 /// 一个依赖引用子节点：`$libs.<key>`/`$catalog.<key>` 原样引用 + 解析出的
@@ -404,16 +379,10 @@ fn resolve_module_deps(
 /// 视图渲染（宿主拉取式）：读 project 模型 + storage 展开态，输出 HTML 页面。
 /// 没有打开工程时返回带快捷动作按钮的空态页（不再是纯文本 `View::message`）。
 pub fn render_view(ctx: &Invocation) -> View {
-    note_last_root(
-        &ctx.project()
-            .and_then(|p| p.root().ok())
-            .unwrap_or_default(),
-    );
     let Some(project) = ctx.project() else {
         return View::new(Body::Html(no_project_page(&host::locale())));
     };
     let root = project.root().ok().unwrap_or_default();
-    note_last_root(&root);
     let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
     let model = model::read_project(&root, &read);
     let expanded = expanded_keys_for(&root);
@@ -927,7 +896,6 @@ pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Er
                     .project()
                     .and_then(|p| p.root().ok())
                     .unwrap_or_default();
-                note_last_root(&root);
                 let expanded = match msg.get("expanded").and_then(|v| v.as_bool()) {
                     Some(value) => value,
                     None => !expanded_keys_for(&root).contains(key),

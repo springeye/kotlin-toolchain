@@ -2005,11 +2005,19 @@ impl views::Views for Main {
                 }
             }
             ViewEvent::Expand(key) => {
-                moduletree::set_expanded(&key, true);
+                let root = ctx
+                    .project()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_default();
+                moduletree::set_expanded_for(&root, &key, true);
                 host::refresh_view(view);
             }
             ViewEvent::Collapse(key) => {
-                moduletree::set_expanded(&key, false);
+                let root = ctx
+                    .project()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_default();
+                moduletree::set_expanded_for(&root, &key, false);
                 host::refresh_view(view);
             }
             ViewEvent::Button(id) if id == "refresh" => host::refresh_view(view),
