@@ -89,6 +89,14 @@ First case: #12449 tab title provider (host main-line, API 1.26) → verdict
 pin upgrade (currently wit 1.24.0), then align-implement the
 `AmperEditorTabTitleProvider` row.
 
+Pre-design notes for the two parity-blocked capability groups:
+[Kotlin/Plugin PSI and UAST editing](parity/pre-design/psi-editing.md) (issue
+#3) and [external-system sync and build-file link/unlink](parity/pre-design/external-sync.md)
+(issue #4). Chinese twins: [psi-editing.zh-CN.md](parity/pre-design/psi-editing.zh-CN.md)
+and [external-sync.zh-CN.md](parity/pre-design/external-sync.zh-CN.md).
+These notes contain item-level dependency maps, design drafts and gate
+conditions only; they do not unblock either issue.
+
 ## Authorization boundary
 
 - **Allowed without confirmation**: reading, local analysis, the diff audit,
