@@ -255,3 +255,47 @@ pub fn state_card(
     };
     state_card_html(tone_class, icon_name, title, &body, actions)
 }
+
+/// ---- 过滤搜索框（模块树 / Show 报表共享）----
+///
+/// 纯前端过滤：输入事件只切换 `[data-filter-item]` 的 `hidden`，全部被
+/// 过滤掉时展示 `[data-filter-empty]` 提示；零插件往返、不写 storage。
+/// 样式直接用 `--openidea-*` 变量（两个页面都注入了主题变量，不依赖
+/// 各自的局部 CSS 体系）。
+pub const FILTER_CSS: &str = r##"
+.filter-row{display:flex;align-items:center;gap:6px;margin:0 0 8px}
+input.vs-filter{flex:1;min-width:0;height:24px;padding:0 7px;border-radius:5px;border:1px solid var(--openidea-border,#d0d7de);background:transparent;color:var(--openidea-fg,#1f2328);font:inherit;font-size:11.5px}
+input.vs-filter:focus-visible{outline:2px solid var(--openidea-focus-ring,var(--openidea-accent,#0969da));outline-offset:-1px}
+input.vs-filter::placeholder{color:var(--openidea-fg-muted,#6b7280)}
+.filter-empty{color:var(--openidea-fg-muted,#6b7280);font-size:11.5px;padding:6px 2px}
+[data-filter-item][hidden]{display:none !important}
+"##;
+
+/// 过滤输入框 + 「无匹配」提示行的共享标记。`placeholder` / `empty_text`
+/// 由调用方按 locale 取词，这里统一转义。
+pub fn filter_box_html(placeholder: &str, empty_text: &str) -> String {
+    format!(
+        "<div class=\"filter-row\"><input type=\"search\" class=\"vs-filter\" data-filter-input placeholder=\"{ph}\" aria-label=\"{ph}\" autocomplete=\"off\"></div><div class=\"filter-empty\" data-filter-empty hidden>{empty}</div>",
+        ph = html_escape(placeholder),
+        empty = html_escape(empty_text)
+    )
+}
+
+/// 过滤行为脚本（独立 IIFE，可与各页面自己的脚本叠加）。
+pub const FILTER_JS: &str = r##"(function(){
+var input=document.querySelector('[data-filter-input]');
+if(!input)return;
+var empty=document.querySelector('[data-filter-empty]');
+var apply=function(){
+  var q=input.value.trim().toLowerCase();
+  var visible=0;
+  var items=document.querySelectorAll('[data-filter-item]');
+  for(var i=0;i<items.length;i++){
+    var hit=(q==='')||((items[i].textContent||'').toLowerCase().indexOf(q)!==-1);
+    items[i].hidden=!hit;
+    if(hit)visible++;
+  }
+  if(empty)empty.hidden=!((q!=='')&&(visible===0));
+};
+input.addEventListener('input',apply);
+})();"##;
