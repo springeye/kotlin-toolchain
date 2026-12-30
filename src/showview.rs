@@ -50,6 +50,7 @@
 
 use crate::cli;
 use crate::depview;
+use crate::viewui;
 use openidea_plugin::views::{Body, View, ViewEvent};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,51 @@ pub fn command_for_id(id: &str) -> Option<ShowCommand> {
     }
 }
 
+/// 渲染时快照的来源标注：缓存命中（历史快照）或刚跑完 CLI（实时）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataSource {
+    Cached,
+    Live,
+}
+
+/// 当前 Unix 秒（失败回退 None，「上次刷新」不展示）。
+fn now_secs() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// 「上次刷新」相对时间（从简：刚刚 / n 分钟前 / n 小时前 / n 天前，双语）。
+fn relative_time(now: u64, completed_at: u64, locale: &str) -> String {
+    let diff = now.saturating_sub(completed_at);
+    if diff < 90 {
+        return viewui::text(locale, "just now", "刚刚").to_string();
+    }
+    if diff < 3600 {
+        let m = diff / 60;
+        return if viewui::is_zh(locale) {
+            format!("{m} 分钟前")
+        } else {
+            format!("{m} min ago")
+        };
+    }
+    if diff < 172_800 {
+        let h = diff / 3600;
+        return if viewui::is_zh(locale) {
+            format!("{h} 小时前")
+        } else {
+            format!("{h} h ago")
+        };
+    }
+    let d = diff / 86_400;
+    if viewui::is_zh(locale) {
+        format!("{d} 天前")
+    } else {
+        format!("{d} d ago")
+    }
+}
+
 fn root_key(root: &str) -> String {
     root.replace('\\', "/").trim_end_matches('/').to_string()
 }
@@ -261,6 +307,9 @@ pub struct ShowSnapshot {
     /// spawn 等进程层错误（不是 CLI 非零退出）。
     pub error: Option<String>,
     pub cancelled: bool,
+    /// 快照生成完成时刻（Unix 秒；页面展示「上次刷新」；旧快照无此字段）。
+    #[serde(default)]
+    pub completed_at: Option<u64>,
 }
 
 fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
@@ -288,6 +337,15 @@ fn loading_fingerprint(root: &str, query: ShowCommand) -> String {
         query.subcommand(),
         LOAD_TIMER_ID
     )
+}
+
+/// 该报表的 CLI 是否正在后台加载（读上面的 loading 标记集）：渲染刷新按钮
+/// 的禁用 + spinner 态，Refresh 按钮/消息通道据此忽略重复刷新请求。
+pub fn is_loading(root: &str, query: ShowCommand) -> bool {
+    loading()
+        .lock()
+        .expect("showview loading lock")
+        .contains(&loading_fingerprint(root, query))
 }
 
 #[cfg(test)]
@@ -338,9 +396,14 @@ fn command_id_of(cmd: ShowCommand) -> &'static str {
 /// 空输出的快照同样缓存，Refresh 才重试。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
-        return View::message("打开一个 Kotlin Toolchain 工程以查看 show 报表");
+        return View::message(viewui::text(
+            &host::locale(),
+            "Open a Kotlin Toolchain project to view show reports",
+            "打开一个 Kotlin Toolchain 工程以查看 show 报表",
+        ));
     };
     let root = project.root().ok().unwrap_or_default();
+    let locale = host::locale();
     let query = load_tab(&root);
     let Some(snap) = load_cache(&root, query) else {
         // loading 标记已存在 = 加载在飞（定时器挂起或 load_for 正在跑）：
@@ -350,18 +413,20 @@ pub fn render_view(ctx: &Invocation) -> View {
             .lock()
             .expect("showview loading lock")
             .insert(fp.clone());
+        let busy = is_loading(&root, query);
         if first && let Err(e) = host::schedule(LOAD_TIMER_ID, LOAD_DELAY_MS) {
             // 回退：宿主不支持调度就同步拉取（旧语义），不空白卡死。
             loading().lock().expect("showview loading lock").remove(&fp);
             eprintln!("[kc-show] schedule {LOAD_TIMER_ID} failed: {e}");
             let snap = run_cli(&project, &root, query);
             let collapsed = collapsed_keys(&root);
-            return build_view(query, &snap, &collapsed);
+            return build_view(query, &snap, &collapsed, &locale, DataSource::Live, false);
         }
-        return loading_view(query);
+        return loading_view(query, &locale, busy);
     };
+    let busy = is_loading(&root, query);
     let collapsed = collapsed_keys(&root);
-    build_view(query, &snap, &collapsed)
+    build_view(query, &snap, &collapsed, &locale, DataSource::Cached, busy)
 }
 
 /// 定时器回调（lib.rs `Event::Timer(LOAD_TIMER_ID)`）：当前页签报表缓存
@@ -424,6 +489,7 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: now_secs(),
         }
     } else {
         match outcome {
@@ -435,6 +501,7 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
                 stderr: out.stderr,
                 error: None,
                 cancelled: false,
+                completed_at: now_secs(),
             },
             Err(e) => ShowSnapshot {
                 query,
@@ -444,25 +511,36 @@ fn run_cli(project: &Project, root: &str, query: ShowCommand) -> ShowSnapshot {
                 stderr: String::new(),
                 error: Some(e.to_string()),
                 cancelled: false,
+                completed_at: now_secs(),
             },
         }
     };
+    let locale = host::locale();
     if snap.cancelled {
         host::notify(
             NotificationLevel::Info,
             "Kotlin Toolchain",
-            "show 报表加载已取消，点击视图的刷新按钮重试",
+            viewui::text(
+                &locale,
+                "Show report loading was cancelled; use Refresh in the view to retry",
+                "show 报表加载已取消，点击视图的刷新按钮重试",
+            ),
         );
     } else if !snap.ok {
-        host::notify(
-            NotificationLevel::Error,
-            "Kotlin Toolchain: show",
-            &format!(
+        let message = if viewui::is_zh(&locale) {
+            format!(
                 "{} 失败或超时：{}",
                 query.status_text(),
                 failure_detail(&snap)
-            ),
-        );
+            )
+        } else {
+            format!(
+                "{} failed or timed out: {}",
+                query.status_text(),
+                failure_detail(&snap)
+            )
+        };
+        host::notify(NotificationLevel::Error, "Kotlin Toolchain: show", &message);
     }
     task.report(
         1,
@@ -489,6 +567,10 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
         .unwrap_or_default();
     match event {
         ViewEvent::Button(id) if id == REFRESH_BUTTON => {
+            // CLI 运行中忽略重复刷新（按钮此时已是禁用态，这是兜底）。
+            if is_loading(&root, load_tab(&root)) {
+                return Ok(());
+            }
             // 只失效当前页签报表的快照，其它报表切回时仍然即时。
             let _ = host::storage::delete(&cache_storage_key(&root, load_tab(&root)));
             host::refresh_view(view);
@@ -547,6 +629,10 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
                     }
                 }
                 "refresh" => {
+                    // CLI 运行中忽略重复刷新（与按钮通道同口径）。
+                    if is_loading(&root, load_tab(&root)) {
+                        return Ok(());
+                    }
                     // 只失效当前页签报表的快照，其它报表切回时仍然即时。
                     let _ = host::storage::delete(&cache_storage_key(&root, load_tab(&root)));
                     host::refresh_view(view);
@@ -824,15 +910,28 @@ pub fn tab_from_key(key: &str) -> Option<ShowCommand> {
         .find(|cmd| tab_key(*cmd) == key)
 }
 
-fn tab_label(cmd: ShowCommand) -> &'static str {
-    match cmd {
+fn tab_label(cmd: ShowCommand, locale: &str) -> String {
+    let zh = viewui::is_zh(locale);
+    let en = match cmd {
         ShowCommand::Modules => "Modules",
         ShowCommand::Tasks => "Tasks",
         ShowCommand::Dependencies => "Dependencies",
         ShowCommand::Settings => "Settings",
         ShowCommand::Checks => "Checks",
         ShowCommand::CustomCommands => "Commands",
+    };
+    if !zh {
+        return en.to_string();
     }
+    match cmd {
+        ShowCommand::Modules => "模块",
+        ShowCommand::Tasks => "任务",
+        ShowCommand::Dependencies => "依赖",
+        ShowCommand::Settings => "生效配置",
+        ShowCommand::Checks => "检查",
+        ShowCommand::CustomCommands => "命令",
+    }
+    .to_string()
 }
 
 /// 按 CLI `show modules` 的 product 列（如 `jvm/app`、`android/app`、
@@ -1123,6 +1222,18 @@ pre.yaml{
 .y-comment{color:var(--openidea-fg-muted,#6b7280)}
 "#;
 
+/// 运行态刷新按钮（禁用 + spinner）与过滤框（Show 页局部，叠加在
+/// SHOW_CSS 之后；`[data-filter-item][hidden]` 兜底覆盖 display 规则）。
+const SHOW_EXTRA_CSS: &str = r#"
+.show-filter{height:24px;width:150px;padding:0 7px;border-radius:5px;border:1px solid var(--openidea-border,var(--hairline));background:transparent;color:var(--openidea-fg,#1f2328);font:inherit;font-size:11.5px}
+.show-filter::placeholder{color:var(--openidea-fg-muted,#6b7280)}
+.show-filter:focus-visible{outline:2px solid var(--openidea-focus-ring,var(--openidea-accent,var(--dot-blue)));outline-offset:-1px}
+.icon-btn[disabled]{opacity:.55;cursor:default;pointer-events:none}
+.icon-btn.spinning svg{animation:spin .9s linear infinite}
+.filter-empty{color:var(--openidea-fg-muted,#6b7280);font-size:11.5px;padding:8px 2px}
+[data-filter-item][hidden]{display:none !important}
+"#;
+
 const SHOW_JS: &str = r#"
 (function(){
   function post(msg){
@@ -1170,10 +1281,13 @@ fn page_html(
     status_label: &str,
     subtitle: &str,
     body: &str,
+    busy: bool,
+    locale: &str,
 ) -> String {
     let mut s = String::with_capacity(4096 + body.len());
     s.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>");
     s.push_str(SHOW_CSS);
+    s.push_str(SHOW_EXTRA_CSS);
     s.push_str("</style></head><body><div class=\"app\">");
     // 页头：图标块 + 标题 + 当前状态 pill + Refresh。
     s.push_str("<header class=\"head\"><div class=\"brand\"><span class=\"logo\">");
@@ -1184,9 +1298,28 @@ fn page_html(
     s.push_str(status_kind);
     s.push_str("\">");
     s.push_str(status_label);
-    s.push_str("</span><button type=\"button\" class=\"icon-btn refresh-btn\" data-refresh title=\"Refresh\" aria-label=\"Refresh\">");
+    // 头部右侧：过滤框（纯前端过滤）+ 刷新按钮（CLI 运行中禁用 + spinner）。
+    let refresh_title = escape_html(viewui::text(locale, "Refresh", "刷新"));
+    let filter_placeholder = escape_html(viewui::text(locale, "Filter", "过滤"));
+    s.push_str(
+        "</span><input type=\"search\" class=\"show-filter\" data-filter-input placeholder=\"",
+    );
+    s.push_str(&filter_placeholder);
+    s.push_str("\" aria-label=\"");
+    s.push_str(&filter_placeholder);
+    s.push_str("\" autocomplete=\"off\">");
+    if busy {
+        s.push_str("<button type=\"button\" class=\"icon-btn refresh-btn spinning\" data-refresh disabled title=\"");
+    } else {
+        s.push_str("<button type=\"button\" class=\"icon-btn refresh-btn\" data-refresh title=\"");
+    }
+    s.push_str(&refresh_title);
+    s.push_str("\" aria-label=\"");
+    s.push_str(&refresh_title);
+    s.push_str("\">");
     s.push_str(IC_REFRESH);
     s.push_str("</button></div></header>");
+
     // 六个彩色 pill 页签。
     s.push_str("<nav class=\"tabs\" role=\"tablist\">");
     for cmd in ALL_COMMANDS {
@@ -1202,13 +1335,21 @@ fn page_html(
         s.push_str("\"><span class=\"tab-ic\">");
         s.push_str(tab_icon_svg(cmd));
         s.push_str("</span><span>");
-        s.push_str(tab_label(cmd));
+        s.push_str(&tab_label(cmd, locale));
         s.push_str("</span></button>");
     }
     s.push_str("</nav><main class=\"content\">");
+    s.push_str("<div class=\"filter-empty\" data-filter-empty hidden>");
+    s.push_str(&escape_html(viewui::text(
+        locale,
+        "No matching entries",
+        "没有匹配的条目",
+    )));
+    s.push_str("</div>");
     s.push_str(body);
     s.push_str("</main></div><script>");
     s.push_str(SHOW_JS);
+    s.push_str(viewui::FILTER_JS);
     s.push_str("</script></body></html>");
     s
 }
@@ -1243,7 +1384,8 @@ fn empty_state_html(title: &str, detail: &str) -> String {
     )
 }
 
-fn error_panel_html(title: &str, detail: &str, lines: &[String]) -> String {
+fn error_panel_html(title: &str, detail: &str, lines: &[String], locale: &str) -> String {
+    let retry = escape_html(viewui::text(locale, "Retry", "重试"));
     let mut s = String::new();
     s.push_str("<div class=\"panel panel-error\"><span class=\"panel-ic\">");
     s.push_str(IC_WARN);
@@ -1260,28 +1402,54 @@ fn error_panel_html(title: &str, detail: &str, lines: &[String]) -> String {
         }
         s.push_str("</pre>");
     }
-    s.push_str("<div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>Retry</button></div>");
+    s.push_str("<div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>");
+    s.push_str(&retry);
+    s.push_str("</button></div>");
     s.push_str("</div></div>");
     s
 }
 
-fn cancelled_panel_html() -> String {
+fn cancelled_panel_html(locale: &str) -> String {
+    let title = viewui::text(
+        locale,
+        "Show report load was cancelled",
+        "show 报表加载已取消",
+    );
+    let detail = viewui::text(locale, "Press Refresh to retry", "点击刷新按钮重试");
+    let retry = viewui::text(locale, "Retry", "重试");
     format!(
-        "<div class=\"panel panel-cancel\"><span class=\"panel-ic\">{IC_CANCEL}</span><div class=\"panel-body\"><div class=\"panel-title\">show 报表加载已取消</div><div class=\"muted\">点击 Refresh 重试</div><div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>Retry</button></div></div></div>"
+        "<div class=\"panel panel-cancel\"><span class=\"panel-ic\">{IC_CANCEL}</span><div class=\"panel-body\"><div class=\"panel-title\">{}</div><div class=\"muted\">{}</div><div class=\"panel-actions\"><button type=\"button\" class=\"btn btn-primary\" data-refresh>{}</button></div></div></div>",
+        escape_html(title),
+        escape_html(detail),
+        escape_html(retry)
     )
 }
 
-fn loading_body_html(query: ShowCommand) -> String {
+fn loading_body_html(query: ShowCommand, locale: &str) -> String {
+    let title = if viewui::is_zh(locale) {
+        format!("加载中：{}…", query.status_text())
+    } else {
+        format!("Loading: {}…", query.status_text())
+    };
+    let detail = viewui::text(
+        locale,
+        "kotlin show is running in the background; the page refreshes when it finishes",
+        "kotlin show 在后台运行，完成后自动刷新",
+    );
     format!(
-        "<div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">加载中：{}…</div><div class=\"muted\">kotlin show 在后台运行，完成后自动刷新</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div>",
-        escape_html(&query.status_text())
+        "<div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">{}</div><div class=\"muted\">{}</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div>",
+        escape_html(&title),
+        escape_html(detail)
     )
 }
 
-fn modules_html(stdout: &str) -> String {
+fn modules_html(stdout: &str, locale: &str) -> String {
     let rows = parse_box_table(stdout);
     if rows.is_empty() {
-        return empty_state_html("没有模块输出", "kotlin show modules returned no rows");
+        return empty_state_html(
+            viewui::text(locale, "No module output", "没有模块输出"),
+            "kotlin show modules returned no rows",
+        );
     }
     let mut s = String::from("<div class=\"list\">");
     for cells in &rows {
@@ -1295,7 +1463,7 @@ fn modules_html(stdout: &str) -> String {
         let color = product_color(kind);
         let icon = product_icon_svg(kind);
         s.push_str(&format!(
-            "<div class=\"row card module-row\" data-open-module=\"{esc_name}\" role=\"button\" tabindex=\"0\" title=\"Open module.yaml\"><span class=\"ic ic-{color} ic-product-{kind}\" data-icon=\"{kind}\">{icon}</span><span class=\"name mono\">{esc_name}</span>"
+            "<div class=\"row card module-row\" data-filter-item data-open-module=\"{esc_name}\" role=\"button\" tabindex=\"0\" title=\"Open module.yaml\"><span class=\"ic ic-{color} ic-product-{kind}\" data-icon=\"{kind}\">{icon}</span><span class=\"name mono\">{esc_name}</span>"
         ));
         if !product.is_empty() {
             s.push_str(&format!(
@@ -1308,29 +1476,43 @@ fn modules_html(stdout: &str) -> String {
                 escape_html(&desc)
             ));
         }
-        s.push_str("<span class=\"open-btn\">Open</span></div>");
+        let open_label = viewui::text(locale, "Open", "打开");
+        s.push_str(&format!(
+            "<span class=\"open-btn\">{}</span></div>",
+            open_label
+        ));
     }
     s.push_str("</div>");
     s
 }
 
-fn tasks_html(stdout: &str) -> String {
+fn tasks_html(stdout: &str, locale: &str) -> String {
     let tasks = parse_tasks(stdout);
     if tasks.is_empty() {
-        return empty_state_html("没有任务输出", "kotlin show tasks returned no rows");
+        return empty_state_html(
+            viewui::text(locale, "No task output", "没有任务输出"),
+            "kotlin show tasks returned no rows",
+        );
     }
     let mut s = String::from("<div class=\"list\">");
     for (task, deps) in &tasks {
         // 两行卡片布局：第一行琥珀圆点 + 任务名（占满宽度、可优雅断行），
         // 第二行依赖 chips 左对齐、可换行、单个 chip 内部可折行。
+        let zh = viewui::is_zh(locale);
+        let run_title = viewui::text(locale, "Run task", "运行任务");
+        let run_label = viewui::text(locale, "Run", "运行");
         let esc_task = escape_html(task);
-        s.push_str("<div class=\"card task-row\"><div class=\"task-head\"><span class=\"dot dot-amber\"></span><span class=\"name mono task-name\">");
+        s.push_str("<div class=\"card task-row\" data-filter-item><div class=\"task-head\"><span class=\"dot dot-amber\"></span><span class=\"name mono task-name\">");
         s.push_str(&esc_task);
         s.push_str(&format!(
-            "</span><button type=\"button\" class=\"run-btn\" data-run-task=\"{esc_task}\" title=\"Run task\" aria-label=\"Run task\">{IC_PLAY}<span>Run</span></button></div>"
+            "</span><button type=\"button\" class=\"run-btn\" data-run-task=\"{esc_task}\" title=\"{run_title}\" aria-label=\"{run_title}\">{IC_PLAY}<span>{run_label}</span></button></div>"
         ));
         if deps.is_empty() {
-            s.push_str("<div class=\"task-deps\"><span class=\"muted task-none\">no dependencies</span></div>");
+            let none_label = if zh { "无依赖" } else { "no dependencies" };
+            s.push_str(&format!(
+                "<div class=\"task-deps\"><span class=\"muted task-none\">{}</span></div>",
+                none_label
+            ));
         } else {
             s.push_str("<div class=\"task-deps\">");
             for dep in deps {
@@ -1367,16 +1549,21 @@ fn push_dep_html(out: &mut String, nodes: &[depview::DepNode]) {
     }
 }
 
-fn dependencies_html(stdout: &str) -> String {
+fn dependencies_html(stdout: &str, locale: &str) -> String {
+    let zh = viewui::is_zh(locale);
     let cleaned = strip_cli_diagnostics(stdout);
     let report = depview::parse_dependencies(&cleaned);
     let mut out = String::new();
     for sec in &report.modules {
-        out.push_str("<details class=\"card dep-module\" open><summary>");
+        out.push_str("<details class=\"card dep-module\" data-filter-item open><summary>");
         out.push_str(&format!(
-            "<span class=\"ic ic-purple\">{IC_TREE}</span><span class=\"name mono\">{}</span><span class=\"badge badge-purple\">{} scopes</span></summary>",
+            "<span class=\"ic ic-purple\">{IC_TREE}</span><span class=\"name mono\">{}</span><span class=\"badge badge-purple\">{}</span></summary>",
             escape_html(&sec.name),
-            sec.blocks.len()
+            if zh {
+                format!("{} 个作用域", sec.blocks.len())
+            } else {
+                format!("{} scopes", sec.blocks.len())
+            }
         ));
         for block in &sec.blocks {
             out.push_str("<div class=\"dep-block\"><div class=\"block-head\">");
@@ -1395,7 +1582,15 @@ fn dependencies_html(stdout: &str) -> String {
             }
             out.push_str("</div>");
             if block.roots.is_empty() && block.loose_lines.is_empty() {
-                out.push_str("<div class=\"muted empty-inline\">没有依赖</div>");
+                let none_label = if zh {
+                    String::from("没有依赖")
+                } else {
+                    "No dependencies".to_string()
+                };
+                out.push_str(&format!(
+                    "<div class=\"muted empty-inline\">{}</div>",
+                    none_label
+                ));
             }
             if !block.roots.is_empty() {
                 out.push_str("<ul class=\"dep-tree\">");
@@ -1419,11 +1614,12 @@ fn dependencies_html(stdout: &str) -> String {
         out.push_str("</details>");
     }
     if !report.messages.is_empty() {
-        out.push_str("<details class=\"card messages\" open><summary><span class=\"ic ic-amber\">");
+        out.push_str("<details class=\"card messages\" data-filter-item open><summary><span class=\"ic ic-amber\">");
         out.push_str(IC_WARN);
-        out.push_str(
-            "</span><span class=\"name\">Messages</span></summary><div class=\"dep-block\">",
-        );
+        out.push_str(&format!(
+            "</span><span class=\"name\">{}</span></summary><div class=\"dep-block\">",
+            viewui::text(locale, "Messages", "消息")
+        ));
         for line in &report.messages {
             out.push_str(&format!(
                 "<div class=\"raw-line mono\">{}</div>",
@@ -1433,7 +1629,14 @@ fn dependencies_html(stdout: &str) -> String {
         out.push_str("</div></details>");
     }
     if out.is_empty() {
-        return empty_state_html("没有依赖输出", "kotlin show dependencies returned nothing");
+        return empty_state_html(
+            viewui::text(
+                locale,
+                &format!("No {} output", "dependency"),
+                "没有依赖输出",
+            ),
+            "kotlin show dependencies returned nothing",
+        );
     }
     out
 }
@@ -1464,11 +1667,11 @@ fn settings_line_html(line: &str) -> String {
     }
 }
 
-fn settings_html(stdout: &str) -> String {
+fn settings_html(stdout: &str, locale: &str) -> String {
     let (sections, messages) = parse_settings(stdout);
     let mut out = String::new();
     for (name, groups) in &sections {
-        out.push_str("<details class=\"card settings-module\" open><summary>");
+        out.push_str("<details class=\"card settings-module\" data-filter-item open><summary>");
         out.push_str(&format!(
             "<span class=\"ic ic-cyan\">{IC_SLIDERS}</span><span class=\"name mono\">{}</span></summary>",
             escape_html(name)
@@ -1487,11 +1690,12 @@ fn settings_html(stdout: &str) -> String {
         out.push_str("</details>");
     }
     if !messages.is_empty() {
-        out.push_str("<details class=\"card messages\" open><summary><span class=\"ic ic-amber\">");
+        out.push_str("<details class=\"card messages\" data-filter-item open><summary><span class=\"ic ic-amber\">");
         out.push_str(IC_WARN);
-        out.push_str(
-            "</span><span class=\"name\">Messages</span></summary><pre class=\"yaml mono\">",
-        );
+        out.push_str(&format!(
+            "</span><span class=\"name\">{}</span></summary><pre class=\"yaml mono\">",
+            viewui::text(locale, "Messages", "消息")
+        ));
         for line in &messages {
             out.push_str(&escape_html(line));
             out.push('\n');
@@ -1500,24 +1704,31 @@ fn settings_html(stdout: &str) -> String {
     }
     if out.is_empty() {
         return empty_state_html(
-            "没有 settings 输出",
+            viewui::text(
+                locale,
+                &format!("No {} output", "settings"),
+                "没有生效配置输出",
+            ),
             "kotlin show settings returned nothing",
         );
     }
     out
 }
 
-fn checks_html(stdout: &str) -> String {
+fn checks_html(stdout: &str, locale: &str) -> String {
     let rows = parse_box_table(stdout);
     if rows.is_empty() {
-        return empty_state_html("没有可用检查", "kotlin show checks returned no rows");
+        return empty_state_html(
+            viewui::text(locale, "No checks available", "没有可用检查"),
+            "kotlin show checks returned no rows",
+        );
     }
     let mut s = String::from("<div class=\"list\">");
     for cells in &rows {
         let name = cells.first().cloned().unwrap_or_default();
         let provider = cells.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
         s.push_str(&format!(
-            "<div class=\"row card check-row\"><span class=\"ic ic-green\">{IC_SHIELD}</span><span class=\"name mono\">{}</span>",
+            "<div class=\"row card check-row\" data-filter-item><span class=\"ic ic-green\">{IC_SHIELD}</span><span class=\"name mono\">{}</span>",
             escape_html(&name)
         ));
         if !provider.is_empty() {
@@ -1532,11 +1743,22 @@ fn checks_html(stdout: &str) -> String {
     s
 }
 
-fn commands_html(stdout: &str) -> String {
+fn commands_html(stdout: &str, locale: &str) -> String {
     let cleaned = strip_cli_diagnostics(stdout);
     if cleaned.contains("No custom commands found") {
+        let title = viewui::text(
+            locale,
+            "No custom commands found in the project.",
+            "项目中没有自定义命令",
+        );
+        let detail = viewui::text(
+            locale,
+            "kotlin show commands returned no entries",
+            "kotlin show commands 没有输出条目",
+        );
         return format!(
-            "<div class=\"empty\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><div class=\"empty-title\">No custom commands found in the project.</div><div class=\"muted\">kotlin show commands returned no entries</div></div>"
+            "<div class=\"empty\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><div class=\"empty-title\">{}</div><div class=\"muted\">{}</div></div>",
+            title, detail
         );
     }
     let rows = parse_box_table(&cleaned);
@@ -1548,7 +1770,7 @@ fn commands_html(stdout: &str) -> String {
             .filter(|l| !l.trim().is_empty())
         {
             s.push_str(&format!(
-                "<div class=\"row card cmd-row\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span></div>",
+                "<div class=\"row card cmd-row\" data-filter-item><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span></div>",
                 escape_html(line)
             ));
         }
@@ -1557,7 +1779,7 @@ fn commands_html(stdout: &str) -> String {
             let name = cells.first().cloned().unwrap_or_default();
             let detail = cells.get(1..).map(|r| r.join(" · ")).unwrap_or_default();
             s.push_str(&format!(
-                "<div class=\"row card cmd-row\"><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span>",
+                "<div class=\"row card cmd-row\" data-filter-item><span class=\"ic ic-rose\">{IC_TERMINAL}</span><span class=\"name mono\">{}</span>",
                 escape_html(&name)
             ));
             if !detail.is_empty() {
@@ -1572,64 +1794,118 @@ fn commands_html(stdout: &str) -> String {
     s.push_str("</div>");
     if rows.is_empty() && !cleaned.lines().any(|l| !l.trim().is_empty()) {
         return empty_state_html(
-            "没有自定义命令输出",
+            viewui::text(locale, "No custom command output", "没有自定义命令输出"),
             "kotlin show commands returned nothing",
         );
     }
     s
 }
 
-/// 由查询与快照构造完整 HTML 视图（Loading 以外的三种状态：Ready /
-/// Failed / Cancelled 页面）。`_collapsed` 保留参数兼容旧调用方（HTML
-/// 页面里折叠由 `<details>` 原生处理）。
-pub fn build_view(query: ShowCommand, snap: &ShowSnapshot, _collapsed: &HashSet<String>) -> View {
-    let html = if snap.cancelled {
-        page_html(
-            query,
-            "cancelled",
-            "Cancelled",
-            &format!("{} cancelled", query.status_text()),
-            &cancelled_panel_html(),
-        )
+/// 由查询与快照构造完整 HTML 视图。状态 pill 与副标题双语：副标题格式
+/// `{命令行} · {缓存|实时} · {上次刷新相对时间}`；`busy`（CLI 运行中）时
+/// pill 显示「刷新中…」且刷新按钮禁用 + spinner。
+pub fn build_view(
+    query: ShowCommand,
+    snap: &ShowSnapshot,
+    _collapsed: &HashSet<String>,
+    locale: &str,
+    source: DataSource,
+    busy: bool,
+) -> View {
+    let zh = viewui::is_zh(locale);
+    let mut subtitle = query.status_text();
+    subtitle.push_str(" · ");
+    subtitle.push_str(match source {
+        DataSource::Cached => viewui::text(locale, "cached", "缓存"),
+        DataSource::Live => viewui::text(locale, "live", "实时"),
+    });
+    if let (Some(ts), Some(now)) = (snap.completed_at, now_secs()) {
+        subtitle.push_str(" · ");
+        subtitle.push_str(&relative_time(now, ts, locale));
+    }
+    let (status_kind, status_label) = if busy {
+        ("loading", viewui::text(locale, "Refreshing…", "刷新中…"))
+    } else if snap.cancelled {
+        ("cancelled", viewui::text(locale, "Cancelled", "已取消"))
+    } else if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
+        ("failed", viewui::text(locale, "Failed", "失败"))
+    } else {
+        ("ready", viewui::text(locale, "Ready", "就绪"))
+    };
+    if snap.cancelled {
+        subtitle = format!(
+            "{} {}",
+            query.status_text(),
+            viewui::text(locale, "cancelled", "已取消")
+        );
+    } else if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
+        subtitle = format!(
+            "{} {}",
+            query.status_text(),
+            viewui::text(locale, "failed", "失败")
+        );
+    }
+    let body = if snap.cancelled {
+        cancelled_panel_html(locale)
     } else if !snap.ok || snap.error.is_some() || snap.stdout.trim().is_empty() {
         let detail = failure_detail(snap);
         let lines: Vec<String> = snap
             .stderr
             .lines()
-            .map(|l| l.trim_end().to_string())
+            .map(|l| l.trim_end().to_owned())
             .filter(|l| !l.trim().is_empty())
             .collect();
-        let title = format!("kotlin show {} 失败或无输出", snap.query.subcommand());
-        page_html(
-            query,
-            "failed",
-            "Failed",
-            &format!("{} failed", query.status_text()),
-            &error_panel_html(&title, &detail, &lines),
-        )
-    } else {
-        let body = match query {
-            ShowCommand::Modules => modules_html(&snap.stdout),
-            ShowCommand::Tasks => tasks_html(&snap.stdout),
-            ShowCommand::Dependencies => dependencies_html(&snap.stdout),
-            ShowCommand::Settings => settings_html(&snap.stdout),
-            ShowCommand::Checks => checks_html(&snap.stdout),
-            ShowCommand::CustomCommands => commands_html(&snap.stdout),
+        let title = if zh {
+            format!("kotlin show {} 失败或无输出", snap.query.subcommand())
+        } else {
+            format!(
+                "kotlin show {} failed or produced no output",
+                snap.query.subcommand()
+            )
         };
-        page_html(query, "ready", "Ready", &query.status_text(), &body)
+        error_panel_html(&title, &detail, &lines, locale)
+    } else {
+        match query {
+            ShowCommand::Modules => modules_html(&snap.stdout, locale),
+            ShowCommand::Tasks => tasks_html(&snap.stdout, locale),
+            ShowCommand::Dependencies => dependencies_html(&snap.stdout, locale),
+            ShowCommand::Settings => settings_html(&snap.stdout, locale),
+            ShowCommand::Checks => checks_html(&snap.stdout, locale),
+            ShowCommand::CustomCommands => commands_html(&snap.stdout, locale),
+        }
     };
-    View::new(Body::Html(html))
+    View::new(Body::Html(page_html(
+        query,
+        status_kind,
+        status_label,
+        &subtitle,
+        &body,
+        busy,
+        locale,
+    )))
 }
 
-/// Loading 占位页面：页头 + 6 个彩色页签 + Refresh + 旋转图标/骨架动画
+/// Loading 占位页面：页头 + 6 个双语页签 + Refresh + 旋转图标/骨架动画
 /// （`prefers-reduced-motion` 降级）；页签/刷新随时可点。
-fn loading_view(query: ShowCommand) -> View {
+fn loading_view(query: ShowCommand, locale: &str, busy: bool) -> View {
+    let label = if busy {
+        viewui::text(locale, "Refreshing…", "刷新中…")
+    } else {
+        viewui::text(locale, "Loading", "加载中")
+    };
+    let subtitle = if viewui::is_zh(locale) {
+        format!("正在加载 {}…", query.status_text())
+    } else {
+        format!("loading {}…", query.status_text())
+    };
     View::new(Body::Html(page_html(
         query,
         "loading",
-        "Loading",
-        &format!("loading {}…", query.status_text()),
-        &loading_body_html(query),
+        label,
+        &subtitle,
+        &loading_body_html(query, locale),
+        busy,
+        locale,
     )))
 }
 
@@ -1648,7 +1924,25 @@ mod tests {
 
     /// 用 build_view 渲染快照的 HTML。
     fn render_html(query: ShowCommand, snap: &ShowSnapshot) -> String {
-        html_of(build_view(query, snap, &HashSet::new()))
+        html_of(build_view(
+            query,
+            snap,
+            &HashSet::new(),
+            "en",
+            DataSource::Cached,
+            false,
+        ))
+    }
+
+    fn render_html_zh(query: ShowCommand, snap: &ShowSnapshot) -> String {
+        html_of(build_view(
+            query,
+            snap,
+            &HashSet::new(),
+            "zh-CN",
+            DataSource::Cached,
+            false,
+        ))
     }
 
     // CLI 0.15.0 实测样本（2026-12-28，临时工程 `kotlin init --from-template
@@ -1714,6 +2008,7 @@ settings@jvm:
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         }
     }
 
@@ -1923,11 +2218,12 @@ settings@jvm:
             stderr: "ERROR: No Kotlin project found.\n".into(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = render_html(ShowCommand::Tasks, &failed);
         assert!(html.contains("panel-error"));
         assert!(html.contains("pill-failed"));
-        assert!(html.contains("kotlin show tasks 失败或无输出"));
+        assert!(html.contains("kotlin show tasks failed or produced no output"));
         assert!(html.contains("ERROR: No Kotlin project found."));
         assert!(html.contains("data-refresh"));
         assert!(html.contains("Retry"));
@@ -1935,7 +2231,7 @@ settings@jvm:
         let empty = snapshot(ShowCommand::Modules, "   \n");
         let html = render_html(ShowCommand::Modules, &empty);
         assert!(html.contains("panel-error"));
-        assert!(html.contains("kotlin show modules 失败或无输出"));
+        assert!(html.contains("kotlin show modules failed or produced no output"));
         // spawn 层取消 → 取消面板（琥珀状态色 + Retry）。
         let cancelled = ShowSnapshot {
             query: ShowCommand::Dependencies,
@@ -1945,11 +2241,12 @@ settings@jvm:
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: None,
         };
         let html = render_html(ShowCommand::Dependencies, &cancelled);
         assert!(html.contains("panel-cancel"));
         assert!(html.contains("pill-cancelled"));
-        assert!(html.contains("取消"));
+        assert!(html.contains("Cancelled"));
         assert!(html.contains("kotlin show dependencies --all-modules cancelled"));
         assert!(html.contains("data-refresh"));
     }
@@ -1960,6 +2257,9 @@ settings@jvm:
             ShowCommand::Modules,
             &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
             &HashSet::new(),
+            "en",
+            DataSource::Cached,
+            false,
         );
         assert!(
             view.toolbar.is_empty(),
@@ -2001,6 +2301,7 @@ settings@jvm:
             stderr: "boom".into(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = render_html(ShowCommand::Dependencies, &failed);
         assert!(html.contains("kotlin show dependencies --all-modules failed"));
@@ -2458,7 +2759,7 @@ settings@jvm:
         let html = html_of(view);
         assert!(html.contains("panel-error"));
         assert!(html.contains("pill-failed"));
-        assert!(html.contains("kotlin show modules 失败或无输出"));
+        assert!(html.contains("kotlin show modules failed or produced no output"));
         assert!(html.contains("ERROR: No Kotlin project found."));
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
@@ -2638,7 +2939,7 @@ settings@jvm:
 
     #[test]
     fn loading_page_has_header_tabs_refresh_skeleton_and_status() {
-        let html = html_of(loading_view(ShowCommand::Tasks));
+        let html = html_of(loading_view(ShowCommand::Tasks, "en", false));
         assert!(html.contains("Kotlin Show"));
         assert!(html.contains("pill-loading"));
         assert!(html.contains("loading kotlin show tasks…"));
@@ -2727,6 +3028,7 @@ settings@jvm:
             stderr: "ERROR: Please specify the module(s) to inspect".into(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         save_cache("/p/argcache", &stale);
         assert!(load_cache("/p/argcache", ShowCommand::Dependencies).is_none());
@@ -2740,6 +3042,7 @@ settings@jvm:
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         save_cache("/p/argcache", &fresh);
         assert_eq!(
@@ -3217,5 +3520,124 @@ settings@jvm:
         assert!(!valid_task_name("a\nb"));
         assert!(!valid_task_name(&"x".repeat(257)));
         assert!(valid_task_name(&"x".repeat(256)));
+    }
+
+    // ---- 本批 UI 细节：双语 / 过滤框 / 运行态刷新 / 上次刷新时间 ----
+
+    #[test]
+    fn zh_locale_localizes_show_page() {
+        let html = render_html_zh(
+            ShowCommand::Modules,
+            &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
+        );
+        assert!(html.contains("就绪"));
+        assert!(html.contains("缓存"));
+        assert!(html.contains("刷新"));
+        assert!(html.contains("过滤"));
+        assert!(html.contains(">模块<"));
+        assert!(html.contains(">打开<"));
+        // 无匹配提示行与过滤输入框同样出现在 zh 页面。
+        assert!(html.contains("没有匹配的条目"));
+    }
+
+    #[test]
+    fn filter_box_present_and_marks_report_items() {
+        let html = render_html(
+            ShowCommand::Tasks,
+            &snapshot(ShowCommand::Tasks, SAMPLE_TASKS),
+        );
+        assert!(html.contains("data-filter-input"));
+        assert!(html.contains("data-filter-item"));
+        assert!(html.contains("data-filter-empty"));
+        assert!(html.contains("No matching entries"));
+        assert!(html.contains("class=\"card task-row\" data-filter-item"));
+    }
+
+    #[test]
+    fn refresh_button_disabled_while_cli_is_running() {
+        let snap = snapshot(ShowCommand::Modules, SAMPLE_MODULES);
+        let html = html_of(build_view(
+            ShowCommand::Modules,
+            &snap,
+            &HashSet::new(),
+            "en",
+            DataSource::Cached,
+            true,
+        ));
+        assert!(html.contains("refresh-btn spinning"));
+        assert!(html.contains("data-refresh disabled"));
+        assert!(html.contains("Refreshing…"));
+        let html = html_of(build_view(
+            ShowCommand::Modules,
+            &snap,
+            &HashSet::new(),
+            "en",
+            DataSource::Cached,
+            false,
+        ));
+        assert!(!html.contains("data-refresh disabled"));
+    }
+
+    #[test]
+    fn loading_flag_roundtrip_and_refresh_guard() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = show_mock("/p/showbusy");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_MODULES.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showbusy", ShowCommand::Modules);
+        assert!(!is_loading("/p/showbusy", ShowCommand::Modules));
+        save_cache(
+            "/p/showbusy",
+            &snapshot(ShowCommand::Modules, SAMPLE_MODULES),
+        );
+        {
+            // 直接登记 loading 标记（同 load_for / render 定时器路径），
+            // 模拟该报表的 CLI 在飞。
+            let fp = loading_fingerprint("/p/showbusy", ShowCommand::Modules);
+            loading()
+                .lock()
+                .expect("showview loading lock")
+                .insert(fp);
+            assert!(is_loading("/p/showbusy", ShowCommand::Modules));
+            // 运行中的报表 Refresh 消息被忽略（缓存不清、不重跑）。
+            m.handle(
+                VIEW_ID,
+                ViewEvent::Message("{\"type\":\"refresh\"}".to_string()),
+                &mock.invocation(),
+            )
+            .unwrap();
+            assert!(load_cache("/p/showbusy", ShowCommand::Modules).is_some());
+            loading()
+                .lock()
+                .expect("showview loading lock")
+                .remove(&fp);
+        }
+        assert!(!is_loading("/p/showbusy", ShowCommand::Modules));
+    }
+
+    #[test]
+    fn snapshot_completed_at_renders_relative_time() {
+        let mut snap = snapshot(ShowCommand::Modules, SAMPLE_MODULES);
+        snap.completed_at = now_secs().map(|t| t - 120);
+        let html = render_html(ShowCommand::Modules, &snap);
+        assert!(html.contains("cached"));
+        assert!(html.contains("2 min ago"));
+        snap.completed_at = None;
+        let html = render_html(ShowCommand::Modules, &snap);
+        assert!(!html.contains("min ago"));
+    }
+
+    #[test]
+    fn relative_time_localizes_units() {
+        assert_eq!(relative_time(1000, 1000, "en"), "just now");
+        assert_eq!(relative_time(1000, 1000, "zh-CN"), "刚刚");
+        assert_eq!(relative_time(600, 0, "en"), "10 min ago");
+        assert_eq!(relative_time(600, 0, "zh-CN"), "10 分钟前");
     }
 }
