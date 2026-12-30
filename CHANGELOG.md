@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-30
+
 ### Added
 
 - **The tool window prepares in the background.** When a project window opens or gains focus, the Kotlin Toolchain tool window gets its data ready behind the scenes, so a tab shows content the moment you click it. Two independent switches in the plugin's settings page — background preparation and refresh-after-save — are both on by default.
