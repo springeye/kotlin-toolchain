@@ -3603,7 +3603,7 @@ settings@jvm:
             loading()
                 .lock()
                 .expect("showview loading lock")
-                .insert(fp);
+                .insert(fp.clone());
             assert!(is_loading("/p/showbusy", ShowCommand::Modules));
             // 运行中的报表 Refresh 消息被忽略（缓存不清、不重跑）。
             m.handle(
@@ -3613,10 +3613,7 @@ settings@jvm:
             )
             .unwrap();
             assert!(load_cache("/p/showbusy", ShowCommand::Modules).is_some());
-            loading()
-                .lock()
-                .expect("showview loading lock")
-                .remove(&fp);
+            loading().lock().expect("showview loading lock").remove(&fp);
         }
         assert!(!is_loading("/p/showbusy", ShowCommand::Modules));
     }
