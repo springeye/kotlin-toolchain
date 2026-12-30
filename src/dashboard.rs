@@ -642,7 +642,8 @@ fn collect_diagnostics(
 
     if let Some(text) = project_text.as_deref() {
         out.files_checked += 1;
-        for diagnostic in diagnostics_check::check_project_yaml_with_context(text, Some(root), None)
+        for diagnostic in
+            diagnostics_check::check_project_yaml_with_context(text, Some(root), None, None)
         {
             push(&project_yaml, &diagnostic);
         }
@@ -680,6 +681,9 @@ fn collect_diagnostics(
             project_root: None,
             module_dir: Some(dir_abs.as_str()),
             read_file: None,
+            stat: None,
+            cli_version: None,
+            find_files: None,
         };
         for diagnostic in diagnostics_check::check_module_yaml_with_context(
             &text,
