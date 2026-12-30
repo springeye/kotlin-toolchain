@@ -8,6 +8,7 @@
 ### 新增
 
 - **wrapper 与 CLI 版本提示现在直接显示在文件顶部横幅里。**项目缺少 Kotlin wrapper 脚本、或 CLI 版本与本插件建模的 schema 不一致时，Problems 面板里的同一条提示也会显示在 `module.yaml` / `project.yaml` 顶部；缺 wrapper 的横幅上还有「Add Kotlin wrapper scripts」按钮，点击即可补齐。
+- **受支持文件的重命名守卫。** 现在只有插件真正能完成的重命名会被放行——$catalog. 键、插件任务名、版本目录库条目；对同文件中其他符号，重命名对话框会直接说明拒绝原因，而不是改到一半失败。
 
 ### 改进
 

@@ -24,10 +24,12 @@ Requires OpenIDEA 0.1.64 or newer. OpenIDEA 0.1.63 and older disables this plugi
 categories = ["languages", "tools"]
 # 2026-12-30: the stable host release moved to 1.27 (OpenIDEA v0.1.64), so the
 # SDK pin follows (SDK rev = the v0.1.64 tag; see Cargo.toml). The ^1.27
-# floor is required by two 1.27-only calls: `Project::refresh_inlay_hints`
-# after background dependency version scans, and the editor-notice file
-# banners (decorations.wit set-editor-notice / clear-editor-notice, host
-# l0ng-ai/openidea#13975).
+# floor is required by three 1.27-only surfaces: `Project::refresh_inlay_hints`
+# after background dependency version scans, the editor-notice file banners
+# (decorations.wit set-editor-notice / clear-editor-notice, host
+# l0ng-ai/openidea#13975), and the `rename-policy` provider kind
+# (`kinds = ["rename-policy"]`, host needs_api 27). Keep the floor at the
+# highest declared-only API.
 engines.openidea = "^1.27"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
@@ -401,6 +403,16 @@ languages = ["toml"]
 [[contributes.providers]]
 kinds = ["diagnostics"]
 languages = ["yaml"]
+
+# Rename policy (API 1.27, host #13628): the host runs the policy before
+# every rename / prepare-rename and blocks on `rejected`. Covers the plugin's
+# own rename surface (`$catalog.<key>` segments, plugin.yaml `tasks.*` keys,
+# libs.versions.toml `[libraries]` entry keys with the official
+# `[0-9_-a-zA-Z]+` identifier rule); returns not-applicable everywhere else
+# so Kotlin sources keep renaming through the language server.
+[[contributes.providers]]
+kinds = ["rename-policy"]
+languages = ["yaml", "toml"]
 
 # plugin.yaml task-action tag folding (AmperTaskActionTypeFoldingBuilder)
 # + module.yaml gutter run/test markers (P2 run entry points: product /
