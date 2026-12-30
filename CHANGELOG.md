@@ -11,6 +11,7 @@ The Chinese version of this file lives in
 ### Added
 
 - **Wrapper and CLI version hints now appear as banners in the file.** When a project is missing the Kotlin wrapper scripts, or its CLI version differs from the schema this plugin models, the same hint that shows in the Problems panel now also appears at the top of `module.yaml` / `project.yaml`, with an "Add Kotlin wrapper scripts" button on the missing-wrapper banner.
+- **Rename guard for supported files.** Renaming is now allowed exactly where the plugin can carry it out — `$catalog.` keys, plugin task names, and version-catalog library entries — and the rename dialog explains why other symbols in these files are refused, instead of failing halfway.
 
 ### Improved
 

@@ -61,7 +61,8 @@ fn utf16_len(s: &str) -> u32 {
 /// 在一行文本中定位包含 UTF-16 列 `col` 的 `$catalog.<key>` 的 key 段。
 /// 返回 `(key_start, key_end, key)`（半开 UTF-16 区间，含两端判定）。
 /// 只认 key 段：`col` 落在 `$catalog.` 前缀内或 key 之外的 token 上均 None。
-fn key_segment_at(line: &str, col: u32) -> Option<(u32, u32, String)> {
+/// rename-policy（API 1.27）复用同一判定，保证 policy 与 provider 看到同一键段。
+pub(crate) fn key_segment_at(line: &str, col: u32) -> Option<(u32, u32, String)> {
     let chars: Vec<(char, u32)> = line
         .chars()
         .scan(0u32, |off, c| {
@@ -357,7 +358,7 @@ pub fn task_name_reference_positions(doc_text: &str, task: &str) -> Vec<(usize, 
 
 /// prepare_rename 入口：`at` 落在 `plugin.yaml` 的 `tasks.*` 任务键上时
 /// 返回 `(行, 起, 止, 任务名)`（占位符 = 任务名），否则 None。
-pub fn task_rename_prepare(
+pub(crate) fn task_rename_prepare(
     doc_text: &str,
     at_line: usize,
     at_col: u32,

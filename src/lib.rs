@@ -172,6 +172,11 @@ mod mcp;
 // 与既有 `kt-show-*` 日志 tab 薄转发命令共存，见 src/showview.rs。
 mod showview;
 
+// rename-policy provider（API 1.27）：rename-policy-provider 导出的
+// veto/validate 判定（parity #6，宿主 #13628）。
+#[allow(dead_code)]
+mod rename_policy;
+
 use openidea_plugin::{
     Context, Error, Event, EventKind, ExecutionConfigurations, Invocation, Location,
     NotificationLevel, Plugin, PluginExecutionConfiguration, PluginTestEvent, Position, Range,
@@ -179,6 +184,8 @@ use openidea_plugin::{
     diagnostics::DiagnosticsProvider,
     editor_tab_title::EditorTabPresentation,
     host,
+    providers::RenamePolicyDecision,
+    providers::RenamePolicyProvider,
     providers::{CodeAction, CompletionItem, Document, PrepareRename, Providers, RenameProvider},
     register_plugin,
     views::{self, View, ViewEvent, Viewport},
@@ -1328,6 +1335,21 @@ impl RenameProvider for Main {
     }
 }
 
+/// rename-policy（API 1.27，宿主 #13628）：`rename-policy-provider` 导出。
+/// 判定逻辑在 [`rename_policy::check`]（纯函数，单测钉死各分支）。
+impl RenamePolicyProvider for Main {
+    fn rename_veto(&mut self, doc: &Document, at: Position) -> RenamePolicyDecision {
+        rename_policy::check(doc, at, None)
+    }
+
+    fn validate_name(&mut self, doc: &Document, at: Position, new_name: &str) -> Option<String> {
+        match rename_policy::check(doc, at, Some(new_name)) {
+            RenamePolicyDecision::Rejected(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 impl openidea_plugin::inlay_hints::InlayHints for Main {
     fn inlay_hints(
         &mut self,
@@ -1998,6 +2020,9 @@ register_plugin!(
     hover,
     inlay_hints,
     rename,
+    // rename-policy（API 1.27）：rename-policy-provider 导出（veto + 提交时
+    // 名称校验，宿主在 prepare/rename 前强制调用）。
+    rename_policy,
     // plugin.yaml task-action tag folding + module.yaml gutter run markers
     // (declared under contributes.providers kinds = ["folding", "gutter-actions"]).
     language_features,
