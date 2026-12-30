@@ -23,10 +23,11 @@ Requires OpenIDEA 0.1.64 or newer. OpenIDEA 0.1.63 and older disables this plugi
 # vcs, ai, frameworks, tools, other.
 categories = ["languages", "tools"]
 # 2026-12-30: the stable host release moved to 1.27 (OpenIDEA v0.1.64), so the
-# SDK pin follows (SDK rev = the v0.1.64 tag; see Cargo.toml). Raised to
-# ^1.27 the same day: the plugin now calls `Project::refresh_inlay_hints`
-# (a 1.27-only workspace API, host needs_api 27) after background dependency
-# version scans.
+# SDK pin follows (SDK rev = the v0.1.64 tag; see Cargo.toml). The ^1.27
+# floor is required by two 1.27-only calls: `Project::refresh_inlay_hints`
+# after background dependency version scans, and the editor-notice file
+# banners (decorations.wit set-editor-notice / clear-editor-notice, host
+# l0ng-ai/openidea#13975).
 engines.openidea = "^1.27"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
 # its contributions needs it.
@@ -447,6 +448,14 @@ filenames = ["libs.versions.toml"]
 [[contributes.commands]]
 id = "show-problems"
 title = "Kotlin Toolchain: Show Problems"
+category = "Kotlin Toolchain"
+
+# wrapper 缺失横幅（宿主 API 1.27 editor-notice）的动作按钮：与
+# "Add Kotlin wrapper scripts" quick fix 同链路，在项目根补齐 wrapper 脚本。
+# CardAction 只能运行 manifest 已声明的命令，故此处显式登记。
+[[contributes.commands]]
+id = "kt-add-wrapper"
+title = "Kotlin Toolchain: Add Kotlin wrapper scripts"
 category = "Kotlin Toolchain"
 
 # 半自动安装 JetBrains Kotlin LSP（SDK 语义跳转）：kt-install-lsp 见

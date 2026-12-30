@@ -144,7 +144,9 @@ before/after preview.
 ![Missing wrapper diagnostic](assets/screenshots/12-wrapper-missing.png)
 
 Without wrapper scripts at the project root the plugin reports the official
-wording, "Kotlin Toolchain is not configured".
+wording, "Kotlin Toolchain is not configured" — both in the Problems panel and
+as a banner at the top of the file, with an "Add Kotlin wrapper scripts"
+button on the banner.
 
 ![CLI version compatibility hint](assets/screenshots/13-version-older-full.png)
 
@@ -172,7 +174,7 @@ openidea-plugin link .
 ```
 
 The plugin requires an OpenIDEA host with plugin API `^1.27` (0.1.64+);
-OpenIDEA 0.1.62 and older disables the plugin. The New Project wizard
+OpenIDEA 0.1.63 and older disables the plugin. The New Project wizard
 generator needs the 1.24 host runtime.
 
 ## Building from source
