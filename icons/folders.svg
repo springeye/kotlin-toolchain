@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Grouping-folder marker (kt-folders): stacked folders for a directory
+       that contains Kotlin Toolchain modules. Original drawing; the official
+       IDE icon cannot be copied. -->
+  <path d="M2.5 4.5h4l1.1 1.3h5.9c.5 0 .9.4.9.9v5.8c0 .5-.4.9-.9.9h-11c-.5 0-.9-.4-.9-.9z" fill="none" stroke="#6E8CA8" stroke-width="1.1"/>
+  <path d="M4.4 2.4h3.2l.9 1.1" fill="none" stroke="#6E8CA8" stroke-width="1" stroke-linecap="round"/>
+</svg>

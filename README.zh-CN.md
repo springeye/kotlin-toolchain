@@ -14,7 +14,7 @@ OpenIDEA 插件：复刻 JetBrains 官方 **Kotlin Toolchain** 插件的编辑�
 
 - **补全**——`module.yaml` / `project.yaml` 的 schema 键补全（顶层 `dependencies` / `settings` 同时提供 `test-<key>` / `<key>@<platform>` 修饰符变体），`project.yaml` 的 `modules` 列表 `//dir` 模块目录补全，`settings.jvm.mainClass` 的 Kotlin 文件门面类补全（扫描 `src` / `src@jvm` 的 `fun main`），以及 `$libs.*` / `$catalog.*` 引用补全。含点连接嵌套属性查找（如 `settings.compose.resources`）、`@Shorthand` 标量值与 `@KnownIntValues` 建议；嵌套项排序在直接键之后。`plugin.yaml` 与大小写混用的 Amper 文件名由共享 Amper 文件门控识别：`plugin.yaml` 补全插件顶层键、来自 Kotlin `@TaskAction` 声明与已声明 `action: !<qualifiedName>` 标签的任务模板、`checks` / `commands` 中的任务名引用以及 `!tag` action 值；SwiftPM `swiftPackage` / `localSwiftPackage` 键及其 `path` / `repository` 值经缓存的项目扫描补全。
 - **诊断与快速修复**——YAML 错误边写边报，一键修复（Enable Compose support、Add platforms to library、Add platforms to a module dependency、Set empty object as value）；离线 inspection 提示可转换为 catalog 条目的依赖、空模块、以及未登记进 `project.yaml` 的模块。`plugin.yaml` 新增离线 schema 检查（产品类型不符、缺少 tasks、无效任务名引用、重复的 check/command 名、未知键、已废弃的 `markOutputsAs`），并折叠过长的 `action: !<qualifiedName>` 标签。对 `.kt` 文件提供插件自有的语法诊断兜底（官方插件把 Kotlin 语法交给 Kotlin 语言支持）：未闭合的块注释、未闭合的字符串或字符字面量、括号不配对报错误，重复的顶层声明报警告；完全离线，不需要新权限。
-- **Hover 文档与 Inlay 提示**——悬停显示键文档；行内解析出 `group:artifact:version` 与版本升级提示。
+- **Hover 文档与 Inlay 提示**——`module.yaml` / `project.yaml` / `plugin.yaml` 的键悬停显示文档；枚举值显示官方说明；`//模块` 引用显示模块名称、类型与描述；catalog 引用附带解析坐标与 catalog 定义行；行内解析出 `group:artifact:version` 与版本升级提示。
 - **导航与重命名**——从引用跳转到 catalog / 模板定义；`$catalog.`/`$libs.` 键、`//模块` 与模板路径、`project.yaml` 模块名、`product.type` 值均支持跨文件 Find Usages；对引用重命名会一次更新项目内全部出现位置。
 
 ### 运行与构建
@@ -68,7 +68,7 @@ Publish** 命令，它会先让你确认目标仓库。这些工具
   后自动更新。悬停页签会提示这是 Kotlin Toolchain 模块配置文件。需要
   OpenIDEA 0.1.63 或更高版本。
 - **Project Structure 同步**——IDE 的 Project Structure 视图自动呈现 Kotlin Toolchain 工程模型：首次打开或聚焦配置文件时即应用 source/test 根目录、模块间依赖，以及授予可选 `build.read` 权限时的模块 JDK（包括 IDE 重启后恢复的配置文件页签），`project.yaml` / `module.yaml` 保存 2 秒后自动刷新。每次真正应用了变更的同步都会弹出带同样统计数字（模块数与 source 根目录数）的结果通知，无论是自动触发还是手动执行 `Kotlin Toolchain: Sync Project Structure` 命令；自动刷新时若结构没有变化则保持静默。手动命令保留供随时使用，并且总会弹出结果通知：成功带统计（附"再同步一次"按钮）、没有变化时提示"已是最新"、非 Kotlin Toolchain 工程会明确提示"未应用任何内容"、失败给出原因。已知限制：外部依赖库（Maven 坐标、`$catalog.*` 引用）不会出现在 Project Structure——它们的 jar 只有构建后才存在，离线映射无法假定。授予可选 `build.read` 权限后才会填入模块 JDK：从 IDE 已知的 JDK 列表解析；未授权或没有匹配项时保持为空，模块声明的 JDK 版本仍会以语言级别的形式呈现。插件自有的 **Sync** 状态栏项常驻显示模块数（如 `Sync 2`），悬停可查看同步状态，同步失败时变为 `⚠ Sync` 并在悬停提示中写明原因；点击该项即运行同一次同步，根目录没有 `project.yaml` 或 `module.yaml` 的工程不显示该项。手动命令也可以通过 **Kotlin Modules** 视图顶部的同步按钮或模块操作菜单、或在项目视图里右键单个目录发起。
-- **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志。
+- **项目树图标**——模块目录按平台显示图标，配置文件带 toolchain 标志；工程根目录、包含模块的分组文件夹、源码/测试根目录（含平台变体目录）与 Android 的 `res` 文件夹也显示对应图标。
 - **CLI 命令**——Build（含官方 `-m`/`-p`/`-v` 选项表）、Check、Clean、Package、Publish（含 `-m` 与 `--transitive`/`--non-transitive`）、Convert Project、Jaeger、Generate Keystore、隐藏命令 `kotlin task`、带完整官方选项表的 Run 与 Test、六个 `kotlin show` 报表等整套 `kotlin` CLI 命令都能从 IDE 里调。
 
 ### Search Everywhere

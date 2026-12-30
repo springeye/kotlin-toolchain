@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Source-root marker (kt-source-root): folder with a source-code mark,
+       theme-neutral colored like the other plugin tree icons. Original
+       drawing; the official IDE icon cannot be copied. -->
+  <path d="M1.5 4.5c0-.6.4-1 1-1h3.2l1.3 1.5h6.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-11c-.6 0-1-.4-1-1z" fill="none" stroke="#6E8CA8" stroke-width="1.1"/>
+  <path d="M6.2 8.2 4.9 9.5l1.3 1.3M8.2 7.8l1.8 3.4" fill="none" stroke="#6E8CA8" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

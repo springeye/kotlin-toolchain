@@ -8,6 +8,11 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **More hover documentation in config files.** Hovering a `//module` reference shows that module's name, type and description; enum values show their official descriptions; catalog references include the catalog definition line; and `plugin.yaml` keys get their own documentation.
+- **Project tree icons for the project layout.** The project root, folders that contain modules, source and test folders (including `src@<platform>` / `test@<platform>` folders), and Android `res` folders now show matching icons.
+
 ## [0.1.17] - 2026-12-30
 
 ### Added

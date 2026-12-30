@@ -190,6 +190,11 @@ fn value_hover_at(text: &str, at: Position) -> Option<Hover> {
     let Kind::Enum(values) = &entry.kind else {
         return None;
     };
+    let doc_key = if refs.is_empty() && key == "product" {
+        "type"
+    } else {
+        key
+    };
     let range = Range {
         start: Position {
             line: at.line,
@@ -200,13 +205,19 @@ fn value_hover_at(text: &str, at: Position) -> Option<Hover> {
             character: end,
         },
     };
-    Some(Hover::new(value_hover_markdown(key, value, values)).range(range))
+    Some(Hover::new(value_hover_markdown(key, doc_key, value, values)).range(range))
 }
 
 /// 值级 hover 渲染：`### \`<值>\`` + 所属键说明 + KDoc + 全成员列表
-/// （当前值加粗）。仅 Enum 键的值走到这里。
-fn value_hover_markdown(key: &str, value: &str, values: &[&str]) -> String {
-    let mut out = format!("### `{value}`\n\nValue of `{key}`");
+/// （当前值加粗）。仅 Enum 键的值走到这里。Enum 条目自带官方文档
+/// （`SchemaEnumDeclaration.EnumEntry.documentation`）时先展示。
+fn value_hover_markdown(key: &str, doc_key: &str, value: &str, values: &[&str]) -> String {
+    let mut out = format!("### `{value}`\n\n");
+    if let Some(doc) = enum_value_doc(doc_key, value) {
+        out.push_str(doc);
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("Value of `{key}`"));
     if !values.contains(&value) {
         out.push_str(" (**invalid**)");
     }
@@ -226,6 +237,239 @@ fn value_hover_markdown(key: &str, value: &str, values: &[&str]) -> String {
     );
     out.push('\n');
     out
+}
+
+/// 官方 SchemaEnumDeclaration.EnumEntry.documentation（按 schema 键 + 值）。
+/// 数据取自官方插件 decompiled 的 DeclarationOfEnum*.kt（ProductType /
+/// AmperLayout / ExplicitApiMode / JdkSelectionMode / PublishingMode）。
+pub(crate) fn enum_value_doc(key: &str, value: &str) -> Option<&'static str> {
+    let doc = match (key, value) {
+        ("type", "lib") => {
+            "A reusable multiplatform library which could be used as dependency by other modules in the codebase"
+        }
+        ("type", "jvm/app") => "A JVM application (console, desktop, server...)",
+        ("type", "jvm/lib") => {
+            "A reusable JVM library, which can be used as dependency by other modules in the codebase (in their JVM sources)"
+        }
+        ("type", "kmp/lib") => {
+            "A reusable Kotlin multiplatform library, which can be used as dependency by other modules in the codebase"
+        }
+        ("type", "jvm/amper-plugin") => "A Kotlin Toolchain plugin",
+        ("type", "android/app") => "An Android application",
+        ("type", "ios/app") => "An iOS application",
+        ("type", "macos/app") => "A native macOS application",
+        ("type", "linux/app") => "A native linux application",
+        ("type", "windows/app") => "A native Windows application",
+        ("type", "wasm-js/app") => "A WebAssembly application with browser APIs",
+        ("type", "wasm-wasi/app") => "A WebAssembly application with WASI APIs",
+        ("type", "js/app") => "A JavaScript application",
+        ("layout", "default") | ("layout", "amper") => {
+            "The [default Kotlin project file layout](https://kotlin-toolchain.org/dev/user-guide/basics/#project-layout) is used"
+        }
+        ("layout", "maven-like") => {
+            "Maven like layout. [Read more](https://kotlin-toolchain.org/dev/user-guide/advanced/maven-like-layout)"
+        }
+        ("explicitApi", "strict") => {
+            "Report an error when a public declaration lacks an explicit visibility modifier or return type."
+        }
+        ("explicitApi", "warning") => {
+            "Report a warning when a public declaration lacks an explicit visibility modifier or return type."
+        }
+        ("explicitApi", "disable") => {
+            "Don't check public declarations for explicit visibility modifiers and return types."
+        }
+        ("selectionMode", "auto") => {
+            "This is the default. If the JAVA_HOME environment variable is set and points to a JDK that matches the criteria, the Kotlin Toolchain uses that JDK. In any other case, Kotlin Toolchain finds a suitable JDK matching the criteria via the Foojay Discovery API, and downloads it (or use a cached version if it's already in the Kotlin Toolchain cache)."
+        }
+        ("selectionMode", "alwaysProvision") => {
+            "Always rely on the provisioning mechanism, and ignore the JAVA_HOME environment variable. In this mode, the Kotlin Toolchain finds a suitable JDK matching the criteria via the Foojay Discovery API, and downloads it (or use a cached version if it's already in the Kotlin Toolchain cache)."
+        }
+        ("selectionMode", "javaHome") => {
+            "If the JAVA_HOME environment variable is set and points to a JDK that matches the criteria, the Kotlin Toolchain uses that JDK. Otherwise, the Kotlin Toolchain fails the build. This mode effectively disables JDK provisioning, while still ensuring that the criteria are respected."
+        }
+        ("publishingMode", "manual") => {
+            "After validation of the uploaded deployment bundle (containing the artifacts), the publication process pauses and awaits a manual user trigger. The user then has to publish the deployment from the Central Portal UI, or via a separate API call."
+        }
+        ("publishingMode", "auto") => {
+            "After validation of the uploaded deployment bundle (containing the artifacts), the publication process automatically continues and publishes the deployment to Maven Central without manual intervention."
+        }
+        _ => return None,
+    };
+    Some(doc)
+}
+
+// ------------------------------------------------ official documentation parity ---
+
+/// plugin.yaml 专属顶层键文档（官方 PluginYamlRoot.kt 的 @SchemaDoc）。
+const PLUGIN_TOP_DOCS: &[(&str, &str)] = &[
+    (
+        "tasks",
+        "The tasks registered by this plugin. This is a map from task name to task registration data. Task names are simple identifiers which are local to the plugin and are not required to be globally unique. They are conventionally lowerCamelCase.",
+    ),
+    (
+        "checks",
+        "The checks registered by this plugin. Each check defines a custom checker that can be invoked via the 'amper check' command.",
+    ),
+    (
+        "commands",
+        "The commands registered by this plugin. Each command defines a custom command that can be invoked via the 'amper do' command.",
+    ),
+    (
+        "generated",
+        "Specifies generated entities to be contributed to the module's build.",
+    ),
+];
+
+/// `tasks.<name>` 下的任务注册键文档（官方 Task.kt 的 @SchemaDoc）。
+const PLUGIN_TASK_KEY_DOCS: &[(&str, &str)] = &[
+    (
+        "action",
+        "The task action definition. Requires a type specifier in the form of `!com.example.myTaskAction`, where `com.example.myTaskAction` is the fully-qualified name of a `@TaskAction`-annotated function defined in plugin sources. All the nested properties correspond to the chosen task action's parameters, and define the values of the arguments.",
+    ),
+    (
+        "markOutputsAs",
+        "The list of additional semantics specifiers for the task outputs. If a task's output (e.g. generated sources) should be contributed back to the build, add the corresponding entry to this list.",
+    ),
+    (
+        "taskOutputDir",
+        "Dedicated task directory under the build root",
+    ),
+];
+
+fn doc_markdown(key: &str, doc: &str) -> String {
+    let mut out = format!("### `{key}`\n");
+    if !doc.is_empty() {
+        out.push('\n');
+        out.push_str(doc);
+        out.push('\n');
+    }
+    out
+}
+
+/// plugin.yaml 的 hover：顶部与 module.yaml 共用的 schema 键走 schema_data，
+/// 插件专属键（tasks/checks/commands/generated 与 tasks.<name>.*）用官方
+/// PluginYamlRoot / Task 的文档；值级 hover 复用 Enum 值文档。
+pub(crate) fn plugin_yaml_hover_at(text: &str, at: Position) -> Option<Hover> {
+    if let Some(h) = plugin_key_hover_at(text, at) {
+        return Some(h);
+    }
+    value_hover_at(text, at)
+}
+
+fn plugin_key_hover_at(text: &str, at: Position) -> Option<Hover> {
+    let (key, start_col, end_col) = key_at(text, at)?;
+    let indent = text
+        .lines()
+        .nth(at.line as usize)
+        .map(|l| l.len() - l.trim_start().len())
+        .unwrap_or(0);
+    let parent = crate::completion::key_path_at_indent(text, at.line as usize, indent);
+    let range = Range::new(
+        Position::new(at.line, start_col),
+        Position::new(at.line, end_col),
+    );
+    let md = match parent.as_slice() {
+        [] => {
+            if let Some((_, doc)) = PLUGIN_TOP_DOCS.iter().find(|(k, _)| *k == key) {
+                doc_markdown(&key, doc)
+            } else {
+                let entry = schema_data::find(&[], &key)?;
+                hover_markdown(&key, &entry)
+            }
+        }
+        [tasks, _task_name] if tasks == "tasks" => {
+            let (_, doc) = PLUGIN_TASK_KEY_DOCS.iter().find(|(k, _)| *k == key)?;
+            doc_markdown(&key, doc)
+        }
+        _ => return None,
+    };
+    Some(Hover::new(md).range(range))
+}
+
+/// 官方 AmperModuleDocumentationTarget 的 Markdown 投影：`//module` 引用
+/// 指向含 module.yaml 的模块目录时，展示模块名、类型与描述。
+pub(crate) fn path_hover_at(
+    text: &str,
+    at: Position,
+    root: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<Hover> {
+    let (path, start, end) = crate::completion::path_at(text, at)?;
+    if let Some(line) = text.lines().nth(at.line as usize)
+        && crate::catalogrefs::in_comment(line, start)
+    {
+        return None;
+    }
+    // 模板/普通文件引用：官方 psi 文档目标在 PsiFile 上没有文档（isAmperElement
+    // 只接受 YAML 元素），仅模块目录提供模块文档。
+    if path.ends_with(".yaml") {
+        return None;
+    }
+    let rel = path.trim_start_matches('/');
+    let base = root.trim_end_matches('/');
+    let dir = format!("{base}/{rel}");
+    let module_text = read(&format!("{dir}/module.yaml"))?;
+    let fallback = dir.rsplit('/').next().unwrap_or(rel);
+    let (name, ty, description) = module_doc_parts(&module_text, fallback);
+    let mut md = format!("### Module `{name}`\n");
+    if !ty.is_empty() {
+        md.push_str(&format!("\nType: `{ty}`\n"));
+    }
+    md.push('\n');
+    match description {
+        Some(desc) => {
+            md.push_str(desc.trim());
+            md.push('\n');
+        }
+        None => md.push_str(
+            "*Consider adding the `description` property to the `module.yaml` file to display it here.*\n",
+        ),
+    }
+    let range = Range::new(Position::new(at.line, start), Position::new(at.line, end));
+    Some(Hover::new(md).range(range))
+}
+
+fn module_doc_parts(text: &str, fallback_name: &str) -> (String, String, Option<String>) {
+    let value: Option<serde_yaml::Value> = serde_yaml::from_str(text).ok();
+    let str_of = |key: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    let name = str_of("name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+    let ty = match value.as_ref().and_then(|v| v.get("product")) {
+        Some(serde_yaml::Value::String(s)) => s.clone(),
+        Some(serde_yaml::Value::Mapping(m)) => m
+            .get(serde_yaml::Value::String("type".into()))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    let description = str_of("description").filter(|s| !s.trim().is_empty());
+    (name, ty, description)
+}
+
+/// 官方 AmperCatalogDocumentationTarget 的 "Catalog definition" 段：catalog
+/// 引用声明行的原文代码块。
+pub(crate) fn catalog_definition_section(
+    path: &str,
+    text: &str,
+    at: Position,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let loc = crate::completion::catalog_definition(path, text, at, read)?;
+    let content = read(&loc.path)?;
+    let line = content.lines().nth(loc.range.start.line as usize)?;
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    Some(format!("\nCatalog definition:\n\n```\n{line}\n```\n"))
 }
 
 // ------------------------------------------- dependency info card (Batch 5) ---
@@ -328,11 +572,14 @@ pub(crate) fn dep_hover_yaml_at(
         let ref_text = utf16_slice(line, start, end)?;
         let cache = outdated::load_cache();
         let info = cache.get(module);
-        let md = format!(
+        let mut md = format!(
             "### `{ref_text}`\n\nCatalog entry: `{module}:{}`\n\n{}",
             r.current,
             dep_details_markdown(info)
         );
+        if let Some(section) = catalog_definition_section(path, text, at, read) {
+            md.push_str(&section);
+        }
         let range = Range::new(Position::new(r.line, start), Position::new(r.line, end));
         return Some(Hover::new(md).range(range));
     }
@@ -560,5 +807,138 @@ mod tests {
         );
         assert_eq!(module_of_gav("g:a").as_deref(), Some("g:a"));
         assert_eq!(module_of_gav("only-one"), None);
+    }
+
+    #[test]
+    fn enum_value_hover_shows_official_entry_documentation() {
+        let hover = hover_at("product: jvm/app\n", Position::new(0, 10)).expect("value hover");
+        assert!(
+            hover
+                .markdown
+                .contains("A JVM application (console, desktop, server...)"),
+            "{}",
+            hover.markdown
+        );
+        let text = "product: jvm/app\nsettings:\n  kotlin:\n    explicitApi: strict\n";
+        let hover = hover_at(text, Position::new(3, 20)).expect("explicitApi value hover");
+        assert!(
+            hover
+                .markdown
+                .contains("Report an error when a public declaration lacks"),
+            "{}",
+            hover.markdown
+        );
+        // Selection-mode "auto" gets the JDK-selection doc, not publishing's.
+        let text = "product: jvm/app\nsettings:\n  jvm:\n    jdk:\n      selectionMode: auto\n";
+        let hover = hover_at(text, Position::new(4, 24)).expect("selectionMode value hover");
+        assert!(
+            hover.markdown.contains("Foojay Discovery API"),
+            "{}",
+            hover.markdown
+        );
+        // Unknown enum values still render without a doc paragraph.
+        let hover = hover_at("product: jvm/gone\n", Position::new(0, 10)).unwrap();
+        assert!(hover.markdown.contains("(**invalid**)"));
+    }
+
+    #[test]
+    fn plugin_yaml_hover_documents_plugin_only_keys() {
+        let text = "tasks:\n  build:\n    action: lib.Foo\n    taskOutputDir: out\n";
+        let hover = plugin_yaml_hover_at(text, Position::new(0, 2)).expect("tasks key");
+        assert!(
+            hover
+                .markdown
+                .contains("The tasks registered by this plugin"),
+            "{}",
+            hover.markdown
+        );
+        let hover = plugin_yaml_hover_at(text, Position::new(2, 5)).expect("action key");
+        assert!(
+            hover.markdown.contains("!com.example.myTaskAction"),
+            "{}",
+            hover.markdown
+        );
+        let hover = plugin_yaml_hover_at(text, Position::new(3, 6)).expect("taskOutputDir key");
+        assert!(
+            hover.markdown.contains("Dedicated task directory"),
+            "{}",
+            hover.markdown
+        );
+        // Shared module schema keys still resolve in plugin.yaml.
+        let hover = plugin_yaml_hover_at("product: jvm/amper-plugin\n", Position::new(0, 3))
+            .expect("product key");
+        assert!(
+            hover.markdown.contains("### `product`"),
+            "{}",
+            hover.markdown
+        );
+    }
+
+    #[test]
+    fn path_hover_shows_module_documentation() {
+        let text = "modules:\n  - //app\n";
+        let read = |p: &str| {
+            if p == "/proj/app/module.yaml" {
+                Some("name: My App\nproduct: jvm/app\ndescription: A demo app\n".to_string())
+            } else {
+                None
+            }
+        };
+        let hover = path_hover_at(text, Position::new(1, 6), "/proj", &read).expect("module hover");
+        assert!(
+            hover.markdown.contains("### Module `My App`"),
+            "{}",
+            hover.markdown
+        );
+        assert!(
+            hover.markdown.contains("Type: `jvm/app`"),
+            "{}",
+            hover.markdown
+        );
+        assert!(hover.markdown.contains("A demo app"), "{}", hover.markdown);
+        // Missing description falls back to the official suggestion.
+        let read = |p: &str| {
+            if p == "/proj/app/module.yaml" {
+                Some("product: jvm/app\n".to_string())
+            } else {
+                None
+            }
+        };
+        let hover = path_hover_at(text, Position::new(1, 6), "/proj", &read).expect("module hover");
+        assert!(
+            hover.markdown.contains("### Module `app`"),
+            "{}",
+            hover.markdown
+        );
+        assert!(
+            hover
+                .markdown
+                .contains("Consider adding the `description` property"),
+            "{}",
+            hover.markdown
+        );
+        // Template file references have no psi documentation target.
+        let template_text = "apply:\n  - //templates/base.module-template.yaml\n";
+        assert!(path_hover_at(template_text, Position::new(1, 12), "/proj", &read).is_none());
+        // Comment lines never hover.
+        let comment_text = "# //app\n";
+        assert!(path_hover_at(comment_text, Position::new(0, 5), "/proj", &read).is_none());
+    }
+
+    #[test]
+    fn catalog_definition_section_extracts_declaration_line() {
+        let read = |p: &str| {
+            if p == "/proj/catalog.yaml" {
+                Some("catalog:\n  ktor: io.ktor:ktor-core:1.0\n".to_string())
+            } else {
+                None
+            }
+        };
+        let text = "dependencies:\n  - $catalog.ktor\n";
+        let section =
+            catalog_definition_section("/proj/module.yaml", text, Position::new(1, 8), &read)
+                .expect("definition section");
+        assert!(section.contains("Catalog definition:"), "{section}");
+        assert!(section.contains("ktor: io.ktor:ktor-core:1.0"), "{section}");
     }
 }

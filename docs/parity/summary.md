@@ -30,13 +30,16 @@ feasible P1/P2 work plus the P3 high-value/medium-value batches have landed (PRs
 
 ## What remains (highlights)
 
-Batches A–H have landed. Per the 2026-12-21 reconciliation in
-`feasibility-verdict.md`, the feasible residual is: 1 partial item (documentation targets; the
-task-name rename and task-action tag validation were closed text-level in PR #36 with documented
-deviations), 2 project-view decoration items (no official usage evidence), families recorded as
-descoped (e.g. Ktor/Spring inlay hints — base classes absent from the decompile), and 61 blocked
-P3 rows (SDK-infeasible; a ceiling, not a backlog). Details and per-row DONE markers:
-`feasibility-verdict.md` §3.3.
+Batches A–H have landed. Per the 2026-12-21 reconciliation and the 2026-12-30 wrap-up in
+`feasibility-verdict.md`, the feasible residual is now zero: the documentation targets and the two
+project-view decorations are complete in every layer the host can express (hover docs incl.
+`//module` / enum entries / catalog definition / `plugin.yaml`; project-tree icons for root,
+grouping folders, source/test roots and Android `res`). What remains is host-blocked and recorded:
+the F1 Quick Documentation popup/target hook (no documentation API in SDK 1.27) and project-tree
+text styling / location-string clearing (no API; badge/note are not official UI). Plus families
+recorded as descoped (e.g. Ktor/Spring inlay hints — base classes absent from the decompile) and
+61 blocked P3 rows (SDK-infeasible; a ceiling, not a backlog). Details and per-row markers:
+`feasibility-verdict.md` §3.3 and §3.4.
 
 ## Totals
 

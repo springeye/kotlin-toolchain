@@ -33,7 +33,7 @@ use std::sync::Mutex;
 /// plugin.toml 的 `[[contributes.fileIcons]]` 声明须覆盖的全部图标 id
 /// （静态 1 个 + 动态 9 个）。单测守护两侧一致。
 #[cfg(test)]
-pub const FILE_ICON_IDS: [&str; 11] = [
+pub const FILE_ICON_IDS: [&str; 15] = [
     "kt-module-yaml",
     "kt-android",
     "kt-ios",
@@ -45,6 +45,10 @@ pub const FILE_ICON_IDS: [&str; 11] = [
     "kt-js",
     "kt-kotlin",
     "kt-res",
+    "kt-source-root",
+    "kt-test-root",
+    "kt-module-group",
+    "kt-folders",
 ];
 
 /// 静态文件名模式（plugin.toml `kt-module-yaml` 的 patterns）。
@@ -96,10 +100,13 @@ fn is_android_module(m: &ToolchainModule) -> bool {
 
 /// [`items_for_project`] 的核心：已解析的工程模型 (目录, 图标) 契约。
 /// 官方 `AmperProjectViewNodeDecorator` / `AmperAndroidProjectViewNodeDecorator`
-/// 的可表达子集：模块目录 → 平台图标；Android 模块的 `res` 目录 →
-/// 资源根图标（`kt-res`）。官方的加粗文件名/ModuleGroup/Folders 图层依赖
-/// IDEA 树文本渲染，宿主 API 无法表达（见模块头注释），不冒充实现。
+/// 的全部可用图标图层：模块目录 → 平台图标；Android 模块的 `res` 目录 →
+/// 资源根图标（`kt-res`）；源集目录（`src`/`test` 及 `src@p`/`test@p`）→
+/// 源根 / 测试根图标；含模块的父文件夹 → Folders 图标；工程根（非根模块）→
+/// ModuleGroup 图标。官方的加粗/常规文本与清除 location 图层没有宿主 API
+/// （`set-file`/`set-file-note` 只是 badge/尾注，不是加粗文本，不冒充实现）。
 pub fn icon_items(root: &str, p: &ToolchainProject) -> Vec<(String, String)> {
+    let root_norm = root.trim_end_matches(['/', '\\']).replace('\\', "/");
     let mut out: Vec<(String, String)> = p
         .modules
         .iter()
@@ -112,6 +119,47 @@ pub fn icon_items(root: &str, p: &ToolchainProject) -> Vec<(String, String)> {
         if is_android_module(m) {
             out.push((format!("{}/res", dir_of(root, m)), "kt-res".to_string()));
         }
+    }
+    // 源集目录：与 Project Structure 同步（src/projectstructure.rs）同一套
+    // 生成布局根（src、test 及 platforms 的 src@p / test@p）。
+    for m in &p.modules {
+        let dir = dir_of(root, m);
+        out.push((format!("{dir}/src"), "kt-source-root".to_string()));
+        out.push((format!("{dir}/test"), "kt-test-root".to_string()));
+        for platform in m.platforms.clone().unwrap_or_default() {
+            out.push((
+                format!("{dir}/src@{platform}"),
+                "kt-source-root".to_string(),
+            ));
+            out.push((format!("{dir}/test@{platform}"), "kt-test-root".to_string()));
+        }
+    }
+    // 含模块的父文件夹（如 libs/ 下有多个模块）：官方 Folders 图标。
+    let module_dirs: std::collections::HashSet<String> = p
+        .modules
+        .iter()
+        .filter(|m| !m.path.is_empty())
+        .map(|m| format!("{root_norm}/{}", m.path.replace('\\', "/")))
+        .collect();
+    let mut ancestors = std::collections::BTreeSet::new();
+    for m in &p.modules {
+        let path = m.path.replace('\\', "/");
+        let mut cur = path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            let abs = format!("{root_norm}/{parent}");
+            if abs != root_norm && !module_dirs.contains(&abs) {
+                ancestors.insert(abs);
+            }
+            cur = parent;
+        }
+    }
+    for a in ancestors {
+        out.push((a, "kt-folders".to_string()));
+    }
+    // 工程根（project.yaml 布局；根模块时根本身是模块目录，保留平台图标）。
+    let has_root_module = p.modules.iter().any(|m| m.path.is_empty());
+    if !has_root_module && !p.modules.is_empty() {
+        out.push((root_norm, "kt-module-group".to_string()));
     }
     out
 }
@@ -257,8 +305,66 @@ mod tests {
                 // 官方 AmperAndroidProjectViewNodeDecorator：Android 模块的
                 // res/ 目录获得资源根图标（此处 kt-res）。
                 ("/p/demo/androidApp/res".to_string(), "kt-res".to_string()),
+                // 官方 AmperProjectViewNodeDecorator：源根 / 测试根图标。
+                (
+                    "/p/demo/androidApp/src".to_string(),
+                    "kt-source-root".to_string()
+                ),
+                (
+                    "/p/demo/androidApp/test".to_string(),
+                    "kt-test-root".to_string()
+                ),
+                (
+                    "/p/demo/shared/src".to_string(),
+                    "kt-source-root".to_string()
+                ),
+                (
+                    "/p/demo/shared/test".to_string(),
+                    "kt-test-root".to_string()
+                ),
+                // 工程根（非根模块布局）ModuleGroup 图标。
+                ("/p/demo".to_string(), "kt-module-group".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn icon_items_marks_nested_parent_folders_and_platform_source_roots() {
+        let mut lib = module("libs/core", Some(ProductKind::Kmp));
+        lib.path = "libs/core".into();
+        lib.id = "core".into();
+        lib.platforms = Some(vec!["jvm".into(), "android".into()]);
+        let project = ToolchainProject {
+            root: "/p/demo".into(),
+            modules: vec![lib],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let items = icon_items("/p/demo", &project);
+        assert!(items.contains(&("/p/demo/libs".to_string(), "kt-folders".to_string())));
+        assert!(items.contains(&("/p/demo/libs/core".to_string(), "kt-kotlin".to_string())));
+        assert!(items.contains(&(
+            "/p/demo/libs/core/src@jvm".to_string(),
+            "kt-source-root".to_string()
+        )));
+        assert!(items.contains(&(
+            "/p/demo/libs/core/test@android".to_string(),
+            "kt-test-root".to_string()
+        )));
+        assert!(items.contains(&("/p/demo".to_string(), "kt-module-group".to_string())));
+    }
+
+    #[test]
+    fn icon_items_keeps_root_module_icon_without_module_group_duplicate() {
+        let project = ToolchainProject {
+            root: "/p/single".into(),
+            modules: vec![module("", Some(ProductKind::JvmApp))],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let items = icon_items("/p/single", &project);
+        assert!(items.contains(&("/p/single".to_string(), "kt-jvm".to_string())));
+        assert!(!items.iter().any(|(_, icon)| icon == "kt-module-group"));
     }
 
     #[test]
@@ -305,7 +411,10 @@ mod tests {
         assert!(items.contains(&("/p/e2e/app".to_string(), "kt-android".to_string())));
         assert!(items.contains(&("/p/e2e/shared".to_string(), "kt-kotlin".to_string())));
         assert!(items.contains(&("/p/e2e/app/res".to_string(), "kt-res".to_string())));
-        assert_eq!(items.len(), 3);
+        assert!(items.contains(&("/p/e2e/app/src".to_string(), "kt-source-root".to_string())));
+        assert!(items.contains(&("/p/e2e/shared/test".to_string(), "kt-test-root".to_string())));
+        assert!(items.contains(&("/p/e2e".to_string(), "kt-module-group".to_string())));
+        assert_eq!(items.len(), 8);
     }
 
     #[test]

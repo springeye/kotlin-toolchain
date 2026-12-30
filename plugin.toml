@@ -1121,3 +1121,23 @@ icon = "icons/brand-file.svg"
 [[contributes.fileIcons]]
 id = "kt-res"
 icon = "icons/res-root.svg"
+
+# Project/source-root icons (API 1.8): the remaining expressible icon layers of
+# the official AmperProjectViewNodeDecorator — project root (ModuleGroup),
+# grouping folders that contain modules (Folders), and source/test roots
+# (SourceRoot/TestRoot). Assigned dynamically by src/fileicons.rs.
+[[contributes.fileIcons]]
+id = "kt-source-root"
+icon = "icons/source-root.svg"
+
+[[contributes.fileIcons]]
+id = "kt-test-root"
+icon = "icons/test-root.svg"
+
+[[contributes.fileIcons]]
+id = "kt-module-group"
+icon = "icons/module-group.svg"
+
+[[contributes.fileIcons]]
+id = "kt-folders"
+icon = "icons/folders.svg"

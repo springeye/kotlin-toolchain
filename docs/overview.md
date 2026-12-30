@@ -64,9 +64,14 @@ v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 
 ### Hover & inlay hints
 
-- **Hover documentation** — schema KDoc for keys, parsed
-  `group:artifact:version` for catalog references, and a dependency info card
-  on dependency coordinates (see below).
+- **Hover documentation** — schema KDoc for keys in `module.yaml`,
+  `project.yaml` and `plugin.yaml` (including the plugin-only `tasks` / `checks`
+  / `commands` / `generated` keys and task registration keys), official
+  descriptions for enum values, module name/type/description for `//module`
+  references, parsed `group:artifact:version` plus the catalog definition line
+  for catalog references, and a dependency info card on dependency coordinates
+  (see below). The explicit Quick Documentation popup (F1) is a separate host
+  surface that the plugin API does not expose; documentation stays on hover.
 - **Inlay hints** — resolved `group:artifact:version` for catalog references
   and product platform expansion; `/* 1.0 → 1.1 */` version-upgrade arrows
   when the versions catalog declares a newer version of the same artifact;
@@ -514,6 +519,13 @@ dashboard.
   directories show their platform icon; library/unknown-product directories
   and the Kotlin Modules tool window (both of its tabs) carry the official
   brand triangle logo.
+- **Project structure icons** — the project root, folders that contain
+  modules, module source and test roots (`src`, `test`, `src@<platform>`,
+  `test@<platform>`) and Android `res` folders show matching icons. The
+  official plugin also bolds module, root and grouping folder names and clears
+  the location string; the plugin API has no project-tree text-style or
+  location API, and badges/notes are not used because they would add text the
+  official plugin does not show.
 
 ## CLI commands
 
