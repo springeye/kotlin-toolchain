@@ -13,6 +13,10 @@ The Chinese version of this file lives in
 - **More hover documentation in config files.** Hovering a `//module` reference shows that module's name, type and description; enum values show their official descriptions; catalog references include the catalog definition line; and `plugin.yaml` keys get their own documentation.
 - **Project tree icons for the project layout.** The project root, folders that contain modules, source and test folders (including `src@<platform>` / `test@<platform>` folders), and Android `res` folders now show matching icons.
 
+### Fixed
+
+- **Test results no longer vanish when the test output changes shape.** If a test run prints output the plugin cannot fully understand, the test tree keeps the tests it could recover and adds a clear warning node saying results may be incomplete, instead of showing an empty tree.
+
 ## [0.1.17] - 2026-12-30
 
 ### Added
