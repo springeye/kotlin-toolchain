@@ -123,7 +123,7 @@ quick fix 将裸坐标转换为 catalog 引用，带修改前后预览。
 
 ![wrapper 缺失诊断](assets/screenshots/12-wrapper-missing.png)
 
-工程根缺少 wrapper 脚本时按官方原文提示「Kotlin Toolchain is not configured」。
+工程根缺少 wrapper 脚本时按官方原文提示「Kotlin Toolchain is not configured」。这些提示同时以文件顶部横幅呈现，缺 wrapper 的横幅上有「Add Kotlin wrapper scripts」按钮。
 
 ![CLI 版本兼容提示](assets/screenshots/13-version-older-full.png)
 
@@ -144,7 +144,7 @@ wrapper pin 的 CLI 版本低于建模的 0.15 schema 时给出提示，修复�
 openidea-plugin link .
 ```
 
-需要插件 API `^1.26` 的 OpenIDEA 宿主（0.1.63+）；0.1.62 及以下版本的宿主会禁用本插件。新建项目向导生成器需要 1.24 宿主运行时。
+需要插件 API `^1.27` 的 OpenIDEA 宿主（0.1.64+）；0.1.63 及以下版本的宿主会禁用本插件。新建项目向导生成器需要 1.24 宿主运行时。
 
 ## 从源码构建
 

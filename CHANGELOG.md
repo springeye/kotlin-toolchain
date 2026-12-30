@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Added
+
+- **Wrapper and CLI version hints now appear as banners in the file.** When a project is missing the Kotlin wrapper scripts, or its CLI version differs from the schema this plugin models, the same hint that shows in the Problems panel now also appears at the top of `module.yaml` / `project.yaml`, with an "Add Kotlin wrapper scripts" button on the missing-wrapper banner.
+
 ### Improved
 
 - **Version-upgrade hints appear without scrolling or editing** — after a background dependency version check updates its cache, already-open files refresh their version hints on their own; you no longer need to scroll, edit or reopen the file to see them. Requires OpenIDEA 0.1.64 or newer (the plugin now uses API 1.27 for this).

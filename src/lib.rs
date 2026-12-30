@@ -77,6 +77,10 @@ mod wrapper;
 /// Batch H：runtime wrapper version fetch（官方 ConfigureAmperFix 链路）。
 mod wrappernet;
 
+// 编辑器文件横幅（宿主 API 1.27）：把 wrapper 缺失 / CLI 版本诊断以
+// notice 呈现在 module.yaml / project.yaml 顶部（parity 候选 #6）。
+mod notices;
+
 // 插件自有增强：klibs.io Kotlin Multiplatform 库检索与依赖插入（官方插件/CLI 无此功能）。
 mod klibs;
 
@@ -1615,6 +1619,8 @@ impl DiagnosticsProvider for Main {
                 &read,
                 wrappernet::cached_latest_version().as_deref(),
             ));
+            // 宿主 API 1.27：诊断镜像为文件横幅（缺失→set，消除→clear）。
+            notices::sync_wrapper_notices(&doc.path, &out);
             // Official isPathIgnored: suppress "module not in project" for
             // ignored prefixes (per-project list in host storage).
             if let Some(rel) = module_dir_rel.as_deref() {
@@ -1668,6 +1674,8 @@ impl DiagnosticsProvider for Main {
                 &read,
                 wrappernet::cached_latest_version().as_deref(),
             ));
+            // 宿主 API 1.27：诊断镜像为文件横幅（缺失→set，消除→clear）。
+            notices::sync_wrapper_notices(&doc.path, &out);
             out
         } else if file == "plugin.yaml" {
             // plugin.yaml is recognized as an Amper file (official
@@ -2489,6 +2497,7 @@ impl Plugin for Main {
     ) -> Result<Option<String>, Error> {
         match id {
             "show-problems" => show_problems(ctx),
+            notices::ADD_WRAPPER_COMMAND => notices::add_wrapper_command(ctx, arg),
             "run-kotlin" => run_kotlin(ctx, false, arg),
             "test-kotlin" => run_kotlin(ctx, true, arg),
             console_view::OPEN_LOCATION_COMMAND => open_location_command(ctx, arg),

@@ -5,6 +5,10 @@
 
 ## [未发布]
 
+### 新增
+
+- **wrapper 与 CLI 版本提示现在直接显示在文件顶部横幅里。**项目缺少 Kotlin wrapper 脚本、或 CLI 版本与本插件建模的 schema 不一致时，Problems 面板里的同一条提示也会显示在 `module.yaml` / `project.yaml` 顶部；缺 wrapper 的横幅上还有「Add Kotlin wrapper scripts」按钮，点击即可补齐。
+
 ### 改进
 
 - **版本升级提示无需滚动或编辑即可出现** — 后台依赖版本检查更新缓存后，已打开的文件会自动刷新版本提示；不再需要滚动、编辑或重新打开文件才能看到它们。需要 OpenIDEA 0.1.64 或更新版本（插件现在使用 API 1.27 实现此功能）。
