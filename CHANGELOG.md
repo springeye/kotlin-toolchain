@@ -10,6 +10,8 @@ The Chinese version of this file lives in
 
 ### Improved
 
+- **Version-upgrade hints appear without scrolling or editing** — after a background dependency version check updates its cache, already-open files refresh their version hints on their own; you no longer need to scroll, edit or reopen the file to see them. Requires OpenIDEA 0.1.64 or newer (the plugin now uses API 1.27 for this).
+
 - **Updated the bundled SDK baseline to API 1.27.** No visible behavior change yet — this prepares the plugin for features built on the new API in upcoming releases.
 
 ## [0.1.16] - 2026-12-29

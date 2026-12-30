@@ -1583,6 +1583,23 @@ pub fn auto_check_file(project: &Project, path: &str, notify_state: &mut NotifyS
         );
         host::notify(NotificationLevel::Info, NOTIFICATION_TITLE, &body);
     }
+    refresh_hints_after_scan(&project, summary.modules_updated);
+}
+
+/// Asks the host to recompute this plugin's inlay hints again (API 1.27) in
+/// every open editor of the declared languages (path `None`). The host
+/// debounces the requests, so one call per completed scan is cheap. Only
+/// fires when the scan actually updated the version cache (`updated > 0`):
+/// with no cache change the cached hints are already correct. Best effort:
+/// errors are logged, never surfaced.
+fn refresh_hints_after_scan(project: &Project, updated: usize) {
+    if updated == 0 {
+        return;
+    }
+    match project.refresh_inlay_hints(None) {
+        Ok(()) => eprintln!("[kc-outdated] inlay hint refresh requested after cache update"),
+        Err(e) => eprintln!("[kc-outdated] inlay hint refresh failed: {e}"),
+    }
 }
 
 /// Publishes the project scan result in the status bar (keeping the click
@@ -1698,6 +1715,7 @@ pub fn check_updates_command(
     if update_status {
         publish_status(summary.outdated);
     }
+    refresh_hints_after_scan(&project, summary.modules_updated);
     let message = if summary.files_scanned == 0 {
         "No Kotlin Toolchain dependency files found in this project".to_string()
     } else if summary.outdated == 0 {
@@ -2831,6 +2849,76 @@ mod tests {
         let mut fresh = NotifyState::default();
         auto_check_file(&project, "/proj/module.yaml", &mut fresh);
         assert_eq!(mock.notifications().len(), 4);
+    }
+
+    #[test]
+    fn scan_with_cache_update_requests_inlay_hint_refresh() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "net:api.klibs.io",
+        ]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:1.0.0\n",
+        );
+        mock.on_fetch(|_req: &openidea_plugin::HttpRequest| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: versions_json(&[("2.0.0", Some(2))]).into_bytes(),
+            })
+        });
+        let mut state = NotifyState::default();
+        let project = mock.invocation().project().expect("project");
+        // Manual scan fetches a new version -> cache updated -> refresh asked
+        // for all open editors (path none).
+        check_updates_command(&mock.invocation(), None, false, false, &mut state)
+            .expect("command ok");
+        let refreshes = mock.inlay_hint_refreshes();
+        assert_eq!(refreshes.len(), 1, "one refresh per scan");
+        assert_eq!(refreshes[0].0, "/proj", "project root recorded");
+        assert_eq!(
+            refreshes[0].1, None,
+            "path none = all declared-language editors"
+        );
+        // Automatic channel: cache still fresh -> no fetch -> no refresh.
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(
+            mock.inlay_hint_refreshes().len(),
+            1,
+            "cache-hit scan must not refresh"
+        );
+        // Force a cache change through the automatic channel: an expired cache
+        // entry makes the automatic scan fetch again -> cache updated ->
+        // refresh asked again.
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:3.0.0\n",
+        );
+        save_cache(&cache_with("g:a", "3.0.0"));
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert_eq!(mock.inlay_hint_refreshes().len(), 2);
+    }
+
+    #[test]
+    fn scan_without_cache_update_does_not_refresh_inlay_hints() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/proj"));
+        mock.add_file(
+            "/proj/module.yaml",
+            "product: jvm/app\ndependencies:\n  - g:a:2.0.0\n",
+        );
+        save_cache(&fresh_cache_with("g:a", "2.0.0"));
+        let project = mock.invocation().project().expect("project");
+        let mut state = NotifyState::default();
+        auto_check_file(&project, "/proj/module.yaml", &mut state);
+        assert!(
+            mock.inlay_hint_refreshes().is_empty(),
+            "pure cache-hit scans must not touch editors"
+        );
     }
 
     #[test]
