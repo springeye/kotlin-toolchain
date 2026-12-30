@@ -10,6 +10,21 @@ The Chinese version of this file lives in
 
 ### Added
 
+- **The tool window prepares in the background.** When a project window opens or gains focus, the Kotlin Toolchain tool window gets its data ready behind the scenes, so a tab shows content the moment you click it. Two independent switches in the plugin's settings page — background preparation and refresh-after-save — are both on by default.
+- **The Dependencies and Show tabs refresh after a save.** Saving a config file refreshes the already-open tabs on their own; a tab you have closed still waits until you open it again.
+- **Filter boxes for the module and dependency trees** — typing at the top of the tree narrows it down as you go, and a single module's dependency view gets a **Back to all modules** button.
+- **Quick actions for projects that are not Kotlin Toolchain projects** — the tool window's empty state offers buttons to create a new project, initialize one, or open the dashboard.
+
+### Fixed
+
+- **The Kotlin Dependencies tab no longer freezes the whole panel on first open** — it shows a loading skeleton and fills in when the data is ready.
+- **The module tree remembers expanded modules per project** — several projects no longer overwrite each other's expanded state.
+
+### Improved
+
+- **Clearer refresh state** — the refresh button is disabled with a progress note while a refresh runs, and the page shows when the data was last refreshed and where it came from.
+- **One consistent look for loading, empty and error states** across the three tabs, with text that follows the interface language (previously a mix of English and Chinese).
+
 - **Wrapper and CLI version hints now appear as banners in the file.** When a project is missing the Kotlin wrapper scripts, or its CLI version differs from the schema this plugin models, the same hint that shows in the Problems panel now also appears at the top of `module.yaml` / `project.yaml`, with an "Add Kotlin wrapper scripts" button on the missing-wrapper banner.
 - **Rename guard for supported files.** Renaming is now allowed exactly where the plugin can carry it out — `$catalog.` keys, plugin task names, and version-catalog library entries — and the rename dialog explains why other symbols in these files are refused, instead of failing halfway.
 
