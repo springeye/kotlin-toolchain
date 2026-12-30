@@ -43,8 +43,9 @@ use crate::viewui::{self, html_escape, icon};
 use openidea_plugin::views::{Body, View, ViewEvent};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 /// plugin.toml 声明的 view id。
 pub const VIEW_ID: &str = "kotlin-dependency-tree";
@@ -58,6 +59,13 @@ const MODULE_KEY_PREFIX: &str = "module:";
 const QUERY_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/query/";
 const CACHE_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/cache/";
 const COLLAPSED_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/collapsed/";
+
+/// 缓存未命中时后台加载的一次性定时器 id（`Event::Timer` →
+/// `depview::load_pending`，接线见 lib.rs handle_events；与 showview
+/// `LOAD_TIMER_ID` 同款骨架屏后台加载模式）。
+pub const DEP_LOAD_TIMER_ID: &str = "kt-dep-load";
+/// 后台加载延迟（宿主 `events.schedule` 最小 250ms）。
+const DEP_LOAD_DELAY_MS: u32 = 250;
 
 /// CLI 查询范围：全项目（`--all-modules`）或单个模块（`-m <id>`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +172,68 @@ pub struct DepSnapshot {
     /// spawn 等进程层错误（不是 CLI 非零退出）。
     pub error: Option<String>,
     pub cancelled: bool,
+    /// 快照完成时间（Unix 秒）。旧快照没有该字段（serde 缺省 → None），
+    /// 页头来源行显示“未知”。
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+}
+
+/// 当前 Unix 时间（秒）；系统时钟异常时返回 None。
+fn now_unix() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// 双语相对时间：刚刚 / x 分钟前 / x 小时前 / x 天前；时间戳缺失显示未知。
+fn refreshed_label(completed_at: Option<u64>, locale: &str) -> String {
+    let unknown = viewui::text(locale, "unknown", "未知");
+    let Some(secs) = completed_at else {
+        return unknown.to_owned();
+    };
+    let Some(now) = now_unix() else {
+        return unknown.to_owned();
+    };
+    let mins = now.saturating_sub(secs) / 60;
+    if mins == 0 {
+        return viewui::text(locale, "just now", "刚刚").to_owned();
+    }
+    if mins < 60 {
+        return if viewui::is_zh(locale) {
+            format!("{mins} 分钟前")
+        } else if mins == 1 {
+            "1 min ago".to_owned()
+        } else {
+            format!("{mins} min ago")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return if viewui::is_zh(locale) {
+            format!("{hours} 小时前")
+        } else if hours == 1 {
+            "1 hour ago".to_owned()
+        } else {
+            format!("{hours} hours ago")
+        };
+    }
+    let days = hours / 24;
+    if viewui::is_zh(locale) {
+        format!("{days} 天前")
+    } else if days == 1 {
+        "1 day ago".to_owned()
+    } else {
+        format!("{days} days ago")
+    }
+}
+
+/// 该（root, query）的 CLI 是否正在后台加载（loading 标记存在）。
+fn is_loading(root: &str, query: &DepQuery) -> bool {
+    loading()
+        .lock()
+        .expect("depview loading lock")
+        .contains_key(&loading_fingerprint(root, query))
 }
 
 fn load_cache(root: &str, query: &DepQuery) -> Option<DepSnapshot> {
@@ -177,6 +247,127 @@ fn load_cache(root: &str, query: &DepQuery) -> Option<DepSnapshot> {
 fn save_cache(root: &str, snap: &DepSnapshot) {
     if let Ok(json) = serde_json::to_string(snap) {
         let _ = host::storage::set(&cache_storage_key(root), &json);
+    }
+}
+
+// ---- 骨架屏后台加载（与 showview LOAD_TIMER_ID 同模式） ----
+
+/// 内存 loading 标记：指纹 → (root, query)。标记存在 = 该查询的 CLI 正在
+/// 后台跑（单飞守卫 + 幂等骨架屏依据）；进程内即可，跨重启无意义。
+type LoadingMap = HashMap<String, (String, DepQuery)>;
+
+fn loading() -> &'static Mutex<LoadingMap> {
+    static LOADING: OnceLock<Mutex<LoadingMap>> = OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn query_fingerprint(query: &DepQuery) -> String {
+    match query {
+        DepQuery::All => "all".to_string(),
+        DepQuery::Module { id } => format!("module:{id}"),
+    }
+}
+
+fn loading_fingerprint(root: &str, query: &DepQuery) -> String {
+    format!(
+        "{}/{}/{}",
+        root_key(root),
+        query_fingerprint(query),
+        DEP_LOAD_TIMER_ID
+    )
+}
+
+/// 清掉某工程根的全部 loading 标记（配置变化/手动刷新后允许重新调度）。
+pub fn clear_loading_for_root(root: &str) {
+    let prefix = format!("{}/", root_key(root));
+    loading()
+        .lock()
+        .expect("depview loading lock")
+        .retain(|fp, _| !fp.starts_with(&prefix));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_loading_for_tests() {
+    loading().lock().expect("depview loading lock").clear();
+}
+
+#[cfg(test)]
+pub(crate) fn loading_for_tests() -> &'static Mutex<LoadingMap> {
+    loading()
+}
+
+/// 按 root 参数化的后台加载入口（warmup 预热 / 定时器共用）：缓存缺失才
+/// 跑 CLI（begin_task 版 [`run_cli`]），返回是否实际加载。loading 标记是
+/// 「该 (root,query) 的 CLI 在飞」的唯一事实：已在飞（render 定时器路径
+/// 挂起中 / 另一路径正在跑）则直接返回 false，等那次加载写缓存，避免同
+/// 一查询双跑 CLI。
+pub fn load_for(project: &Project, root: &str) -> bool {
+    let query = load_query(root);
+    if load_cache(root, &query).is_some() {
+        return false;
+    }
+    let fp = loading_fingerprint(root, &query);
+    {
+        let mut map = loading().lock().expect("depview loading lock");
+        if map.contains_key(&fp) {
+            return false;
+        }
+        map.insert(fp.clone(), (root.to_string(), query.clone()));
+    }
+    run_cli(project, root, &query);
+    loading().lock().expect("depview loading lock").remove(&fp);
+    true
+}
+
+/// 按归一化根查找已打开工程（多工程窗口互不串数据；warmup 预热的定时器
+/// 回调没有 per-root 的 Invocation，只能按根反查）。
+fn project_for_root(root: &str) -> Option<Project> {
+    let wanted = root
+        .replace(char::from(0x5C), "/")
+        .trim_end_matches('/')
+        .to_string();
+    host::projects().unwrap_or_default().into_iter().find(|p| {
+        p.root()
+            .ok()
+            .map(|r| {
+                let n = r.replace(char::from(0x5C), "/");
+                let mut n = n.as_str();
+                while n.len() > 1 && n.ends_with('/') {
+                    n = &n[..n.len() - 1];
+                }
+                n.to_string()
+            })
+            .as_deref()
+            == Some(wanted.as_str())
+    })
+}
+
+/// 定时器回调（lib.rs `Event::Timer(DEP_LOAD_TIMER_ID)`）：跑所有还在
+/// loading 标记里的查询（缓存被预热/其他路径补上时跳过），完成后一次性
+/// refresh_view 换出骨架屏。标记即单飞：定时器已消费的项不会重复跑。
+/// 残余窗口（接受）：drain 之后到 CLI 写缓存之前，其他路径（warmup 的
+/// `load_for`）看到无标记会重新 insert + 跑/调度一次——即同查询在极端
+/// 时序下可能多跑一次 CLI，不做跨定时器互斥。
+pub fn load_pending(_ctx: &Invocation) {
+    let items: Vec<(String, (String, DepQuery))> = loading()
+        .lock()
+        .expect("depview loading lock")
+        .drain()
+        .collect();
+    let mut refreshed = false;
+    for (_fp, (root, query)) in items {
+        if load_cache(&root, &query).is_some() {
+            continue;
+        }
+        let Some(project) = project_for_root(&root) else {
+            // 工程已关闭：放弃本次加载（下次打开时渲染重新调度）。
+            continue;
+        };
+        run_cli(&project, &root, &query);
+        refreshed = true;
+    }
+    if refreshed {
+        host::refresh_view(VIEW_ID);
     }
 }
 
@@ -214,9 +405,16 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
         Some(key) => {
             let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
             let Some(id) = resolve_module_id(&root, key, &read) else {
-                let message = format!(
-                    "kt-show-dependency-tree：无法把 {key:?} 解析为当前工程的模块（右键入口传入 module:<相对路径>）"
-                );
+                let locale = host::locale();
+                let message = if viewui::is_zh(&locale) {
+                    format!(
+                        "kt-show-dependency-tree：无法把 {key:?} 解析为当前工程的模块（右键入口传入 module:<相对路径>）"
+                    )
+                } else {
+                    format!(
+                        "kt-show-dependency-tree: cannot resolve {key:?} to a module of the current project (the tree menu passes module:<relative path>)"
+                    )
+                };
                 host::notify(NotificationLevel::Error, "Kotlin Toolchain", &message);
                 return Err(Error::Invalid(message));
             };
@@ -227,26 +425,65 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
     invalidate_cache(&root);
     host::reveal_view(VIEW_ID)?;
     host::refresh_view(VIEW_ID);
-    Ok(Some(format!(
-        "opened dependency tree ({})",
-        query.status_text()
-    )))
+    let locale = host::locale();
+    Ok(Some(if viewui::is_zh(&locale) {
+        format!("已打开依赖树（{}）", query.status_text())
+    } else {
+        format!("opened dependency tree ({})", query.status_text())
+    }))
 }
 
-/// 视图渲染（宿主拉取式）：缓存命中直接渲染，否则跑一次 CLI（begin_task
-/// 进度 + 可取消）并写回缓存。失败/取消/空输出都有明确节点，不留白屏。
+/// 视图渲染（宿主拉取式）：**永不跑 CLI**——缓存命中直接渲染；未命中则
+/// 写 loading 标记并调度一次性定时器（`DEP_LOAD_TIMER_ID` →
+/// `load_pending` 在后台跑 CLI），立即返回 Loading 骨架屏（同 showview 的
+/// 加载页形态），切换永远不被 JVM 启动（数秒）挂住。调度失败（宿主不支
+/// 持 `events.schedule`）时回退同步 `run_cli`，保证功能不空白。loading
+/// 期间重复拉取幂等返回骨架屏；标记即单飞，不会重复调度出双跑。失败/
+/// 取消的快照同样缓存，Refresh 才重试。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
-        return View::message("打开一个 Kotlin Toolchain 工程以查看依赖树");
+        return View::message(viewui::text(
+            &host::locale(),
+            "Open a Kotlin Toolchain project to see the dependency tree",
+            "打开一个 Kotlin Toolchain 工程以查看依赖树",
+        ));
     };
     let root = project.root().ok().unwrap_or_default();
     let query = load_query(&root);
-    let snap = match load_cache(&root, &query) {
-        Some(snap) => snap,
-        None => run_cli(&project, &root, &query),
+    let Some(snap) = load_cache(&root, &query) else {
+        let fp = loading_fingerprint(&root, &query);
+        let first = {
+            let mut map = loading().lock().expect("depview loading lock");
+            map.insert(fp.clone(), (root.clone(), query.clone()))
+                .is_none()
+        };
+        if first && let Err(e) = host::schedule(DEP_LOAD_TIMER_ID, DEP_LOAD_DELAY_MS) {
+            // 回退：宿主不支持调度就同步拉取（旧语义），不空白卡死。
+            loading().lock().expect("depview loading lock").remove(&fp);
+            eprintln!("[kc-dep] schedule {DEP_LOAD_TIMER_ID} failed: {e}");
+            let snap = run_cli(&project, &root, &query);
+            let collapsed = collapsed_keys(&root);
+            return View::new(Body::Html(build_page_ex(
+                &query,
+                &snap,
+                &collapsed,
+                &host::locale(),
+                false,
+                true,
+            )));
+        }
+        return loading_view(&query, &host::locale());
     };
     let collapsed = collapsed_keys(&root);
-    build_view_with_locale(&query, &snap, &collapsed, &host::locale())
+    let loading = is_loading(&root, &query);
+    View::new(Body::Html(build_page_ex(
+        &query,
+        &snap,
+        &collapsed,
+        &host::locale(),
+        loading,
+        false,
+    )))
 }
 
 /// 在 begin_task 作用域里执行 CLI 并生成快照，同时负责失败/取消通知。
@@ -256,7 +493,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
     let args = query.cli_args();
     let outcome = project.run_process(cli::KOTLIN_PROGRAM, &args, None);
     let cancelled = task.is_cancelled() || matches!(outcome, Err(Error::Cancelled));
-    let snap = if cancelled {
+    let mut snap = if cancelled {
         DepSnapshot {
             query: query.clone(),
             ok: false,
@@ -264,6 +501,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: None,
         }
     } else {
         match outcome {
@@ -274,6 +512,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
                 stderr: out.stderr,
                 error: None,
                 cancelled: false,
+                completed_at: None,
             },
             Err(e) => DepSnapshot {
                 query: query.clone(),
@@ -282,21 +521,35 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
                 stderr: String::new(),
                 error: Some(e.to_string()),
                 cancelled: false,
+                completed_at: None,
             },
         }
     };
+    snap.completed_at = now_unix();
+    let locale = host::locale();
     if snap.cancelled {
         host::notify(
             NotificationLevel::Info,
             "Kotlin Toolchain",
-            "依赖树加载已取消，点击视图的刷新按钮重试",
+            viewui::text(
+                &locale,
+                "Dependency tree load cancelled. Click the view's Refresh button to retry.",
+                "依赖树加载已取消，点击视图的刷新按钮重试",
+            ),
         );
     } else if !snap.ok {
         let detail = failure_detail(&snap);
         host::notify(
             NotificationLevel::Error,
             "Kotlin Toolchain: dependency tree",
-            &format!("kotlin show dependencies 失败或超时：{detail}"),
+            &format!(
+                "{}{detail}",
+                viewui::text(
+                    &locale,
+                    "kotlin show dependencies failed or timed out: ",
+                    "kotlin show dependencies 失败或超时：",
+                )
+            ),
         );
     }
     task.report(
@@ -332,6 +585,16 @@ pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Er
     match kind {
         "refresh" | "retry" => {
             invalidate_cache(&root);
+            // 放弃在飞的骨架屏加载：清标记，下一次渲染重新调度（单发）。
+            clear_loading_for_root(&root);
+            host::refresh_view(view);
+        }
+        "back-all" => {
+            // 返回全部模块：查询存回 DepQuery::All 并重拉（命令全项目路径的
+            // 页内等价物；单模块查询才有这个按钮）。
+            save_query(&root, &DepQuery::All);
+            invalidate_cache(&root);
+            clear_loading_for_root(&root);
             host::refresh_view(view);
         }
         "toggle" => {
@@ -363,6 +626,7 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
     match event {
         ViewEvent::Button(id) if id == REFRESH_BUTTON => {
             invalidate_cache(&root);
+            clear_loading_for_root(&root);
             host::refresh_view(view);
         }
         ViewEvent::Collapse(key) => {
@@ -891,10 +1155,51 @@ const DEPS_CSS: &str = r##"
 .status-pill.st-warn{color:var(--v-warning)}
 .status-pill.st-warn .status-dot{background:var(--v-warning)}
 .cmd{font-size:10px;color:var(--v-muted);overflow-wrap:anywhere}
+.filter-row{display:flex;align-items:center;gap:4px;margin:0 0 8px}
+.filter-row input{flex:1;min-width:0;height:26px;padding:0 8px;border:1px solid var(--v-border);border-radius:4px;background:var(--v-bg);color:var(--v-fg);font-size:11.5px}
+.filter-row input:focus{outline:none;border-color:var(--v-accent)}
+.filter-row .icon-btn{flex:none}
+.is-filtered{display:none !important}
+.filter-empty{display:flex;align-items:center;gap:5px;color:var(--v-muted);font-size:11.5px;padding:10px 5px}
+.refreshed-line{white-space:nowrap}
+.icon-btn[disabled]{opacity:.55;pointer-events:none}
+.icon-btn.spinning .ic{animation:dep-spin 1s linear infinite}
+@keyframes dep-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.icon-btn.spinning .ic{animation:none}}
 "##;
 
 const DEPS_JS: &str = r##"(function(){
 const post=(m)=>{try{if(window.openidea&&typeof window.openidea.postMessage==='function')window.openidea.postMessage(JSON.stringify(m));}catch(e){}};
+const input=document.querySelector('[data-filter-input]');
+const empty=document.querySelector('[data-filter-empty]');
+function applyFilter(){
+  if(!input)return;
+  const q=input.value.trim().toLowerCase();
+  let anyCard=false;
+  document.querySelectorAll('main .dep-card').forEach(function(card){
+    let cardHit=false;
+    card.querySelectorAll('.trow').forEach(function(r){
+      const hit=!q||r.textContent.toLowerCase().indexOf(q)!==-1;
+      r.classList.toggle('is-filtered',!hit);
+      if(hit)cardHit=true;
+    });
+    card.querySelectorAll('.block').forEach(function(b){
+      const any=b.querySelector('.trow:not(.is-filtered)');
+      b.classList.toggle('is-filtered',!!q&&!any);
+    });
+    const nameEl=card.querySelector('.mod-name');
+    const nameHit=!q||(nameEl&&nameEl.textContent.toLowerCase().indexOf(q)!==-1);
+    const show=!q||cardHit||nameHit;
+    card.classList.toggle('is-filtered',!show);
+    if(show)anyCard=true;
+  });
+  if(empty)empty.hidden=!(q&&!anyCard);
+}
+if(input){
+  input.addEventListener('input',applyFilter);
+  const clearBtn=document.querySelector('[data-action="clear-filter"]');
+  if(clearBtn)clearBtn.addEventListener('click',function(){input.value='';applyFilter();input.focus();});
+}
 function refreshTree(tree){
   if(!tree)return;
   const rows=Array.from(tree.querySelectorAll('.trow[data-parent]'));
@@ -943,6 +1248,14 @@ document.addEventListener('click',(e)=>{
     return;
   }
   const action=t.closest('[data-action]');
+  if(action&&action.dataset.action==='back-all'){
+    post({type:'back-all'});
+    return;
+  }
+  if(action&&action.dataset.action==='clear-filter'){
+    if(input){input.value='';applyFilter();}
+    return;
+  }
   if(action&&action.dataset.action==='refresh'){
     action.classList.add('spinning');
     action.disabled=true;
@@ -1259,9 +1572,10 @@ fn messages_html(messages: &[String], collapsed: &HashSet<String>, locale: &str)
     }
     let hidden_attr = if is_collapsed { " hidden" } else { "" };
     format!(
-        "<article class=\"dep-card\" data-card=\"messages\" data-key=\"messages\">\n<div class=\"mod-head\"><button type=\"button\" class=\"{cls}\" data-toggle=\"messages\" aria-expanded=\"{expanded_attr}\" aria-label=\"{label}\" title=\"{label}\">{chevron}</button><span class=\"mod-ic tone-amber\">{warn}</span><span class=\"mod-name\">Messages</span><span class=\"mod-meta\">{meta_label}</span></div>\n<div class=\"mod-body\" data-card-body{hidden_attr}>\n{body}</div>\n</article>\n",
+        "<article class=\"dep-card\" data-card=\"messages\" data-key=\"messages\">\n<div class=\"mod-head\"><button type=\"button\" class=\"{cls}\" data-toggle=\"messages\" aria-expanded=\"{expanded_attr}\" aria-label=\"{label}\" title=\"{label}\">{chevron}</button><span class=\"mod-ic tone-amber\">{warn}</span><span class=\"mod-name\">{msg_title}</span><span class=\"mod-meta\">{meta_label}</span></div>\n<div class=\"mod-body\" data-card-body{hidden_attr}>\n{body}</div>\n</article>\n",
         chevron = icon("chevron"),
-        warn = icon("warning")
+        warn = icon("warning"),
+        msg_title = html_escape(viewui::text(locale, "Messages", "消息")),
     )
 }
 
@@ -1271,6 +1585,20 @@ pub fn build_page(
     snap: &DepSnapshot,
     collapsed: &HashSet<String>,
     locale: &str,
+) -> String {
+    build_page_ex(query, snap, collapsed, locale, false, false)
+}
+
+/// 完整版页面构造：`loading` = 该查询后台加载中（Refresh 按钮禁用 +
+/// spinner）；`live` = 快照刚由本次渲染同步拉取（来源标 live，否则
+/// cached）。纯函数，便于测试。
+pub fn build_page_ex(
+    query: &DepQuery,
+    snap: &DepSnapshot,
+    collapsed: &HashSet<String>,
+    locale: &str,
+    loading: bool,
+    live: bool,
 ) -> String {
     let zh = viewui::is_zh(locale);
     let status_text = if snap.cancelled {
@@ -1303,6 +1631,41 @@ pub fn build_page(
         DepQuery::Module { id } => format!("module:{id}"),
     };
     let refresh_title = html_escape(viewui::text(locale, "Refresh", "刷新"));
+
+    let all_label = viewui::text(locale, "All modules", "全部模块");
+    let back_title = viewui::text(locale, "Back to all modules", "返回全部模块");
+    let back_btn = match query {
+        DepQuery::Module { .. } => format!(
+            "<button type=\"button\" class=\"btn\" data-action=\"back-all\" title=\"{t}\" aria-label=\"{t}\">&#8592; {l}</button>",
+            t = html_escape(back_title),
+            l = html_escape(all_label),
+        ),
+        DepQuery::All => String::new(),
+    };
+    let spin_cls = if loading { " spinning" } else { "" };
+    let disabled_attr = if loading { " disabled" } else { "" };
+    let source_attr = if live { "live" } else { "cached" };
+    let source_label = if live {
+        viewui::text(locale, "live", "实时")
+    } else {
+        viewui::text(locale, "cached", "缓存")
+    };
+    let refreshed_prefix = viewui::text(locale, "Last refreshed: ", "上次刷新：");
+    let refreshed_text = refreshed_label(snap.completed_at, locale);
+    let placeholder = viewui::text(locale, "Filter dependencies…", "过滤依赖…");
+    let clear_title = viewui::text(locale, "Clear filter", "清空过滤");
+    let no_match = viewui::text(
+        locale,
+        "No dependencies match the filter.",
+        "没有匹配过滤条件的依赖。",
+    );
+    let filter_bar = format!(
+        "<div class=\"filter-row\"><input id=\"dep-filter\" type=\"search\" data-filter-input placeholder=\"{p}\" aria-label=\"{p}\"><button type=\"button\" class=\"icon-btn\" data-action=\"clear-filter\" title=\"{t}\" aria-label=\"{t}\">&#215;</button></div><div class=\"filter-empty\" data-filter-empty hidden><span class=\"mod-ic\">{info}</span>{n}</div>",
+        p = html_escape(placeholder),
+        t = html_escape(clear_title),
+        info = icon("info"),
+        n = html_escape(no_match),
+    );
 
     let mut content = String::new();
     if snap.cancelled {
@@ -1417,7 +1780,7 @@ pub fn build_page(
     }
 
     format!(
-        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Dependencies</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope_badge}</span></div><div class=\"status-line\"><span class=\"status-pill {state_class}\" data-state=\"{state_attr}\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{status_text}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\">{content}</main>\n</div>\n<script>{script}</script>",
+        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>{page_title}</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope_badge}</span></div><div class=\"status-line\"><span class=\"status-pill {state_class}\" data-state=\"{state_attr}\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{status_text}</span><span class=\"cmd mono refreshed-line\" data-refreshed data-source=\"{source_attr}\">{refreshed_prefix}{refreshed_text} &#183; {source_label}</span></div></div></div><div class=\"header-actions\">{back_btn}<button type=\"button\" class=\"icon-btn{spin_cls}\" data-action=\"refresh\"{disabled_attr} title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\">{filter_bar}{content}</main>\n</div>\n<script>{script}</script>",
         viewui::BASE_CSS,
         DEPS_CSS,
         viewui::sprite(),
@@ -1430,7 +1793,16 @@ pub fn build_page(
         status_text = html_escape(&status_text),
         refresh_title = refresh_title,
         refresh_icon = icon("refresh"),
-        script = DEPS_JS
+        back_btn = back_btn,
+        spin_cls = spin_cls,
+        disabled_attr = disabled_attr,
+        source_attr = source_attr,
+        source_label = html_escape(source_label),
+        refreshed_prefix = html_escape(refreshed_prefix),
+        refreshed_text = html_escape(&refreshed_text),
+        filter_bar = filter_bar,
+        script = DEPS_JS,
+        page_title = html_escape(viewui::text(locale, "Kotlin Dependencies", "Kotlin 依赖")),
     )
 }
 
@@ -1441,6 +1813,61 @@ fn build_view_with_locale(
     locale: &str,
 ) -> View {
     View::new(Body::Html(build_page(query, snap, collapsed, locale)))
+}
+
+/// Loading 骨架屏附加样式（正文用；页头复用 `BASE_CSS` + `DEPS_CSS` 的
+/// 类名，形态与 showview 的 loading 页一致）。
+const LOADING_CSS: &str = r##"
+.loading-panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 14px}
+.loading-title{font-weight:600;color:var(--v-strong)}
+.loading-panel .muted{color:var(--v-muted);font-size:11.5px}
+.spinner{width:18px;height:18px;border-radius:50%;border:2px solid var(--v-border);border-top-color:var(--v-accent);animation:dep-spin 1s linear infinite}
+@keyframes dep-spin{to{transform:rotate(360deg)}}
+.skeleton{display:flex;flex-direction:column;gap:6px;width:100%;max-width:420px;margin-top:6px}
+.sk-row{height:10px;border-radius:4px;background:var(--v-hover)}
+.sk-row.short{width:60%}
+.status-pill.st-load{color:var(--v-accent)}
+.status-pill.st-load .status-dot{background:var(--v-accent)}
+@media (prefers-reduced-motion: reduce){.spinner{animation:none}}
+"##;
+
+/// Loading 骨架屏页（缓存未命中、CLI 后台加载时返回）：正式页的页头形态
+/// 加 Refresh 按钮（走同一条 `DEPS_JS` refresh 消息通道，随时可点打断），
+/// 正文为旋转图标加骨架动画（`prefers-reduced-motion` 降级）。
+fn loading_view(query: &DepQuery, locale: &str) -> View {
+    let (scope_badge, scope_attr) = match query {
+        DepQuery::All => (
+            viewui::text(locale, "All modules", "全部模块").to_owned(),
+            "all".to_owned(),
+        ),
+        DepQuery::Module { id } => (format!("module: {id}"), format!("module:{id}")),
+    };
+    let refresh_title = html_escape(viewui::text(locale, "Refresh", "刷新"));
+    let state_label = html_escape(viewui::text(locale, "Loading", "加载中"));
+    let loading_title = html_escape(viewui::text(
+        locale,
+        "Loading dependency tree",
+        "正在加载依赖树",
+    ));
+    let loading_hint = html_escape(viewui::text(
+        locale,
+        "kotlin show dependencies is running in the background; the view refreshes when done.",
+        "kotlin show dependencies 正在后台运行，完成后自动刷新。",
+    ));
+    let scope = html_escape(&scope_badge);
+    let cmd = html_escape(&query.status_text());
+    let html = format!(
+        "<style>{}{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>{page_title}</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope}</span></div><div class=\"status-line\"><span class=\"status-pill st-load\" data-state=\"loading\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{cmd}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\"><div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">{loading_title}</div><div class=\"muted\">{loading_hint}</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div></main>\n</div>\n<script>{script}</script>",
+        viewui::BASE_CSS,
+        DEPS_CSS,
+        LOADING_CSS,
+        viewui::sprite(),
+        title_icon = icon("tree"),
+        refresh_icon = icon("refresh"),
+        script = DEPS_JS,
+        page_title = html_escape(viewui::text(locale, "Kotlin Dependencies", "Kotlin 依赖")),
+    );
+    View::new(Body::Html(html))
 }
 
 /// 由查询与快照构造完整视图（HTML 页面；默认英文）。`render_view` 传入宿主
@@ -1486,6 +1913,7 @@ Module app
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         }
     }
 
@@ -1754,6 +2182,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &raw_snap, &HashSet::new(), "en");
         let raw = row_of(&html, "raw:0:0:0");
@@ -1772,6 +2201,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &empty, &HashSet::new(), "en");
         assert!(html.contains("scope:0:0:none"));
@@ -1788,6 +2218,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &no_output, &HashSet::new(), "en");
         assert!(html.contains("No dependency output"));
@@ -1803,6 +2234,7 @@ unparsed inside block
                 .to_string(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &failed, &HashSet::new(), "en");
         assert!(html.contains("status-pill st-error"));
@@ -1826,6 +2258,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &cancelled, &HashSet::new(), "en");
         assert!(html.contains("status-pill st-warn"));
@@ -1928,6 +2361,7 @@ unparsed inside block
             stderr: "boom".into(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let view = build_view(
             &DepQuery::Module { id: "app".into() },
@@ -1962,6 +2396,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil, &HashSet::new(), "en");
         assert!(!html.contains("<script>alert"), "module name leaked raw");
@@ -1982,6 +2417,7 @@ Module <script>alert(\"x\")</script>&
             stderr: "<script>bad&</script> \"quoted\"\nsecond <line>&".to_string(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &bad_error, &HashSet::new(), "en");
         assert!(!html.contains("<script>bad"), "stderr leaked raw");
@@ -1996,6 +2432,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil_raw, &HashSet::new(), "en");
         assert!(!html.contains("<script>raw"), "raw line leaked");
@@ -2008,6 +2445,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil_msg, &HashSet::new(), "en");
         assert!(!html.contains("<svg onload=1>"));
@@ -2041,6 +2479,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &snap, &HashSet::new(), "en");
         let total = modules * rows_per_module;
@@ -2156,6 +2595,15 @@ Module <script>alert(\"x\")</script>&
         mock
     }
 
+    /// 模拟宿主定时器触发：走 lib.rs `handle_events` 接线（与真机
+    /// `Event::Timer` 分发同路径）。
+    fn fire_dep_load_timer(m: &mut crate::Main, mock: &openidea_plugin::mock::MockHost) {
+        m.handle_events(
+            &[openidea_plugin::Event::Timer(DEP_LOAD_TIMER_ID.to_string())],
+            &mock.invocation(),
+        );
+    }
+
     #[test]
     fn command_selects_module_query_and_reveals_view() {
         let mock = view_mock("/p/cmd");
@@ -2188,6 +2636,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn render_runs_cli_caches_and_refresh_button_reruns() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/render");
         let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
         let calls_for_handler = calls.clone();
@@ -2201,6 +2650,26 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         save_query("/p/render", &DepQuery::All);
+        // 缓存未命中：**不跑 CLI**，返回 Loading 骨架屏并调度定时器。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("st-load"));
+        assert!(html.contains("spinner"));
+        assert!(html.contains("data-action=\"refresh\""));
+        assert_eq!(calls.borrow().clone(), 0);
+        assert_eq!(
+            mock.timers().get(DEP_LOAD_TIMER_ID),
+            Some(&DEP_LOAD_DELAY_MS)
+        );
+        // loading 期间重复拉取幂等返回骨架屏（不重复调度、不跑 CLI）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(calls.borrow().clone(), 0);
+        // 定时器触发（lib.rs Event::Timer 接线）：后台跑 CLI、写缓存、
+        // refresh_view；之后渲染返回真实树。
+        fire_dep_load_timer(&mut m, &mock);
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match view.body {
             Body::Html(html) => html,
@@ -2239,6 +2708,8 @@ Module <script>alert(\"x\")</script>&
         .unwrap();
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(calls.borrow().clone(), 2);
 
         // Page message refresh does the same (clears cache + asks host to re-render).
@@ -2249,12 +2720,15 @@ Module <script>alert(\"x\")</script>&
         )
         .unwrap();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(calls.borrow().clone(), 3);
     }
 
     #[test]
     fn render_single_module_query_passes_minus_m_module_id() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/single");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2266,14 +2740,83 @@ Module <script>alert(\"x\")</script>&
         save_query("/p/single", &DepQuery::Module { id: "lib".into() });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         let runs = mock.process_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].args, vec!["show", "dependencies", "-m", "lib"]);
     }
 
     #[test]
+    fn warmup_load_for_does_not_double_run_while_timer_pending() {
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        reset_loading_for_tests();
+        use openidea_plugin::views::Views;
+        let mock = view_mock("/p/doublefire");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_query("/p/doublefire", &DepQuery::All);
+        // render：骨架屏 + loading 标记 + 定时器（零 CLI）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 0);
+        // warmup 路径（定时器未触发的窗口内）：标记在飞 → 跳过，不产生
+        // 第二次 CLI。
+        let project = mock.invocation().project().expect("project");
+        assert!(
+            !load_for(&project, "/p/doublefire"),
+            "in-flight marker must skip the warmup run"
+        );
+        assert_eq!(*calls.borrow(), 0);
+        // 定时器触发：整个窗口内恰好一次 CLI。
+        fire_dep_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn load_for_runs_cli_then_render_hits_cache() {
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        reset_loading_for_tests();
+        use openidea_plugin::views::Views;
+        let mock = view_mock("/p/directload");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        // warmup 路径直接加载：跑一次 CLI、写缓存、清标记。
+        let project = mock.invocation().project().expect("project");
+        assert!(load_for(&project, "/p/directload"));
+        assert_eq!(*calls.borrow(), 1);
+        // 之后渲染命中缓存：完整页面、零新增 CLI、零调度。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("Kotlin Dependencies"));
+        assert!(!html.contains("st-load"));
+        assert_eq!(*calls.borrow(), 1);
+        assert!(!mock.timers().contains_key(DEP_LOAD_TIMER_ID));
+    }
+
+    #[test]
     fn render_failure_and_cancel_are_visible_with_notifications() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/fail");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2289,6 +2832,16 @@ Module <script>alert(\"x\")</script>&
             Body::Html(html) => html,
             other => panic!("expected html, got {other:?}"),
         };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m, &mock);
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
         assert!(html.contains("status-pill st-error"));
         assert!(html.contains("kotlin show dependencies failed or timed out"));
         assert!(html.contains("Available modules: - app"));
@@ -2296,7 +2849,11 @@ Module <script>alert(\"x\")</script>&
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Error);
-        assert!(notes[0].body.contains("失败或超时"), "{}", notes[0].body);
+        assert!(
+            notes[0].body.contains("failed or timed out") || notes[0].body.contains("失败或超时"),
+            "{}",
+            notes[0].body
+        );
         assert!(
             notes[0]
                 .body
@@ -2313,18 +2870,33 @@ Module <script>alert(\"x\")</script>&
             Body::Html(html) => html,
             other => panic!("expected html, got {other:?}"),
         };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m2, &cancel_mock);
+        let view = m2.render(VIEW_ID, None, &cancel_mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
         assert!(html.contains("status-pill st-warn"));
         assert!(html.contains("Dependency tree load cancelled"));
         assert!(html.contains("Retry"));
         let notes = cancel_mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Info);
-        assert!(notes[0].body.contains("取消"), "{}", notes[0].body);
+        assert!(
+            notes[0].body.contains("cancelled") || notes[0].body.contains("取消"),
+            "{}",
+            notes[0].body
+        );
     }
 
     #[test]
     fn collapse_expand_roundtrip_through_storage_and_refresh() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/collapse");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2335,6 +2907,7 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         m.handle(
             VIEW_ID,
             ViewEvent::Collapse("scope:0:0".to_string()),
@@ -2364,6 +2937,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn message_toggle_persists_collapsed_state_without_refresh_and_ignores_bad_json() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/msgtoggle");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2374,6 +2948,7 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         m.handle(
             VIEW_ID,
             ViewEvent::Message(
@@ -2383,8 +2958,10 @@ Module <script>alert(\"x\")</script>&
         )
         .unwrap();
         assert!(collapsed_keys("/p/msgtoggle").contains("scope:0:0"));
+        let refreshed_before = mock.refreshed_views().len();
+        assert!(refreshed_before > 0, "background load refreshed once");
         assert!(
-            mock.refreshed_views().is_empty(),
+            mock.refreshed_views().len() == refreshed_before,
             "page toggle must not trigger a full redraw"
         );
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
@@ -2421,6 +2998,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn both_tabs_render_in_one_grouped_window_and_reveal_switches_tabs() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/tabs");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2448,6 +3026,16 @@ Module <script>alert(\"x\")</script>&
         m.run_command(COMMAND_ID, &mock.invocation(), Some("module:app"))
             .unwrap();
         assert_eq!(mock.revealed_views(), vec![VIEW_ID.to_string()]);
+        let deps = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match deps.body {
+            Body::Html(html) => html,
+            other => panic!("expected dependency html, got {other:?}"),
+        };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m, &mock);
         let deps = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match deps.body {
             Body::Html(html) => html,
@@ -2488,5 +3076,133 @@ Module <script>alert(\"x\")</script>&
             other => panic!("expected message, got {other:?}"),
         }
         assert!(mock.process_runs().is_empty());
+    }
+    #[test]
+    fn old_snapshot_without_completed_at_deserializes() {
+        let json = "{\"query\":{\"mode\":\"all\"},\"ok\":true,\"stdout\":\"\",\"stderr\":\"\",\"error\":null,\"cancelled\":false}";
+        let snap: DepSnapshot = serde_json::from_str(json).expect("legacy snapshot loads");
+        assert_eq!(snap.completed_at, None);
+        let mut fresh = sample_snapshot();
+        fresh.completed_at = Some(1_700_000_000);
+        let json = serde_json::to_string(&fresh).unwrap();
+        assert!(json.contains("completed_at"));
+    }
+
+    #[test]
+    fn filter_box_and_empty_state_render_with_js_hooks() {
+        let html = build_page(&DepQuery::All, &sample_snapshot(), &HashSet::new(), "en");
+        assert!(html.contains("data-filter-input"));
+        assert!(html.contains("id=\"dep-filter\""));
+        assert!(html.contains("data-filter-empty hidden"));
+        assert!(html.contains("data-action=\"clear-filter\""));
+        assert!(html.contains("applyFilter"));
+        assert!(html.contains("is-filtered"));
+        let zh = build_page(&DepQuery::All, &sample_snapshot(), &HashSet::new(), "zh-CN");
+        assert!(zh.contains("过滤依赖"));
+        assert!(zh.contains("没有匹配过滤条件的依赖。"));
+        assert!(zh.contains("清空过滤"));
+    }
+
+    #[test]
+    fn refresh_renders_disabled_with_spinner_only_while_loading() {
+        let snap = sample_snapshot();
+        let idle = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        let busy = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", true, false);
+        assert!(
+            busy.contains("data-action=\"refresh\" disabled"),
+            "loading disables the refresh button"
+        );
+        assert!(busy.contains("icon-btn spinning"));
+        assert!(
+            !idle.contains("data-action=\"refresh\" disabled"),
+            "idle refresh button is enabled"
+        );
+    }
+
+    #[test]
+    fn refreshed_line_shows_timestamp_and_source() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut snap = sample_snapshot();
+        snap.completed_at = Some(now - 90);
+        let html = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        assert!(html.contains("data-source=\"cached\""));
+        assert!(html.contains("min ago"), "relative time in en: {html}");
+        let zh = build_page_ex(
+            &DepQuery::All,
+            &snap,
+            &HashSet::new(),
+            "zh-CN",
+            false,
+            false,
+        );
+        assert!(zh.contains("分钟前"), "relative time in zh");
+        assert!(zh.contains("缓存"));
+
+        let live = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, true);
+        assert!(live.contains("data-source=\"live\""));
+
+        // 旧快照（无时间戳）显示未知，来源仍标注。
+        let mut legacy = sample_snapshot();
+        legacy.completed_at = None;
+        let html = build_page_ex(&DepQuery::All, &legacy, &HashSet::new(), "en", false, false);
+        assert!(html.contains("unknown"));
+        assert!(html.contains("data-source=\"cached\""));
+    }
+
+    #[test]
+    fn back_to_all_modules_button_only_for_module_query() {
+        let snap = sample_snapshot();
+        let module = build_page_ex(
+            &DepQuery::Module { id: "app".into() },
+            &snap,
+            &HashSet::new(),
+            "en",
+            false,
+            false,
+        );
+        assert!(module.contains("data-action=\"back-all\""));
+        assert!(module.contains("All modules"));
+        let all = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        assert!(!all.contains("data-action=\"back-all\""));
+    }
+
+    #[test]
+    fn page_titles_are_localized() {
+        let mut snap = sample_snapshot();
+        snap.stdout = "stray warning line\n".to_owned();
+        let zh = build_page(&DepQuery::All, &snap, &HashSet::new(), "zh-CN");
+        assert!(zh.contains("Kotlin 依赖"));
+        assert!(zh.contains("消息"));
+        let en = build_page(&DepQuery::All, &snap, &HashSet::new(), "en");
+        assert!(en.contains("Kotlin Dependencies"));
+        assert!(en.contains("Messages"));
+    }
+
+    #[test]
+    fn back_all_message_resets_query_and_reruns() {
+        use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        let mock = view_mock("/p/backall");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_owned(),
+                stderr: String::new(),
+            })
+        });
+        save_query("/p/backall", &DepQuery::Module { id: "lib".into() });
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message(r#"{"type":"back-all"}"#.to_owned()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(load_query("/p/backall"), DepQuery::All);
+        assert!(mock.refreshed_views().contains(&VIEW_ID.to_owned()));
     }
 }

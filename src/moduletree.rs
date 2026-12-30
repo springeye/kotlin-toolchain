@@ -29,7 +29,7 @@
 use crate::model::{self, ProductKind, ToolchainModule, ToolchainProject};
 use crate::viewui::{self, html_escape, icon};
 use openidea_plugin::views::{Body, View};
-use openidea_plugin::{Error, Invocation, host};
+use openidea_plugin::{Error, Invocation, NotificationLevel, host};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -44,9 +44,61 @@ const MODULE_PREFIX: &str = "module:";
 /// 依赖引用子节点 key 前缀（`dep:<模块相对路径>:<序号>`）。
 pub const DEPS_PREFIX: &str = "dep:";
 
-/// 展开态的 storage 键：JSON 数组（展开的节点 key 列表）。Main 是 unit
-/// struct，视图状态走 `host::storage` 持久，render/handle 都从这里读。
-const EXPANDED_KEY: &str = "kotlin-toolchain/modules-view-expanded";
+/// 展开态的 storage 键：按工程根分键的 JSON 数组（展开的节点 key 列表）。
+/// Main 是 unit struct，视图状态走 `host::storage` 持久。
+/// 历史注：最初是全局单键（两个工程互相污染展开态），2026-12-30 起按
+/// root 分键；旧全局键由 [`expanded_keys_for`] 做一次性迁移种子。
+const EXPANDED_KEY_PREFIX: &str = "kotlin-toolchain/modules-view-expanded/";
+/// 旧版全局单键（迁移源）：首个按新键读取的 root 继承其内容后删除。
+const LEGACY_EXPANDED_KEY: &str = "kotlin-toolchain/modules-view-expanded";
+
+/// storage 键按 root 归一（与 showview 同语义：反斜杠归一、去尾分隔符）。
+fn root_key(root: &str) -> String {
+    root.replace('\\', "/").trim_end_matches('/').to_owned()
+}
+
+fn expanded_storage_key(root: &str) -> String {
+    format!("{EXPANDED_KEY_PREFIX}{}", root_key(root))
+}
+
+/// 展开的节点 key 集合（按 root 分键读 storage；坏 JSON 视为空集）。
+/// 迁移语义：新键不存在而旧全局键存在时，把旧内容一次性种子给当前
+/// root（写新键）并删除旧键——两个工程此后互不污染。
+pub fn expanded_keys_for(root: &str) -> HashSet<String> {
+    let storage_key = expanded_storage_key(root);
+    if let Ok(Some(json)) = host::storage::get(&storage_key) {
+        return serde_json::from_str::<Vec<String>>(&json)
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
+    }
+    if let Ok(Some(json)) = host::storage::get(LEGACY_EXPANDED_KEY) {
+        let seeded: HashSet<String> = serde_json::from_str::<Vec<String>>(&json)
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
+        let list: Vec<&String> = seeded.iter().collect();
+        if let Ok(list_json) = serde_json::to_string(&list) {
+            let _ = host::storage::set(&storage_key, &list_json);
+        }
+        let _ = host::storage::delete(LEGACY_EXPANDED_KEY);
+        return seeded;
+    }
+    HashSet::new()
+}
+
+/// 更新指定 root 下一个节点的展开态并写回 storage（分键）。
+pub fn set_expanded_for(root: &str, key: &str, expanded: bool) {
+    let storage_key = expanded_storage_key(root);
+    let mut keys = expanded_keys_for(root);
+    if expanded {
+        keys.insert(String::from(key));
+    } else {
+        keys.remove(key);
+    }
+    let list: Vec<&String> = keys.iter().collect();
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = host::storage::set(&storage_key, &json);
+    }
+}
 
 /// 一个依赖引用子节点：`$libs.<key>`/`$catalog.<key>` 原样引用 + 解析出的
 /// GAV（catalog 里查得到时）。
@@ -55,30 +107,6 @@ pub struct DepRef {
     pub key: String,
     pub label: String,
     pub detail: String,
-}
-
-/// 展开的节点 key 集合（storage 读；坏 JSON 视为空集，不 panic）。
-pub fn expanded_keys() -> HashSet<String> {
-    match host::storage::get(EXPANDED_KEY) {
-        Ok(Some(json)) => serde_json::from_str::<Vec<String>>(&json)
-            .map(|v| v.into_iter().collect())
-            .unwrap_or_default(),
-        _ => HashSet::new(),
-    }
-}
-
-/// 更新一个节点的展开态并写回 storage。
-pub fn set_expanded(key: &str, expanded: bool) {
-    let mut keys = expanded_keys();
-    if expanded {
-        keys.insert(key.to_string());
-    } else {
-        keys.remove(key);
-    }
-    let list: Vec<&String> = keys.iter().collect();
-    if let Ok(json) = serde_json::to_string(&list) {
-        let _ = host::storage::set(EXPANDED_KEY, &json);
-    }
 }
 
 /// 从 module.yaml 文本提取 catalog 引用子节点：全文本扫 `$libs.`/`$catalog.`
@@ -349,14 +377,15 @@ fn resolve_module_deps(
 }
 
 /// 视图渲染（宿主拉取式）：读 project 模型 + storage 展开态，输出 HTML 页面。
+/// 没有打开工程时返回带快捷动作按钮的空态页（不再是纯文本 `View::message`）。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
-        return View::message("打开一个 Kotlin Toolchain 工程以查看模块树");
+        return View::new(Body::Html(no_project_page(&host::locale())));
     };
     let root = project.root().ok().unwrap_or_default();
     let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
     let model = model::read_project(&root, &read);
-    let expanded = expanded_keys();
+    let expanded = expanded_keys_for(&root);
     let deps = resolve_module_deps(&model, &root, &read);
     View::new(Body::Html(build_page(
         &model,
@@ -364,6 +393,62 @@ pub fn render_view(ctx: &Invocation) -> View {
         &deps,
         &host::locale(),
     )))
+}
+
+/// 非 Toolchain 工程空态页：`View::message` 升级为带快捷动作按钮的空态
+/// （New Project / Init From Template / Open Dashboard）。按钮经
+/// `ViewEvent::Message` 回 `handle_message` 的 `empty-action` 分支兜底：
+/// 此时宿主侧还没有打开的工程，插件无法直接代为创建/初始化，只能指引用户
+/// 执行对应入口（措辞双语，见 handle_message）。
+fn no_project_page(locale: &str) -> String {
+    let title = viewui::text(
+        locale,
+        "No Kotlin Toolchain project is open",
+        "当前没有打开的 Kotlin Toolchain 工程",
+    );
+    let detail = viewui::text(
+        locale,
+        "Open a project that uses project.yaml / module.yaml, or start from the actions below.",
+        "请打开使用 project.yaml / module.yaml 的工程，或从下面的快捷动作开始。",
+    );
+    let btn = |action: &str, ic: &str, label: &str| {
+        format!(
+            "<button type=\"button\" class=\"btn\" data-action=\"{action}\">{} <span>{}</span></button>",
+            icon(ic),
+            html_escape(label)
+        )
+    };
+    let actions = format!(
+        "{}{}{}",
+        btn(
+            "new-project",
+            "module",
+            viewui::text(locale, "New Project", "新建工程")
+        ),
+        btn(
+            "init-template",
+            "tasks",
+            viewui::text(locale, "Init From Template", "从模板初始化")
+        ),
+        btn(
+            "open-dashboard",
+            "open",
+            viewui::text(locale, "Open Dashboard", "打开仪表盘")
+        ),
+    );
+    let card = viewui::state_card("tone-warn", "empty", title, detail, &actions);
+    format!(
+        "<style>{}{}</style>{}
+<div class=\"app\">
+<main class=\"scroll\">{}</main>
+</div>
+<script>{}</script>",
+        viewui::BASE_CSS,
+        MODULES_CSS,
+        viewui::sprite(),
+        card,
+        MODULES_JS
+    )
 }
 
 // ---- 页面构造 ----
@@ -451,6 +536,8 @@ document.addEventListener('click',(e)=>{
     if(action==='show-deps'){post({type:'show-deps',path:el.dataset.path||''});return;}
     if(action==='show-view'){post({type:'show-view',view:el.dataset.view||''});return;}
     if(action==='sync'){post({type:'sync'});return;}
+    if(action==='open-dashboard'){post({type:'open-dashboard'});return;}
+    if(action==='new-project'||action==='init-template'){post({type:'empty-action',action:action});return;}
     if(action==='refresh'){
       el.classList.add('spinning');
       post({type:'refresh'});
@@ -499,6 +586,8 @@ fn module_card_html(
     let toggle_title = html_escape(&toggle_title);
     let open_title = html_escape(viewui::text(locale, "Open module.yaml", "打开 module.yaml"));
     let actions_title = html_escape(viewui::text(locale, "Module actions", "模块操作"));
+    let sync_label = viewui::text(locale, "Sync Project Structure", "同步 Project Structure");
+    let show_deps_title = html_escape(viewui::text(locale, "Show Dependency Tree", "显示依赖树"));
 
     let mut chips = String::new();
     if let Some(platforms) = &m.platforms {
@@ -544,7 +633,7 @@ fn module_card_html(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "<article class=\"mod-card tone-{tone}\" data-key=\"{key_attr}\" data-product=\"{product_text}\">"
+        "<article class=\"mod-card tone-{tone}\" data-key=\"{key_attr}\" data-product=\"{product_text}\" data-filter-item>"
     );
     let _ = writeln!(
         out,
@@ -553,9 +642,13 @@ fn module_card_html(
     );
     let _ = writeln!(
         out,
-        "<div class=\"mod-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"show-deps\" data-path=\"{rel_attr}\" title=\"Show Dependency Tree\" aria-label=\"Show Dependency Tree\">{tree}</button><div class=\"menu-wrap\"><button type=\"button\" class=\"icon-btn\" data-menu-toggle aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"{actions_title}\" aria-label=\"{actions_title}\">{dots}</button><div class=\"menu\" role=\"menu\" hidden><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-deps\" data-path=\"{rel_attr}\">{tree} Show Dependency Tree</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"sync\">{sync} Sync Project Structure</button><div class=\"menu-sep\" role=\"separator\"></div><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"modules\">{module} Show Modules (View)</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"tasks\">{tasks} Show Tasks (View)</button></div></div></div></div>",
+        "<div class=\"mod-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"show-deps\" data-path=\"{rel_attr}\" title=\"{show_deps_title}\" aria-label=\"{show_deps_title}\">{tree}</button><div class=\"menu-wrap\"><button type=\"button\" class=\"icon-btn\" data-menu-toggle aria-haspopup=\"menu\" aria-expanded=\"false\" title=\"{actions_title}\" aria-label=\"{actions_title}\">{dots}</button><div class=\"menu\" role=\"menu\" hidden><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-deps\" data-path=\"{rel_attr}\">{tree} {show_deps_title}</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"sync\">{sync} {sync_label}</button><div class=\"menu-sep\" role=\"separator\"></div><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"modules\">{module} {modules_view_label}</button><button type=\"button\" class=\"menu-item\" role=\"menuitem\" data-action=\"show-view\" data-view=\"tasks\">{tasks} {tasks_view_label}</button></div></div></div></div>",
         tree = icon("tree"),
         dots = icon("dots"),
+        show_deps_title = show_deps_title,
+        sync_label = sync_label,
+        modules_view_label = viewui::text(locale, "Show Modules (View)", "显示模块视图"),
+        tasks_view_label = viewui::text(locale, "Show Tasks (View)", "显示任务视图"),
         sync = icon("sync"),
         module = icon("module"),
         tasks = icon("tasks")
@@ -648,15 +741,22 @@ pub fn build_page(
             "请在 project.yaml 或根目录 module.yaml 中登记模块，然后刷新。",
         );
         let actions = format!(
-            "<button type=\"button\" class=\"btn\" data-action=\"sync\">{} {}</button>",
+            "<button type=\"button\" class=\"btn\" data-action=\"sync\">{} {}</button><button type=\"button\" class=\"btn\" data-action=\"open-dashboard\">{} <span>{}</span></button>",
             icon("sync"),
-            sync_title
+            sync_title,
+            icon("open"),
+            viewui::text(locale, "Open Dashboard", "打开仪表盘")
         );
         viewui::state_card("tone-muted", "empty", title, detail, &actions)
     } else {
         format!("{libs_html}{apps_html}")
     };
 
+    let filter_html = viewui::filter_box_html(
+        viewui::text(locale, "Filter modules", "过滤模块"),
+        viewui::text(locale, "No matching modules", "没有匹配的模块"),
+    );
+    let scripts = format!("{MODULES_JS}{}", viewui::FILTER_JS);
     let errors_html = if p.errors.is_empty() {
         String::new()
     } else {
@@ -675,9 +775,10 @@ pub fn build_page(
         out
     };
     format!(
-        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-blue\">{icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Modules</h1><span class=\"count-pill\">{count_label}</span></div><div class=\"subtitle mono\" title=\"{root}\">{project}</div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"btn primary\" data-action=\"sync\" title=\"{sync_title}\">{sync_icon}<span>{sync_label}</span></button><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll modules\">{errors_html}{body}</main>\n</div>\n<script>{script}</script>",
+        "<style>{}{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-blue\">{icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Modules</h1><span class=\"count-pill\">{count_label}</span></div><div class=\"subtitle mono\" title=\"{root}\">{project}</div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"btn primary\" data-action=\"sync\" title=\"{sync_title}\">{sync_icon}<span>{sync_label}</span></button><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll modules\">{errors_html}{filter_html}{body}</main>\n</div>\n<script>{script}</script>",
         viewui::BASE_CSS,
         MODULES_CSS,
+        viewui::FILTER_CSS,
         viewui::sprite(),
         icon = icon("module"),
         root = html_escape(&p.root),
@@ -687,7 +788,7 @@ pub fn build_page(
         sync_label = sync_title,
         refresh_title = refresh_title,
         refresh_icon = icon("refresh"),
-        script = MODULES_JS
+        script = scripts
     )
 }
 
@@ -755,17 +856,51 @@ pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Er
                 eprintln!("[kc-modules] show-view action failed: {e}");
             }
         }
+        "open-dashboard" => {
+            if let Err(e) = crate::dashboard::command(ctx) {
+                eprintln!("[kc-modules] open-dashboard action failed: {e}");
+            }
+        }
+        "empty-action" => {
+            let action = msg.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let locale = host::locale();
+            let hint = match action {
+                "new-project" => viewui::text(
+                    &locale,
+                    "Create the project with the host New Project wizard (Kotlin Toolchain generator), then open it here.",
+                    "请用宿主的 New Project 向导创建工程（选择 Kotlin Toolchain 生成器），然后在这里打开。",
+                ),
+                "init-template" => viewui::text(
+                    &locale,
+                    "In the target folder run: kotlin init --from-template <template>",
+                    "请在目标目录运行：kotlin init --from-template <模板名>",
+                ),
+                "open-dashboard" => viewui::text(
+                    &locale,
+                    "Open a Kotlin Toolchain project first, then run the command palette entry Kotlin Toolchain: Open Dashboard (kt-open-dashboard).",
+                    "请先打开一个 Kotlin Toolchain 工程，再在命令面板执行 Kotlin Toolchain: Open Dashboard（kt-open-dashboard）。",
+                ),
+                _ => "",
+            };
+            if !hint.is_empty() {
+                host::notify(NotificationLevel::Info, "Kotlin Toolchain", hint);
+            }
+        }
         "toggle" => {
             if let Some(key) = msg
                 .get("key")
                 .and_then(|v| v.as_str())
                 .filter(|k| !k.is_empty())
             {
+                let root = ctx
+                    .project()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_default();
                 let expanded = match msg.get("expanded").and_then(|v| v.as_bool()) {
                     Some(value) => value,
-                    None => !expanded_keys().contains(key),
+                    None => !expanded_keys_for(&root).contains(key),
                 };
-                set_expanded(key, expanded);
+                set_expanded_for(&root, key, expanded);
             }
         }
         "refresh" => host::refresh_view(view),
@@ -1155,19 +1290,52 @@ mod tests {
     #[test]
     fn expanded_keys_roundtrip_through_storage() {
         // mock storage 在测试运行器内可用（lib.rs storage 测试先例）；直接
-        // 驱动 set/读回，坏 JSON 由 expanded_keys 兜底为空集。
+        // 驱动 set/读回，坏 JSON 由 expanded_keys_for 兜底为空集。
         let _mock = openidea_plugin::mock::MockHost::install();
-        crate::host::storage::set(EXPANDED_KEY, r#"["module:app","libraries"]"#).unwrap();
-        let keys = expanded_keys();
+        let root = "/p/t";
+        let key = expanded_storage_key(root);
+        crate::host::storage::set(&key, r#"["module:app","libraries"]"#).unwrap();
+        let keys = expanded_keys_for(root);
         assert!(keys.contains("module:app") && keys.contains("libraries"));
-        crate::host::storage::set(EXPANDED_KEY, "not json").unwrap();
-        assert!(expanded_keys().is_empty(), "bad JSON treated as empty");
-        crate::host::storage::set(EXPANDED_KEY, "[]").unwrap();
-        assert!(expanded_keys().is_empty());
-        set_expanded("module:app", true);
-        assert!(expanded_keys().contains("module:app"));
-        set_expanded("module:app", false);
-        assert!(!expanded_keys().contains("module:app"));
+        crate::host::storage::set(&key, "not json").unwrap();
+        assert!(
+            expanded_keys_for(root).is_empty(),
+            "bad JSON treated as empty"
+        );
+        crate::host::storage::set(&key, "[]").unwrap();
+        assert!(expanded_keys_for(root).is_empty());
+        set_expanded_for(root, "module:app", true);
+        assert!(expanded_keys_for(root).contains("module:app"));
+        set_expanded_for(root, "module:app", false);
+        assert!(!expanded_keys_for(root).contains("module:app"));
+        crate::host::storage::delete(&key).unwrap();
+    }
+
+    /// 分键修复回归：展开态按 root 隔离；旧全局键对首个访问的 root 做
+    /// 一次性种子（读后写新键、删旧键），两个工程此后互不污染。
+    #[test]
+    fn expanded_keys_are_partitioned_per_root_with_legacy_seeding() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        crate::host::storage::delete(&expanded_storage_key("/p/a")).unwrap();
+        crate::host::storage::delete(&expanded_storage_key("/p/b")).unwrap();
+        crate::host::storage::set(LEGACY_EXPANDED_KEY, r#"["module:app"]"#).unwrap();
+        assert!(expanded_keys_for("/p/a").contains("module:app"));
+        assert!(
+            crate::host::storage::get(LEGACY_EXPANDED_KEY)
+                .unwrap()
+                .is_none(),
+            "legacy key must be removed after seeding"
+        );
+        assert!(!expanded_keys_for("/p/b").contains("module:app"));
+        set_expanded_for("/p/a", "module:shared", true);
+        set_expanded_for("/p/b", "module:other", true);
+        assert!(expanded_keys_for("/p/a").contains("module:shared"));
+        assert!(!expanded_keys_for("/p/a").contains("module:other"));
+        assert!(expanded_keys_for("/p/b").contains("module:other"));
+        assert!(!expanded_keys_for("/p/b").contains("module:shared"));
+        crate::host::storage::delete(&expanded_storage_key("/p/a")).unwrap();
+        crate::host::storage::delete(&expanded_storage_key("/p/b")).unwrap();
+        crate::host::storage::delete(LEGACY_EXPANDED_KEY).unwrap();
     }
 
     #[test]
@@ -1448,7 +1616,8 @@ mod tests {
             .lock()
             .unwrap();
         let mock = modules_mock("/p/mod");
-        crate::host::storage::delete(EXPANDED_KEY).unwrap();
+        crate::host::storage::delete(&expanded_storage_key("/p/mod")).unwrap();
+        crate::host::storage::delete(LEGACY_EXPANDED_KEY).unwrap();
         let mut m = crate::Main::default();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match view.body {
@@ -1464,7 +1633,7 @@ mod tests {
         assert!(app_card.contains("data-deps-for=\"module:app\" hidden"));
         assert!(html.contains("tone-blue") && html.contains("tone-purple"));
 
-        crate::host::storage::set(EXPANDED_KEY, "[\"module:app\"]").unwrap();
+        crate::host::storage::set(&expanded_storage_key("/p/mod"), "[\"module:app\"]").unwrap();
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match view.body {
             openidea_plugin::views::Body::Html(html) => html,
@@ -1654,7 +1823,7 @@ mod tests {
             .lock()
             .unwrap();
         let mock = modules_mock("/p/toggle");
-        crate::host::storage::delete(EXPANDED_KEY).unwrap();
+        crate::host::storage::delete(&expanded_storage_key("/p/toggle")).unwrap();
         let mut m = crate::Main::default();
         m.handle(
             VIEW_ID,
@@ -1664,7 +1833,7 @@ mod tests {
             &mock.invocation(),
         )
         .unwrap();
-        assert!(expanded_keys().contains("module:app"));
+        assert!(expanded_keys_for("/p/toggle").contains("module:app"));
         assert!(
             !mock.refreshed_views().contains(&VIEW_ID.to_string()),
             "local toggle must not trigger a full page refresh"
@@ -1678,7 +1847,7 @@ mod tests {
             &mock.invocation(),
         )
         .unwrap();
-        assert!(!expanded_keys().contains("module:app"));
+        assert!(!expanded_keys_for("/p/toggle").contains("module:app"));
 
         // Bad JSON / unknown type / non-string type are ignored.
         for bad in [
@@ -1710,5 +1879,64 @@ mod tests {
         )
         .unwrap();
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
+    }
+
+    // ---- 本批 UI 细节：无工程空态页 / 空态动作 / 过滤框 ----
+
+    #[test]
+    fn no_project_renders_actionable_empty_page() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        mock.set_project_root(None);
+        let mut m = crate::Main::default();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            openidea_plugin::views::Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("No Kotlin Toolchain project is open"));
+        assert!(html.contains("data-action=\"new-project\""));
+        assert!(html.contains("data-action=\"init-template\""));
+        assert!(html.contains("data-action=\"open-dashboard\""));
+    }
+
+    #[test]
+    fn message_empty_action_notifies_bilingual_hint() {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message(r#"{"type":"empty-action","action":"new-project"}"#.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let notes = mock.notifications();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].body.contains("New Project wizard"));
+        // 未知动作静默忽略。
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message(r#"{"type":"empty-action","action":"nope"}"#.to_string()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(mock.notifications().len(), 1);
+    }
+
+    #[test]
+    fn build_page_has_front_end_filter_and_dashboard_action_on_empty() {
+        let empty = crate::model::ToolchainProject {
+            root: "/p/empty".into(),
+            modules: vec![],
+            catalog_keys: vec![],
+            errors: vec![],
+        };
+        let html = build_page(&empty, &HashSet::new(), &HashMap::new(), "en");
+        assert!(html.contains("data-filter-input"));
+        assert!(html.contains("data-filter-item"));
+        assert!(html.contains("data-filter-empty"));
+        assert!(html.contains("No matching modules"));
+        // 空模块态带 Open Dashboard 快捷动作。
+        assert!(html.contains("data-action=\"open-dashboard\""));
     }
 }

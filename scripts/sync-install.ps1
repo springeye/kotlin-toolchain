@@ -64,6 +64,15 @@ if (Test-Path $mcpSrc) {
     New-Item -ItemType Directory -Force -Path (Join-Path $pkg "mcp") | Out-Null
     Copy-Item (Join-Path $mcpSrc "*") (Join-Path $pkg "mcp") -Recurse -Force
 }
+# [contributes.settings] 段声明的 schema 文件（相对仓库根，如 settings.schema.json）也进包根——
+# manifest 引用的文件缺了宿主安装与 openidea-plugin check 会报 "no such file in the plugin"。
+# schema 键在其他段（mcpTools 的 inputSchema）也出现，因此只在 [contributes.settings] 段内解析。
+$settingsSection = [regex]::Match($manifest, '(?ms)^\s*\[contributes\.settings\]\s*$.*?(?=^\s*\[|\z)').Value
+$settingsSchema = [regex]::Match($settingsSection, '(?m)^\s*schema\s*=\s*"([^"]+)"').Groups[1].Value
+if ($settingsSchema) {
+    $schemaSrc = Join-Path $repo $settingsSchema
+    if (Test-Path $schemaSrc) { Copy-Item $schemaSrc (Join-Path $pkg ($settingsSchema.Replace("/", "\"))) -Force }
+}
 # description-file / change-notes-file 等文档声明文件（相对仓库根的 .md）也进包。
 $descFile = [regex]::Match($manifest, '(?m)^\s*description-file\s*=\s*"([^"]+)"').Groups[1].Value
 if ($descFile) {
