@@ -4155,12 +4155,17 @@ mod tests {
     #[test]
     fn main_wires_test_results_parse_and_select_tests() {
         let mut m = Main::default();
-        let chunk = "##teamcity[testStarted name='A: t()' locationHint='java:test://A/t']\n\
+        let chunk = "##teamcity[testSuiteStarted name='A' displayName='A']\n\
+                     ##teamcity[testStarted name='A: t()' locationHint='java:test://A/t']\n\
                      ##teamcity[testFinished name='A: t()' duration='7']\n";
         let events = m.parse("kt-jvm.app.test", chunk);
         assert!(matches!(
             events.as_slice(),
-            [PluginTestEvent::TestStarted(_), PluginTestEvent::Passed(_)]
+            [
+                PluginTestEvent::SuiteStarted(_),
+                PluginTestEvent::TestStarted(_),
+                PluginTestEvent::Passed(_)
+            ]
         ));
         assert_eq!(
             m.select_tests(
