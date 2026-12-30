@@ -50,6 +50,9 @@ pub type StatFn<'a> = &'a dyn Fn(&str) -> Option<openidea_plugin::FileKind>;
 /// Source-folder presence probe for AmperEmptyModuleInspection.
 pub type SourceFolderFn<'a> = &'a dyn Fn(&[String]) -> bool;
 
+/// Host project file glob (`Project::find_files`), project-relative paths.
+pub type FindFilesFn<'a> = &'a dyn Fn(&str, u32) -> Vec<String>;
+
 /// Official coordinate validation result: fatal problems + the non-fatal
 /// classifier warning.
 pub type CoordinateProblems = (Vec<(&'static str, String)>, Option<(&'static str, String)>);
@@ -173,9 +176,17 @@ const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
         "AndroidSettingCannotBeNull",
     ),
     // TreeDiagnosticId: validateMavenCoordinates.kt official order
-    // space → slash → part count → valid path → trailing dot (+ classifier
-    // warning, Warning level, non-fatal).
+    // space → line break → slash → part count → valid path → trailing dot
+    // (+ classifier warning, Warning level, non-fatal).
     ("maven-coordinates-space", "MavenCoordinatesHaveSpace"),
+    (
+        "maven-coordinates-line-break",
+        "MavenCoordinatesHaveLineBreak",
+    ),
+    (
+        "maven-coordinates-gradle-format",
+        "CoordinatesInGradleFormat",
+    ),
     ("maven-coordinates-slash", "MavenCoordinatesHaveSlash"),
     (
         "maven-coordinates-too-few-parts",
@@ -250,6 +261,51 @@ const B2_OFFICIAL_IDS: &[(&str, &str)] = &[
         "UnresolvedModuleDeclaration",
     ),
     ("project-has-no-modules", "ProjectHasNoModules"),
+    ("glob-matches-nothing", "GlobMatchesNothing"),
+    ("invalid-glob-pattern", "InvalidGlobPattern"),
+    // B2 descope closure: CLI-verified / metadata-backed offline rules.
+    ("missing-value", "MissingValue"),
+    (
+        "no-value-for-required-property",
+        "NoValueForRequiredProperty",
+    ),
+    ("deprecated-property", "DeprecatedProperty"),
+    ("expected-key-value", "ExpectedKeyValue"),
+    (
+        "expected-single-key-value-pair",
+        "ExpectedSingleKeyValuePair",
+    ),
+    ("unresolved-module-dependency", "UnresolvedModuleDependency"),
+    ("module-dependency-loop", "ModuleDependencyLoopProblem"),
+    (
+        "module-dependency-doesnt-have-needed-platforms",
+        "ModuleDependencyDoesntHaveNeededPlatforms",
+    ),
+    (
+        "publishing-settings-missing-in-dependencies",
+        "PublishingSettingsMissingInDependencies",
+    ),
+    (
+        "java-incremental-compilation-requires-java16",
+        "JavaIncrementalCompilationRequiresJava16",
+    ),
+    (
+        "credentials-file-does-not-exist",
+        "CredentialsFileDoesNotExist",
+    ),
+    (
+        "credentials-file-does-not-have-key",
+        "CredentialsFileDoesNotHaveKey",
+    ),
+    (
+        "signing-enabled-without-properties-file",
+        "SigningEnabledWithoutPropertiesFile",
+    ),
+    (
+        "keystore-properties-does-not-contain-key",
+        "KeystorePropertiesDoesNotContainKey",
+    ),
+    ("keystore-file-does-not-exist", "KeystoreFileDoesNotExist"),
     // P3 batch: offline-detectable families (see the P3 section below for the
     // per-rule evidence pointers).
     ("jvm-release-too-low", "JvmReleaseTooLowForDependency"),
@@ -596,15 +652,13 @@ fn dependencie_problem(
 /// part ending with dot → classifier warning. Order matters (official
 /// short-circuits on the first failure).
 ///
-/// Line-break and the OS-specific `Path` exception text cannot be reproduced
-/// offline (a scalar value never spans lines in our model; the exception text
-/// is JVM-locale dependent) — the valid-path check uses a fixed character
+/// Line-break is decoded for quoted escapes / block scalars; the OS-specific
+/// `Path` exception text cannot be reproduced offline (JVM-locale dependent) — the valid-path check uses a fixed character
 /// blacklist instead and says so. Gradle-scope (`implementation("...")`) items
 /// fall through to the valid-path rule exactly like the official flow (the
-/// quote makes the first part an invalid FS path); the dedicated
-/// CoordinatesInGradleFormat message is NOT emitted because its official
-/// wording carries a version-specific documentation URL we cannot pin
-/// (descoped).
+/// quote makes the first part an invalid FS path); CoordinatesInGradleFormat
+/// is appended after too-few-parts / invalid-path when the CLI version is
+/// available for the official versioned documentation URL.
 ///
 /// Returns `(fatal problems, classifier warning)`; a non-empty classifier
 /// warning accompanies LEGAL coordinates (official `reportMessage` + return
@@ -616,6 +670,14 @@ fn coordinate_problems(item: &str) -> CoordinateProblems {
         fatal.push((
             "maven-coordinates-space",
             "Maven coordinates should not contain spaces".to_string(),
+        ));
+        return (fatal, None);
+    }
+    if item.contains('\n') || item.contains('\r') {
+        // maven.coordinates.have.line.break
+        fatal.push((
+            "maven-coordinates-line-break",
+            "Maven coordinates should not contain line breaks".to_string(),
         ));
         return (fatal, None);
     }
@@ -719,15 +781,72 @@ fn test_only_swiftpm_problem(item: &str) -> Option<String> {
 /// coordinate codes for coordinate-shaped items (empty = legal), the legacy
 /// generic `bad-dependency` for reference-form problems. Also yields the
 /// non-fatal classifier warning for 4-part GAVs.
+/// Official GradleScope.parseGradleScope: `scope("coordinates")` or
+/// `scope('coordinates')` for the fixed Gradle scope enum names.
+fn parse_gradle_scope(item: &str) -> Option<(&'static str, String)> {
+    const SCOPES: &[&str] = &[
+        "api",
+        "implementation",
+        "compile",
+        "testImplementation",
+        "testCompile",
+        "compileOnly",
+        "compileOnlyApi",
+        "testCompileOnly",
+        "runtimeOnly",
+        "runtime",
+        "testRuntimeOnly",
+        "testRuntime",
+    ];
+    for scope in SCOPES {
+        let prefix = format!("{scope}(");
+        if let Some(rest) = item.strip_prefix(&prefix) {
+            for (open, close) in [("\"", "\")"), ("'", "')")] {
+                if let Some(after_open) = rest.strip_prefix(open)
+                    && let Some(inner) = after_open.strip_suffix(close)
+                {
+                    return Some((scope, inner.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn dependency_item_problems(
     item: &str,
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
+    cli_version: Option<&str>,
 ) -> Vec<(&'static str, String)> {
-    let trimmed = strip_comment(item.trim()).trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+    let stripped = strip_comment(item.trim()).trim();
+    if stripped.is_empty() || stripped.starts_with('#') {
         return Vec::new();
     }
+    // YAML scalar unquoting: the official parser sees the decoded scalar, not
+    // the surrounding quotes. A double-quoted escape `\n` / `\r` decodes to a
+    // real line break and trips MavenCoordinatesHaveLineBreak (CLI-verified
+    // 0.15.0 probe coord-newline-quoted).
+    let unquoted;
+    let trimmed = if stripped.len() >= 2
+        && ((stripped.starts_with('"') && stripped.ends_with('"'))
+            || (stripped.starts_with('\'') && stripped.ends_with('\'')))
+    {
+        let inner = &stripped[1..stripped.len() - 1];
+        if stripped.starts_with('"')
+            && (inner.contains("\\n") || inner.contains("\\r"))
+            && inner.contains(':')
+        {
+            return vec![(
+                "maven-coordinates-line-break",
+                "Maven coordinates should not contain line breaks".to_string(),
+            )];
+        }
+        unquoted = inner.to_string();
+        unquoted.trim()
+    } else {
+        stripped
+    };
     // Built-in aliases (`$name`) keep the legacy gate check.
     if trimmed.starts_with('$')
         && !trimmed.starts_with("$catalog.")
@@ -775,6 +894,23 @@ pub(crate) fn dependency_item_problems(
     }
     let (mut fatal, classifier) = coordinate_problems(coordinate);
     if !fatal.is_empty() {
+        // reportIfCoordinatesAreGradleLike runs after too-few-parts and
+        // invalid-path failures only (official validateMavenCoordinates.kt).
+        let report_gradle = fatal.iter().any(|(c, _)| {
+            *c == "maven-coordinates-too-few-parts" || *c == "maven-coordinates-valid-path"
+        });
+        if report_gradle
+            && let Some((_, trimmed_coords)) = parse_gradle_scope(coordinate)
+            && let Some(version) = cli_version
+        {
+            let _ = trimmed_coords;
+            fatal.push((
+                "maven-coordinates-gradle-format",
+                format!(
+                    "Dependency coordinates `{coordinate}` contain Gradle-specific functions. Scope and transitivity can be configured via the `scope` and `exported` properties instead. More information can be found in the documentation: https://kotlin-toolchain.org/{version}/user-guide/dependencies/#transitivity-and-scope."
+                ),
+            ));
+        }
         return fatal;
     }
     if let Some(w) = classifier {
@@ -1065,6 +1201,7 @@ fn nested_unknown_keys(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
 /// `schema_data::top_keys`, all keys — Since filtering is a completion-side
 /// concern; diagnostics deliberately cover every known key, Stable and New).
 /// `require_product` only applies to module.yaml.
+#[allow(clippy::too_many_arguments)]
 fn check(
     text: &str,
     file: SchemaFile,
@@ -1073,6 +1210,7 @@ fn check(
     feature_state: &dyn Fn(&str) -> Option<bool>,
     compose_version: &dyn Fn() -> Option<String>,
     module_dir_rel: Option<&str>,
+    cli_version: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -1161,9 +1299,12 @@ fn check(
                 let value = value_after_colon(line).1.trim();
                 if value.starts_with('[') && value.ends_with(']') {
                     for item in value[1..value.len() - 1].split(',') {
-                        for (code, problem) in
-                            dependency_item_problems(item.trim(), feature_state, compose_version)
-                        {
+                        for (code, problem) in dependency_item_problems(
+                            item.trim(),
+                            feature_state,
+                            compose_version,
+                            cli_version,
+                        ) {
                             out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
                         }
                         if in_test_deps_block
@@ -1245,7 +1386,44 @@ fn check(
         }
 
         if in_dependencies && let Some(item) = trimmed.strip_prefix("- ") {
-            for (code, problem) in dependency_item_problems(item, feature_state, compose_version) {
+            // Block scalar dependencies item (`- |-`, `- |`, `- >`): the
+            // coordinate spans following indented lines; official YAML
+            // decodes them into one scalar and validateMavenCoordinates
+            // reports MavenCoordinatesHaveLineBreak (CLI-verified 0.15.0
+            // probe coord-newline-block).
+            let item_code = strip_comment(item.trim()).trim();
+            let is_block_scalar = (item_code.starts_with('|') || item_code.starts_with('>'))
+                && item_code[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-'));
+            if is_block_scalar {
+                let base_indent = line.len() - line.trim_start().len();
+                let folded = item_code.starts_with('>');
+                let mut parts: Vec<String> = Vec::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let raw = lines[j];
+                    let t = raw.trim_start();
+                    if !t.is_empty() && !t.starts_with('#') {
+                        let ind = raw.len() - t.len();
+                        if ind <= base_indent {
+                            break;
+                        }
+                        parts.push(t.to_string());
+                    }
+                    j += 1;
+                }
+                let joined = parts.join(if folded { " " } else { "\n" });
+                for (code, problem) in
+                    dependency_item_problems(&joined, feature_state, compose_version, cli_version)
+                {
+                    out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
+                }
+                continue;
+            }
+            for (code, problem) in
+                dependency_item_problems(item, feature_state, compose_version, cli_version)
+            {
                 out.push(line_diagnostic(i, line, Severity3::Warning, code, problem));
             }
             // SwiftPM item in the test-only block: official
@@ -1666,6 +1844,14 @@ pub struct ModuleContext<'a> {
     pub module_dir: Option<&'a str>,
     /// Host file reader relative to the project root (memoized by the caller).
     pub read_file: Option<ReadFileFn<'a>>,
+    /// Host path-kind probe (used for credential / keystore / module-dir
+    /// existence checks).
+    pub stat: Option<StatFn<'a>>,
+    /// CLI `major.minor`, used to build the official versioned documentation
+    /// link in CoordinatesInGradleFormat.
+    pub cli_version: Option<&'a str>,
+    /// Host project file glob, used to expand `project.yaml` module globs.
+    pub find_files: Option<FindFilesFn<'a>>,
 }
 
 /// Structural diagnostics for one `module.yaml` text.
@@ -1719,6 +1905,7 @@ fn module_yaml_diagnostics(
         feature_state,
         compose_version,
         module_dir_rel,
+        ctx.and_then(|c| c.cli_version),
     );
     // Batch B2 rules (schema-driven + settings + product), all offline.
     let known_qual = |q: &str| -> bool {
@@ -1764,8 +1951,20 @@ fn module_yaml_diagnostics(
         // satisfy the official triggers), so they run host-context only.
         let (root, dir, read) = (ctx.project_root, ctx.module_dir, ctx.read_file);
         out.extend(publishing_diagnostics(text, root, dir, read));
-        out.extend(android_signing_diagnostics(text, root, dir, read));
+        out.extend(android_signing_diagnostics(
+            text,
+            root,
+            dir,
+            read,
+            ctx.stat,
+            ctx.project_root,
+        ));
         out.extend(jvm_release_too_low_diagnostics(text, root, dir, read));
+        out.extend(credentials_file_diagnostics(
+            text, root, dir, read, ctx.stat,
+        ));
+        out.extend(java_incremental_diagnostics(text, root, dir, read));
+        out.extend(module_dependency_diagnostics(text, ctx));
     }
     out
 }
@@ -1971,8 +2170,26 @@ fn schema_scalar_diagnostics(
         if !(parent.is_empty() && norm == "product")
             && !(parent.len() == 1 && parent[0] == "product" && norm == "type")
             && schema_data::known_in(file, &refs, &norm)
-            && let Some(entry) = schema_data::find(&refs, &norm)
+            && let Some(entry) = schema_data::find_in(file, &refs, &norm)
         {
+            if !entry.deprecated.is_empty() {
+                // DiagnoseDeprecatedDeclarations: deprecated properties report
+                // their @DeprecatedSchema message at the key trace.
+                let key_start = line.find(raw_key).unwrap_or(indent);
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    key_start,
+                    raw_key,
+                    if entry.deprecated_error {
+                        Severity3::Error
+                    } else {
+                        Severity3::Warning
+                    },
+                    "deprecated-property",
+                    entry.deprecated.to_string(),
+                ));
+            }
             let v = value.trim();
             if !v.is_empty() {
                 // The first deeper content line decides the block-child
@@ -1981,12 +2198,10 @@ fn schema_scalar_diagnostics(
                     let t = l.trim_start();
                     !t.is_empty() && !t.starts_with('#')
                 });
-                check_scalar_entry(i, line, byte_start, v, &entry.kind, next, &mut out);
+                check_scalar_entry(i, line, byte_start, v, &entry, next, &mut out);
             }
-            // `key:` with nothing after it — the official model treats the
-            // value as missing; MissingValue's official message needs the
-            // schema type short name which this generated model does not
-            // carry → not implemented here (DESCOPE note).
+            // `key:` with nothing after it is handled by
+            // schema_metadata_diagnostics (MissingValue, using render_missing).
         }
         if schema_data::branch_in(file, &refs, &norm) {
             let mut path = parent;
@@ -1994,7 +2209,439 @@ fn schema_scalar_diagnostics(
             stack.push((indent, path));
         }
     }
+    out.extend(schema_metadata_diagnostics(text, file));
     out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MetaScopeKind {
+    Root,
+    Object,
+    List,
+    Map,
+}
+
+struct MetaScope {
+    kind: MetaScopeKind,
+    path: Vec<String>,
+    /// Scope stays open while a line's raw indent is strictly greater.
+    bound: Option<usize>,
+    present: Vec<String>,
+    anchor_line: usize,
+    skip_required: bool,
+}
+
+fn meta_path_skip_required(path: &[String]) -> bool {
+    path.first().is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "product" | "dependencies" | "plugins" | "mavenPlugins" | "tasks"
+        )
+    })
+}
+
+fn emit_missing_required(
+    file: SchemaFile,
+    scope: &MetaScope,
+    lines: &[&str],
+    out: &mut Vec<Diagnostic>,
+) {
+    if scope.kind != MetaScopeKind::Object || scope.skip_required || scope.path.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = scope.path.iter().map(String::as_str).collect();
+    let entries = schema_data::entries_in(file, &refs);
+    let mut missing: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.required && e.name != "product" && !scope.present.iter().any(|p| p == e.name))
+        .map(|e| e.name)
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    let line_idx = scope.anchor_line.min(lines.len().saturating_sub(1));
+    let msg = if missing.len() == 1 {
+        format!("No value for required property `{}`.", missing[0])
+    } else {
+        let list = missing
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("No value for required properties: {list}.")
+    };
+    out.push(line_diagnostic(
+        line_idx,
+        lines.get(line_idx).copied().unwrap_or(""),
+        Severity3::Error,
+        "no-value-for-required-property",
+        msg,
+    ));
+}
+
+/// Schema-metadata-driven tree diagnostics using the generated metadata:
+/// - MissingValue: `key:` with no value and no deeper block (`Expected a
+///   value: \`{type.render(onlyNested=true)}\``, exact render from generated
+///   `render_missing`).
+/// - NoValueForRequiredProperty: object missing required (no-default)
+///   properties, grouped per object trace (`No value for required property
+///   \`x\`.` / `No value for required properties: \`a\`, \`b\`.`).
+/// - ExpectedKeyValue / ExpectedSingleKeyValuePair: map-typed property parsed
+///   from a sequence (YAML mapping-list form), item must be a single key-value
+///   mapping (`Expected a key-value pair, but got \`{0}\`` — the CLI prints
+///   the literal placeholder; CLI-verified probe alias-badshape).
+fn schema_metadata_diagnostics(text: &str, file: SchemaFile) -> Vec<Diagnostic> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut stack: Vec<MetaScope> = vec![MetaScope {
+        kind: MetaScopeKind::Root,
+        path: Vec::new(),
+        bound: None,
+        present: Vec::new(),
+        anchor_line: lines.len().saturating_sub(1),
+        skip_required: false,
+    }];
+    let next_content_line = |from: usize| -> Option<usize> {
+        (from + 1..lines.len()).find(|&j| {
+            let t = lines[j].trim_start();
+            !t.is_empty() && !t.starts_with('#')
+        })
+    };
+    for (i, line) in lines.iter().copied().enumerate() {
+        let t = line.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let raw_indent = line.len() - t.len();
+        let is_item = t == "-" || t.starts_with("- ");
+        let (content, content_indent) = if is_item {
+            let rest = &t[1..];
+            let lead = rest.len() - rest.trim_start().len();
+            (rest.trim_start(), raw_indent + 1 + lead)
+        } else {
+            (t, raw_indent)
+        };
+        // Close scopes whose container has ended.
+        while let Some(top) = stack.last() {
+            let stays = match top.bound {
+                None => true,
+                Some(b) => raw_indent > b,
+            };
+            if stays {
+                break;
+            }
+            let popped = stack.pop().unwrap();
+            emit_missing_required(file, &popped, &lines, &mut out);
+        }
+        let top_kind = stack.last().map(|s| s.kind).unwrap_or(MetaScopeKind::Root);
+        if is_item && top_kind == MetaScopeKind::List {
+            let list_path = stack.last().unwrap().path.clone();
+            let parent_skip = stack.last().unwrap().skip_required;
+            let skip =
+                parent_skip || meta_path_skip_required(&list_path) || content.starts_with('{');
+            let refs: Vec<&str> = list_path.iter().map(String::as_str).collect();
+            let entries = schema_data::entries_in(file, &refs);
+            let mut present = Vec::new();
+            let is_flow = content.starts_with('{');
+            let content_key = content
+                .split_once(':')
+                .map(|(k, _)| unquote(k.trim()).to_string());
+            if !is_flow && content_key.is_none() {
+                // Scalar shorthand sets the object's shorthand property.
+                for e in entries.iter().filter(|e| e.shorthand) {
+                    present.push(e.name.to_string());
+                }
+            }
+            let mut item_scope = MetaScope {
+                kind: MetaScopeKind::Object,
+                path: list_path,
+                bound: Some(raw_indent),
+                present,
+                anchor_line: i,
+                skip_required: skip,
+            };
+            let mut process_key = if !is_flow {
+                content_key.map(|_| (content.to_string(), content_indent))
+            } else {
+                None
+            };
+            // Handle the first key of the item mapping inline.
+            if let Some((key_content, key_indent)) = process_key.take() {
+                let mut tmp_stack = vec![item_scope];
+                process_metadata_key(
+                    file,
+                    &lines,
+                    i,
+                    line,
+                    &key_content,
+                    key_indent,
+                    &mut tmp_stack,
+                    &mut out,
+                    &next_content_line,
+                );
+                item_scope = tmp_stack.pop().unwrap();
+                stack.push(item_scope);
+            } else {
+                stack.push(item_scope);
+            }
+            continue;
+        }
+        if is_item && top_kind == MetaScopeKind::Map {
+            let line_content_start = line.len() - content.len();
+            if content.is_empty() || (!content.contains(':') && !content.starts_with('{')) {
+                out.push(value_diagnostic(
+                    i,
+                    line,
+                    line_content_start,
+                    content,
+                    Severity3::Error,
+                    "expected-key-value",
+                    "Expected a key-value pair, but got `{0}`".to_string(),
+                ));
+            } else if content.starts_with('{') && content.ends_with('}') {
+                let inner = &content[1..content.len() - 1];
+                let mut depth = 0i32;
+                let mut commas = 0usize;
+                for ch in inner.chars() {
+                    match ch {
+                        '{' | '[' => depth += 1,
+                        '}' | ']' => depth -= 1,
+                        ',' if depth == 0 => commas += 1,
+                        _ => {}
+                    }
+                }
+                if commas > 0 {
+                    out.push(line_diagnostic(
+                        i,
+                        line,
+                        Severity3::Error,
+                        "expected-single-key-value-pair",
+                        "Expected a single key-value pair".to_string(),
+                    ));
+                }
+            } else {
+                let first_has_colon = content.contains(':');
+                let mut keys = usize::from(first_has_colon);
+                for next in lines[i + 1..].iter() {
+                    let nt = next.trim_start();
+                    if nt.is_empty() || nt.starts_with('#') {
+                        continue;
+                    }
+                    let nindent = next.len() - nt.len();
+                    if nindent <= raw_indent {
+                        break;
+                    }
+                    if nindent == content_indent && nt.contains(':') && !nt.starts_with('-') {
+                        keys += 1;
+                    }
+                }
+                if keys > 1 {
+                    out.push(line_diagnostic(
+                        i,
+                        line,
+                        Severity3::Error,
+                        "expected-single-key-value-pair",
+                        "Expected a single key-value pair".to_string(),
+                    ));
+                }
+            }
+            let map_path = stack.last().unwrap().path.clone();
+            stack.push(MetaScope {
+                kind: MetaScopeKind::Object,
+                path: map_path,
+                bound: Some(raw_indent),
+                present: Vec::new(),
+                anchor_line: i,
+                skip_required: true,
+            });
+            continue;
+        }
+        if is_item {
+            // A list item under an object/list scope that was not a mapping
+            // list item (e.g. scalar list values) — nothing to check.
+            continue;
+        }
+        process_metadata_key(
+            file,
+            &lines,
+            i,
+            line,
+            content,
+            content_indent,
+            &mut stack,
+            &mut out,
+            &next_content_line,
+        );
+    }
+    while let Some(popped) = stack.pop() {
+        emit_missing_required(file, &popped, &lines, &mut out);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_metadata_key(
+    file: SchemaFile,
+    lines: &[&str],
+    i: usize,
+    line: &str,
+    content: &str,
+    content_indent: usize,
+    stack: &mut Vec<MetaScope>,
+    out: &mut Vec<Diagnostic>,
+    next_content_line: &dyn Fn(usize) -> Option<usize>,
+) {
+    let Some(top) = stack.last_mut() else {
+        return;
+    };
+    if !matches!(top.kind, MetaScopeKind::Object | MetaScopeKind::Root) {
+        return;
+    }
+    if content.starts_with('{') || content.starts_with('[') {
+        return;
+    }
+    let Some(colon) = content.find(':') else {
+        return;
+    };
+    let raw_key = content[..colon].trim();
+    let key = unquote(raw_key);
+    if key.is_empty()
+        || !key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return;
+    }
+    let parent_path = top.path.clone();
+    let refs: Vec<&str> = parent_path.iter().map(String::as_str).collect();
+    let norm = normalize_schema_path(&[key.to_string()])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| key.to_string());
+    let known = schema_data::known_in(file, &refs, &norm);
+    let entry = known
+        .then(|| schema_data::find_in(file, &refs, &norm))
+        .flatten();
+    if known && !top.present.contains(&norm) {
+        top.present.push(norm.clone());
+    }
+    let parent_skip = top.skip_required;
+    let in_product = parent_path.first().is_some_and(|p| p == "product")
+        || (parent_path.is_empty() && norm == "product");
+    let value = strip_comment(&content[colon + 1..]).trim();
+    let next_idx = next_content_line(i);
+    let deeper = next_idx.is_some_and(|j| {
+        let nt = lines[j].trim_start();
+        lines[j].len() - nt.len() > content_indent
+    });
+    if let Some(entry) = entry {
+        if entry.map && value.starts_with('[') && value.ends_with(']') {
+            // Inline flow sequence for a map-typed property: same
+            // parseMapFromSequence item rules as the block form.
+            let inner = &value[1..value.len() - 1];
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            let mut items = Vec::new();
+            for (idx, ch) in inner.char_indices() {
+                match ch {
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth -= 1,
+                    ',' if depth == 0 => {
+                        items.push(inner[start..idx].trim());
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if !inner.trim().is_empty() {
+                items.push(inner[start..].trim());
+            }
+            for item in items {
+                if item.starts_with('{') && item.ends_with('}') {
+                    let mut d = 0i32;
+                    let mut commas = 0usize;
+                    for ch in item[1..item.len() - 1].chars() {
+                        match ch {
+                            '{' | '[' => d += 1,
+                            '}' | ']' => d -= 1,
+                            ',' if d == 0 => commas += 1,
+                            _ => {}
+                        }
+                    }
+                    if commas > 0 {
+                        out.push(line_diagnostic(
+                            i,
+                            line,
+                            Severity3::Error,
+                            "expected-single-key-value-pair",
+                            "Expected a single key-value pair".to_string(),
+                        ));
+                    }
+                } else if !item.is_empty() {
+                    out.push(line_diagnostic(
+                        i,
+                        line,
+                        Severity3::Error,
+                        "expected-key-value",
+                        "Expected a key-value pair, but got `{0}`".to_string(),
+                    ));
+                }
+            }
+        } else if value.is_empty() && !deeper && !in_product {
+            let (byte_start, _) = value_after_colon(line);
+            let byte_start = if line.contains(content) {
+                let off = line.rfind(content).unwrap_or(0);
+                off + colon
+                    + 1
+                    + (content[colon + 1..].len() - content[colon + 1..].trim_start().len())
+            } else {
+                byte_start
+            };
+            out.push(value_diagnostic(
+                i,
+                line,
+                byte_start.min(line.len()),
+                "",
+                Severity3::Error,
+                "missing-value",
+                format!("Expected a value: `{}`", entry.render_missing),
+            ));
+        } else if deeper && !in_product {
+            let child_path = {
+                let mut p = parent_path.clone();
+                p.push(norm.clone());
+                p
+            };
+            let child_exists = entry.map
+                || matches!(entry.kind, Kind::List(_))
+                || schema_data::branch_in(file, &refs, &norm);
+            if child_exists {
+                let kind = if entry.map {
+                    MetaScopeKind::Map
+                } else if matches!(entry.kind, Kind::List(_)) {
+                    MetaScopeKind::List
+                } else {
+                    MetaScopeKind::Object
+                };
+                let skip = parent_skip || meta_path_skip_required(&child_path);
+                let anchor = next_idx.unwrap_or(i);
+                stack.push(MetaScope {
+                    kind,
+                    path: child_path,
+                    bound: Some(content_indent),
+                    present: Vec::new(),
+                    anchor_line: anchor,
+                    skip_required: skip,
+                });
+            }
+        }
+    }
 }
 
 fn plain_ident_key(s: &str) -> bool {
@@ -2031,10 +2678,11 @@ fn check_scalar_entry(
     line: &str,
     byte_start: usize,
     value: &str,
-    kind: &Kind,
+    entry: &schema_data::Entry,
     next: Option<&str>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let kind = &entry.kind;
     // `${}` reference syntax is checked before type parsing (official
     // parseNode.kt parses references first for every scalar).
     if value.contains("${") {
@@ -2060,12 +2708,12 @@ fn check_scalar_entry(
         // first for malformed syntax, so the Warning is emitted only when
         // those checks found nothing.
         let ref_text = unquote(value);
-        if let Some(rendered) = non_interpolatable_type_name(kind)
-            && interpolation_parts_count(ref_text) > 1
-        {
+        if !entry.interpolatable && interpolation_parts_count(ref_text) > 1 {
             // parseReference.kt TypeDoesNotSupportInterpolation: parsed
             // `parts.size() > 1` (2+ references or text outside `${...}`) on
-            // a type that is not StringInterpolatableType.
+            // a type that is not StringInterpolatableType. Generated
+            // render_bare supplies the official type.render(includeSyntax=false)
+            // name for every kind (Bool/Int/Enum/Path/Object/List/Map/...).
             out.push(value_diagnostic(
                 i,
                 line,
@@ -2073,7 +2721,10 @@ fn check_scalar_entry(
                 value,
                 Severity3::Error,
                 "type-does-not-support-interpolation",
-                format!("Value of type \"{rendered}\" doesn't support string interpolation"),
+                format!(
+                    "Value of type \"{}\" doesn't support string interpolation",
+                    entry.render_bare
+                ),
             ));
             return;
         }
@@ -2196,22 +2847,9 @@ fn check_scalar_entry(
             }
         }
         Kind::Object | Kind::List(_) => {
-            // A plain scalar where an object/list is expected — official
-            // render needs the nested element type; descoped (see DESCOPE
-            // notes).
+            // A plain scalar where an object/list is expected — TypeMismatch
+            // render for complex shapes is not modeled here.
         }
-    }
-}
-
-/// Rendered schema type name for the types whose interpolation rejection is
-/// modeled (`Kind::Bool` → `boolean`, `Kind::Int` → `integer`); other types
-/// either allow interpolation (`Str`) or lack render metadata in the generated
-/// schema model (see the DESCOPE note for `Enum`).
-fn non_interpolatable_type_name(kind: &Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Bool => Some("boolean"),
-        Kind::Int => Some("integer"),
-        _ => None,
     }
 }
 
@@ -3108,12 +3746,282 @@ fn project_module_entries(text: &str) -> Vec<ModuleEntry> {
 /// - ProjectHasNoModules (Warning): no root module file and no resolvable
 ///   module entries.
 ///
+/// Java `Glob` syntax validation for the common errors the CLI surfaces
+/// through `PatternSyntaxException`: unmatched `[` / `{` (message text and
+/// caret line match the measured CLI 0.15.0 output, e.g. `//[abc` ->
+/// "Missing '] near index 5\\n//[abc\\n     ^").
+fn validate_java_glob(pattern: &str) -> Result<(), String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let len = chars.len();
+    let format_err = |close: char| -> String {
+        let idx = len.saturating_sub(1);
+        format!(
+            "Missing '{close} near index {idx}\n{pattern}\n{}^",
+            " ".repeat(idx)
+        )
+    };
+    let mut i = 0;
+    while i < len {
+        match chars[i] {
+            '\\' => {
+                if i + 1 >= len {
+                    let idx = len.saturating_sub(1);
+                    return Err(format!(
+                        "Trailing '\\' near index {idx}\n{pattern}\n{}^",
+                        " ".repeat(idx)
+                    ));
+                }
+                i += 2;
+                continue;
+            }
+            '[' => {
+                let mut j = i + 1;
+                if j < len && (chars[j] == b'!' as char || chars[j] == b'^' as char) {
+                    j += 1;
+                }
+                if j < len && chars[j] == ']' {
+                    j += 1;
+                }
+                let mut closed = false;
+                while j < len {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == ']' {
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err(format_err(']'));
+                }
+                i = j + 1;
+                continue;
+            }
+            '{' => {
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                while j < len && depth > 0 {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == '{' {
+                        depth += 1;
+                    } else if chars[j] == '}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth > 0 {
+                    return Err(format_err('}'));
+                }
+                i = j;
+                continue;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut depth = 0usize;
+    let mut open = None;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '{' => {
+                if depth == 0 {
+                    open = Some(i);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let start = open.expect("open brace");
+                    let prefix: String = chars[..start].iter().collect();
+                    let suffix: String = chars[i + 1..].iter().collect();
+                    let inner: String = chars[start + 1..i].iter().collect();
+                    let mut alts = Vec::new();
+                    let mut cur = String::new();
+                    let mut d = 0usize;
+                    let inner_chars: Vec<char> = inner.chars().collect();
+                    let mut k = 0;
+                    while k < inner_chars.len() {
+                        let c = inner_chars[k];
+                        if c == '\\' && k + 1 < inner_chars.len() {
+                            cur.push(c);
+                            cur.push(inner_chars[k + 1]);
+                            k += 2;
+                            continue;
+                        }
+                        if c == '{' {
+                            d += 1;
+                        } else if c == '}' {
+                            d = d.saturating_sub(1);
+                        }
+                        if c == ',' && d == 0 {
+                            alts.push(cur.clone());
+                            cur.clear();
+                        } else {
+                            cur.push(c);
+                        }
+                        k += 1;
+                    }
+                    alts.push(cur);
+                    let mut out = Vec::new();
+                    for alt in alts {
+                        let combined = format!("{prefix}{alt}{suffix}");
+                        for p in expand_braces(&combined) {
+                            if out.len() < 256 {
+                                out.push(p);
+                            }
+                        }
+                    }
+                    return out;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    vec![pattern.to_string()]
+}
+
+fn glob_char_class_match(class: &[char], ch: char) -> bool {
+    let mut idx = 0;
+    let mut negate = false;
+    if class.first().is_some_and(|c| *c == '!' || *c == '^') {
+        negate = true;
+        idx = 1;
+    }
+    let mut matched = false;
+    while idx < class.len() {
+        let c = class[idx];
+        if c == '\\' && idx + 1 < class.len() {
+            if class[idx + 1] == ch {
+                matched = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if idx + 2 < class.len() && class[idx + 1] == '-' && class[idx + 2] != ']' {
+            let lo = c;
+            let hi = class[idx + 2];
+            if lo <= ch && ch <= hi {
+                matched = true;
+            }
+            idx += 3;
+            continue;
+        }
+        if c == ch {
+            matched = true;
+        }
+        idx += 1;
+    }
+    matched != negate
+}
+
+fn glob_segment_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                '\\' if pi + 1 < p.len() => {
+                    if p[pi + 1] == t[ti] {
+                        pi += 2;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                '[' => {
+                    let mut end = pi + 1;
+                    if end < p.len() && (p[end] == '!' || p[end] == '^') {
+                        end += 1;
+                    }
+                    if end < p.len() && p[end] == ']' {
+                        end += 1;
+                    }
+                    while end < p.len() && p[end] != ']' {
+                        if p[end] == '\\' {
+                            end += 1;
+                        }
+                        end += 1;
+                    }
+                    if end < p.len() && glob_char_class_match(&p[pi + 1..end], t[ti]) {
+                        pi = end + 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                c if c == t[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+            continue;
+        }
+        return false;
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Java `java.nio.file.Glob` match over a relative path (`/`-separated).
+fn java_glob_match(pattern: &str, path: &str) -> bool {
+    let path_segs: Vec<&str> = path.split('/').collect();
+    for alt in expand_braces(pattern) {
+        let pat_segs: Vec<&str> = alt.split('/').collect();
+        if pat_segs.len() == path_segs.len()
+            && pat_segs
+                .iter()
+                .zip(path_segs.iter())
+                .all(|(p, t)| glob_segment_match(p, t))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `stat` is `Some(|path| -> Option<FileKind>)`; `None` skips the fs-backed
 /// rules instead of guessing.
 pub fn project_modules_diagnostics(
     text: &str,
     root: Option<&str>,
     stat: Option<StatFn<'_>>,
+    find_files: Option<FindFilesFn<'_>>,
 ) -> Vec<Diagnostic> {
     let entries = project_module_entries(text);
     let lines: Vec<&str> = text.lines().collect();
@@ -3151,10 +4059,38 @@ pub fn project_modules_diagnostics(
             ));
             continue;
         }
-        // Glob entries need a fs walk for GlobMatchesNothing (descoped —
-        // SDK find_files glob dialect differs from java.nio Glob).
-        let is_glob = entry.contains('*') || entry.contains('?');
+        // Glob entries: official resolveModuleFilesRecursively builds
+        // `"{entry}/{module.yaml,module.amper}"` with java.nio Glob, then
+        // walks descendants. `hasGlobCharacters` includes * ? [ ] { }.
+        let is_glob = entry.contains(['*', '?', '[', ']', '{', '}']);
         if is_glob {
+            if let Err(msg) = validate_java_glob(entry) {
+                out.push(line_diagnostic(
+                    e.line_idx,
+                    lines.get(e.line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "invalid-glob-pattern",
+                    format!("Invalid glob pattern `{entry}`: {msg}"),
+                ));
+                continue;
+            }
+            let (Some(find), Some(_)) = (find_files, root) else {
+                continue;
+            };
+            let module_file_glob = format!("{entry}/{{module.yaml,module.amper}}");
+            let mut files = find("**/module.yaml", 500);
+            files.extend(find("**/module.amper", 500));
+            if !files.iter().any(|p| java_glob_match(&module_file_glob, p)) {
+                out.push(line_diagnostic(
+                    e.line_idx,
+                    lines.get(e.line_idx).copied().unwrap_or(""),
+                    Severity3::WeakWarning,
+                    "glob-matches-nothing",
+                    format!(
+                        "Glob pattern `{entry}` doesn't match any Kotlin module directory under the project root"
+                    ),
+                ));
+            }
             continue;
         }
         // InvalidPathBackslash / InvalidProjectRootRelativePath
@@ -3315,13 +4251,24 @@ fn chain_setting(
     read: &dyn Fn(&str) -> Option<String>,
     prop: &str,
 ) -> Option<String> {
+    let mut visited = std::collections::HashSet::new();
+    chain_setting_inner(text, root, dir, read, prop, &mut visited)
+}
+
+fn chain_setting_inner(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<String> {
     for kv in settings_kvs(text) {
         let joined = kv.path[1..].join(".");
         if joined == prop && !kv.value.is_empty() {
             return Some(kv.value);
         }
     }
-    let mut visited = std::collections::HashSet::new();
     for entry in crate::runconfigs::apply_entries(text) {
         let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
         if path.is_empty() || !visited.insert(path.clone()) {
@@ -3332,7 +4279,7 @@ fn chain_setting(
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if let Some(v) = chain_setting(&t, root, &tdir, read, prop) {
+            if let Some(v) = chain_setting_inner(&t, root, &tdir, read, prop, visited) {
                 return Some(v);
             }
         }
@@ -3351,8 +4298,19 @@ fn chain_list_has_entries(
     read: &dyn Fn(&str) -> Option<String>,
     prop: &str,
 ) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    chain_list_has_entries_inner(text, root, dir, read, prop, &mut visited)
+}
+
+fn chain_list_has_entries_inner(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
     let lines: Vec<&str> = text.lines().collect();
-    // Scan the settings blocks only (top-level and fragment-qualified).
     let mut in_settings = false;
     for (i, raw) in lines.iter().enumerate() {
         if let Some(k) = top_key(raw) {
@@ -3366,7 +4324,6 @@ fn chain_list_has_entries(
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        // Walk the indented key stack above line i.
         let indent = raw.len() - t.len();
         let mut stack: Vec<(usize, String)> = Vec::new();
         for prev in lines[..i].iter() {
@@ -3385,7 +4342,6 @@ fn chain_list_has_entries(
                 stack.push((pindent, unquote(k.trim()).to_string()));
             }
         }
-        // The header line itself is the list key.
         if let Some((k, v)) = t.split_once(':')
             && v.trim().is_empty()
         {
@@ -3396,7 +4352,6 @@ fn chain_list_has_entries(
         if !joined.ends_with(prop) {
             continue;
         }
-        // Block header for the list: entries are deeper `- ` lines.
         if !t.ends_with(':') {
             continue;
         }
@@ -3414,7 +4369,6 @@ fn chain_list_has_entries(
             }
         }
     }
-    let mut visited = std::collections::HashSet::new();
     for entry in crate::runconfigs::apply_entries(text) {
         let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
         if path.is_empty() || !visited.insert(path.clone()) {
@@ -3425,7 +4379,7 @@ fn chain_list_has_entries(
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if chain_list_has_entries(&t, root, &tdir, read, prop) {
+            if chain_list_has_entries_inner(&t, root, &tdir, read, prop, visited) {
                 return true;
             }
         }
@@ -3443,6 +4397,18 @@ fn chain_bool_state(
     read: &dyn Fn(&str) -> Option<String>,
     prop: &str,
 ) -> Option<bool> {
+    let mut visited = std::collections::HashSet::new();
+    chain_bool_state_inner(text, root, dir, read, prop, &mut visited)
+}
+
+fn chain_bool_state_inner(
+    text: &str,
+    root: &str,
+    dir: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    prop: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<bool> {
     for kv in settings_kvs(text) {
         if kv.path[1..].join(".") == prop {
             return match kv.value.as_str() {
@@ -3453,7 +4419,6 @@ fn chain_bool_state(
         }
     }
     // Absent here: a template value counts as "set in template".
-    let mut visited = std::collections::HashSet::new();
     for entry in crate::runconfigs::apply_entries(text) {
         let path = crate::runconfigs::resolve_apply_path(root, dir, &entry);
         if path.is_empty() || !visited.insert(path.clone()) {
@@ -3469,7 +4434,7 @@ fn chain_bool_state(
                     return Some(kv.value == "true");
                 }
             }
-            if let Some(v) = chain_bool_state(&t, root, &tdir, read, prop) {
+            if let Some(v) = chain_bool_state_inner(&t, root, &tdir, read, prop, visited) {
                 return Some(v);
             }
         }
@@ -3633,6 +4598,8 @@ fn android_signing_diagnostics(
     root: Option<&str>,
     dir: Option<&str>,
     read: Option<ReadFileFn<'_>>,
+    stat: Option<StatFn<'_>>,
+    project_root: Option<&str>,
 ) -> Vec<Diagnostic> {
     let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
         return Vec::new();
@@ -3655,24 +4622,6 @@ fn android_signing_diagnostics(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "keystore.properties".to_string());
     let props_path = format!("{dir}/{props_file}");
-    let Some(props_text) = read(&props_path) else {
-        // Official: only checked when the file exists.
-        return Vec::new();
-    };
-    let value_of = |key: &str| -> Option<String> {
-        for raw in props_text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=')
-                && k.trim() == key
-            {
-                return Some(v.trim().to_string());
-            }
-        }
-        None
-    };
     let lines: Vec<&str> = text.lines().collect();
     // Official source: the propertiesFile delegate when explicitly set, else
     // the signing delegate — approximated by the deepest current-document
@@ -3689,6 +4638,43 @@ fn android_signing_diagnostics(
         .unwrap_or(0);
     let anchor = lines.get(anchor_line).copied().unwrap_or("");
     let mut out = Vec::new();
+    let props_exists = stat
+        .map(|f| f(&props_path).is_some())
+        .unwrap_or_else(|| read(&props_path).is_some());
+    if !props_exists {
+        // SigningEnabledWithoutPropertiesFileFactory (Warning): enabled but
+        // the configured properties file does not exist.
+        out.push(line_diagnostic(
+            anchor_line,
+            anchor,
+            Severity3::Warning,
+            "signing-enabled-without-properties-file",
+            format!("Android signing enabled, but `{props_path}` does not exist"),
+        ));
+        return out;
+    }
+    let props_text = read(&props_path).unwrap_or_default();
+    let props_entries = parse_properties_entries(&props_text);
+    let keys: Vec<&str> = props_entries.iter().map(|(k, _)| k.as_str()).collect();
+    let value_of = |key: &str| -> Option<String> {
+        props_entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    // KeystorePropertiesDoesNotContainKeyFactory: all KeystoreProperty
+    // entries must be present as keys (even when the value is empty).
+    for key in ["storeFile", "storePassword", "keyAlias", "keyPassword"] {
+        if !keys.contains(&key) {
+            out.push(line_diagnostic(
+                anchor_line,
+                anchor,
+                Severity3::Warning,
+                "keystore-properties-does-not-contain-key",
+                format!("Properties file `{props_path}` does not contain key `{key}`"),
+            ));
+        }
+    }
     for key in ["storeFile", "keyAlias"] {
         if value_of(key).is_none_or(|v| v.is_empty()) {
             out.push(line_diagnostic(
@@ -3702,7 +4688,264 @@ fn android_signing_diagnostics(
             ));
         }
     }
+    // KeystoreMustExistFactory: storeFile resolves relative to the module dir.
+    if let Some(store_file) = value_of("storeFile").filter(|v| !v.trim().is_empty()) {
+        let raw = store_file.trim().trim_matches('"').trim_matches('\'');
+        let resolved = if let Some(rest) = raw.strip_prefix("//") {
+            format!(
+                "{}/{}",
+                project_root.unwrap_or(root).trim_end_matches('/'),
+                rest
+            )
+        } else {
+            format!("{dir}/{raw}")
+        };
+        if stat.is_some_and(|f| f(&resolved).is_none()) {
+            out.push(line_diagnostic(
+                anchor_line,
+                anchor,
+                Severity3::Warning,
+                "keystore-file-does-not-exist",
+                format!("Keystore file `{raw}` does not exist"),
+            ));
+        }
+    }
     out
+}
+
+/// Java `.properties` key/value pairs in file order (comments and blank lines
+/// skipped; `=` / `:` / whitespace separators supported).
+fn parse_properties_entries(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let mut sep = None;
+        for (i, ch) in line.char_indices() {
+            if ch == '=' || ch == ':' {
+                sep = Some((i, i + 1));
+                break;
+            }
+            if ch.is_whitespace() {
+                sep = Some((i, i + 1));
+                break;
+            }
+        }
+        let (k, v) = match sep {
+            Some((i, next)) => (
+                line[..i].trim(),
+                line[next..]
+                    .trim_start_matches([' ', '\t', '=', ':'])
+                    .trim(),
+            ),
+            None => (line, ""),
+        };
+        if !k.is_empty() {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+/// CredentialsFileDoesNotExist / CredentialsFileDoesNotHaveKey (convertParts.kt
+/// repository credentials chain: properties value -> file existence -> key
+/// membership). Own-document repositories only; applied-template repositories
+/// are not merged into the module document's repository list here.
+fn credentials_file_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+    stat: Option<StatFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    #[derive(Default)]
+    struct CredBlock {
+        file: Option<(usize, usize, String)>,
+        username_key: Option<(usize, usize, String)>,
+        password_key: Option<(usize, usize, String)>,
+    }
+    let mut blocks: Vec<CredBlock> = Vec::new();
+    let mut repos_indent = 0usize;
+    let mut repos_active = false;
+    let mut cred_indent = 0usize;
+    let mut cred_active = false;
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - t.len();
+        if let Some(key) = top_key(raw) {
+            let bare = unquote(key);
+            repos_active = normalize_top_key(bare) == Some("repositories");
+            repos_indent = indent;
+            cred_active = false;
+            continue;
+        }
+        if !repos_active {
+            continue;
+        }
+        if indent <= repos_indent {
+            repos_active = false;
+            cred_active = false;
+            continue;
+        }
+        let content = if let Some(rest) = t.strip_prefix("- ") {
+            let off = indent + 2;
+            if cred_active {
+                cred_active = false;
+            }
+            blocks.push(CredBlock::default());
+            (off, rest.trim_start())
+        } else {
+            (indent, t)
+        };
+        let (_, content) = content;
+        let Some((k, v)) = content.split_once(':') else {
+            continue;
+        };
+        let key = unquote(k.trim());
+        let value = strip_comment(v).trim();
+        let byte_start = raw
+            .find(v.trim_start())
+            .unwrap_or_else(|| raw.find(':').map(|p| p + 1).unwrap_or(indent));
+        if key == "credentials" && value.is_empty() {
+            cred_active = true;
+            cred_indent = indent;
+            continue;
+        }
+        if cred_active && indent <= cred_indent {
+            cred_active = false;
+        }
+        if cred_active {
+            let Some(block) = blocks.last_mut() else {
+                continue;
+            };
+            let entry = if value.is_empty() {
+                None
+            } else {
+                Some((i, byte_start, unquote(value).to_string()))
+            };
+            match key {
+                "file" => block.file = entry,
+                "usernameKey" => block.username_key = entry,
+                "passwordKey" => block.password_key = entry,
+                _ => {}
+            }
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for block in blocks {
+        let Some((file_line, file_start, file_value)) = block.file else {
+            continue;
+        };
+        let resolved = if let Some(rest) = file_value.strip_prefix("//") {
+            format!("{}/{}", root.trim_end_matches('/'), rest)
+        } else if file_value.starts_with('/') {
+            file_value.clone()
+        } else {
+            format!("{dir}/{file_value}")
+        };
+        let exists = stat
+            .map(|f| f(&resolved).is_some())
+            .unwrap_or_else(|| read(&resolved).is_some());
+        if !exists {
+            let line = lines.get(file_line).copied().unwrap_or("");
+            out.push(value_diagnostic(
+                file_line,
+                line,
+                file_start,
+                &file_value,
+                Severity3::Error,
+                "credentials-file-does-not-exist",
+                format!("Credentials file `{resolved}` does not exist."),
+            ));
+            continue;
+        }
+        let Some(props_text) = read(&resolved) else {
+            continue;
+        };
+        let props_entries = parse_properties_entries(&props_text);
+        let keys: Vec<&str> = props_entries.iter().map(|(k, _)| k.as_str()).collect();
+        for entry in [block.username_key, block.password_key]
+            .into_iter()
+            .flatten()
+        {
+            let (line_idx, byte_start, key_value) = entry;
+            if !keys.contains(&key_value.as_str()) {
+                let available = keys
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let line = lines.get(line_idx).copied().unwrap_or("");
+                out.push(value_diagnostic(
+                    line_idx,
+                    line,
+                    byte_start,
+                    &key_value,
+                    Severity3::Error,
+                    "credentials-file-does-not-have-key",
+                    format!(
+                        "Credentials file `{resolved}` does not have the key `{key_value}`. Available keys are: [{available}]"
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// JavaIncrementalCompilationRequiresJava16Factory (0.15.0 CLI baseline:
+/// threshold is JDK 21; message "requires JDK 21 or higher" — measured with
+/// probes java-inc-20 / java-inc-21). Only explicit/resolved jdk.version is
+/// compared; the default (25) never triggers the rule.
+fn java_incremental_diagnostics(
+    text: &str,
+    root: Option<&str>,
+    dir: Option<&str>,
+    read: Option<ReadFileFn<'_>>,
+) -> Vec<Diagnostic> {
+    let (Some(root), Some(dir), Some(read)) = (root, dir, read) else {
+        return Vec::new();
+    };
+    if chain_bool_state(text, root, dir, read, "java.compileIncrementally") != Some(true) {
+        return Vec::new();
+    }
+    let Some(ver_text) = chain_setting(text, root, dir, read, "jvm.jdk.version") else {
+        return Vec::new();
+    };
+    let Ok(ver) = ver_text.trim().parse::<u32>() else {
+        return Vec::new();
+    };
+    if ver >= 21 {
+        return Vec::new();
+    }
+    let anchor_line = settings_kvs(text)
+        .iter()
+        .find(|kv| {
+            let j = kv.path[1..].join(".");
+            (j == "java.compileIncrementally" && kv.value == "true")
+                || (j == "jvm.jdk.version" && kv.value.trim() == ver.to_string())
+        })
+        .map(|kv| kv.line_idx)
+        .unwrap_or(0);
+    let lines: Vec<&str> = text.lines().collect();
+    vec![line_diagnostic(
+        anchor_line,
+        lines.get(anchor_line).copied().unwrap_or(""),
+        Severity3::Error,
+        "java-incremental-compilation-requires-java16",
+        format!(
+            "Java incremental compilation requires JDK 21 or higher, but this module uses JDK {ver}."
+        ),
+    )]
 }
 
 /// One local module dependency with a strictly higher explicit JVM release
@@ -3868,54 +5111,470 @@ fn jvm_release_too_low_diagnostics(
         .collect()
 }
 
-// ---- B2 DESCOPE notes (rules intentionally NOT implemented offline) ----
+// ---- Module dependency graph family (local module files) ----
 //
-// - MavenCoordinatesHaveLineBreak: a scalar value never spans lines in the
-//   line-level model; unreachable (official checks '\n'/'\r' in the value).
-// - CoordinatesInGradleFormat: official message carries a version-specific
-//   documentation URL; the items stay covered by the valid-path rule.
-// - MissingValue / NoValueForRequiredProperty (generic): the official
-//   messages need the schema type short name / required-without-default
-//   metadata, which the generated schema_data model does not carry; the
-//   `product`/`type` cases keep their dedicated rules.
+// Trigger semantics verified against CLI 0.15.0 probes:
+// - UnresolvedModuleDependency: message "Cannot find module file in `//path`"
+//   (hint variant ". Did you mean `//candidate`?"); path normalized to the
+//   project-root `//` form (probe unresolved-rel: `./../missing` -> `//missing`).
+// - ModuleDependencyLoopProblem: Error, "Module dependencies loop detected: `a -> b -> a`".
+// - ModuleDependencyDoesntHaveNeededPlatforms: Error, "Module `b` does not
+//   support compiling to platforms [`jvm`]" (probe dep-platforms2).
+// - PublishingSettingsMissingInDependencies: Error, "Module `a` is configured
+//   for publishing but depends on module `b` which is not" (probe pub-missing).
+
+fn local_dep_path(item: &str) -> Option<String> {
+    let t = strip_comment(item.trim()).trim();
+    let path_part = t.split_once(": {").map(|(p, _)| p.trim()).unwrap_or(t);
+    let path_part = path_part
+        .strip_suffix(':')
+        .map(str::trim)
+        .unwrap_or(path_part);
+    if path_part.starts_with("//") || path_part.starts_with('/') || path_part.starts_with('.') {
+        Some(path_part.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_project_rel(base: &str, path: &str) -> Option<String> {
+    let mut segs: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let rest = path.strip_prefix("//").unwrap_or(path);
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            p => segs.push(p),
+        }
+    }
+    Some(segs.join("/"))
+}
+
+fn resolve_local_dep_rel(item: &str, module_dir_rel: &str) -> Option<String> {
+    let path = local_dep_path(item)?;
+    if let Some(rest) = path.strip_prefix("//") {
+        return normalize_project_rel("", rest);
+    }
+    if path.starts_with('/') {
+        return None;
+    }
+    normalize_project_rel(module_dir_rel, &path)
+}
+
+fn module_dir_in_list(rel: &str, project_modules: &[String]) -> bool {
+    project_modules.iter().any(|m| {
+        let entry = normalize_module_entry(m);
+        if entry.is_empty() {
+            return false;
+        }
+        if entry.contains(['*', '?', '[', ']', '{', '}']) {
+            module_glob_matches(&entry, rel)
+        } else {
+            entry == rel
+        }
+    })
+}
+
+fn module_dir_abs(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        root.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{}", root.trim_end_matches('/'), rel)
+    }
+}
+
+fn read_module_text(
+    root: &str,
+    rel: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let dir = module_dir_abs(root, rel);
+    read(&format!("{dir}/module.yaml")).or_else(|| read(&format!("{dir}/module.amper")))
+}
+
+fn rel_basename(rel: &str) -> String {
+    rel.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rel)
+        .to_string()
+}
+
+fn platform_leaf_names(platforms: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in platforms {
+        if PLATFORM_LEAVES.contains(&p.as_str()) {
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
+        } else {
+            for leaf in platform_leaves_of(p) {
+                if !out.contains(&leaf.to_string()) {
+                    out.push(leaf.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn module_dependency_diagnostics(text: &str, ctx: &ModuleContext<'_>) -> Vec<Diagnostic> {
+    let (Some(root), Some(read), Some(module_dir_rel)) =
+        (ctx.project_root, ctx.read_file, ctx.module_dir_rel)
+    else {
+        return Vec::new();
+    };
+    let Some(project_modules) = ctx.project_modules else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let deps = local_module_dep_items(text);
+    let mut out = Vec::new();
+
+    // UnresolvedModuleDependency.
+    for (line_idx, item) in &deps {
+        let Some(rel) = resolve_local_dep_rel(item, module_dir_rel) else {
+            continue;
+        };
+        if module_dir_in_list(&rel, project_modules) {
+            continue;
+        }
+        let display = format!("//{rel}");
+        let hint = project_modules
+            .iter()
+            .map(|m| normalize_module_entry(m))
+            .find(|m| {
+                !m.is_empty()
+                    && !m.contains(['*', '?', '[', ']', '{', '}'])
+                    && rel_basename(m) == rel_basename(&rel)
+            });
+        let msg = match hint {
+            Some(correct) => {
+                format!("Cannot find module file in `{display}`. Did you mean `//{correct}`?")
+            }
+            None => format!("Cannot find module file in `{display}`"),
+        };
+        out.push(line_diagnostic(
+            *line_idx,
+            lines.get(*line_idx).copied().unwrap_or(""),
+            Severity3::Error,
+            "unresolved-module-dependency",
+            msg,
+        ));
+    }
+
+    // ModuleDependencyDoesntHaveNeededPlatforms.
+    if let Some(own_info) = product_type_info(text) {
+        let own_leaves = platform_leaf_names(&own_info.platforms);
+        if !own_leaves.is_empty() {
+            for (line_idx, item) in &deps {
+                let Some(rel) = resolve_local_dep_rel(item, module_dir_rel) else {
+                    continue;
+                };
+                if !module_dir_in_list(&rel, project_modules) {
+                    continue;
+                }
+                let Some(target_text) = read_module_text(root, &rel, read) else {
+                    continue;
+                };
+                let Some(target_info) = product_type_info(&target_text) else {
+                    continue;
+                };
+                let target_leaves = platform_leaf_names(&target_info.platforms);
+                if target_leaves.is_empty() {
+                    continue;
+                }
+                let unsupported: Vec<&str> = own_leaves
+                    .iter()
+                    .filter(|p| !target_leaves.contains(p))
+                    .map(String::as_str)
+                    .collect();
+                if !unsupported.is_empty() {
+                    let list = unsupported
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push(line_diagnostic(
+                        *line_idx,
+                        lines.get(*line_idx).copied().unwrap_or(""),
+                        Severity3::Error,
+                        "module-dependency-doesnt-have-needed-platforms",
+                        format!(
+                            "Module `{}` does not support compiling to platforms [{list}]",
+                            rel_basename(&rel)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // PublishingSettingsMissingInDependencies.
+    if chain_bool_state(
+        text,
+        root,
+        ctx.module_dir.unwrap_or(root),
+        read,
+        "publishing.enabled",
+    ) == Some(true)
+    {
+        let own_name = ctx
+            .module_dir
+            .and_then(|d| d.rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| rel_basename(module_dir_rel));
+        for (line_idx, item) in &deps {
+            let Some(rel) = resolve_local_dep_rel(item, module_dir_rel) else {
+                continue;
+            };
+            if !module_dir_in_list(&rel, project_modules) {
+                continue;
+            }
+            let Some(target_text) = read_module_text(root, &rel, read) else {
+                continue;
+            };
+            let target_dir = module_dir_abs(root, &rel);
+            let enabled =
+                chain_bool_state(&target_text, root, &target_dir, read, "publishing.enabled");
+            if enabled != Some(true) {
+                out.push(line_diagnostic(
+                    *line_idx,
+                    lines.get(*line_idx).copied().unwrap_or(""),
+                    Severity3::Error,
+                    "publishing-settings-missing-in-dependencies",
+                    format!(
+                        "Module `{own_name}` is configured for publishing but depends on module `{}` which is not",
+                        rel_basename(&rel)
+                    ),
+                ));
+            }
+        }
+    }
+
+    // ModuleDependencyLoopProblem: per-doc edge anchor, DFS through local
+    // module files back to the current module.
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_path_to_goal(
+        root: &str,
+        from_rel: &str,
+        goal_rel: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+        project_modules: &[String],
+        visited: &mut std::collections::HashSet<String>,
+        path: &mut Vec<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let Some(text) = read_module_text(root, from_rel, read) else {
+            return false;
+        };
+        for (_, item) in local_module_dep_items(&text) {
+            let Some(next) = resolve_local_dep_rel(&item, from_rel) else {
+                continue;
+            };
+            if next == from_rel || !module_dir_in_list(&next, project_modules) {
+                continue;
+            }
+            if next == goal_rel {
+                path.push(goal_rel.to_string());
+                return true;
+            }
+            if !visited.insert(next.clone()) {
+                continue;
+            }
+            path.push(next.clone());
+            if dfs_path_to_goal(
+                root,
+                &next,
+                goal_rel,
+                read,
+                project_modules,
+                visited,
+                path,
+                depth + 1,
+            ) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut seen_loops: Vec<Vec<String>> = Vec::new();
+    for (line_idx, item) in &deps {
+        let Some(first) = resolve_local_dep_rel(item, module_dir_rel) else {
+            continue;
+        };
+        if first == module_dir_rel || !module_dir_in_list(&first, project_modules) {
+            continue;
+        }
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(first.clone());
+        visited.insert(module_dir_rel.to_string());
+        let mut path = vec![first.clone()];
+        if dfs_path_to_goal(
+            root,
+            &first,
+            module_dir_rel,
+            read,
+            project_modules,
+            &mut visited,
+            &mut path,
+            0,
+        ) {
+            // path = [first, ..., goal=current]; close the cycle at current.
+            let mut rel_cycle = vec![module_dir_rel.to_string()];
+            rel_cycle.extend(path);
+            let names: Vec<String> = rel_cycle.iter().map(|r| rel_basename(r)).collect();
+            if seen_loops.contains(&names) {
+                continue;
+            }
+            seen_loops.push(names.clone());
+            out.push(line_diagnostic(
+                *line_idx,
+                lines.get(*line_idx).copied().unwrap_or(""),
+                Severity3::Error,
+                "module-dependency-loop",
+                format!(
+                    "Module dependencies loop detected: `{}`",
+                    names.join(" -> ")
+                ),
+            ));
+        }
+    }
+    out
+}
+
+// ---- B2 DESCOPE notes (offline verifiability ledger) ----
+//
+// 2026-12-30 B2 descope evaluation (CLI baseline 0.15.0):
+// Every rule in this block was measured against the local CLI (`kotlin show
+// modules` / `kotlin build` probe matrices) and the pinned CLI sources
+// (JetBrains/kotlin-toolchain cfb91266) + decompiled official plugin bundle.
+// `schema_data` now carries the extraction metadata these rules need
+// (`required`, `map`, `from_key`, `deprecated`, `deprecated_error`,
+// `render_missing`, `render_bare`, `interpolatable`), generated by
+// `scripts/extract_schema_data.py` from the pinned schema checkout.
+//
+// Rules CLOSED from the former descope list (implemented + regression
+// tested in `diagnostics_check.rs`):
+// - MavenCoordinatesHaveLineBreak -> `maven-coordinates-line-break`:
+//   double-quoted `\n`/`\r` escapes and block scalar (`|-`/`|`/`>`) items are
+//   decoded and validated after the space check (CLI probes
+//   coord-newline-quoted / coord-newline-block).
+// - CoordinatesInGradleFormat -> `maven-coordinates-gradle-format`:
+//   GradleScope.parseGradleScope prefixes after too-few-parts / invalid-path
+//   failures; the documentation URL is built from the active CLI
+//   `major.minor` context (`https://kotlin-toolchain.org/<ver>/user-guide/
+//   dependencies/#transitivity-and-scope`, CLI probe coord-gradle-call).
+// - MissingValue -> `missing-value`: generated `render_missing` matches the
+//   official `type.render(onlyNested=true)` for scalar/enum/object/list/map
+//   types (CLI probes missing-value-{desc,release,layout,aliases,settings,
+//   deps,repos,list}); `product`/`product.type` keep their dedicated rules.
+//   Deviation: values inside flow mappings (`{k: }`) are not checked.
+// - NoValueForRequiredProperty -> `no-value-for-required-property`:
+//   generated `required` = `value` delegate without default (nullableValue /
+//   nested / referenceValue all carry defaults), grouped per object trace and
+//   sorted by name (CLI probe required-multi: "No value for required
+//   properties: `passwordKey`, `usernameKey`."). Deviation: required
+//   properties inside inline flow mappings are not checked.
+// - DeprecatedProperty -> `deprecated-property`: generated @DeprecatedSchema
+//   message text + isError severity (publishing.name Warning,
+//   serialization.format Warning, android.maxSdk Error, kotlin.languageFeatures
+//   Error; CLI probes deprecated-*).
+// - ExpectedKeyValue / ExpectedSingleKeyValuePair -> `expected-key-value` /
+//   `expected-single-key-value-pair`: map-typed properties parsed from a
+//   sequence (block list and inline flow list); the CLI prints the literal
+//   placeholder `{0}` in ExpectedKeyValue (CLI probes alias-badshape /
+//   alias-multi-item).
+// - CredentialsFileDoesNotExist / CredentialsFileDoesNotHaveKey ->
+//   `credentials-file-does-not-exist` / `credentials-file-does-not-have-key`
+//   (CLI probes cred-missing / cred-nokey: absolute path resolution, Java
+//   properties key order in "Available keys are: [`a`, `b`]"; Error level).
+//   Deviation: repositories from applied templates are not merged into the
+//   current document's repository scan.
+// - SigningEnabledWithoutPropertiesFile / KeystorePropertiesDoesNotContainKey
+//   / KeystoreFileDoesNotExist -> `signing-enabled-without-properties-file` /
+//   `keystore-properties-does-not-contain-key` / `keystore-file-does-not-exist`
+//   (android/app + signing.enabled guard, chain-aware propertiesFile;
+//   CLI probes sign-noprops / sign-nokeys / sign-nokeystore; all Warning).
+// - JavaIncrementalCompilationRequiresJava16 ->
+//   `java-incremental-compilation-requires-java16`: CLI 0.15.0 threshold is
+//   JDK 21 ("requires JDK 21 or higher, but this module uses JDK N"), measured
+//   with probes java-inc-20 / java-inc-21 / java-inc / java-inc-release
+//   (release-only does not trigger; default JDK 25 never triggers). The
+//   official diagnostic ID name keeps "Java16" for enum compatibility.
+// - ModuleDependencyLoopProblem / ModuleDependencyDoesntHaveNeededPlatforms /
+//   PublishingSettingsMissingInDependencies / UnresolvedModuleDependency ->
+//   `module-dependency-loop` / `module-dependency-doesnt-have-needed-platforms`
+//   / `publishing-settings-missing-in-dependencies` / `unresolved-module-dependency`
+//   (CLI probes dep-loop / dep-platforms2 / pub-missing / unresolved-dep /
+//   unresolved-rel / unresolved-hint: project-root `//` normalization and
+//   "Did you mean `//candidate`?" hint). Deviations: graph is built from
+//   local module.yaml/module.amper files in the project.yaml modules list;
+//   dependencies contributed by templates and platform-qualified fragments
+//   are not merged; product.platforms for the platforms rule comes from the
+//   module documents (no template merging).
+// - TypeDoesNotSupportInterpolation for non-Bool/Int types ->
+//   `type-does-not-support-interpolation` now uses generated `render_bare`
+//   (`type.render(includeSyntax=false)`) for every non-interpolatable type,
+//   including Enum/Object/List/Map/Variant and String with non-null semantics
+//   (e.g. "non-blank jvm-main-class | null"). Note: pinned 0.15.0
+//   SchemaType.PathType IS StringInterpolatableType, so Path is allowed.
+// - GlobMatchesNothing / InvalidGlobPattern -> `glob-matches-nothing` /
+//   `invalid-glob-pattern`: module globs expanded via Project::find_files and
+//   matched with a local java.nio-Glob-style matcher (preserves the measured
+//   CLI quirk that raw `//libs/*` does not match relative file paths while
+//   `libs/*` does). InvalidGlobPattern covers unmatched `[` / `{` and trailing
+//   escape with the measured PatternSyntaxException text/caret; exotic Java
+//   glob-regex syntax errors remain unmodeled.
+//
+// Rules that REMAIN DESCOPED (not offline-verifiable / not reachable offline):
 // - ReferenceResolutionLoop / UnresolvedReference /
 //   ReferenceResolutionRootNotFound / ReferenceHasUnexpectedType /
-//   ReferenceMemberAccessOnNullable: need reference-tree resolution.
-// - InvalidPath (java Path InvalidPathException) and
-//   MavenCoordinatesShouldBuildValidPath exception text: OS/JVM-dependent;
-//   a conservative char blacklist is used instead.
-// - GlobMatchesNothing / InvalidGlobPattern: need a project-wide fs walk
-//   with java.nio Glob semantics (SDK find_files dialect differs).
-// - DependencyVersionIsOverridden: needs resolved module-dependency versions
-//   (catalog substitution across files), not a single-document check.
-// - JavaIncrementalCompilationRequiresJava16: needs the JDK/jvm-target
-//   resolution chain (defaults vs explicit jvm.release).
-// - ModuleDependencyLoopProblem / ModuleDependencyDoesntHaveNeededPlatforms /
-//   PublishingSettingsMissingInDependencies / UnresolvedModuleDependency:
-//   need the resolved module dependency graph.
-// - CredentialsFileDoesNotExist / CredentialsFileDoesNotHaveKey /
-//   KeystoreFileDoesNotExist / KeystorePropertiesDoesNotContainKey /
-//   SigningEnabledWithoutPropertiesFile: remaining keystore-family members
-//   (the MavenCentral* / Signing / Mandatory-field members ARE implemented
-//   above, P3 section). These need the keystore-file dereferencing chain
-//   (properties value → file existence → key membership) verified per key.
-// - DeprecatedProperty: no deprecated-property metadata in the generated
-//   schema model; the only schema-deprecated enum values (layout `amper`,
-//   product.type `lib`) are covered by their dedicated rules.
-// - PropertyIsNotSettable: generated `schema_data` model lacks `isUserSettable`
-//   property metadata.
-// - NonReferenceableElement: generated `schema_data` model lacks
-//   `canBeReferenced` property metadata.
-// - ReferenceCannotBeUsedInStringInterpolation: needs resolved type of the
-//   referenced property path.
-// - ReferenceSegmentIsNotMapping: needs resolved intermediate node type of the
-//   referenced path.
-// - ExpectedKeyValue / ExpectedSingleKeyValuePair /
-//   MappingShouldHaveSingleKeyValue: `schema_data` does not distinguish
-//   `MapType`/from-key object declarations needed for the official trigger
-//   contexts.
-// - TypeDoesNotSupportInterpolation for non-Bool/Int scalar types (Enum/Path):
-//   generated `schema_data` lacks their rendered type names/semantics.
+//   ReferenceMemberAccessOnNullable / NonReferenceableElement /
+//   ReferenceCannotBeUsedInStringInterpolation / ReferenceSegmentIsNotMapping:
+//   module.yaml/project.yaml use readTree's default
+//   `ReferencesParsingMode.IgnoreButWarn` (pinned readTree.kt:50), so
+//   references are never parsed into ReferenceNode trees there — only the
+//   ReferencesAreNotSupported warning fires (CLI probe refs-warning-only).
+//   These resolution rules only run in plugin.yaml (PluginTreeReader uses
+//   ReferencesParsingMode.Parse), whose plugin schema/task tree model is not
+//   implemented in this offline checker. Unlock condition: CLI-forwarded
+//   plugin.yaml diagnostics (show-problems/build boxed output) or a full
+//   plugin.yaml schema-tree + reference resolver.
+// - PropertyIsNotSettable: no @ReadOnly property exists anywhere in the
+//   pinned 0.15.0 module/project schema sources (generated declarations are
+//   all isUserSettable=true), so the rule is unreachable for module.yaml /
+//   project.yaml. Unlock condition: dynamic plugin/Maven schema model (or
+//   CLI-forwarded diagnostics) once such a read-only property is reachable.
+// - MappingShouldHaveSingleKeyValue: the only @FromKeyAndTheRestIsNested
+//   objects in the pinned schema are dependency variant leaves; parseVariant
+//   infers the concrete dependency type first and reports
+//   WrongDependencyFormat for multi-key mappings before parseObject can reach
+//   the single-key assertion (CLI probe mapping-single-dep ->
+//   WrongDependencyFormat only). Unreachable in module.yaml/project.yaml.
+//   Unlock condition: plugin.yaml / dynamic plugin schema parsing where no
+//   variant inference intercepts from-key objects, or CLI-forwarded
+//   diagnostics.
+// - InvalidPath (and the exact java.nio InvalidPathException text inside
+//   MavenCoordinatesShouldBuildValidPath): OS/JVM-dependent (Windows rejects
+//   `<>"|?*`/control chars with JDK exception text containing class/index;
+//   Unix only NUL). The plugin is OS-agnostic wasm and cannot reproduce the
+//   host JDK exception string; the coordinate valid-path rule keeps a
+//   conservative char blacklist with fixed wording. Unlock condition: a
+//   host-provided path-validation API or CLI-forwarded diagnostics.
+// - DependencyVersionIsOverridden: needs the resolved dependency graph
+//   (transitive resolution, conflict resolution, BOM/catalog substitution,
+//   dynamic versions/Maven metadata), not a local config-file check. Unlock
+//   condition: CLI-forwarded show-problems/build diagnostics (diag_forward
+//   already parses this message for UpdateVersionToMatchResolvedLocally) or
+//   embedding the dependency-resolution engine.
 
 // ---- Offline P1 inspections (AmperCanConvertToCatalogVersion,
 //      AmperEmptyModuleInspection, AmperModuleNotInProject) ----
@@ -4421,6 +6080,7 @@ pub fn check_project_yaml(text: &str) -> Vec<Diagnostic> {
         &|_| Some(true),
         &|| Some("0.0.0".to_string()),
         None,
+        None,
     )
 }
 
@@ -4434,12 +6094,13 @@ pub fn check_project_yaml_with_context(
     text: &str,
     root: Option<&str>,
     stat: Option<StatFn<'_>>,
+    find_files: Option<FindFilesFn<'_>>,
 ) -> Vec<Diagnostic> {
     let mut out = check_project_yaml(text);
     out.extend(schema_scalar_diagnostics(text, SchemaFile::Project, &|q| {
         PLATFORM_NAMES.contains(&q)
     }));
-    out.extend(project_modules_diagnostics(text, root, stat));
+    out.extend(project_modules_diagnostics(text, root, stat, find_files));
     out
 }
 
@@ -5207,9 +6868,8 @@ mod tests {
             out[0].message,
             "Expected `boolean ( \"true\" | \"false\" )`, but got `mapping {}`"
         );
-        // `key:` with nothing after it and a mapping child is the official
-        // MissingValue case — needs the schema type short name (descoped,
-        // see the DESCOPE notes); only the bogus child key is flagged here.
+        // `key:` with nothing after it and a mapping child is not a missing
+        // value; only the bogus child key is flagged here.
         let out = check_module_yaml(
             "product: jvm/app\nsettings:\n  compose:\n    enabled:\n      bogus: 1\n",
         );
@@ -5467,7 +7127,7 @@ mod tests {
     #[test]
     fn b2_project_module_list_rules() {
         // The module-list family runs through the context entry.
-        let bare = |t: &str| check_project_yaml_with_context(t, None, None);
+        let bare = |t: &str| check_project_yaml_with_context(t, None, None, None);
         // ModuleListShouldBeSorted (WeakWarning).
         let out = bare("modules:\n  - //zoo\n  - //app\n");
         assert!(codes(&out).contains(&"module-list-should-be-sorted"));
@@ -5605,7 +7265,7 @@ mod tests {
     fn module_not_in_project_inspection_checks_modules_list() {
         let modules = vec!["app".to_string(), "libs/*".to_string()];
         let ctx = ModuleContext {
-            project_modules: Some(&modules),
+            project_modules: Some(modules.as_slice()),
             module_dir_rel: Some("shared"),
             ..Default::default()
         };
@@ -5831,7 +7491,7 @@ mod tests {
         assert!(!codes(&out).contains(&"unknown-qualifier"));
         assert!(!codes(&out).contains(&"unknown-key"));
         // Shared project.yaml path (context entry runs schema checks).
-        let p = check_project_yaml_with_context("modules@jvm+jvm:\n  - app\n", None, None);
+        let p = check_project_yaml_with_context("modules@jvm+jvm:\n  - app\n", None, None, None);
         assert!(codes(&p).contains(&"multiple-qualifiers-not-supported"));
         // A single qualifier stays clean.
         assert!(
@@ -5901,7 +7561,7 @@ mod tests {
         assert_eq!(d.severity, Severity::Error);
         assert_eq!(
             d.message,
-            "Value of type \"integer\" doesn't support string interpolation"
+            "Value of type \"integer | null\" doesn't support string interpolation"
         );
         assert!(!codes(&out).contains(&"references-not-supported"));
         let bool_text =
@@ -6305,5 +7965,622 @@ mod tests {
         let text = "dependencies:\n  - ../lib\n";
         let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
         assert!(codes(&out).iter().all(|c| *c != "jvm-release-too-low"));
+    }
+
+    // ---- B2 DESCOPE closure tests (CLI 0.15.0 probes) ----
+
+    #[test]
+    fn b2_line_break_and_gradle_format_rules() {
+        let quoted =
+            "product: jvm/app\ndependencies:\n  - \"ch.qos.logback:logback-classic:\\n1.5.38\"\n";
+        let out = check_module_yaml(quoted);
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("maven-coordinates-line-break"))
+            .expect("quoted line break");
+        assert_eq!(
+            d.message,
+            "Maven coordinates should not contain line breaks"
+        );
+        let block = "product: jvm/app\ndependencies:\n  - |-\n    ch.qos.logback:logback-classic:\n    1.5.38\n";
+        let out = check_module_yaml(block);
+        assert!(
+            codes(&out).contains(&"maven-coordinates-line-break"),
+            "{:?}",
+            codes(&out)
+        );
+        assert!(!codes(&out).contains(&"bad-dependency"));
+        let gradle = "product: jvm/app\ndependencies:\n  - 'implementation(\"ch.qos.logback:logback-classic:1.5.38\")'\n";
+        let ctx = ModuleContext {
+            cli_version: Some("0.15"),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(gradle, &|_| Some(true), &|| None, Some(&ctx));
+        let cs = codes(&out);
+        assert!(cs.contains(&"maven-coordinates-valid-path"), "{cs:?}");
+        assert!(cs.contains(&"maven-coordinates-gradle-format"), "{cs:?}");
+        let g = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("maven-coordinates-gradle-format"))
+            .unwrap();
+        assert!(g.message.contains("Gradle-specific functions"));
+        assert!(
+            g.message.contains(
+                "https://kotlin-toolchain.org/0.15/user-guide/dependencies/#transitivity-and-scope."
+            ),
+            "{}",
+            g.message
+        );
+        // A legal quoted coordinate is accepted like the CLI scalar parser.
+        let ok = "product: jvm/app\ndependencies:\n  - 'ch.qos.logback:logback-classic:1.5.38'\n";
+        assert!(
+            codes(&check_module_yaml(ok))
+                .iter()
+                .all(|c| !c.starts_with("maven-coordinates"))
+        );
+    }
+
+    #[test]
+    fn b2_credentials_file_rules() {
+        let missing_text = "product: jvm/app\nrepositories:\n  - id: custom\n    url: https://example.com/repo\n    credentials:\n      file: missing.properties\n      usernameKey: user\n      passwordKey: pass\n";
+        let read_none = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let out =
+            check_module_yaml_with_context(missing_text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("credentials-file-does-not-exist"))
+            .expect("credentials missing file");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Credentials file `/p/app/missing.properties` does not exist."
+        );
+        assert_eq!(d.range.start.line, 5);
+
+        let read_props = |p: &str| -> Option<String> {
+            (p == "/p/app/creds.properties").then(|| "user=alice\n".to_string())
+        };
+        let text = "product: jvm/app\nrepositories:\n  - id: custom\n    url: https://example.com/repo\n    credentials:\n      file: creds.properties\n      usernameKey: user\n      passwordKey: pass\n";
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_props),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("credentials-file-does-not-have-key"))
+            .expect("credentials missing key");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Credentials file `/p/app/creds.properties` does not have the key `pass`. Available keys are: [`user`]"
+        );
+        assert_eq!(d.range.start.line, 7);
+        assert!(!codes(&out).contains(&"credentials-file-does-not-exist"));
+    }
+
+    #[test]
+    fn b2_signing_keystore_family_rules() {
+        let text =
+            "product: android/app\nsettings:\n  android:\n    signing:\n      enabled: true\n";
+        let read_none = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("signing-enabled-without-properties-file"))
+            .expect("signing without properties file");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(
+            d.message,
+            "Android signing enabled, but `/p/app/keystore.properties` does not exist"
+        );
+
+        let props = "storeFile=missing.jks\n";
+        let read_props = move |p: &str| -> Option<String> {
+            (p == "/p/app/keystore.properties").then(|| props.to_string())
+        };
+        let stat = |p: &str| -> Option<openidea_plugin::FileKind> {
+            (p == "/p/app/keystore.properties").then_some(openidea_plugin::FileKind::File)
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_props),
+            stat: Some(&stat),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let cs = codes(&out);
+        for key in ["storePassword", "keyAlias", "keyPassword"] {
+            assert!(
+                out.iter().any(|d| {
+                    d.code.as_deref() == Some("keystore-properties-does-not-contain-key")
+                        && d.message.contains(&format!("`{key}`"))
+                }),
+                "{key} missing: {cs:?}"
+            );
+        }
+        assert!(cs.contains(&"mandatory-keystore-property"), "{cs:?}");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("keystore-file-does-not-exist"))
+            .expect("keystore file missing");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(d.message, "Keystore file `missing.jks` does not exist");
+        assert!(!cs.contains(&"signing-enabled-without-properties-file"));
+    }
+
+    #[test]
+    fn b2_java_incremental_requires_jdk21() {
+        let read_none = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\nsettings:\n  java:\n    compileIncrementally: true\n  jvm:\n    jdk:\n      version: 20\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("java-incremental-compilation-requires-java16"))
+            .expect("java incremental error");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Java incremental compilation requires JDK 21 or higher, but this module uses JDK 20."
+        );
+        assert_eq!(d.range.start.line, 3);
+        let ok = text.replace("version: 20", "version: 21");
+        let out = check_module_yaml_with_context(&ok, &|_| Some(true), &|| None, Some(&ctx));
+        assert!(
+            !codes(&out).contains(&"java-incremental-compilation-requires-java16"),
+            "{:?}",
+            codes(&out)
+        );
+    }
+
+    #[test]
+    fn b2_module_dependency_graph_rules() {
+        let modules = ["app".to_string(), "libs/foo".to_string()];
+        let read_none = |_p: &str| -> Option<String> { None };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/app"),
+            module_dir_rel: Some("app"),
+            project_modules: Some(modules.as_slice()),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\ndependencies:\n  - //foo\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("unresolved-module-dependency"))
+            .expect("unresolved dependency");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Cannot find module file in `//foo`. Did you mean `//libs/foo`?"
+        );
+        let ctx_rel = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/a"),
+            module_dir_rel: Some("a"),
+            project_modules: Some(&["a".to_string()]),
+            read_file: Some(&read_none),
+            ..Default::default()
+        };
+        let out = check_module_yaml_with_context(
+            "product: jvm/app\ndependencies:\n  - ./../missing\n",
+            &|_| Some(true),
+            &|| None,
+            Some(&ctx_rel),
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("unresolved-module-dependency"))
+            .unwrap();
+        assert_eq!(d.message, "Cannot find module file in `//missing`");
+
+        // ModuleDependencyDoesntHaveNeededPlatforms + PublishingSettingsMissingInDependencies
+        let modules2 = ["a".to_string(), "b".to_string()];
+        let read = |p: &str| -> Option<String> {
+            if p == "/p/b/module.yaml" {
+                Some("product:\n  type: kmp/lib\n  platforms: [android]\n".to_string())
+            } else {
+                None
+            }
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/a"),
+            module_dir_rel: Some("a"),
+            project_modules: Some(modules2.as_slice()),
+            read_file: Some(&read),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\ndependencies:\n  - //b\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("module-dependency-doesnt-have-needed-platforms"))
+            .expect("platforms error");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Module `b` does not support compiling to platforms [`jvm`]"
+        );
+
+        let read_pub = |p: &str| -> Option<String> {
+            (p == "/p/b/module.yaml").then(|| "product: jvm/lib\n".to_string())
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/a"),
+            module_dir_rel: Some("a"),
+            project_modules: Some(modules2.as_slice()),
+            read_file: Some(&read_pub),
+            ..Default::default()
+        };
+        let text = "product: jvm/lib\nsettings:\n  publishing:\n    enabled: true\ndependencies:\n  - //b\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("publishing-settings-missing-in-dependencies"))
+            .expect("publishing dependency error");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Module `a` is configured for publishing but depends on module `b` which is not"
+        );
+
+        // ModuleDependencyLoopProblem.
+        let modules3 = ["a".to_string(), "b".to_string()];
+        let read_loop = |p: &str| -> Option<String> {
+            (p == "/p/b/module.yaml")
+                .then(|| "product: jvm/app\ndependencies:\n  - //a\n".to_string())
+        };
+        let ctx = ModuleContext {
+            project_root: Some("/p"),
+            module_dir: Some("/p/a"),
+            module_dir_rel: Some("a"),
+            project_modules: Some(modules3.as_slice()),
+            read_file: Some(&read_loop),
+            ..Default::default()
+        };
+        let text = "product: jvm/app\ndependencies:\n  - //b\n";
+        let out = check_module_yaml_with_context(text, &|_| Some(true), &|| None, Some(&ctx));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("module-dependency-loop"))
+            .expect("module loop");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Module dependencies loop detected: `a -> b -> a`"
+        );
+    }
+
+    #[test]
+    fn b2_missing_value_uses_schema_render() {
+        for (text, expected) in [
+            (
+                "product: jvm/app\ndescription:\n",
+                "Expected a value: `string | null`",
+            ),
+            (
+                "product: jvm/app\nlayout:\n",
+                "Expected a value: `AmperLayout ( \"default\" | \"maven-like\" )`",
+            ),
+            (
+                "product: jvm/app\nsettings:\n  jvm:\n    release:\n",
+                "Expected a value: `integer | null`",
+            ),
+            (
+                "product: jvm/app\nsettings:\n",
+                "Expected a value: `Settings {..}`",
+            ),
+            (
+                "product: jvm/app\ndependencies:\n",
+                "Expected a value: `sequence [Dependency] | null`",
+            ),
+            (
+                "product: jvm/app\nrepositories:\n",
+                "Expected a value: `sequence [Repository] | null`",
+            ),
+            (
+                "product: jvm/app\napply:\n",
+                "Expected a value: `sequence [path] | null`",
+            ),
+            (
+                "product: jvm/app\naliases:\n",
+                "Expected a value: `mapping {string : sequence [Platform]} | null`",
+            ),
+        ] {
+            let out = check_module_yaml(text);
+            let d = out
+                .iter()
+                .find(|d| d.code.as_deref() == Some("missing-value"))
+                .unwrap_or_else(|| {
+                    panic!("missing-value not emitted for {text:?}: {:?}", codes(&out))
+                });
+            assert_eq!(d.message, expected, "text {text:?}");
+            assert_eq!(d.severity, Severity::Error);
+        }
+        // product / product.type stay on their dedicated rules.
+        let out = check_module_yaml("product:\n");
+        assert!(!codes(&out).contains(&"missing-value"));
+        assert!(codes(&out).contains(&"blank-value"));
+    }
+
+    #[test]
+    fn b2_required_property_groups() {
+        let out = check_module_yaml("product: jvm/app\nrepositories:\n  - id: custom\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("no-value-for-required-property"))
+            .expect("required stack rule");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(d.message, "No value for required property `url`.");
+        assert_eq!(d.range.start.line, 2);
+
+        let creds = "product: jvm/app\nrepositories:\n  - id: custom\n    url: https://example.com/repo\n    credentials:\n      file: creds.properties\n";
+        let out = check_module_yaml(creds);
+        let d = out
+            .iter()
+            .find(|d| {
+                d.code.as_deref() == Some("no-value-for-required-property")
+                    && d.message.contains("passwordKey")
+            })
+            .expect("grouped required error");
+        assert_eq!(
+            d.message,
+            "No value for required properties: `passwordKey`, `usernameKey`."
+        );
+        assert_eq!(d.range.start.line, 5);
+
+        let license = "product: jvm/lib\nsettings:\n  publishing:\n    pom:\n      licenses:\n        - url: https://example.com\n";
+        let out = check_module_yaml(license);
+        let d = out
+            .iter()
+            .find(|d| {
+                d.code.as_deref() == Some("no-value-for-required-property")
+                    && d.message.contains("name")
+            })
+            .expect("license required name");
+        assert_eq!(d.message, "No value for required property `name`.");
+    }
+
+    #[test]
+    fn b2_deprecated_property_metadata() {
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  publishing:\n    name: foo\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("deprecated-property"))
+            .expect("deprecated publishing.name");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(d.message, "Obsolete, use `artifactId` instead");
+        assert_eq!(d.range.start.line, 3);
+
+        let out = check_module_yaml(
+            "product: jvm/app\nsettings:\n  kotlin:\n    serialization:\n      format: json\n",
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("deprecated-property"))
+            .expect("deprecated serialization.format");
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(
+            d.message
+                .contains("`serialization.format` setting is deprecated")
+        );
+
+        let out = check_module_yaml(
+            "product: jvm/app\nsettings:\n  kotlin:\n    languageFeatures: [foo]\n",
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("deprecated-property"))
+            .expect("deprecated languageFeatures");
+        assert_eq!(d.severity, Severity::Error);
+        assert!(d.message.starts_with("This kind of compiler arguments"));
+
+        let out = check_module_yaml(
+            "product: android/app\nsettings:\n  android:\n    applicationId: com.example.app\n    maxSdk: 30\n",
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("deprecated-property"))
+            .expect("deprecated maxSdk");
+        assert_eq!(d.severity, Severity::Error);
+        assert!(d.message.starts_with("The Android `maxSdk` setting"));
+    }
+
+    #[test]
+    fn b2_map_sequence_shape_rules() {
+        let out = check_module_yaml("product: jvm/app\naliases:\n  - foo\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("expected-key-value"))
+            .expect("expected key value");
+        assert_eq!(d.message, "Expected a key-value pair, but got `{0}`");
+        assert_eq!(d.range.start.line, 2);
+        let out = check_module_yaml("product: jvm/app\naliases:\n  - foo: [jvm]\n    bar: [jvm]\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("expected-single-key-value-pair"))
+            .expect("expected single pair");
+        assert_eq!(d.message, "Expected a single key-value pair");
+        let ok = check_module_yaml("product: jvm/app\naliases:\n  - foo: [jvm]\n");
+        assert!(!codes(&ok).contains(&"expected-key-value"));
+        assert!(!codes(&ok).contains(&"expected-single-key-value-pair"));
+        let inline = check_module_yaml("product: jvm/app\naliases: [foo]\n");
+        assert!(codes(&inline).contains(&"expected-key-value"));
+    }
+
+    #[test]
+    fn b2_interpolation_uses_full_type_render() {
+        let out = check_module_yaml("product: jvm/app\nlayout: ${a}x\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("type-does-not-support-interpolation"))
+            .expect("enum interpolation");
+        assert_eq!(
+            d.message,
+            "Value of type \"AmperLayout\" doesn't support string interpolation"
+        );
+        let out = check_module_yaml("product: jvm/app\nsettings:\n  jvm:\n    mainClass: ${a}x\n");
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("type-does-not-support-interpolation"))
+            .expect("string-semantics interpolation");
+        assert_eq!(
+            d.message,
+            "Value of type \"non-blank jvm-main-class | null\" doesn't support string interpolation"
+        );
+    }
+
+    #[test]
+    fn b2_project_glob_rules() {
+        let find = |glob: &str, _limit: u32| -> Vec<String> {
+            if glob == "**/module.yaml" {
+                vec!["libs/a/module.yaml".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        let out = check_project_yaml_with_context(
+            "modules:\n  - //nomatch*\n",
+            Some("/p"),
+            None,
+            Some(&find),
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("glob-matches-nothing"))
+            .expect("glob matches nothing");
+        assert_eq!(d.severity, Severity::Info);
+        assert_eq!(
+            d.message,
+            "Glob pattern `//nomatch*` doesn't match any Kotlin module directory under the project root"
+        );
+        // Exact CLI quirk: the raw `//libs/*` pattern does not match relative
+        // file paths, while `libs/*` does.
+        let out = check_project_yaml_with_context(
+            "modules:\n  - libs/*\n",
+            Some("/p"),
+            None,
+            Some(&find),
+        );
+        assert!(
+            !codes(&out).contains(&"glob-matches-nothing"),
+            "{:?}",
+            codes(&out)
+        );
+        let out = check_project_yaml_with_context(
+            "modules:\n  - //libs/*\n",
+            Some("/p"),
+            None,
+            Some(&find),
+        );
+        assert!(codes(&out).contains(&"glob-matches-nothing"));
+        let out = check_project_yaml_with_context(
+            "modules:\n  - //[abc\n",
+            Some("/p"),
+            None,
+            Some(&find),
+        );
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("invalid-glob-pattern"))
+            .expect("invalid glob");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "Invalid glob pattern `//[abc`: Missing '] near index 5\n//[abc\n     ^"
+        );
+        assert!(!codes(&out).contains(&"glob-matches-nothing"));
+        let out =
+            check_project_yaml_with_context("modules:\n  - //a{b\n", Some("/p"), None, Some(&find));
+        let d = out
+            .iter()
+            .find(|d| d.code.as_deref() == Some("invalid-glob-pattern"))
+            .expect("invalid brace glob");
+        assert!(d.message.ends_with("Missing '} near index 4\n//a{b\n    ^"));
+    }
+
+    #[test]
+    fn b2_descope_official_ids_registered() {
+        for (code, id) in [
+            (
+                "maven-coordinates-line-break",
+                "MavenCoordinatesHaveLineBreak",
+            ),
+            (
+                "maven-coordinates-gradle-format",
+                "CoordinatesInGradleFormat",
+            ),
+            ("missing-value", "MissingValue"),
+            (
+                "no-value-for-required-property",
+                "NoValueForRequiredProperty",
+            ),
+            ("deprecated-property", "DeprecatedProperty"),
+            ("expected-key-value", "ExpectedKeyValue"),
+            (
+                "expected-single-key-value-pair",
+                "ExpectedSingleKeyValuePair",
+            ),
+            ("unresolved-module-dependency", "UnresolvedModuleDependency"),
+            ("module-dependency-loop", "ModuleDependencyLoopProblem"),
+            (
+                "module-dependency-doesnt-have-needed-platforms",
+                "ModuleDependencyDoesntHaveNeededPlatforms",
+            ),
+            (
+                "publishing-settings-missing-in-dependencies",
+                "PublishingSettingsMissingInDependencies",
+            ),
+            (
+                "java-incremental-compilation-requires-java16",
+                "JavaIncrementalCompilationRequiresJava16",
+            ),
+            (
+                "credentials-file-does-not-exist",
+                "CredentialsFileDoesNotExist",
+            ),
+            (
+                "credentials-file-does-not-have-key",
+                "CredentialsFileDoesNotHaveKey",
+            ),
+            (
+                "signing-enabled-without-properties-file",
+                "SigningEnabledWithoutPropertiesFile",
+            ),
+            (
+                "keystore-properties-does-not-contain-key",
+                "KeystorePropertiesDoesNotContainKey",
+            ),
+            ("keystore-file-does-not-exist", "KeystoreFileDoesNotExist"),
+            ("glob-matches-nothing", "GlobMatchesNothing"),
+            ("invalid-glob-pattern", "InvalidGlobPattern"),
+        ] {
+            assert_eq!(official_id(code), Some(id), "code {code}");
+        }
     }
 }

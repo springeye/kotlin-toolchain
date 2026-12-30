@@ -1612,6 +1612,19 @@ impl DiagnosticsProvider for Main {
                     .iter()
                     .any(|n| pj.exists(&format!("{source_dir}/{n}")).unwrap_or(false))
             };
+            let stat = |p: &str| {
+                handle
+                    .as_ref()
+                    .and_then(|pj| pj.stat(p).ok().map(|s| s.kind))
+            };
+            let find_files = |glob: &str, limit: u32| {
+                handle
+                    .as_ref()
+                    .and_then(|pj| pj.find_files(glob, limit).ok())
+                    .unwrap_or_default()
+            };
+            let cli_ver = completion::cli_version_for(&root, &read);
+            let cli_major_minor = format!("{}.{}", cli_ver.0, cli_ver.1);
             let ctx = diagnostics_check::ModuleContext {
                 catalog_entries: &catalog_entries,
                 project_modules: project_modules.as_deref(),
@@ -1620,6 +1633,9 @@ impl DiagnosticsProvider for Main {
                 project_root: Some(root.as_str()),
                 module_dir: Some(dir.as_str()),
                 read_file: Some(&read),
+                stat: Some(&stat),
+                cli_version: Some(cli_major_minor.as_str()),
+                find_files: Some(&find_files),
             };
             let mut out = diagnostics_check::check_module_yaml_with_context(
                 &doc.text,
@@ -1679,10 +1695,21 @@ impl DiagnosticsProvider for Main {
             let stat_ref = stat
                 .as_deref()
                 .map(|f| f as &dyn Fn(&str) -> Option<openidea_plugin::FileKind>);
+            type FindBox<'a> = Box<dyn Fn(&str, u32) -> Vec<String> + 'a>;
+            let find_files: Option<FindBox<'_>> = handle.as_ref().map(|pj| {
+                let f = move |glob: &str, limit: u32| {
+                    pj.find_files(glob, limit).ok().unwrap_or_default()
+                };
+                Box::new(f) as FindBox<'_>
+            });
+            let find_ref = find_files
+                .as_deref()
+                .map(|f| f as &dyn Fn(&str, u32) -> Vec<String>);
             let mut out = diagnostics_check::check_project_yaml_with_context(
                 &doc.text,
                 Some(root_dir.as_str()),
                 stat_ref,
+                find_ref,
             );
             if serde_yaml::from_str::<serde_yaml::Value>(&doc.text).is_err() {
                 out.insert(

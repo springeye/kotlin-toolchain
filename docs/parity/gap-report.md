@@ -415,19 +415,19 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ComposeMaterial3UnknownVersionMapping | Not replicated | Derivation exists in `src/builtin_coords.rs::material3_version_for_cmp`; diagnostic on unmapped version feasible | S | P2 |
 | ComposeHotReloadVersionMismatch | Not replicated | Version matrix | S | P3 |
 | ComposeVersionWithoutCompose | Not replicated | Offline: compose deps without `settings.compose` | S | P2 |
-| CredentialsFileDoesNotExist | Not replicated | Offline path check from publishing settings | S | P2 |
-| CredentialsFileDoesNotHaveKey | Not replicated | Offline properties-content check | S | P2 |
+| CredentialsFileDoesNotExist | Replicated (B2 descope closure) | `credentials-file-does-not-exist` (own-document repositories; CLI 0.15 probe cred-missing; Error) | S | done |
+| CredentialsFileDoesNotHaveKey | Replicated (B2 descope closure) | `credentials-file-does-not-have-key` (properties key membership + CLI available-keys list; probe cred-nokey; Error) | S | done |
 | DependencyResolutionProblem | Partial | On-demand CLI build forwarding parses boxed resolution errors; no per-ID mapping | M | P2 |
-| DependencyVersionIsOverridden | Not replicated | Offline catalog-vs-module version check | S | P2 |
+| DependencyVersionIsOverridden | Descoped | Offline-unverifiable: needs the resolved dependency graph (transitive conflict resolution, BOM/catalog substitution, dynamic versions/Maven metadata). Unlock: CLI-forwarded show-problems/build diagnostics (diag_forward already parses the message) or embedded dependency-resolution engine | M | P2 |
 | IncorrectSettingsSection | Not replicated | Offline settings shape check | S | P2 |
 | InvalidKotlinCompilerVersion | Not replicated | Needs Kotlin version data | M | P3 |
 | InvalidXmlForPlexusConfiguration | Not replicated | Needs Maven plugin XML parsing | M | P3 |
-| JavaIncrementalCompilationRequiresJava16 | Not replicated | Offline settings check | S | P2 |
+| JavaIncrementalCompilationRequiresJava16 | Replicated (B2 descope closure) | `java-incremental-compilation-requires-java16` (CLI 0.15 threshold JDK 21, probes java-inc-20/21; chain-aware jdk.version; default JDK 25 never triggers) | S | done |
 | JdkDistributionRequiresLicense | Not replicated | Needs JDK license metadata | M | P3 |
 | JdkVersionTooLow | Not replicated | Needs dependency/toolchain metadata | M | P3 |
 | JvmReleaseTooLowForDependency | Replicated (P3 batch, explicit-vs-explicit offline comparison; defaults not guessed) | local files only | S | done |
-| KeystoreFileDoesNotExist | Not replicated | Offline properties/path check | S | P2 |
-| KeystorePropertiesDoesNotContainKey | Not replicated | Offline properties check | S | P2 |
+| KeystoreFileDoesNotExist | Replicated (B2 descope closure) | `keystore-file-does-not-exist` (android/app + signing.enabled; properties storeFile path existence; Warning) | S | done |
+| KeystorePropertiesDoesNotContainKey | Replicated (B2 descope closure) | `keystore-properties-does-not-contain-key` (all 4 KeystoreProperty keys; Warning) | S | done |
 | NotifyKlibsIoRequiresMultiplatform | Not replicated | Offline publishing check | S | P2 |
 | KotlinCompilerVersionTooLow | Not replicated | Version metadata | M | P3 |
 | KotlinIncrementalCompilationMayBehaveIncorrectly | Not replicated | Version matrix | M | P3 |
@@ -436,8 +436,8 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | LocalSwiftPackageOutsideProject | Descoped | CLI-verified 2026-12-21: never fires in reachable module.yaml contexts; needs project-root filesystem resolution | S | P3 |
 | MandatoryFieldInPropertiesFileMustBePresent | Replicated (P3 batch) | offline properties check | S | done |
 | MavenCentralPublishingEnabledButPublishingDisabled | Replicated (P3 batch) | offline publishing check | S | done |
-| ModuleDependencyDoesntHaveNeededPlatforms | Not replicated | Offline module graph + platforms check | M | P2 |
-| ModuleDependencyLoopProblem | Not replicated | Offline module graph cycle check | M | P2 |
+| ModuleDependencyDoesntHaveNeededPlatforms | Replicated (B2 descope closure) | `module-dependency-doesnt-have-needed-platforms` (local module files + product.platforms/defaults; template/qualifier fragments not merged) | M | done |
+| ModuleDependencyLoopProblem | Replicated (B2 descope closure) | `module-dependency-loop` (per-doc edge anchor; local module files; template dependencies not merged) | M | done |
 | ModuleDependencySelfProblem | Not replicated | Offline self-dependency check | S | P2 |
 | NoCatalogValue | Not replicated | Offline catalog key check | S | P2 |
 | ObsoleteLibProductType | Not replicated | Offline warning for deprecated `lib` (completion already marks it deprecated, `src/completion.rs:86`) | S | P2 |
@@ -445,10 +445,10 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ProductPlatformsShouldNotBeEmpty | Replicated | `product-platforms-missing` (`src/diagnostics_check.rs:629-639,770-784`) | — | — |
 | ProductTypeDoesNotSupportPlatform | Not replicated | Needs productType→platforms table (schema data partial) | M | P2 |
 | ProductTypeHasNoDefaultPlatforms | Replicated | Same rule as ProductPlatformsShouldNotBeEmpty | — | — |
-| PublishingSettingsMissingInDependencies | Not replicated | Offline module graph/publishing check | M | P2 |
+| PublishingSettingsMissingInDependencies | Replicated (B2 descope closure) | `publishing-settings-missing-in-dependencies` (chain-aware publishing.enabled on target module) | M | done |
 | RequiredPropertiesMissingForMavenCentralPublication | Replicated (P3 batch, chain-aware) | offline publishing check | M | done |
 | SerializationVersionWithoutSerialization | Not replicated | Offline settings/dependency check | S | P2 |
-| SigningEnabledWithoutPropertiesFile | Not replicated | Offline publishing check | S | P2 |
+| SigningEnabledWithoutPropertiesFile | Replicated (B2 descope closure) | `signing-enabled-without-properties-file` (chain-aware propertiesFile; Warning) | S | done |
 | SigningIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
 | SourcesJarIsRequiredForMavenCentralPublication | Replicated (P3 batch) | offline publishing check | S | done |
 | SwiftPMDependencyInNonApplePlatform | Descoped | CLI-verified 2026-12-21: never fires (SwiftPM items are accepted in module.yaml platform-scoped contexts; only object-shape errors appear) | S | P3 |
@@ -460,7 +460,7 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | UnknownPropertyInUserControlledType | Not replicated | Needs plugin settings type model (plugin UAST) | M | P3 |
 | UnknownQualifiers | Not replicated | Offline qualifier syntax check | S | P2 |
 | UnresolvedModuleDeclaration | Not replicated | Offline `//path` module check | M | P2 |
-| UnresolvedModuleDependency | Not replicated | Offline `//path` dependency check | M | P2 |
+| UnresolvedModuleDependency | Replicated (B2 descope closure) | `unresolved-module-dependency` (project-root `//` normalization + Did-you-mean hint; probes unresolved-dep/rel/hint) | M | done |
 | UnresolvedTemplate | Done (PR #34) | Diagnostic emitted (`src/diagnostics_check.rs:210`, emission ~L2961, tests ~L5374); dangling-apply detection stays in quickfix | S | P2 |
 | UnsupportedLayout | Not replicated | Offline layout enum check (completion marks `amper` deprecated) | S | P2 |
 | UselessSetting | Not replicated | Deprecated official ID (DeprecationLevel.ERROR); do not implement | S | P3 |
@@ -474,52 +474,52 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | BlankValueNotAllowed | Partial | `blank-value` covers `product`/`type` only (`src/diagnostics_check.rs:703-715,752-767`); generic `@NotBlank` properties missing | M | P2 |
 | CompoundKeysAreNotSupported | Replicated (P3 batch) | `compound-key-not-supported` | S | done |
 | ConflictingProperties | Not replicated | Model check | M | P3 |
-| ExpectedKeyValue | Not replicated | YAML structure check | M | P3 |
-| ExpectedSingleKeyValuePair | Not replicated | YAML structure check | S | P3 |
+| ExpectedKeyValue | Replicated (B2 descope closure) | `expected-key-value` (map-typed sequence block/flow form; literal `{0}` placeholder like CLI) | M | done |
+| ExpectedSingleKeyValuePair | Replicated (B2 descope closure) | `expected-single-key-value-pair` | S | done |
 | DeprecatedEnumValue | Not replicated | Schema deprecated enum values (currently hardcoded 2 in `src/completion.rs:80-87`) | S | P2 |
-| DeprecatedProperty | Not replicated | Schema deprecated properties (needs extraction metadata) | M | P2 |
-| InvalidPath | Not replicated | Offline path syntax check | S | P2 |
+| DeprecatedProperty | Replicated (B2 descope closure) | `deprecated-property` (schema_data @DeprecatedSchema message/isError; probes deprecated-*) | M | done |
+| InvalidPath | Descoped | Offline-unverifiable: java.nio InvalidPathException and its message text are host-OS/JVM-dependent (Windows illegal chars vs Unix NUL); wasm plugin cannot reproduce host JDK exception text. Unlock: host-provided path-validation API or CLI-forwarded diagnostics | S | P2 |
 | InvalidPathBackslash | Not replicated | Offline path syntax check | S | P2 |
 | InvalidProjectRootRelativePath | Not replicated | Offline path syntax check | S | P2 |
 | MappingKeyIsMissing | Replicated (P3 batch) | `mapping-key-missing` | S | done |
-| MappingShouldHaveSingleKeyValue | Not replicated | YAML mapping check | S | P3 |
-| MissingValue | Not replicated | Generic missing value (only product/type blank covered); pairs with `SetEmptyObjectFix` | S | P2 |
+| MappingShouldHaveSingleKeyValue | Descoped | Unreachable in module.yaml/project.yaml: only dependency variant leaves are from-key objects and parseVariant reports WrongDependencyFormat for multi-key mappings first (probe mapping-single-dep). Unlock: plugin.yaml/dynamic schema parsing without variant interception or CLI-forwarded diagnostics | S | P3 |
+| MissingValue | Replicated (B2 descope closure) | `missing-value` (generated render_missing matches official type.render; product/type keep dedicated rules; inline flow-mapping values not inspected) | S | done |
 | MultipleQualifiersAreNotSupported | Replicated (P3 batch) | `multiple-qualifiers-not-supported` | S | done |
 | MultipleYAMLDocumentsAreNotSupported | Replicated (P3 batch) | `multiple-yaml-documents` | S | done |
 | NestedReferencesAreNotSupported | Replicated (PR #31) | `reference-nested` | S | done |
-| NonReferenceableElement | Not replicated | Reference model check | M | P3 |
-| NoValueForRequiredProperty | Not replicated | Generic required-property check (only `product` covered) | M | P2 |
-| PropertyIsNotSettable | Not replicated | Needs schema model metadata (user-settable) | M | P3 |
-| ReferenceCannotBeUsedInStringInterpolation | Not replicated | Reference syntax check | S | P3 |
+| NonReferenceableElement | Descoped | module.yaml/project.yaml parse refs in IgnoreButWarn mode (only ReferencesAreNotSupported warning); resolution rules only fire in plugin.yaml (Parse mode) whose schema/task tree resolver is not offline-modeled. Unlock: CLI-forwarded plugin.yaml diagnostics or full plugin.yaml reference resolver | M | P3 |
+| NoValueForRequiredProperty | Replicated (B2 descope closure) | `no-value-for-required-property` (generated required metadata; grouped per object trace names sorted; inline flow-mapping values not inspected) | M | done |
+| PropertyIsNotSettable | Descoped | No @ReadOnly property exists in the pinned 0.15 module/project schema sources (all generated props are user-settable); only dynamic plugin/Maven schemas could trigger. Unlock: dynamic plugin schema model or CLI-forwarded diagnostics | M | P3 |
+| ReferenceCannotBeUsedInStringInterpolation | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); only plugin.yaml Parse mode resolves refs and needs the plugin schema/task tree model. Unlock: CLI-forwarded plugin.yaml diagnostics or full plugin.yaml reference resolver | S | P3 |
 | ReferenceIsEmpty | Not replicated | Reference syntax check | S | P2 |
-| ReferenceHasUnexpectedType | Not replicated | Reference type check | M | P2 |
+| ReferenceHasUnexpectedType | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | M | P2 |
 | ReferenceMissesClosingBrace | Not replicated | Reference syntax check | S | P2 |
-| ReferenceResolutionRootNotFound | Not replicated | Reference resolution check | S | P2 |
-| ReferenceResolutionLoop | Not replicated | Reference cycle check | S | P2 |
+| ReferenceResolutionRootNotFound | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | S | P2 |
+| ReferenceResolutionLoop | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | S | P2 |
 | ReferenceSegmentIsEmpty | Not replicated | Reference syntax check | S | P3 |
-| ReferenceSegmentIsNotMapping | Not replicated | Reference resolution check | S | P3 |
+| ReferenceSegmentIsNotMapping | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | S | P3 |
 | ReferencesAreNotSupported | Replicated (P3 batch) | `references-not-supported` | S | done |
 | ReferencesAreNotSupportedInKeys | Replicated (P3 batch) | `references-not-supported-in-keys` | S | done |
 | TagsAreNotSupported | Replicated (P3 batch) | `tag-not-supported` | S | done |
 | TypeMismatch | Not replicated | Schema type check (types exist in `schema_data`) | M | P2 |
-| TypeDoesNotSupportInterpolation | Replicated (P3 batch) | `type-does-not-support-interpolation` | S | done |
+| TypeDoesNotSupportInterpolation | Replicated (P3 batch; B2 closure) | `type-does-not-support-interpolation` now covers all non-interpolatable types via render_bare (Enum/Object/List/Map/Variant, String with semantics); Path is interpolatable in 0.15 | S | done |
 | UnexpectedNull | Not replicated | YAML null-vs-schema check | S | P2 |
 | UnexpectedValue | Not replicated | Value check | S | P2 |
 | UnknownEnumValue | Not replicated | Schema enum check (only `product.type` covered) | S | P2 |
-| UnresolvedReference | Not replicated | Reference resolution check | M | P2 |
-| ReferenceMemberAccessOnNullable | Not replicated | Reference type check | M | P2 |
-| CoordinatesInGradleFormat | Not replicated | Coordinate format check | S | P2 |
+| UnresolvedReference | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | M | P2 |
+| ReferenceMemberAccessOnNullable | Descoped | module.yaml/project.yaml use IgnoreButWarn (refs not parsed); needs plugin.yaml Parse-mode reference resolution model. Unlock: CLI-forwarded plugin.yaml diagnostics or full reference resolver | M | P2 |
+| CoordinatesInGradleFormat | Replicated (B2 descope closure) | `maven-coordinates-gradle-format` (GradleScope parse after too-few-parts/invalid-path; versioned docs URL from CLI version context) | S | done |
 | InvalidTaskActionType | Partial | Text-level landed in PR #36 (`src/pluginschema.rs`: official wording + formatAvailableTasks list, gated on non-empty scanned @TaskAction set); PSI-level parameter validation descoped | S | P3 |
 | BomIsNotSupported | Descoped | CLI-verified 2026-12-21: BOM items are accepted in every reachable module.yaml dependency context | S | P3 |
 | LocalDependenciesAreNotSupported | Descoped | CLI-verified 2026-12-21: local-module items parse fine; failures are resolve-time only | S | P3 |
 | MavenClassifiersAreNotSupported | Not replicated | Deprecated classifier check | S | P3 |
-| MavenCoordinatesHaveLineBreak | Not replicated | Coordinate check | S | P2 |
+| MavenCoordinatesHaveLineBreak | Replicated (B2 descope closure) | `maven-coordinates-line-break` (double-quoted `\n`/`\r` escapes + block scalar items; probes coord-newline-*) | S | done |
 | MavenCoordinatesHavePartEndingWithDot | Done (PR #2) | Forwarded CLI diagnostics map to the official ID (`src/diag_forward.rs:501`); quickfix stays ("Remove trailing dots") | S | P2 |
 | MavenCoordinatesHaveSlash | Partial | Quickfix exists ("Remove slashes"); no diagnostic | S | P2 |
 | MavenCoordinatesHaveSpace | Partial | Quickfix exists ("Remove spaces"); no diagnostic | S | P2 |
 | MavenCoordinatesHaveTooFewParts | Not replicated | Coordinate check | S | P2 |
 | MavenCoordinatesHaveTooManyParts | Not replicated | Coordinate check | S | P2 |
-| MavenCoordinatesShouldBuildValidPath | Not replicated | Coordinate check | S | P2 |
+| MavenCoordinatesShouldBuildValidPath | Partial (B2 descope closure) | `maven-coordinates-valid-path` implemented with fixed char blacklist; exact java.nio InvalidPathException text is OS/JDK-dependent (descoped; unlock host path validation or CLI-forwarded diagnostics) | S | done |
 | MissingTaskActionType | Partial | Text-level landed in PR #36 (`src/pluginschema.rs`: official wording + formatAvailableTasks list, gated on non-empty scanned @TaskAction set); PSI-level parameter validation descoped | S | P3 |
 | WrongDependencyFormat | Partial | Own `bad-dependency` rule approximates format check; `official_id` returns `None` | S | P2 |
 | SwiftPMDependencyIsNotSupported | Descoped | CLI-verified 2026-12-21: SwiftPM items are accepted in every reachable module.yaml dependency context (only SwiftPM-object shape errors appear) | S | P3 |
@@ -551,8 +551,8 @@ Evidence: `ground-truth-editor.md` §8; sources under `_ref_official-plugin/deco
 | ID | Status | Feasibility / note | Effort | Priority |
 |---|---|---|---|---|
 | DoubleStarNotSupportedInGlobs | Not replicated | Offline glob syntax check | S | P2 |
-| GlobMatchesNothing | Not replicated | Offline glob check via `Project::find_files` | M | P2 |
-| InvalidGlobPattern | Not replicated | Offline glob syntax check | S | P2 |
+| GlobMatchesNothing | Replicated (B2 descope closure) | `glob-matches-nothing` (find_files + local java.nio-Glob-style matcher; preserves measured `//libs/*` raw-pattern quirk) | M | done |
+| InvalidGlobPattern | Replicated (partial, B2 descope closure) | `invalid-glob-pattern` (unmatched `[`/`{` and trailing escape with measured PatternSyntaxException text/caret; exotic Java glob-regex errors unmodeled) | S | done |
 | ProjectHasNoModules | Not replicated | Offline project.yaml modules check | S | P2 |
 | ModuleDirectoryIsNotUnderRoot | Not replicated | Offline path check | S | P2 |
 | ModuleDirectoryHasNoModuleFile | Not replicated | Offline path check | S | P2 |

@@ -1034,6 +1034,7 @@ fn format_diagnostics(context: &ProjectContext) -> String {
             text,
             Some(&root),
             Some(&stat),
+            None,
         ) {
             entries.push(("project.yaml".into(), d));
         }
@@ -1132,6 +1133,9 @@ fn format_diagnostics(context: &ProjectContext) -> String {
             project_root: Some(root.as_str()),
             module_dir: Some(dir.as_str()),
             read_file: Some(&read),
+            stat: None,
+            cli_version: None,
+            find_files: None,
         };
         for d in crate::diagnostics_check::check_module_yaml_with_context(
             &text,

@@ -75,6 +75,12 @@ HIDDEN_OVERRIDES = {
 #   android.maxSdk / publishing.name 三处）：解析仍接受并报废弃诊断（本插件
 #   暂不实现废弃诊断，容忍不报），官方补全不建议。
 HIDDEN_PROP_ANNOTATIONS = ("HiddenFromCompletion", "DeprecatedSchema", "Deprecated")
+DEPRECATED_MESSAGES = {
+    "obsolete.settings.publishing.name": "Obsolete, use `artifactId` instead",
+    "android.max.sdk.deprecated": "The Android `maxSdk` setting is not recommended to be used. See https://developer.android.com/guide/topics/manifest/uses-sdk-element.html#maxsdk. If you really need to define it, use `<uses-sdk android:maxSdkVersion=\"X\" />` in your `AndroidManifest.xml`.",
+    "serialization.format.deprecated": "The `serialization.format` setting is deprecated. Use `serialization: enabled` and add the format via the built-in catalog instead, e.g.:\n\n```\nsettings:\n  kotlin:\n    serialization: enabled\n\ndependencies:\n  - $kotlin.serialization.json\n```",
+    "plugin.description.should.be.top.level": "This description property is deprecated. The description of the plugin should now be specified at the top level of the `module.yaml` file.",
+}
 CLASS_RE = re.compile(r"^[ \t]*(?:(?:abstract|open|sealed)[ \t]+)?class[ \t]+(\w+)[ \t]*(?::[ \t]*([^\{\n]+))?\{", re.M)
 ENUM_RE = re.compile(r"^[ \t]*enum[ \t]+class[ \t]+(\w+)[ \t]*[^{]*\{", re.M)  # 头部可跨行（枚举构造参数）
 PROP_RE = re.compile(r"^\s*val\s+(\w+)\s*(?::\s*([^=\n]+?))?\s+by\s+(value|nullableValue|nested|referenceValue|optionalValue)\b")
@@ -162,9 +168,39 @@ def find_matching_brace(text: str, open_idx: int) -> int:
 
 
 class EnumDef:
-    def __init__(self, name, values):
+    def __init__(self, name, values, render_values=None):
         self.name = name
         self.values = values  # list[str]
+        self.render_values = values if render_values is None else render_values
+
+
+def parse_enum_render_values(body: str) -> list:
+    vals = []
+    pat = re.compile(r"(?m)^(\s*)(\w+)\s*\(\s*(?:\w+\s*=\s*)?\"([^\"]*)\"")
+    matches = list(pat.finditer(body))
+    for idx, m in enumerate(matches):
+        start = matches[idx - 1].end() if idx > 0 else 0
+        prefix = body[start:m.start()]
+        line_end = body.find("\n", m.start())
+        if line_end < 0:
+            line_end = len(body)
+        # include the full constant call lines until the next constant
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
+        const_text = body[m.start():next_start]
+        if "@DeprecatedSchema" in prefix or "outdated = true" in const_text or "outdated=true" in const_text:
+            continue
+        vals.append(m.group(3))
+    if not vals:
+        for m in re.finditer(r"(?m)^\s*(\w+)\s*,?\s*$", body):
+            v = m.group(1)
+            if v not in ("companion", "object") and not v.startswith("val"):
+                vals.append(v)
+    seen, out = set(), []
+    for v in vals:
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
 
 
 class ClassDef:
@@ -176,6 +212,8 @@ class ClassDef:
         self.props = []  # list of dict(name, decltype, delegate, doc, skip, known, enum_const_kind)
         self.sealed = False
         self.class_doc = ""  # 类级 @SchemaDoc（引用该类且 prop 无自身 doc 时回填）
+        self.class_annotations = ""
+        self.external_dependency = False
 
 
 def parse_enum_body(body: str) -> list:
@@ -486,28 +524,60 @@ def parse_files():
             if not is_enum and pick.lastindex and pick.lastindex >= 2 and pick.group(2):
                 parents = [p.strip().split("<")[0].rstrip("()").strip() for p in pick.group(2).split(",") if p.strip()]
             if is_enum:
-                enums[name] = EnumDef(name, parse_enum_body(body))
+                if name not in enums:
+                    enums[name] = EnumDef(name, parse_enum_body(body), parse_enum_render_values(body))
             else:
-                cd = ClassDef(name, parents, body, rel)
-                cd.sealed = "sealed" in text[pick.start():pick.start() + 20]
-                # 类级注解（@SchemaDoc）：类声明行向上收集注解块
-                decl_line = text[:pick.start()].count("\n")
-                class_ann = collect_annotations(text.splitlines(), decl_line)
-                cd.class_doc = " ".join(extract_strings(annotation_arg_text(class_ann, "SchemaDoc")))
-                classes[name] = cd
-            i = close_idx + 1
+                if name not in classes:
+                    cd = ClassDef(name, parents, body, rel)
+                    cd.sealed = "sealed" in text[pick.start():pick.start() + 20]
+                    # 类级注解（@SchemaDoc）：类声明行向上收集注解块
+                    decl_line = text[:pick.start()].count("\n")
+                    class_ann = collect_annotations(text.splitlines(), decl_line)
+                    cd.class_doc = " ".join(extract_strings(annotation_arg_text(class_ann, "SchemaDoc")))
+                    cd.class_annotations = class_ann
+                    cd.external_dependency = "ExternalDependencyNotation" in class_ann
+                    classes[name] = cd
+            # Keep scanning inside class bodies so nested schema classes
+            # (e.g. Repository.Credentials) are discovered; first declaration
+            # wins on name collisions with nested helper classes (SwiftPM).
+            i = pick.start() + 1
     return classes, enums
+
+
+def brace_delta(line: str) -> int:
+    delta = 0
+    quote = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "{":
+            delta += 1
+        elif ch == "}":
+            delta -= 1
+        i += 1
+    return delta
 
 
 def parse_props(cd: ClassDef, enums):
     lines = cd.body.splitlines()
     i = 0
+    depth = 0
     while i < len(lines):
-        m = PROP_RE.match(lines[i])
+        m = PROP_RE.match(lines[i]) if depth == 0 else None
         if not m:
+            depth = max(0, depth + brace_delta(lines[i]))
             i += 1
             continue
         name, decltype, delegate = m.group(1), (m.group(2) or "").strip(), m.group(3)
+        raw_decltype = decltype
         rest = lines[i][m.end():].strip()
         generic, args = parse_delegate_rest(rest)
         if not decltype:
@@ -525,6 +595,12 @@ def parse_props(cd: ClassDef, enums):
         shorthand = False
         hidden = False
         ptypes = []
+        not_blank = False
+        readonly = False
+        from_key = False
+        string_semantics = ""
+        deprecated_msg = ""
+        deprecated_error = False
         for am in ANNOT_RE.finditer(ann_text):
             aname = am.group(0)
             base = aname.split("(")[0].lstrip("@")
@@ -540,6 +616,27 @@ def parse_props(cd: ClassDef, enums):
                 known_ints = re.findall(r"-?\d+", annotation_arg_text(ann_text, "KnownIntValues"))
             elif base == "Shorthand":
                 shorthand = True
+            elif base == "NotBlank":
+                not_blank = True
+            elif base == "ReadOnly":
+                readonly = True
+            elif base == "FromKeyAndTheRestIsNested":
+                from_key = True
+        sem_arg = annotation_arg_text(ann_text, "StringSemantics")
+        if sem_arg:
+            m_sem = re.search(r"Semantics\.(\w+)", sem_arg)
+            if m_sem:
+                string_semantics = m_sem.group(1)
+        dep_arg = annotation_arg_text(ann_text, "DeprecatedSchema")
+        if dep_arg:
+            dep_raw = "".join(extract_strings(dep_arg))
+            if dep_raw in DEPRECATED_MESSAGES:
+                deprecated_msg = DEPRECATED_MESSAGES[dep_raw]
+            elif " " in dep_raw or "\n" in dep_raw or "`" in dep_raw:
+                deprecated_msg = dep_raw
+            else:
+                raise SystemExit(f"FATAL: unknown DeprecatedSchema message key: {dep_raw} (prop {name})")
+            deprecated_error = not bool(re.search(r"isError\s*=\s*false", dep_arg))
         # @ProductTypeSpecific：官方语义（annotations.kt）为 vararg OR 列表；
         # 官方生成器转 specificToProducts 集合。此处经 ProductType 枚举映射
         # 转成 module.yaml `product.type` 的字符串值。未知名显式报错退出。
@@ -552,8 +649,14 @@ def parse_props(cd: ClassDef, enums):
                         f"(prop {name}) — update mapping from productType.kt"
                     )
                 ptypes.append(PRODUCT_TYPES_MAP[ename])
+        has_default = not (delegate == "value" and args.strip() == "")
         cd.props.append(dict(name=name, decltype=decltype, delegate=delegate, doc=doc, known=known,
-                             known_ints=known_ints, shorthand=shorthand, hidden=hidden, ptypes=ptypes))
+                             known_ints=known_ints, shorthand=shorthand, hidden=hidden, ptypes=ptypes,
+                             raw_decltype=raw_decltype, args=args, required=not has_default,
+                             not_blank=not_blank, readonly=readonly, from_key=from_key,
+                             string_semantics=string_semantics,
+                             deprecated=deprecated_msg, deprecated_error=deprecated_error))
+        depth = max(0, depth + brace_delta(lines[i]))
         i += 1
     # 合并父类属性（父在前）
     merged = []
@@ -569,6 +672,31 @@ def parse_props(cd: ClassDef, enums):
                 merged.append(pr)
     walk(cd)
     cd.props = merged
+    # referenceValue-derived properties: recover the rendered type from the
+    # referenced sibling / nested property (render metadata only).
+    by_name = {pr["name"]: pr for pr in merged}
+    for pr in merged:
+        pr["render_decltype"] = pr.get("raw_decltype") or pr["decltype"]
+        pr["render_nullable"] = pr["delegate"] == "nullableValue" or pr["render_decltype"].rstrip().endswith("?")
+        if pr["delegate"] == "referenceValue" and not pr.get("raw_decltype"):
+            ref_args = pr.get("args", "")
+            m_deep = re.search(r"(\w+)::(\w+)", ref_args)
+            if m_deep and m_deep.group(1) in CLASSES:
+                target_cls = CLASSES[m_deep.group(1)]
+                tgt = next((x for x in target_cls.props if x["name"] == m_deep.group(2)), None)
+                if tgt is not None:
+                    pr["render_decltype"] = tgt.get("render_decltype") or tgt["decltype"]
+                    pr["render_nullable"] = tgt["delegate"] == "nullableValue" or pr["render_decltype"].rstrip().endswith("?")
+                    pr["not_blank"] = tgt.get("not_blank", False)
+                    pr["string_semantics"] = tgt.get("string_semantics", "")
+            else:
+                m_ref = re.search(r"::(\w+)", ref_args)
+                if m_ref and m_ref.group(1) in by_name:
+                    tgt = by_name[m_ref.group(1)]
+                    pr["render_decltype"] = tgt.get("render_decltype") or tgt["decltype"]
+                    pr["render_nullable"] = tgt["delegate"] == "nullableValue" or pr["render_decltype"].rstrip().endswith("?")
+                    pr["not_blank"] = tgt.get("not_blank", False)
+                    pr["string_semantics"] = tgt.get("string_semantics", "")
 
 
 def parse_delegate_rest(rest: str):
@@ -677,6 +805,152 @@ def rust_kind_name(bt, enums):
     return "Str"
 
 
+SEMANTICS_RENDER = {
+    "": "string",
+    "JvmMainClass": "jvm-main-class",
+    "PluginSettingsClass": "plugin-settings-class",
+    "MavenPlexusConfigXml": "valid-xml",
+    "TaskName": "task-name",
+}
+INT_VALUE_CLASSES = {"AndroidVersion"}
+STRING_VALUE_CLASSES = {"KotlinVersion", "KotlinLanguageVersion", "JvmDistribution", "Checksum"}
+
+
+def split_top_level(s: str):
+    parts, depth, buf = [], 0, []
+    for ch in s:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def unwrap_generic(s: str):
+    if s.endswith("?") and s.count("<") == s.count(">"):
+        return s[:-1].strip(), True
+    return s, False
+
+
+def render_type_str(t: str, enums, include_syntax: bool, only_nested: bool = False, flags=None) -> str:
+    flags = flags or {}
+    t = t.strip()
+    base, nullable = unwrap_generic(t)
+    out = ""
+    if base.startswith("List<") and base.endswith(">"):
+        inner = base[5:-1]
+        if inner.strip().startswith("TraceableValue<") and inner.strip().endswith(">"):
+            inner = inner.strip()[len("TraceableValue<"):-1]
+        out = "sequence [" + render_type_str(inner, enums, False, False, {}) + "]"
+    elif base.startswith("Map<") and base.endswith(">"):
+        kv = split_top_level(base[4:-1])
+        k = render_type_str(kv[0], enums, False, False, {}) if kv else "string"
+        v = render_type_str(kv[1], enums, False, False, {}) if len(kv) > 1 else "string"
+        out = "mapping {" + k + " : " + v + "}"
+    else:
+        name = base.split(".")[-1]
+        if name in ("Boolean", "Bool"):
+            out = "boolean ( \"true\" | \"false\" )" if include_syntax else "boolean"
+        elif name in ("Int", "Long", "Short") or name in INT_VALUE_CLASSES:
+            out = "integer"
+        elif name in ("Path", "TraceablePath"):
+            out = "path"
+        elif name in ("String", "TraceableString", "Char") or name in STRING_VALUE_CLASSES:
+            sem = flags.get("string_semantics", "")
+            out = SEMANTICS_RENDER.get(sem, "string")
+            if flags.get("not_blank") and name not in STRING_VALUE_CLASSES:
+                out = "non-blank " + out
+        elif name in enums:
+            ed = enums[name]
+            out = name
+            if include_syntax:
+                vals = ed.render_values
+                if vals:
+                    out += " ( " + " | ".join('"' + v + '"' for v in vals) + " )"
+        elif name in CLASSES:
+            cls = CLASSES[name]
+            from_key = any(p.get("from_key") for p in cls.props)
+            external = cls.external_dependency
+            only_nested_eff = (from_key or external) and only_nested
+            out = "" if only_nested_eff else name
+            if include_syntax:
+                if not only_nested_eff:
+                    out += " "
+                possible = []
+                bool_sh = None
+                sec_sh = None
+                for p in cls.props:
+                    if p.get("shorthand"):
+                        pt = p.get("render_decltype") or p["decltype"]
+                        bt = base_type(pt)
+                        if bt in ("Boolean", "Bool"):
+                            bool_sh = p
+                            break
+                        if sec_sh is None:
+                            sec_sh = p
+                if bool_sh is not None:
+                    possible.append('"' + bool_sh["name"] + '"')
+                if sec_sh is not None:
+                    st = sec_sh.get("render_decltype") or sec_sh["decltype"]
+                    sname = base_type(st).split(".")[-1]
+                    if sname in enums:
+                        for ev in enums[sname].render_values:
+                            possible.append('"' + ev + '"')
+                    else:
+                        possible.append(render_type_str(st, enums, True, False, {}))
+                possible.append("{..}")
+                if len(possible) == 1:
+                    out += possible[0]
+                else:
+                    sep = " | "
+                    if only_nested_eff:
+                        out += sep.join(possible)
+                    else:
+                        out += "( " + sep.join(possible) + " )"
+        elif cls_is_sealed(name):
+            out = name
+            if include_syntax:
+                out += " ( ... )"
+        else:
+            out = name if name else "string"
+    if nullable:
+        out += " | null"
+    return out
+
+
+def cls_is_sealed(name: str) -> bool:
+    c = CLASSES.get(name)
+    return bool(c and c.sealed)
+
+
+def prop_final_type(pr):
+    raw = pr.get("render_decltype") or pr.get("raw_decltype") or pr["decltype"]
+    if pr.get("render_nullable") and not raw.rstrip().endswith("?"):
+        raw = raw + "?"
+    return raw
+
+
+def prop_non_interpolatable(pr) -> bool:
+    raw = pr.get("render_decltype") or pr["decltype"]
+    bt = base_type(raw) if raw else "String"
+    if bt.startswith("List:") or bt.startswith("Map:"):
+        return True
+    name = bt.split(".")[-1]
+    if name in ("String", "TraceableString", "Path", "TraceablePath") or name in STRING_VALUE_CLASSES:
+        if name in ("String", "TraceableString") and pr.get("string_semantics"):
+            return True
+        return False
+    if name in ("Boolean", "Bool", "Int", "Long", "Short") or name in INT_VALUE_CLASSES:
+        return True
+    return True
+
+
 # 依赖联合节点（sealed Dependency 族）：合并所有子类字段 + Maven 坐标合成字段
 DEP_UNION_SYNTHETIC = [
     ("groupId", "String"), ("artifactId", "String"), ("version", "String"),
@@ -719,14 +993,27 @@ def build_model():
                                         shorthand=pr.get("shorthand", False),
                                         known_ints=pr.get("known_ints", []),
                                         hidden=pr.get("hidden", False),
-                                        ptypes=pr.get("ptypes", [])))
+                                        ptypes=pr.get("ptypes", []),
+                                        required=pr.get("required", False),
+                                        deprecated=pr.get("deprecated", ""),
+                                        deprecated_error=pr.get("deprecated_error", False),
+                                        map=base_type(pr.get("render_decltype") or pr.get("decltype") or "").startswith("Map:"),
+                                        from_key=pr.get("from_key", False),
+                                        render_missing=render_type_str(prop_final_type(pr), enums, True, True, pr),
+                                        render_bare=render_type_str(prop_final_type(pr), enums, False, False, pr),
+                                        interpolatable=not prop_non_interpolatable(pr)))
         for fname, ftype in DEP_UNION_SYNTHETIC:
             if fname not in seen:
                 dep_entries.append(dict(name=fname,
                                         kind="Kind::%s" % rust_kind_name(ftype, enums),
                                         doc="Maven coordinate part of the dependency notation.",
                                         child=None, new=False, shorthand=False,
-                                        known_ints=[], hidden=False))
+                                        known_ints=[], hidden=False, required=False,
+                                        deprecated="", deprecated_error=False, map=False,
+                                        from_key=False,
+                                        render_missing=render_type_str(ftype, enums, True, True, {}),
+                                        render_bare=render_type_str(ftype, enums, False, False, {}),
+                                        interpolatable=False))
         nodes["__deps__"] = dep_entries
         order.append("__deps__")
         return "N___deps__"
@@ -760,7 +1047,15 @@ def build_model():
                                  shorthand=pr.get("shorthand", False),
                                  known_ints=pr.get("known_ints", []),
                                  hidden=pr.get("hidden", False),
-                                 ptypes=pr.get("ptypes", [])))
+                                 ptypes=pr.get("ptypes", []),
+                                 required=pr.get("required", False),
+                                 deprecated=pr.get("deprecated", ""),
+                                 deprecated_error=pr.get("deprecated_error", False),
+                                 map=base_type(pr.get("render_decltype") or pr.get("decltype") or "").startswith("Map:"),
+                                 from_key=pr.get("from_key", False),
+                                 render_missing=render_type_str(prop_final_type(pr), enums, True, True, pr),
+                                 render_bare=render_type_str(prop_final_type(pr), enums, False, False, pr),
+                                 interpolatable=not prop_non_interpolatable(pr)))
         nodes[cls_name] = ents
         order.append(cls_name)
         return "N_" + cls_name
@@ -835,10 +1130,21 @@ def emit():
         shorthand = "true" if ent.get("shorthand", False) else "false"
         known_ints = "&[" + ", ".join(rust_str(v) for v in ent.get("known_ints", [])) + "]"
         ptypes = "&[" + ", ".join(rust_str(p) for p in ent.get("ptypes", [])) + "]"
+        required = "true" if ent.get("required", False) else "false"
+        mapf = "true" if ent.get("map", False) else "false"
+        from_key = "true" if ent.get("from_key", False) else "false"
+        dep = rust_str(ent.get("deprecated", ""))
+        dep_err = "true" if ent.get("deprecated_error", False) else "false"
+        rend_missing = rust_str(ent.get("render_missing", ""))
+        rend_bare = rust_str(ent.get("render_bare", ""))
+        interp = "true" if ent.get("interpolatable", True) else "false"
         return (f'{pad}Def {{ name: {rust_str(ent["name"])}, kind: {ent["kind"]}, '
                 f'doc: {rust_str(ent["doc"])}, since: {since}, hidden: {hidden}, '
                 f'shorthand: {shorthand}, known_ints: {known_ints}, '
-                f'ptypes: {ptypes}, child: {child} }},\n')
+                f'ptypes: {ptypes}, required: {required}, map: {mapf}, '
+                f'from_key: {from_key}, deprecated: {dep}, deprecated_error: {dep_err}, '
+                f'render_missing: {rend_missing}, render_bare: {rend_bare}, '
+                f'interpolatable: {interp}, child: {child} }},\n')
 
     out = []
     out.append("//! GENERATED FILE — do not edit by hand.\n")
@@ -848,9 +1154,9 @@ def emit():
     out.append("#![allow(non_upper_case_globals)] // 静态名 N_xxx 镜像 schema 类型标识，保留生成器原样命名\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum Since {\n    Stable,\n    New,\n}\n\n")
     out.append("#[derive(Clone)]\npub enum Kind {\n    Object,\n    Str,\n    Bool,\n    Int,\n    Enum(&'static [&'static str]),\n    List(&'static str),\n    Variant,\n}\n\n")
-    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n}\n\n")
+    out.append("pub struct Entry {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n    pub required: bool,\n    pub map: bool,\n    pub from_key: bool,\n    pub deprecated: &'static str,\n    pub deprecated_error: bool,\n    pub render_missing: &'static str,\n    pub render_bare: &'static str,\n    pub interpolatable: bool,\n}\n\n")
     out.append("#[derive(Clone, Copy)]\npub enum SchemaFile {\n    Module,\n    Project,\n}\n\n")
-    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n    pub child: Option<&'static Node>,\n}\n\n")
+    out.append("pub(crate) struct Def {\n    pub name: &'static str,\n    pub kind: Kind,\n    pub doc: &'static str,\n    pub since: Since,\n    pub hidden: bool,\n    pub shorthand: bool,\n    pub known_ints: &'static [&'static str],\n    pub ptypes: &'static [&'static str],\n    pub required: bool,\n    pub map: bool,\n    pub from_key: bool,\n    pub deprecated: &'static str,\n    pub deprecated_error: bool,\n    pub render_missing: &'static str,\n    pub render_bare: &'static str,\n    pub interpolatable: bool,\n    pub child: Option<&'static Node>,\n}\n\n")
     out.append("pub(crate) struct Node {\n    pub entries: &'static [Def],\n}\n\n")
     for cls in order:
         ent_txt = "".join(emit_entry(e, 4) for e in nodes[cls])
@@ -877,7 +1183,7 @@ pub fn top_keys(file: SchemaFile) -> Vec<Entry> {
     };
     node.entries
         .iter()
-        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes })
+        .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes, required: d.required, map: d.map, from_key: d.from_key, deprecated: d.deprecated, deprecated_error: d.deprecated_error, render_missing: d.render_missing, render_bare: d.render_bare, interpolatable: d.interpolatable })
         .collect()
 }
 
@@ -890,14 +1196,23 @@ fn resolve(mut node: &'static Node, path: &[&str]) -> Option<&'static Node> {
 }
 
 pub fn entries_at(path: &[&str]) -> Vec<Entry> {
-    match resolve(&MODULE_ROOT, path) {
+    entries_in(SchemaFile::Module, path)
+}
+
+/// File-aware node entries (`SchemaFile::Project` uses the Project root).
+pub fn entries_in(file: SchemaFile, path: &[&str]) -> Vec<Entry> {
+    match resolve(root_of(file), path) {
         Some(node) => node
             .entries
             .iter()
-            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes })
+            .map(|d| Entry { name: d.name, kind: d.kind.clone(), doc: d.doc, since: d.since, hidden: d.hidden, shorthand: d.shorthand, known_ints: d.known_ints, ptypes: d.ptypes, required: d.required, map: d.map, from_key: d.from_key, deprecated: d.deprecated, deprecated_error: d.deprecated_error, render_missing: d.render_missing, render_bare: d.render_bare, interpolatable: d.interpolatable })
             .collect(),
         None => Vec::new(),
     }
+}
+
+pub fn find_in(file: SchemaFile, path: &[&str], name: &str) -> Option<Entry> {
+    entries_in(file, path).into_iter().find(|e| e.name == name)
 }
 
 pub fn find(path: &[&str], name: &str) -> Option<Entry> {

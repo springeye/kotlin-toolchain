@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Improved
+
+- **More config-file problems are caught in the editor.** The editor now flags blank values, missing required settings, deprecated properties, credentials or keystore file problems, unusual module dependencies, module path patterns that match nothing or are malformed, Maven coordinates containing line breaks, and Gradle-style coordinates. Problems that need the resolved dependency graph or the plugin-only reference model are still reported by the CLI.
+
 ## [0.1.17] - 2026-12-30
 
 ### Added
