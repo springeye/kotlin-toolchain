@@ -172,6 +172,68 @@ pub struct DepSnapshot {
     /// spawn 等进程层错误（不是 CLI 非零退出）。
     pub error: Option<String>,
     pub cancelled: bool,
+    /// 快照完成时间（Unix 秒）。旧快照没有该字段（serde 缺省 → None），
+    /// 页头来源行显示“未知”。
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+}
+
+/// 当前 Unix 时间（秒）；系统时钟异常时返回 None。
+fn now_unix() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// 双语相对时间：刚刚 / x 分钟前 / x 小时前 / x 天前；时间戳缺失显示未知。
+fn refreshed_label(completed_at: Option<u64>, locale: &str) -> String {
+    let unknown = viewui::text(locale, "unknown", "未知");
+    let Some(secs) = completed_at else {
+        return unknown.to_owned();
+    };
+    let Some(now) = now_unix() else {
+        return unknown.to_owned();
+    };
+    let mins = now.saturating_sub(secs) / 60;
+    if mins == 0 {
+        return viewui::text(locale, "just now", "刚刚").to_owned();
+    }
+    if mins < 60 {
+        return if viewui::is_zh(locale) {
+            format!("{mins} 分钟前")
+        } else if mins == 1 {
+            "1 min ago".to_owned()
+        } else {
+            format!("{mins} min ago")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return if viewui::is_zh(locale) {
+            format!("{hours} 小时前")
+        } else if hours == 1 {
+            "1 hour ago".to_owned()
+        } else {
+            format!("{hours} hours ago")
+        };
+    }
+    let days = hours / 24;
+    if viewui::is_zh(locale) {
+        format!("{days} 天前")
+    } else if days == 1 {
+        "1 day ago".to_owned()
+    } else {
+        format!("{days} days ago")
+    }
+}
+
+/// 该（root, query）的 CLI 是否正在后台加载（loading 标记存在）。
+fn is_loading(root: &str, query: &DepQuery) -> bool {
+    loading()
+        .lock()
+        .expect("depview loading lock")
+        .contains_key(&loading_fingerprint(root, query))
 }
 
 fn load_cache(root: &str, query: &DepQuery) -> Option<DepSnapshot> {
@@ -328,9 +390,16 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
         Some(key) => {
             let read = |path: &str| project.read_file(&path.replace('\\', "/")).ok();
             let Some(id) = resolve_module_id(&root, key, &read) else {
-                let message = format!(
-                    "kt-show-dependency-tree：无法把 {key:?} 解析为当前工程的模块（右键入口传入 module:<相对路径>）"
-                );
+                let locale = host::locale();
+                let message = if viewui::is_zh(&locale) {
+                    format!(
+                        "kt-show-dependency-tree：无法把 {key:?} 解析为当前工程的模块（右键入口传入 module:<相对路径>）"
+                    )
+                } else {
+                    format!(
+                        "kt-show-dependency-tree: cannot resolve {key:?} to a module of the current project (the tree menu passes module:<relative path>)"
+                    )
+                };
                 host::notify(NotificationLevel::Error, "Kotlin Toolchain", &message);
                 return Err(Error::Invalid(message));
             };
@@ -341,10 +410,12 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
     invalidate_cache(&root);
     host::reveal_view(VIEW_ID)?;
     host::refresh_view(VIEW_ID);
-    Ok(Some(format!(
-        "opened dependency tree ({})",
-        query.status_text()
-    )))
+    let locale = host::locale();
+    Ok(Some(if viewui::is_zh(&locale) {
+        format!("已打开依赖树（{}）", query.status_text())
+    } else {
+        format!("opened dependency tree ({})", query.status_text())
+    }))
 }
 
 /// 视图渲染（宿主拉取式）：**永不跑 CLI**——缓存命中直接渲染；未命中则
@@ -356,7 +427,11 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
 /// 取消的快照同样缓存，Refresh 才重试。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
-        return View::message("打开一个 Kotlin Toolchain 工程以查看依赖树");
+        return View::message(viewui::text(
+            &host::locale(),
+            "Open a Kotlin Toolchain project to see the dependency tree",
+            "打开一个 Kotlin Toolchain 工程以查看依赖树",
+        ));
     };
     let root = project.root().ok().unwrap_or_default();
     let query = load_query(&root);
@@ -373,12 +448,27 @@ pub fn render_view(ctx: &Invocation) -> View {
             eprintln!("[kc-dep] schedule {DEP_LOAD_TIMER_ID} failed: {e}");
             let snap = run_cli(&project, &root, &query);
             let collapsed = collapsed_keys(&root);
-            return build_view_with_locale(&query, &snap, &collapsed, &host::locale());
+            return View::new(Body::Html(build_page_ex(
+                &query,
+                &snap,
+                &collapsed,
+                &host::locale(),
+                false,
+                true,
+            )));
         }
         return loading_view(&query, &host::locale());
     };
     let collapsed = collapsed_keys(&root);
-    build_view_with_locale(&query, &snap, &collapsed, &host::locale())
+    let loading = is_loading(&root, &query);
+    View::new(Body::Html(build_page_ex(
+        &query,
+        &snap,
+        &collapsed,
+        &host::locale(),
+        loading,
+        false,
+    )))
 }
 
 /// 在 begin_task 作用域里执行 CLI 并生成快照，同时负责失败/取消通知。
@@ -388,7 +478,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
     let args = query.cli_args();
     let outcome = project.run_process(cli::KOTLIN_PROGRAM, &args, None);
     let cancelled = task.is_cancelled() || matches!(outcome, Err(Error::Cancelled));
-    let snap = if cancelled {
+    let mut snap = if cancelled {
         DepSnapshot {
             query: query.clone(),
             ok: false,
@@ -396,6 +486,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: None,
         }
     } else {
         match outcome {
@@ -406,6 +497,7 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
                 stderr: out.stderr,
                 error: None,
                 cancelled: false,
+                completed_at: None,
             },
             Err(e) => DepSnapshot {
                 query: query.clone(),
@@ -414,21 +506,35 @@ fn run_cli(project: &Project, root: &str, query: &DepQuery) -> DepSnapshot {
                 stderr: String::new(),
                 error: Some(e.to_string()),
                 cancelled: false,
+                completed_at: None,
             },
         }
     };
+    snap.completed_at = now_unix();
+    let locale = host::locale();
     if snap.cancelled {
         host::notify(
             NotificationLevel::Info,
             "Kotlin Toolchain",
-            "依赖树加载已取消，点击视图的刷新按钮重试",
+            viewui::text(
+                &locale,
+                "Dependency tree load cancelled. Click the view's Refresh button to retry.",
+                "依赖树加载已取消，点击视图的刷新按钮重试",
+            ),
         );
     } else if !snap.ok {
         let detail = failure_detail(&snap);
         host::notify(
             NotificationLevel::Error,
             "Kotlin Toolchain: dependency tree",
-            &format!("kotlin show dependencies 失败或超时：{detail}"),
+            &format!(
+                "{}{detail}",
+                viewui::text(
+                    &locale,
+                    "kotlin show dependencies failed or timed out: ",
+                    "kotlin show dependencies 失败或超时：",
+                )
+            ),
         );
     }
     task.report(
@@ -465,6 +571,14 @@ pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Er
         "refresh" | "retry" => {
             invalidate_cache(&root);
             // 放弃在飞的骨架屏加载：清标记，下一次渲染重新调度（单发）。
+            clear_loading_for_root(&root);
+            host::refresh_view(view);
+        }
+        "back-all" => {
+            // 返回全部模块：查询存回 DepQuery::All 并重拉（命令全项目路径的
+            // 页内等价物；单模块查询才有这个按钮）。
+            save_query(&root, &DepQuery::All);
+            invalidate_cache(&root);
             clear_loading_for_root(&root);
             host::refresh_view(view);
         }
@@ -1026,10 +1140,51 @@ const DEPS_CSS: &str = r##"
 .status-pill.st-warn{color:var(--v-warning)}
 .status-pill.st-warn .status-dot{background:var(--v-warning)}
 .cmd{font-size:10px;color:var(--v-muted);overflow-wrap:anywhere}
+.filter-row{display:flex;align-items:center;gap:4px;margin:0 0 8px}
+.filter-row input{flex:1;min-width:0;height:26px;padding:0 8px;border:1px solid var(--v-border);border-radius:4px;background:var(--v-bg);color:var(--v-fg);font-size:11.5px}
+.filter-row input:focus{outline:none;border-color:var(--v-accent)}
+.filter-row .icon-btn{flex:none}
+.is-filtered{display:none !important}
+.filter-empty{display:flex;align-items:center;gap:5px;color:var(--v-muted);font-size:11.5px;padding:10px 5px}
+.refreshed-line{white-space:nowrap}
+.icon-btn[disabled]{opacity:.55;pointer-events:none}
+.icon-btn.spinning .ic{animation:dep-spin 1s linear infinite}
+@keyframes dep-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.icon-btn.spinning .ic{animation:none}}
 "##;
 
 const DEPS_JS: &str = r##"(function(){
 const post=(m)=>{try{if(window.openidea&&typeof window.openidea.postMessage==='function')window.openidea.postMessage(JSON.stringify(m));}catch(e){}};
+const input=document.querySelector('[data-filter-input]');
+const empty=document.querySelector('[data-filter-empty]');
+function applyFilter(){
+  if(!input)return;
+  const q=input.value.trim().toLowerCase();
+  let anyCard=false;
+  document.querySelectorAll('main .dep-card').forEach(function(card){
+    let cardHit=false;
+    card.querySelectorAll('.trow').forEach(function(r){
+      const hit=!q||r.textContent.toLowerCase().indexOf(q)!==-1;
+      r.classList.toggle('is-filtered',!hit);
+      if(hit)cardHit=true;
+    });
+    card.querySelectorAll('.block').forEach(function(b){
+      const any=b.querySelector('.trow:not(.is-filtered)');
+      b.classList.toggle('is-filtered',!!q&&!any);
+    });
+    const nameEl=card.querySelector('.mod-name');
+    const nameHit=!q||(nameEl&&nameEl.textContent.toLowerCase().indexOf(q)!==-1);
+    const show=!q||cardHit||nameHit;
+    card.classList.toggle('is-filtered',!show);
+    if(show)anyCard=true;
+  });
+  if(empty)empty.hidden=!(q&&!anyCard);
+}
+if(input){
+  input.addEventListener('input',applyFilter);
+  const clearBtn=document.querySelector('[data-action="clear-filter"]');
+  if(clearBtn)clearBtn.addEventListener('click',function(){input.value='';applyFilter();input.focus();});
+}
 function refreshTree(tree){
   if(!tree)return;
   const rows=Array.from(tree.querySelectorAll('.trow[data-parent]'));
@@ -1078,6 +1233,14 @@ document.addEventListener('click',(e)=>{
     return;
   }
   const action=t.closest('[data-action]');
+  if(action&&action.dataset.action==='back-all'){
+    post({type:'back-all'});
+    return;
+  }
+  if(action&&action.dataset.action==='clear-filter'){
+    if(input){input.value='';applyFilter();}
+    return;
+  }
   if(action&&action.dataset.action==='refresh'){
     action.classList.add('spinning');
     action.disabled=true;
@@ -1394,9 +1557,10 @@ fn messages_html(messages: &[String], collapsed: &HashSet<String>, locale: &str)
     }
     let hidden_attr = if is_collapsed { " hidden" } else { "" };
     format!(
-        "<article class=\"dep-card\" data-card=\"messages\" data-key=\"messages\">\n<div class=\"mod-head\"><button type=\"button\" class=\"{cls}\" data-toggle=\"messages\" aria-expanded=\"{expanded_attr}\" aria-label=\"{label}\" title=\"{label}\">{chevron}</button><span class=\"mod-ic tone-amber\">{warn}</span><span class=\"mod-name\">Messages</span><span class=\"mod-meta\">{meta_label}</span></div>\n<div class=\"mod-body\" data-card-body{hidden_attr}>\n{body}</div>\n</article>\n",
+        "<article class=\"dep-card\" data-card=\"messages\" data-key=\"messages\">\n<div class=\"mod-head\"><button type=\"button\" class=\"{cls}\" data-toggle=\"messages\" aria-expanded=\"{expanded_attr}\" aria-label=\"{label}\" title=\"{label}\">{chevron}</button><span class=\"mod-ic tone-amber\">{warn}</span><span class=\"mod-name\">{msg_title}</span><span class=\"mod-meta\">{meta_label}</span></div>\n<div class=\"mod-body\" data-card-body{hidden_attr}>\n{body}</div>\n</article>\n",
         chevron = icon("chevron"),
-        warn = icon("warning")
+        warn = icon("warning"),
+        msg_title = html_escape(viewui::text(locale, "Messages", "消息")),
     )
 }
 
@@ -1406,6 +1570,20 @@ pub fn build_page(
     snap: &DepSnapshot,
     collapsed: &HashSet<String>,
     locale: &str,
+) -> String {
+    build_page_ex(query, snap, collapsed, locale, false, false)
+}
+
+/// 完整版页面构造：`loading` = 该查询后台加载中（Refresh 按钮禁用 +
+/// spinner）；`live` = 快照刚由本次渲染同步拉取（来源标 live，否则
+/// cached）。纯函数，便于测试。
+pub fn build_page_ex(
+    query: &DepQuery,
+    snap: &DepSnapshot,
+    collapsed: &HashSet<String>,
+    locale: &str,
+    loading: bool,
+    live: bool,
 ) -> String {
     let zh = viewui::is_zh(locale);
     let status_text = if snap.cancelled {
@@ -1438,6 +1616,41 @@ pub fn build_page(
         DepQuery::Module { id } => format!("module:{id}"),
     };
     let refresh_title = html_escape(viewui::text(locale, "Refresh", "刷新"));
+
+    let all_label = viewui::text(locale, "All modules", "全部模块");
+    let back_title = viewui::text(locale, "Back to all modules", "返回全部模块");
+    let back_btn = match query {
+        DepQuery::Module { .. } => format!(
+            "<button type=\"button\" class=\"btn\" data-action=\"back-all\" title=\"{t}\" aria-label=\"{t}\">&#8592; {l}</button>",
+            t = html_escape(back_title),
+            l = html_escape(all_label),
+        ),
+        DepQuery::All => String::new(),
+    };
+    let spin_cls = if loading { " spinning" } else { "" };
+    let disabled_attr = if loading { " disabled" } else { "" };
+    let source_attr = if live { "live" } else { "cached" };
+    let source_label = if live {
+        viewui::text(locale, "live", "实时")
+    } else {
+        viewui::text(locale, "cached", "缓存")
+    };
+    let refreshed_prefix = viewui::text(locale, "Last refreshed: ", "上次刷新：");
+    let refreshed_text = refreshed_label(snap.completed_at, locale);
+    let placeholder = viewui::text(locale, "Filter dependencies…", "过滤依赖…");
+    let clear_title = viewui::text(locale, "Clear filter", "清空过滤");
+    let no_match = viewui::text(
+        locale,
+        "No dependencies match the filter.",
+        "没有匹配过滤条件的依赖。",
+    );
+    let filter_bar = format!(
+        "<div class=\"filter-row\"><input id=\"dep-filter\" type=\"search\" data-filter-input placeholder=\"{p}\" aria-label=\"{p}\"><button type=\"button\" class=\"icon-btn\" data-action=\"clear-filter\" title=\"{t}\" aria-label=\"{t}\">&#215;</button></div><div class=\"filter-empty\" data-filter-empty hidden><span class=\"mod-ic\">{info}</span>{n}</div>",
+        p = html_escape(placeholder),
+        t = html_escape(clear_title),
+        info = icon("info"),
+        n = html_escape(no_match),
+    );
 
     let mut content = String::new();
     if snap.cancelled {
@@ -1552,7 +1765,7 @@ pub fn build_page(
     }
 
     format!(
-        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Dependencies</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope_badge}</span></div><div class=\"status-line\"><span class=\"status-pill {state_class}\" data-state=\"{state_attr}\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{status_text}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\">{content}</main>\n</div>\n<script>{script}</script>",
+        "<style>{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>{page_title}</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope_badge}</span></div><div class=\"status-line\"><span class=\"status-pill {state_class}\" data-state=\"{state_attr}\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{status_text}</span><span class=\"cmd mono refreshed-line\" data-refreshed data-source=\"{source_attr}\">{refreshed_prefix}{refreshed_text} &#183; {source_label}</span></div></div></div><div class=\"header-actions\">{back_btn}<button type=\"button\" class=\"icon-btn{spin_cls}\" data-action=\"refresh\"{disabled_attr} title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\">{filter_bar}{content}</main>\n</div>\n<script>{script}</script>",
         viewui::BASE_CSS,
         DEPS_CSS,
         viewui::sprite(),
@@ -1565,7 +1778,16 @@ pub fn build_page(
         status_text = html_escape(&status_text),
         refresh_title = refresh_title,
         refresh_icon = icon("refresh"),
-        script = DEPS_JS
+        back_btn = back_btn,
+        spin_cls = spin_cls,
+        disabled_attr = disabled_attr,
+        source_attr = source_attr,
+        source_label = html_escape(source_label),
+        refreshed_prefix = html_escape(refreshed_prefix),
+        refreshed_text = html_escape(&refreshed_text),
+        filter_bar = filter_bar,
+        script = DEPS_JS,
+        page_title = html_escape(viewui::text(locale, "Kotlin Dependencies", "Kotlin 依赖")),
     )
 }
 
@@ -1620,14 +1842,15 @@ fn loading_view(query: &DepQuery, locale: &str) -> View {
     let scope = html_escape(&scope_badge);
     let cmd = html_escape(&query.status_text());
     let html = format!(
-        "<style>{}{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Dependencies</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope}</span></div><div class=\"status-line\"><span class=\"status-pill st-load\" data-state=\"loading\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{cmd}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\"><div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">{loading_title}</div><div class=\"muted\">{loading_hint}</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div></main>\n</div>\n<script>{script}</script>",
+        "<style>{}{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>{page_title}</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope}</span></div><div class=\"status-line\"><span class=\"status-pill st-load\" data-state=\"loading\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{cmd}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\"><div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">{loading_title}</div><div class=\"muted\">{loading_hint}</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div></main>\n</div>\n<script>{script}</script>",
         viewui::BASE_CSS,
         DEPS_CSS,
         LOADING_CSS,
         viewui::sprite(),
         title_icon = icon("tree"),
         refresh_icon = icon("refresh"),
-        script = DEPS_JS
+        script = DEPS_JS,
+        page_title = html_escape(viewui::text(locale, "Kotlin Dependencies", "Kotlin 依赖")),
     );
     View::new(Body::Html(html))
 }
@@ -1675,6 +1898,7 @@ Module app
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         }
     }
 
@@ -1943,6 +2167,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &raw_snap, &HashSet::new(), "en");
         let raw = row_of(&html, "raw:0:0:0");
@@ -1961,6 +2186,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &empty, &HashSet::new(), "en");
         assert!(html.contains("scope:0:0:none"));
@@ -1977,6 +2203,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &no_output, &HashSet::new(), "en");
         assert!(html.contains("No dependency output"));
@@ -1992,6 +2219,7 @@ unparsed inside block
                 .to_string(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &failed, &HashSet::new(), "en");
         assert!(html.contains("status-pill st-error"));
@@ -2015,6 +2243,7 @@ unparsed inside block
             stderr: String::new(),
             error: None,
             cancelled: true,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &cancelled, &HashSet::new(), "en");
         assert!(html.contains("status-pill st-warn"));
@@ -2117,6 +2346,7 @@ unparsed inside block
             stderr: "boom".into(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let view = build_view(
             &DepQuery::Module { id: "app".into() },
@@ -2151,6 +2381,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil, &HashSet::new(), "en");
         assert!(!html.contains("<script>alert"), "module name leaked raw");
@@ -2171,6 +2402,7 @@ Module <script>alert(\"x\")</script>&
             stderr: "<script>bad&</script> \"quoted\"\nsecond <line>&".to_string(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &bad_error, &HashSet::new(), "en");
         assert!(!html.contains("<script>bad"), "stderr leaked raw");
@@ -2185,6 +2417,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil_raw, &HashSet::new(), "en");
         assert!(!html.contains("<script>raw"), "raw line leaked");
@@ -2197,6 +2430,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &evil_msg, &HashSet::new(), "en");
         assert!(!html.contains("<svg onload=1>"));
@@ -2230,6 +2464,7 @@ Module <script>alert(\"x\")</script>&
             stderr: String::new(),
             error: None,
             cancelled: false,
+            completed_at: None,
         };
         let html = build_page(&DepQuery::All, &snap, &HashSet::new(), "en");
         let total = modules * rows_per_module;
@@ -2532,7 +2767,11 @@ Module <script>alert(\"x\")</script>&
         let notes = mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Error);
-        assert!(notes[0].body.contains("失败或超时"), "{}", notes[0].body);
+        assert!(
+            notes[0].body.contains("failed or timed out") || notes[0].body.contains("失败或超时"),
+            "{}",
+            notes[0].body
+        );
         assert!(
             notes[0]
                 .body
@@ -2565,7 +2804,11 @@ Module <script>alert(\"x\")</script>&
         let notes = cancel_mock.notifications();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].level, NotificationLevel::Info);
-        assert!(notes[0].body.contains("取消"), "{}", notes[0].body);
+        assert!(
+            notes[0].body.contains("cancelled") || notes[0].body.contains("取消"),
+            "{}",
+            notes[0].body
+        );
     }
 
     #[test]
@@ -2751,5 +2994,133 @@ Module <script>alert(\"x\")</script>&
             other => panic!("expected message, got {other:?}"),
         }
         assert!(mock.process_runs().is_empty());
+    }
+    #[test]
+    fn old_snapshot_without_completed_at_deserializes() {
+        let json = "{\"query\":{\"mode\":\"all\"},\"ok\":true,\"stdout\":\"\",\"stderr\":\"\",\"error\":null,\"cancelled\":false}";
+        let snap: DepSnapshot = serde_json::from_str(json).expect("legacy snapshot loads");
+        assert_eq!(snap.completed_at, None);
+        let mut fresh = sample_snapshot();
+        fresh.completed_at = Some(1_700_000_000);
+        let json = serde_json::to_string(&fresh).unwrap();
+        assert!(json.contains("completed_at"));
+    }
+
+    #[test]
+    fn filter_box_and_empty_state_render_with_js_hooks() {
+        let html = build_page(&DepQuery::All, &sample_snapshot(), &HashSet::new(), "en");
+        assert!(html.contains("data-filter-input"));
+        assert!(html.contains("id=\"dep-filter\""));
+        assert!(html.contains("data-filter-empty hidden"));
+        assert!(html.contains("data-action=\"clear-filter\""));
+        assert!(html.contains("applyFilter"));
+        assert!(html.contains("is-filtered"));
+        let zh = build_page(&DepQuery::All, &sample_snapshot(), &HashSet::new(), "zh-CN");
+        assert!(zh.contains("过滤依赖"));
+        assert!(zh.contains("没有匹配过滤条件的依赖。"));
+        assert!(zh.contains("清空过滤"));
+    }
+
+    #[test]
+    fn refresh_renders_disabled_with_spinner_only_while_loading() {
+        let snap = sample_snapshot();
+        let idle = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        let busy = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", true, false);
+        assert!(
+            busy.contains("data-action=\"refresh\" disabled"),
+            "loading disables the refresh button"
+        );
+        assert!(busy.contains("icon-btn spinning"));
+        assert!(
+            !idle.contains("data-action=\"refresh\" disabled"),
+            "idle refresh button is enabled"
+        );
+    }
+
+    #[test]
+    fn refreshed_line_shows_timestamp_and_source() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut snap = sample_snapshot();
+        snap.completed_at = Some(now - 90);
+        let html = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        assert!(html.contains("data-source=\"cached\""));
+        assert!(html.contains("min ago"), "relative time in en: {html}");
+        let zh = build_page_ex(
+            &DepQuery::All,
+            &snap,
+            &HashSet::new(),
+            "zh-CN",
+            false,
+            false,
+        );
+        assert!(zh.contains("分钟前"), "relative time in zh");
+        assert!(zh.contains("缓存"));
+
+        let live = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, true);
+        assert!(live.contains("data-source=\"live\""));
+
+        // 旧快照（无时间戳）显示未知，来源仍标注。
+        let mut legacy = sample_snapshot();
+        legacy.completed_at = None;
+        let html = build_page_ex(&DepQuery::All, &legacy, &HashSet::new(), "en", false, false);
+        assert!(html.contains("unknown"));
+        assert!(html.contains("data-source=\"cached\""));
+    }
+
+    #[test]
+    fn back_to_all_modules_button_only_for_module_query() {
+        let snap = sample_snapshot();
+        let module = build_page_ex(
+            &DepQuery::Module { id: "app".into() },
+            &snap,
+            &HashSet::new(),
+            "en",
+            false,
+            false,
+        );
+        assert!(module.contains("data-action=\"back-all\""));
+        assert!(module.contains("All modules"));
+        let all = build_page_ex(&DepQuery::All, &snap, &HashSet::new(), "en", false, false);
+        assert!(!all.contains("data-action=\"back-all\""));
+    }
+
+    #[test]
+    fn page_titles_are_localized() {
+        let mut snap = sample_snapshot();
+        snap.stdout = "stray warning line\n".to_owned();
+        let zh = build_page(&DepQuery::All, &snap, &HashSet::new(), "zh-CN");
+        assert!(zh.contains("Kotlin 依赖"));
+        assert!(zh.contains("消息"));
+        let en = build_page(&DepQuery::All, &snap, &HashSet::new(), "en");
+        assert!(en.contains("Kotlin Dependencies"));
+        assert!(en.contains("Messages"));
+    }
+
+    #[test]
+    fn back_all_message_resets_query_and_reruns() {
+        use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        let mock = view_mock("/p/backall");
+        mock.on_process("kotlin", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_owned(),
+                stderr: String::new(),
+            })
+        });
+        save_query("/p/backall", &DepQuery::Module { id: "lib".into() });
+        let mut m = crate::Main::default();
+        m.handle(
+            VIEW_ID,
+            ViewEvent::Message(r#"{"type":"back-all"}"#.to_owned()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(load_query("/p/backall"), DepQuery::All);
+        assert!(mock.refreshed_views().contains(&VIEW_ID.to_owned()));
     }
 }
