@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Test-root marker (kt-test-root): folder with a check mark,
+       theme-neutral colored like the other plugin tree icons. Original
+       drawing; the official IDE icon cannot be copied. -->
+  <path d="M1.5 4.5c0-.6.4-1 1-1h3.2l1.3 1.5h6.5c.6 0 1 .4 1 1v7c0 .6-.4 1-1 1h-11c-.6 0-1-.4-1-1z" fill="none" stroke="#5C9E6E" stroke-width="1.1"/>
+  <path d="M5.2 9.4 7 11.2l3.8-4" fill="none" stroke="#5C9E6E" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

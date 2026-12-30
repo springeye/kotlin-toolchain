@@ -1570,7 +1570,7 @@ pub fn catalog_definition(
 /// through AmperPathReference / AmperTemplateFileReference /
 /// AmperModuleDependencyReference). Returns the path text and its UTF-16 span.
 /// A `//` inside a URL scheme (`https://…`) is not a reference.
-fn path_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
+pub(crate) fn path_at(text: &str, at: Position) -> Option<(String, u32, u32)> {
     let line = text.lines().nth(at.line as usize)?;
     let mut u16_off = 0u32;
     let mut byte_off = 0usize;

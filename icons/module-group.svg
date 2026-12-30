@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Project-root marker (kt-module-group): grouped module tiles,
+       theme-neutral colored like the other plugin tree icons. Original
+       drawing; the official IDE icon cannot be copied. -->
+  <rect x="2" y="2.5" width="5" height="5" rx=".8" fill="none" stroke="#6E8CA8" stroke-width="1.1"/>
+  <rect x="9" y="2.5" width="5" height="5" rx="2.5" fill="none" stroke="#6E8CA8" stroke-width="1.1"/>
+  <rect x="2" y="9" width="5" height="4.5" rx=".8" fill="none" stroke="#6E8CA8" stroke-width="1.1"/>
+  <path d="M9 11.2h5" stroke="#6E8CA8" stroke-width="1.1" stroke-linecap="round"/>
+</svg>

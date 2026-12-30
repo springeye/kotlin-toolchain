@@ -29,7 +29,7 @@
 
 ### Hover 与 inlay 提示
 
-- **Hover 文档**：键的 schema KDoc、catalog 引用解析出的 `group:artifact:version`，以及依赖坐标上的信息卡（见下文）。
+- **Hover 文档**：`module.yaml`、`project.yaml` 与 `plugin.yaml` 的键显示 schema KDoc（含插件专属的 `tasks` / `checks` / `commands` / `generated` 键与任务注册键）；枚举值显示官方说明；`//模块` 引用显示模块名称、类型与描述；catalog 引用显示解析出的 `group:artifact:version` 与 catalog 定义行；依赖坐标上还有信息卡（见下文）。显式的 Quick Documentation 弹窗（F1）是宿主单独提供的界面，插件 API 无法接入，因此文档仍显示在悬停提示中。
 - **Inlay 提示**：catalog 引用解析的 `group:artifact:version`、product 平台展开；版本目录内同一构件声明了更高版本时的 `/* 1.0 → 1.1 */` 版本升级箭头；过期依赖版本后的 `↑ x.y.z` 提示（见下文）。
 
 ### 导航与重命名
@@ -185,6 +185,7 @@
 ### 项目树图标
 
 - **Amper 配置文件**（`module.yaml`、`project.yaml`、`plugin.yaml`、`*.module-template.yaml`）显示 Kotlin Toolchain logo；模块目录显示平台图标；库模块/未知产品目录与 Kotlin Modules 工具窗（两个页签）显示官方品牌三角渐变 logo。
+- **工程结构图标**：工程根目录、包含模块的分组文件夹、模块的源码与测试根目录（`src`、`test`、`src@<平台>`、`test@<平台>`）以及 Android 的 `res` 文件夹显示对应图标。官方插件还会加粗模块/根/分组文件夹名称并清除位置字符串；插件 API 没有项目树文字样式或位置字符串接口，也没有使用 badge/尾注，因为那会添出官方插件不显示的文本。
 
 ## CLI 命令
 

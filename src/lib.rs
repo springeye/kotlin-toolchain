@@ -1146,8 +1146,19 @@ impl openidea_plugin::hover::HoverProvider for Main {
         if outdated::config_kind(&doc.path) == Some(outdated::ConfigKind::LibsToml) {
             return hover::dep_hover_toml_at(&doc.text, at);
         }
-        if !is_amper_file(doc) || is_plugin_yaml(doc) {
+        if !is_amper_file(doc) {
             return None;
+        }
+        if is_plugin_yaml(doc) {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            if completion::path_at(&doc.text, at).is_some() {
+                let root = project_yaml_root_of(&doc.path, &read);
+                if let Some(h) = hover::path_hover_at(&doc.text, at, &root, &read) {
+                    return Some(h);
+                }
+            }
+            return hover::plugin_yaml_hover_at(&doc.text, at);
         }
         // P10-W4C/D6-2：$catalog.<key> / $libs.<key> 引用 hover——宿主
         // project read 向上找 catalog 文件（复用 inlays::GavLookup 词表
@@ -1232,11 +1243,26 @@ impl openidea_plugin::hover::HoverProvider for Main {
                 let prefix = kotlinnav::catalog_prefix_at(line, range.start.character);
                 let cache = outdated::load_cache();
                 let info = hover::module_of_gav(&gav).and_then(|m| cache.get(&m).cloned());
-                let md = format!(
+                let mut md = format!(
                     "### `{prefix}{key}`\n\nCatalog entry: `{gav}`\n\n{}",
                     hover::dep_details_markdown(info.as_ref())
                 );
+                let handle = host::project_of(&doc.path);
+                let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+                if let Some(section) =
+                    hover::catalog_definition_section(&doc.path, &doc.text, at, &read)
+                {
+                    md.push_str(&section);
+                }
                 return Some(openidea_plugin::hover::Hover::new(md).range(range));
+            }
+        }
+        if completion::path_at(&doc.text, at).is_some() {
+            let handle = host::project_of(&doc.path);
+            let read = |p: &str| handle.as_ref().and_then(|pj| pj.read_file(p).ok());
+            let root = project_yaml_root_of(&doc.path, &read);
+            if let Some(h) = hover::path_hover_at(&doc.text, at, &root, &read) {
+                return Some(h);
             }
         }
         hover::hover_at(&doc.text, at)
@@ -5851,6 +5877,12 @@ mod tests {
             "{}",
             h.markdown
         );
+        assert!(
+            h.markdown.contains("Catalog definition:")
+                && h.markdown.contains("ktor: io.ktor:ktor-core:1.0"),
+            "{}",
+            h.markdown
+        );
         let range = h.range.expect("range");
         assert_eq!(range.start, Position::new(2, 4));
         assert_eq!(range.end, Position::new(2, 17));
@@ -5860,6 +5892,68 @@ mod tests {
         assert!(
             m.hover(&doc, Position::new(4, 8)).is_none(),
             "undeclared key"
+        );
+    }
+
+    #[test]
+    fn hover_on_module_path_reference_shows_module_documentation() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-pv"));
+        let project_text = "modules:\n  - //app\n";
+        mock.add_file("/ktc-pv/project.yaml", project_text);
+        mock.add_file(
+            "/ktc-pv/app/module.yaml",
+            "name: Demo App\nproduct: jvm/app\ndescription: Hover docs for the module\n",
+        );
+        let doc = Document {
+            path: "/ktc-pv/project.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: project_text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m
+            .hover(&doc, Position::new(1, 6))
+            .expect("module path hover");
+        assert!(
+            h.markdown.contains("### Module `Demo App`"),
+            "{}",
+            h.markdown
+        );
+        assert!(h.markdown.contains("Type: `jvm/app`"), "{}", h.markdown);
+        assert!(
+            h.markdown.contains("Hover docs for the module"),
+            "{}",
+            h.markdown
+        );
+    }
+
+    #[test]
+    fn hover_on_plugin_yaml_uses_plugin_schema_documentation() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/ktc-plg"));
+        let text = "tasks:\n  build:\n    action: lib.Foo\n";
+        mock.add_file("/ktc-plg/plugin.yaml", text);
+        let doc = Document {
+            path: "/ktc-plg/plugin.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let mut m = Main::default();
+        use openidea_plugin::hover::HoverProvider as _;
+        let h = m.hover(&doc, Position::new(0, 2)).expect("tasks hover");
+        assert!(
+            h.markdown.contains("The tasks registered by this plugin"),
+            "{}",
+            h.markdown
+        );
+        let h = m.hover(&doc, Position::new(2, 5)).expect("action hover");
+        assert!(
+            h.markdown.contains("!com.example.myTaskAction"),
+            "{}",
+            h.markdown
         );
     }
 
