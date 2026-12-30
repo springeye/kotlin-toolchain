@@ -8,6 +8,10 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+### Improved
+
+- **Updated the bundled SDK baseline to API 1.27.** No visible behavior change yet — this prepares the plugin for features built on the new API in upcoming releases.
+
 ## [0.1.16] - 2026-12-29
 
 ### Fixed
