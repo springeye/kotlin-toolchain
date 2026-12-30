@@ -71,6 +71,13 @@ title provider——新增独立 wit 文件 `editor-tab-title.wit`、API 1.26、
 (b)：待宿主稳定版带 API 1.26 + 本插件 SDK pin（现 wit 1.24.0）升级后，
 对齐实现 `AmperEditorTabTitleProvider` 行。
 
+两个 parity-blocked 能力组的预研设计：
+[Kotlin/Plugin PSI 与 UAST 编辑](parity/pre-design/psi-editing.zh-CN.md)（issue
+#3）与[外部系统同步与构建文件 link/unlink](parity/pre-design/external-sync.zh-CN.md)
+（issue #4）。英文主版本：[psi-editing.md](parity/pre-design/psi-editing.md)、
+[external-sync.md](parity/pre-design/external-sync.md)。这些文档仅记录逐项依赖、
+设计草案与门禁条件，不解锁对应 issue。
+
 ## 授权边界
 
 - **无需确认即可**：读取、本地分析、diff 审计、中文报告。

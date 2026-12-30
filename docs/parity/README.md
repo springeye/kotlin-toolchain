@@ -2,7 +2,9 @@
 
 Internal working documents, not user-facing docs. Bilingual rule exemption applies:
 by maintainer decision (2026-12-22) `docs/parity/` is English-master single-language,
-with no `.zh-CN.md` twins maintained.
+with no `.zh-CN.md` twins maintained. Exception: `pre-design/` carries requested
+English + `.zh-CN.md` pre-design notes for the two parity-blocked capability
+groups (issues #3 and #4), linked from the host capability patrol runbook.
 
 Provenance:
 
