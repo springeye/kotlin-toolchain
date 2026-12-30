@@ -235,13 +235,25 @@ pub(crate) fn loading_for_tests() -> &'static Mutex<LoadingMap> {
 }
 
 /// 按 root 参数化的后台加载入口（warmup 预热 / 定时器共用）：缓存缺失才
-/// 跑 CLI（begin_task 版 [`run_cli`]），返回是否实际加载。
+/// 跑 CLI（begin_task 版 [`run_cli`]），返回是否实际加载。loading 标记是
+/// 「该 (root,query) 的 CLI 在飞」的唯一事实：已在飞（render 定时器路径
+/// 挂起中 / 另一路径正在跑）则直接返回 false，等那次加载写缓存，避免同
+/// 一查询双跑 CLI。
 pub fn load_for(project: &Project, root: &str) -> bool {
     let query = load_query(root);
     if load_cache(root, &query).is_some() {
         return false;
     }
+    let fp = loading_fingerprint(root, &query);
+    {
+        let mut map = loading().lock().expect("depview loading lock");
+        if map.contains_key(&fp) {
+            return false;
+        }
+        map.insert(fp.clone(), (root.to_string(), query.clone()));
+    }
     run_cli(project, root, &query);
+    loading().lock().expect("depview loading lock").remove(&fp);
     true
 }
 
@@ -271,6 +283,9 @@ fn project_for_root(root: &str) -> Option<Project> {
 /// 定时器回调（lib.rs `Event::Timer(DEP_LOAD_TIMER_ID)`）：跑所有还在
 /// loading 标记里的查询（缓存被预热/其他路径补上时跳过），完成后一次性
 /// refresh_view 换出骨架屏。标记即单飞：定时器已消费的项不会重复跑。
+/// 残余窗口（接受）：drain 之后到 CLI 写缓存之前，其他路径（warmup 的
+/// `load_for`）看到无标记会重新 insert + 跑/调度一次——即同查询在极端
+/// 时序下可能多跑一次 CLI，不做跨定时器互斥。
 pub fn load_pending(_ctx: &Invocation) {
     let items: Vec<(String, (String, DepQuery))> = loading()
         .lock()
@@ -2494,6 +2509,73 @@ Module <script>alert(\"x\")</script>&
         let runs = mock.process_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].args, vec!["show", "dependencies", "-m", "lib"]);
+    }
+
+    #[test]
+    fn warmup_load_for_does_not_double_run_while_timer_pending() {
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        reset_loading_for_tests();
+        use openidea_plugin::views::Views;
+        let mock = view_mock("/p/doublefire");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_query("/p/doublefire", &DepQuery::All);
+        // render：骨架屏 + loading 标记 + 定时器（零 CLI）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 0);
+        // warmup 路径（定时器未触发的窗口内）：标记在飞 → 跳过，不产生
+        // 第二次 CLI。
+        let project = mock.invocation().project().expect("project");
+        assert!(
+            !load_for(&project, "/p/doublefire"),
+            "in-flight marker must skip the warmup run"
+        );
+        assert_eq!(*calls.borrow(), 0);
+        // 定时器触发：整个窗口内恰好一次 CLI。
+        fire_dep_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn load_for_runs_cli_then_render_hits_cache() {
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        reset_loading_for_tests();
+        use openidea_plugin::views::Views;
+        let mock = view_mock("/p/directload");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |_args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: SAMPLE_OUTPUT.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        // warmup 路径直接加载：跑一次 CLI、写缓存、清标记。
+        let project = mock.invocation().project().expect("project");
+        assert!(load_for(&project, "/p/directload"));
+        assert_eq!(*calls.borrow(), 1);
+        // 之后渲染命中缓存：完整页面、零新增 CLI、零调度。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("Kotlin Dependencies"));
+        assert!(!html.contains("st-load"));
+        assert_eq!(*calls.borrow(), 1);
+        assert!(!mock.timers().contains_key(DEP_LOAD_TIMER_ID));
     }
 
     #[test]

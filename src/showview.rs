@@ -53,7 +53,8 @@ use crate::depview;
 use openidea_plugin::views::{Body, View, ViewEvent};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 /// plugin.toml 声明的 view id。
 pub const VIEW_ID: &str = "kotlin-show";
@@ -270,6 +271,30 @@ fn load_cache(root: &str, query: ShowCommand) -> Option<ShowSnapshot> {
     (snap.query == query && snap.args == query.cli_args()).then_some(snap)
 }
 
+// ---- loading 标记（「该报表的 CLI 在飞」的唯一事实，同 depview 模式） ----
+
+/// 内存 loading 标记：指纹 = root + 当前页签子命令。存在 = 该报表的 CLI
+/// 在飞；render 定时器路径与 warmup 的 [`load_for`] 路径都以它做跨路径
+/// 去重，避免窗口聚焦预热与用户点开面板的定时器同时到期时双跑 CLI。
+fn loading() -> &'static Mutex<BTreeSet<String>> {
+    static LOADING: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn loading_fingerprint(root: &str, query: ShowCommand) -> String {
+    format!(
+        "{}/{}/{}",
+        root_key(root),
+        query.subcommand(),
+        LOAD_TIMER_ID
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reset_loading_for_tests() {
+    loading().lock().expect("showview loading lock").clear();
+}
+
 fn save_cache(root: &str, snap: &ShowSnapshot) {
     if let Ok(json) = serde_json::to_string(snap) {
         let _ = host::storage::set(&cache_storage_key(root, snap.query), &json);
@@ -318,8 +343,16 @@ pub fn render_view(ctx: &Invocation) -> View {
     let root = project.root().ok().unwrap_or_default();
     let query = load_tab(&root);
     let Some(snap) = load_cache(&root, query) else {
-        if let Err(e) = host::schedule(LOAD_TIMER_ID, LOAD_DELAY_MS) {
+        // loading 标记已存在 = 加载在飞（定时器挂起或 load_for 正在跑）：
+        // 只返回骨架屏，不重复调度。
+        let fp = loading_fingerprint(&root, query);
+        let first = loading()
+            .lock()
+            .expect("showview loading lock")
+            .insert(fp.clone());
+        if first && let Err(e) = host::schedule(LOAD_TIMER_ID, LOAD_DELAY_MS) {
             // 回退：宿主不支持调度就同步拉取（旧语义），不空白卡死。
+            loading().lock().expect("showview loading lock").remove(&fp);
             eprintln!("[kc-show] schedule {LOAD_TIMER_ID} failed: {e}");
             let snap = run_cli(&project, &root, query);
             let collapsed = collapsed_keys(&root);
@@ -341,19 +374,37 @@ pub fn load_current_tab(ctx: &Invocation) {
         return;
     };
     let root = project.root().ok().unwrap_or_default();
+    let query = load_tab(&root);
+    // 定时器路径接管 render 插入的标记：先摘除再跑（同 depview::load_pending
+    // 的 drain 语义）。残余窗口（接受）：摘除到 CLI 写缓存之间，其他路径
+    // （warmup 的 load_for）看到无标记会再跑一次——不做跨定时器互斥。
+    loading()
+        .lock()
+        .expect("showview loading lock")
+        .remove(&loading_fingerprint(&root, query));
     if load_for(&project, &root) {
         host::refresh_view(VIEW_ID);
     }
 }
 
 /// 按 root 参数化的后台加载入口（warmup 预热共用）：记忆的当前页签缓存
-/// 缺失才跑 CLI（不 refresh，调用方决定），返回是否实际加载。
+/// 缺失才跑 CLI（不 refresh，调用方决定），返回是否实际加载。loading 标记
+/// 是「该报表的 CLI 在飞」的唯一事实：已在飞（render 定时器挂起中 / 另一
+/// 路径正在跑）则直接返回 false，等那次加载写缓存，避免同一报表双跑 CLI。
 pub fn load_for(project: &Project, root: &str) -> bool {
     let query = load_tab(root);
     if load_cache(root, query).is_some() {
         return false;
     }
+    let fp = loading_fingerprint(root, query);
+    {
+        let mut set = loading().lock().expect("showview loading lock");
+        if !set.insert(fp.clone()) {
+            return false;
+        }
+    }
     run_cli(project, root, query);
+    loading().lock().expect("showview loading lock").remove(&fp);
     true
 }
 
@@ -2084,6 +2135,46 @@ settings@jvm:
             &[openidea_plugin::Event::Timer(LOAD_TIMER_ID.into())],
             &mock.invocation(),
         );
+    }
+
+    #[test]
+    fn warmup_load_for_does_not_double_run_while_timer_pending() {
+        // loading 标记跨路径去重：render 挂起的定时器窗口内，warmup 的
+        // `load_for` 必须跳过；整个窗口恰好一次 CLI。残余窗口（跨定时器
+        // 互斥不做）：定时器摘除标记到 CLI 写缓存之间，其他路径可能再跑
+        // 一次——见 load_current_tab / load_for 注释，单测无法插入执行中
+        // 断点，按可观测路径各断言一次。
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
+        reset_loading_for_tests();
+        use openidea_plugin::views::Views;
+        let mock = show_mock("/p/showdouble");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let calls_for_handler = calls.clone();
+        mock.on_process("kotlin", move |args, _stdin| {
+            *calls_for_handler.borrow_mut() += 1;
+            let stdout = if args == ["show", "modules"] {
+                SAMPLE_MODULES
+            } else {
+                SAMPLE_TASKS
+            };
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        let mut m = crate::Main::default();
+        save_tab("/p/showdouble", ShowCommand::Modules);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(*calls.borrow(), 0);
+        let project = mock.invocation().project().expect("project");
+        assert!(
+            !load_for(&project, "/p/showdouble"),
+            "in-flight marker must skip the warmup run"
+        );
+        assert_eq!(*calls.borrow(), 0);
+        fire_load_timer(&mut m, &mock);
+        assert_eq!(*calls.borrow(), 1);
     }
 
     #[test]

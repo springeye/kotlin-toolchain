@@ -15,10 +15,11 @@
 //!   （`host::schedule` 同 id 重臂，与 lib.rs FileSaved 去抖同模式）；
 //! - 单飞：某 (root, view) 已在跑（`INFLIGHT`）时新请求直接忽略；
 //! - 开关：Settings 两个独立布尔（见仓库 settings.schema.json / plugin.toml
-//!   `[contributes.settings]`）。检查点 = check-at-step：调度前
-//!   （`request_roots` / `note_config_change`）与跑 CLI 前（`run` 每项）
-//!   各查一次开关；`settings-changed` 事件（activate 已订阅）额外清空
-//!   已调度未执行的待办（在飞的一次 CLI 无法中途取消，跑完即止）。
+//!   `[contributes.settings]`），各自独立生效：预热请求携带来源
+//!   （`Source::Warmup` 受开关①管、`Source::Rerun` 受开关②管），run 时
+//!   按来源做 check-at-step：调度前（`request_view`）与跑 CLI 前（`run`
+//!   每项）各查一次对应开关；`settings-changed` 事件（activate 已订阅）
+//!   额外清空已调度未执行的待办（在飞的一次 CLI 无法中途取消，跑完即止）。
 //!
 //! 「已打开页签」代理（保存后自动重跑用）：宿主只在显示某页签时拉取
 //! `render_view`，因此 lib.rs 渲染分派处记录 per (root, view) 的拉取事实
@@ -66,9 +67,28 @@ fn rerun_enabled() -> bool {
     host::setting_bool(SETTING_RERUN).unwrap_or(true)
 }
 
-/// 待预热集合：(root, view id)。view id 即预热种类（depview / showview）。
-fn pending() -> &'static Mutex<BTreeSet<(String, &'static str)>> {
-    static PENDING: OnceLock<Mutex<BTreeSet<(String, &'static str)>>> = OnceLock::new();
+/// 预热请求来源：Warmup 受开关①「打开工程时后台预热」管（window-focused /
+/// editor-focused 触发）；Rerun 受开关②「配置保存后自动重跑」管。两个开关
+/// 各自独立（settings.schema.json 的语义承诺），请求必须携带来源，run 时
+/// 才能按对应开关做 check-at-step。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Source {
+    Warmup,
+    Rerun,
+}
+
+fn enabled_for(source: Source) -> bool {
+    match source {
+        Source::Warmup => warmup_enabled(),
+        Source::Rerun => rerun_enabled(),
+    }
+}
+
+/// 待预热集合：(root, view id, 来源)。view id 即预热种类（depview / showview）。
+type PendingItem = (String, &'static str, Source);
+
+fn pending() -> &'static Mutex<BTreeSet<PendingItem>> {
+    static PENDING: OnceLock<Mutex<BTreeSet<PendingItem>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
@@ -98,18 +118,19 @@ pub fn note_render(view_id: &str, root: &str) {
         .insert((norm_root(root), view_id.to_owned()));
 }
 
-/// 预热请求：per-root 去抖（单一定时器重臂）+ 单飞去重。开关关闭时零动作。
+/// 预热请求：per-root 去抖（单一定时器重臂）+ 单飞去重。走开关①（预热
+/// 来源），开关①关闭时零动作；自动重跑走 [`request_view`] 的 Rerun 来源。
 pub fn request_roots(roots: &[String]) {
     for root in roots {
         for view in [depview::VIEW_ID, showview::VIEW_ID] {
-            request_view(root, view);
+            request_view(root, view, Source::Warmup);
         }
     }
 }
 
-/// 单 (root, view) 预热请求（自动重跑只对已打开页签重跑时用）。
-pub fn request_view(root: &str, view: &'static str) {
-    if !warmup_enabled() {
+/// 单 (root, view) 请求，按 `source` 受对应开关管（两个开关独立）。
+pub fn request_view(root: &str, view: &'static str, source: Source) {
+    if !enabled_for(source) {
         return;
     }
     let root = norm_root(root);
@@ -117,7 +138,9 @@ pub fn request_view(root: &str, view: &'static str) {
         let mut pend = pending().lock().expect("warmup pending lock");
         let inflight = inflight().lock().expect("warmup inflight lock");
         let key = (root.clone(), view);
-        !inflight.contains(&key) && pend.insert(key)
+        // 待办按来源分条目（同 (root,view) 的 Warmup/Rerun 各自受各自开关
+        // 管）；run 时 inflight 单飞保证同 (root,view) 只跑一次 CLI。
+        !inflight.contains(&key) && pend.insert((root, view, source))
     };
     if !armed {
         return;
@@ -141,19 +164,24 @@ pub fn request_for_path(path: &str) {
     }
 }
 
-/// `settings-changed` 事件分支：清空已调度未执行的预热待办。在飞的一次
-/// CLI 无法中途取消（check-at-step 只能挡住尚未开跑的项），跑完即止。
+/// `settings-changed` 事件分支：清空已调度未执行的**预热**待办（开关①
+/// 管辖的项）。Rerun 待办不清——它由开关②管辖，用户改任意设置不应丢弃
+/// 一次已去抖的自动重跑。在飞的一次 CLI 无法中途取消（check-at-step 只能
+/// 挡住尚未开跑的项），跑完即止。
 pub fn on_settings_changed() {
-    pending().lock().expect("warmup pending lock").clear();
+    pending()
+        .lock()
+        .expect("warmup pending lock")
+        .retain(|(_, _, source)| *source != Source::Warmup);
 }
 
 /// 去抖定时器回调（lib.rs `Event::Timer(WARMUP_TIMER_ID)`）：跑全部待预热
 /// 项。每项跑 CLI 前再查一次开关（check-at-step，见模块注释）；begin_task
 /// 可取消，取消时剩余项留在队列外（本次放弃，下次触发重新预热）。
 pub fn run() {
-    let items: Vec<(String, &'static str)> = {
+    let items: Vec<PendingItem> = {
         let mut pend = pending().lock().expect("warmup pending lock");
-        let items: Vec<(String, &'static str)> = pend.iter().cloned().collect();
+        let items: Vec<PendingItem> = pend.iter().cloned().collect();
         pend.clear();
         items
     };
@@ -161,11 +189,12 @@ pub fn run() {
         return;
     }
     let task = host::begin_task("Kotlin Toolchain: warming up tool-window panels", true);
-    for (root, view) in items {
+    for (root, view, source) in items {
         if task.is_cancelled() {
             break;
         }
-        if !warmup_enabled() {
+        // check-at-step：按请求来源查对应开关（两个开关独立，见 Source）。
+        if !enabled_for(source) {
             continue;
         }
         let key = (root.clone(), view);
@@ -248,11 +277,11 @@ pub fn rerun() {
             depview::invalidate_cache(root);
             // 顺带清掉在飞的骨架屏加载标记，避免重跑被旧标记短路。
             depview::clear_loading_for_root(root);
-            request_view(root, depview::VIEW_ID);
+            request_view(root, depview::VIEW_ID, Source::Rerun);
         }
         if show_open {
             showview::invalidate_cache(root);
-            request_view(root, showview::VIEW_ID);
+            request_view(root, showview::VIEW_ID, Source::Rerun);
         }
     }
 }
@@ -476,6 +505,53 @@ mod tests {
         let runs = mock.process_runs();
         assert_eq!(runs.len(), 1, "closed Show tab must not re-run its CLI");
         assert_eq!(runs[0].args, ["show", "dependencies", "--all-modules"]);
+    }
+
+    #[test]
+    fn rerun_independent_of_warmup_switch() {
+        // 开关①关 + 开关②开：focus 触发的预热零动作（见
+        // warmup_setting_off_spawns_nothing），但保存配置后的自动重跑仍执行
+        // ——两个开关各自独立，②不被①拦截。
+        let _guard = test_lock().lock().unwrap();
+        reset_for_tests();
+        crate::depview::reset_loading_for_tests();
+        let mock = warm_mock("/p/reruniso");
+        mock.set_setting("warmupOnProjectOpen", "false");
+        ok_process(&mock);
+        let mut m = crate::Main::default();
+        {
+            use openidea_plugin::views::Views;
+            let _ = m
+                .render(depview::VIEW_ID, None, &mock.invocation())
+                .unwrap();
+        }
+        let batch = FilesChanged {
+            modified: vec!["/p/reruniso/module.yaml".to_owned()],
+            ..Default::default()
+        };
+        m.handle_events(&[Event::FilesChanged(batch)], &mock.invocation());
+        assert_eq!(mock.timers().get(RERUN_TIMER_ID), Some(&RERUN_DEBOUNCE_MS));
+        fire_timer(&mut m, &mock, RERUN_TIMER_ID);
+        fire_timer(&mut m, &mock, WARMUP_TIMER_ID);
+        let runs = mock.process_runs();
+        assert_eq!(runs.len(), 1, "rerun runs with switch 1 off");
+        assert_eq!(runs[0].args, ["show", "dependencies", "--all-modules"]);
+
+        // 反向：开关②关 + 开关①开 → focus 预热照常（既有测试覆盖正向，
+        // 这里验证 rerun 开关只影响重跑路径，不拦截预热）。
+        reset_for_tests();
+        crate::depview::reset_loading_for_tests();
+        let mock2 = warm_mock("/p/reruniso2");
+        mock2.set_setting("rerunAfterConfigSave", "false");
+        ok_process(&mock2);
+        let mut m2 = crate::Main::default();
+        m2.handle_events(std::slice::from_ref(&focus_event()), &mock2.invocation());
+        fire_timer(&mut m2, &mock2, WARMUP_TIMER_ID);
+        assert_eq!(
+            mock2.process_runs().len(),
+            2,
+            "warmup runs with switch 2 off"
+        );
     }
 
     #[test]
