@@ -341,12 +341,20 @@ pub fn load_current_tab(ctx: &Invocation) {
         return;
     };
     let root = project.root().ok().unwrap_or_default();
-    let query = load_tab(&root);
-    if load_cache(&root, query).is_some() {
-        return;
+    if load_for(&project, &root) {
+        host::refresh_view(VIEW_ID);
     }
-    run_cli(&project, &root, query);
-    host::refresh_view(VIEW_ID);
+}
+
+/// 按 root 参数化的后台加载入口（warmup 预热共用）：记忆的当前页签缓存
+/// 缺失才跑 CLI（不 refresh，调用方决定），返回是否实际加载。
+pub fn load_for(project: &Project, root: &str) -> bool {
+    let query = load_tab(root);
+    if load_cache(root, query).is_some() {
+        return false;
+    }
+    run_cli(project, root, query);
+    true
 }
 
 /// 在 begin_task 作用域里执行 CLI 并生成快照，同时负责失败/取消通知。

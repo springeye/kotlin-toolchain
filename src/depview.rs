@@ -43,8 +43,9 @@ use crate::viewui::{self, html_escape, icon};
 use openidea_plugin::views::{Body, View, ViewEvent};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Project, host};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 /// plugin.toml 声明的 view id。
 pub const VIEW_ID: &str = "kotlin-dependency-tree";
@@ -58,6 +59,13 @@ const MODULE_KEY_PREFIX: &str = "module:";
 const QUERY_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/query/";
 const CACHE_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/cache/";
 const COLLAPSED_KEY_PREFIX: &str = "kotlin-toolchain/dependency-tree/collapsed/";
+
+/// 缓存未命中时后台加载的一次性定时器 id（`Event::Timer` →
+/// `depview::load_pending`，接线见 lib.rs handle_events；与 showview
+/// `LOAD_TIMER_ID` 同款骨架屏后台加载模式）。
+pub const DEP_LOAD_TIMER_ID: &str = "kt-dep-load";
+/// 后台加载延迟（宿主 `events.schedule` 最小 250ms）。
+const DEP_LOAD_DELAY_MS: u32 = 250;
 
 /// CLI 查询范围：全项目（`--all-modules`）或单个模块（`-m <id>`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +188,112 @@ fn save_cache(root: &str, snap: &DepSnapshot) {
     }
 }
 
+// ---- 骨架屏后台加载（与 showview LOAD_TIMER_ID 同模式） ----
+
+/// 内存 loading 标记：指纹 → (root, query)。标记存在 = 该查询的 CLI 正在
+/// 后台跑（单飞守卫 + 幂等骨架屏依据）；进程内即可，跨重启无意义。
+type LoadingMap = HashMap<String, (String, DepQuery)>;
+
+fn loading() -> &'static Mutex<LoadingMap> {
+    static LOADING: OnceLock<Mutex<LoadingMap>> = OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn query_fingerprint(query: &DepQuery) -> String {
+    match query {
+        DepQuery::All => "all".to_string(),
+        DepQuery::Module { id } => format!("module:{id}"),
+    }
+}
+
+fn loading_fingerprint(root: &str, query: &DepQuery) -> String {
+    format!(
+        "{}/{}/{}",
+        root_key(root),
+        query_fingerprint(query),
+        DEP_LOAD_TIMER_ID
+    )
+}
+
+/// 清掉某工程根的全部 loading 标记（配置变化/手动刷新后允许重新调度）。
+pub fn clear_loading_for_root(root: &str) {
+    let prefix = format!("{}/", root_key(root));
+    loading()
+        .lock()
+        .expect("depview loading lock")
+        .retain(|fp, _| !fp.starts_with(&prefix));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_loading_for_tests() {
+    loading().lock().expect("depview loading lock").clear();
+}
+
+#[cfg(test)]
+pub(crate) fn loading_for_tests() -> &'static Mutex<LoadingMap> {
+    loading()
+}
+
+/// 按 root 参数化的后台加载入口（warmup 预热 / 定时器共用）：缓存缺失才
+/// 跑 CLI（begin_task 版 [`run_cli`]），返回是否实际加载。
+pub fn load_for(project: &Project, root: &str) -> bool {
+    let query = load_query(root);
+    if load_cache(root, &query).is_some() {
+        return false;
+    }
+    run_cli(project, root, &query);
+    true
+}
+
+/// 按归一化根查找已打开工程（多工程窗口互不串数据；warmup 预热的定时器
+/// 回调没有 per-root 的 Invocation，只能按根反查）。
+fn project_for_root(root: &str) -> Option<Project> {
+    let wanted = root
+        .replace(char::from(0x5C), "/")
+        .trim_end_matches('/')
+        .to_string();
+    host::projects().unwrap_or_default().into_iter().find(|p| {
+        p.root()
+            .ok()
+            .map(|r| {
+                let n = r.replace(char::from(0x5C), "/");
+                let mut n = n.as_str();
+                while n.len() > 1 && n.ends_with('/') {
+                    n = &n[..n.len() - 1];
+                }
+                n.to_string()
+            })
+            .as_deref()
+            == Some(wanted.as_str())
+    })
+}
+
+/// 定时器回调（lib.rs `Event::Timer(DEP_LOAD_TIMER_ID)`）：跑所有还在
+/// loading 标记里的查询（缓存被预热/其他路径补上时跳过），完成后一次性
+/// refresh_view 换出骨架屏。标记即单飞：定时器已消费的项不会重复跑。
+pub fn load_pending(_ctx: &Invocation) {
+    let items: Vec<(String, (String, DepQuery))> = loading()
+        .lock()
+        .expect("depview loading lock")
+        .drain()
+        .collect();
+    let mut refreshed = false;
+    for (_fp, (root, query)) in items {
+        if load_cache(&root, &query).is_some() {
+            continue;
+        }
+        let Some(project) = project_for_root(&root) else {
+            // 工程已关闭：放弃本次加载（下次打开时渲染重新调度）。
+            continue;
+        };
+        run_cli(&project, &root, &query);
+        refreshed = true;
+    }
+    if refreshed {
+        host::refresh_view(VIEW_ID);
+    }
+}
+
 /// 从 Kotlin Modules 树节点 key（`module:<相对路径>`）解析模块 id：读项目
 /// 模型，按模块相对路径匹配（`module:.` 对应根模块）；解析不到返回 None。
 pub fn resolve_module_id(
@@ -233,17 +347,35 @@ pub fn command(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Er
     )))
 }
 
-/// 视图渲染（宿主拉取式）：缓存命中直接渲染，否则跑一次 CLI（begin_task
-/// 进度 + 可取消）并写回缓存。失败/取消/空输出都有明确节点，不留白屏。
+/// 视图渲染（宿主拉取式）：**永不跑 CLI**——缓存命中直接渲染；未命中则
+/// 写 loading 标记并调度一次性定时器（`DEP_LOAD_TIMER_ID` →
+/// `load_pending` 在后台跑 CLI），立即返回 Loading 骨架屏（同 showview 的
+/// 加载页形态），切换永远不被 JVM 启动（数秒）挂住。调度失败（宿主不支
+/// 持 `events.schedule`）时回退同步 `run_cli`，保证功能不空白。loading
+/// 期间重复拉取幂等返回骨架屏；标记即单飞，不会重复调度出双跑。失败/
+/// 取消的快照同样缓存，Refresh 才重试。
 pub fn render_view(ctx: &Invocation) -> View {
     let Some(project) = ctx.project() else {
         return View::message("打开一个 Kotlin Toolchain 工程以查看依赖树");
     };
     let root = project.root().ok().unwrap_or_default();
     let query = load_query(&root);
-    let snap = match load_cache(&root, &query) {
-        Some(snap) => snap,
-        None => run_cli(&project, &root, &query),
+    let Some(snap) = load_cache(&root, &query) else {
+        let fp = loading_fingerprint(&root, &query);
+        let first = {
+            let mut map = loading().lock().expect("depview loading lock");
+            map.insert(fp.clone(), (root.clone(), query.clone()))
+                .is_none()
+        };
+        if first && let Err(e) = host::schedule(DEP_LOAD_TIMER_ID, DEP_LOAD_DELAY_MS) {
+            // 回退：宿主不支持调度就同步拉取（旧语义），不空白卡死。
+            loading().lock().expect("depview loading lock").remove(&fp);
+            eprintln!("[kc-dep] schedule {DEP_LOAD_TIMER_ID} failed: {e}");
+            let snap = run_cli(&project, &root, &query);
+            let collapsed = collapsed_keys(&root);
+            return build_view_with_locale(&query, &snap, &collapsed, &host::locale());
+        }
+        return loading_view(&query, &host::locale());
     };
     let collapsed = collapsed_keys(&root);
     build_view_with_locale(&query, &snap, &collapsed, &host::locale())
@@ -332,6 +464,8 @@ pub fn handle_message(view: &str, text: &str, ctx: &Invocation) -> Result<(), Er
     match kind {
         "refresh" | "retry" => {
             invalidate_cache(&root);
+            // 放弃在飞的骨架屏加载：清标记，下一次渲染重新调度（单发）。
+            clear_loading_for_root(&root);
             host::refresh_view(view);
         }
         "toggle" => {
@@ -363,6 +497,7 @@ pub fn handle(view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
     match event {
         ViewEvent::Button(id) if id == REFRESH_BUTTON => {
             invalidate_cache(&root);
+            clear_loading_for_root(&root);
             host::refresh_view(view);
         }
         ViewEvent::Collapse(key) => {
@@ -1443,6 +1578,60 @@ fn build_view_with_locale(
     View::new(Body::Html(build_page(query, snap, collapsed, locale)))
 }
 
+/// Loading 骨架屏附加样式（正文用；页头复用 `BASE_CSS` + `DEPS_CSS` 的
+/// 类名，形态与 showview 的 loading 页一致）。
+const LOADING_CSS: &str = r##"
+.loading-panel{display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 14px}
+.loading-title{font-weight:600;color:var(--v-strong)}
+.loading-panel .muted{color:var(--v-muted);font-size:11.5px}
+.spinner{width:18px;height:18px;border-radius:50%;border:2px solid var(--v-border);border-top-color:var(--v-accent);animation:dep-spin 1s linear infinite}
+@keyframes dep-spin{to{transform:rotate(360deg)}}
+.skeleton{display:flex;flex-direction:column;gap:6px;width:100%;max-width:420px;margin-top:6px}
+.sk-row{height:10px;border-radius:4px;background:var(--v-hover)}
+.sk-row.short{width:60%}
+.status-pill.st-load{color:var(--v-accent)}
+.status-pill.st-load .status-dot{background:var(--v-accent)}
+@media (prefers-reduced-motion: reduce){.spinner{animation:none}}
+"##;
+
+/// Loading 骨架屏页（缓存未命中、CLI 后台加载时返回）：正式页的页头形态
+/// 加 Refresh 按钮（走同一条 `DEPS_JS` refresh 消息通道，随时可点打断），
+/// 正文为旋转图标加骨架动画（`prefers-reduced-motion` 降级）。
+fn loading_view(query: &DepQuery, locale: &str) -> View {
+    let (scope_badge, scope_attr) = match query {
+        DepQuery::All => (
+            viewui::text(locale, "All modules", "全部模块").to_owned(),
+            "all".to_owned(),
+        ),
+        DepQuery::Module { id } => (format!("module: {id}"), format!("module:{id}")),
+    };
+    let refresh_title = html_escape(viewui::text(locale, "Refresh", "刷新"));
+    let state_label = html_escape(viewui::text(locale, "Loading", "加载中"));
+    let loading_title = html_escape(viewui::text(
+        locale,
+        "Loading dependency tree",
+        "正在加载依赖树",
+    ));
+    let loading_hint = html_escape(viewui::text(
+        locale,
+        "kotlin show dependencies is running in the background; the view refreshes when done.",
+        "kotlin show dependencies 正在后台运行，完成后自动刷新。",
+    ));
+    let scope = html_escape(&scope_badge);
+    let cmd = html_escape(&query.status_text());
+    let html = format!(
+        "<style>{}{}{}</style>{}\n<div class=\"app\">\n<header class=\"app-header\"><div class=\"brand\"><span class=\"app-icon tone-indigo\">{title_icon}</span><div class=\"title-block\"><div class=\"title-line\"><h1>Kotlin Dependencies</h1><span class=\"badge tone-indigo\" data-scope=\"{scope_attr}\">{scope}</span></div><div class=\"status-line\"><span class=\"status-pill st-load\" data-state=\"loading\"><span class=\"status-dot\"></span>{state_label}</span><span class=\"cmd mono\">{cmd}</span></div></div></div><div class=\"header-actions\"><button type=\"button\" class=\"icon-btn\" data-action=\"refresh\" title=\"{refresh_title}\" aria-label=\"{refresh_title}\">{refresh_icon}</button></div></header>\n<main class=\"scroll deps\"><div class=\"loading-panel\"><div class=\"spinner\" aria-hidden=\"true\"></div><div class=\"loading-title\">{loading_title}</div><div class=\"muted\">{loading_hint}</div><div class=\"skeleton\" aria-hidden=\"true\"><div class=\"sk-row\"></div><div class=\"sk-row short\"></div><div class=\"sk-row\"></div><div class=\"sk-row short\"></div></div></div></main>\n</div>\n<script>{script}</script>",
+        viewui::BASE_CSS,
+        DEPS_CSS,
+        LOADING_CSS,
+        viewui::sprite(),
+        title_icon = icon("tree"),
+        refresh_icon = icon("refresh"),
+        script = DEPS_JS
+    );
+    View::new(Body::Html(html))
+}
+
 /// 由查询与快照构造完整视图（HTML 页面；默认英文）。`render_view` 传入宿主
 /// locale；此入口保留给测试与纯函数调用方。
 #[allow(dead_code)]
@@ -2156,6 +2345,15 @@ Module <script>alert(\"x\")</script>&
         mock
     }
 
+    /// 模拟宿主定时器触发：走 lib.rs `handle_events` 接线（与真机
+    /// `Event::Timer` 分发同路径）。
+    fn fire_dep_load_timer(m: &mut crate::Main, mock: &openidea_plugin::mock::MockHost) {
+        m.handle_events(
+            &[openidea_plugin::Event::Timer(DEP_LOAD_TIMER_ID.to_string())],
+            &mock.invocation(),
+        );
+    }
+
     #[test]
     fn command_selects_module_query_and_reveals_view() {
         let mock = view_mock("/p/cmd");
@@ -2188,6 +2386,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn render_runs_cli_caches_and_refresh_button_reruns() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/render");
         let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
         let calls_for_handler = calls.clone();
@@ -2201,6 +2400,26 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         save_query("/p/render", &DepQuery::All);
+        // 缓存未命中：**不跑 CLI**，返回 Loading 骨架屏并调度定时器。
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(html.contains("st-load"));
+        assert!(html.contains("spinner"));
+        assert!(html.contains("data-action=\"refresh\""));
+        assert_eq!(calls.borrow().clone(), 0);
+        assert_eq!(
+            mock.timers().get(DEP_LOAD_TIMER_ID),
+            Some(&DEP_LOAD_DELAY_MS)
+        );
+        // loading 期间重复拉取幂等返回骨架屏（不重复调度、不跑 CLI）。
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        assert_eq!(calls.borrow().clone(), 0);
+        // 定时器触发（lib.rs Event::Timer 接线）：后台跑 CLI、写缓存、
+        // refresh_view；之后渲染返回真实树。
+        fire_dep_load_timer(&mut m, &mock);
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match view.body {
             Body::Html(html) => html,
@@ -2239,6 +2458,8 @@ Module <script>alert(\"x\")</script>&
         .unwrap();
         assert!(mock.refreshed_views().contains(&VIEW_ID.to_string()));
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(calls.borrow().clone(), 2);
 
         // Page message refresh does the same (clears cache + asks host to re-render).
@@ -2249,12 +2470,15 @@ Module <script>alert(\"x\")</script>&
         )
         .unwrap();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
+        let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         assert_eq!(calls.borrow().clone(), 3);
     }
 
     #[test]
     fn render_single_module_query_passes_minus_m_module_id() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/single");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2266,6 +2490,7 @@ Module <script>alert(\"x\")</script>&
         save_query("/p/single", &DepQuery::Module { id: "lib".into() });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         let runs = mock.process_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].args, vec!["show", "dependencies", "-m", "lib"]);
@@ -2274,6 +2499,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn render_failure_and_cancel_are_visible_with_notifications() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/fail");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2284,6 +2510,16 @@ Module <script>alert(\"x\")</script>&
             })
         });
         let mut m = crate::Main::default();
+        let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m, &mock);
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match view.body {
             Body::Html(html) => html,
@@ -2313,6 +2549,16 @@ Module <script>alert(\"x\")</script>&
             Body::Html(html) => html,
             other => panic!("expected html, got {other:?}"),
         };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m2, &cancel_mock);
+        let view = m2.render(VIEW_ID, None, &cancel_mock.invocation()).unwrap();
+        let html = match view.body {
+            Body::Html(html) => html,
+            other => panic!("expected html, got {other:?}"),
+        };
         assert!(html.contains("status-pill st-warn"));
         assert!(html.contains("Dependency tree load cancelled"));
         assert!(html.contains("Retry"));
@@ -2325,6 +2571,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn collapse_expand_roundtrip_through_storage_and_refresh() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/collapse");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2335,6 +2582,7 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         m.handle(
             VIEW_ID,
             ViewEvent::Collapse("scope:0:0".to_string()),
@@ -2364,6 +2612,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn message_toggle_persists_collapsed_state_without_refresh_and_ignores_bad_json() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/msgtoggle");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2374,6 +2623,7 @@ Module <script>alert(\"x\")</script>&
         });
         let mut m = crate::Main::default();
         let _ = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        fire_dep_load_timer(&mut m, &mock);
         m.handle(
             VIEW_ID,
             ViewEvent::Message(
@@ -2383,8 +2633,10 @@ Module <script>alert(\"x\")</script>&
         )
         .unwrap();
         assert!(collapsed_keys("/p/msgtoggle").contains("scope:0:0"));
+        let refreshed_before = mock.refreshed_views().len();
+        assert!(refreshed_before > 0, "background load refreshed once");
         assert!(
-            mock.refreshed_views().is_empty(),
+            mock.refreshed_views().len() == refreshed_before,
             "page toggle must not trigger a full redraw"
         );
         let view = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
@@ -2421,6 +2673,7 @@ Module <script>alert(\"x\")</script>&
     #[test]
     fn both_tabs_render_in_one_grouped_window_and_reveal_switches_tabs() {
         use openidea_plugin::views::Views;
+        let _loading_guard = crate::warmup::test_lock().lock().unwrap();
         let mock = view_mock("/p/tabs");
         mock.on_process("kotlin", |_args, _stdin| {
             Ok(openidea_plugin::ProcessOutput {
@@ -2448,6 +2701,16 @@ Module <script>alert(\"x\")</script>&
         m.run_command(COMMAND_ID, &mock.invocation(), Some("module:app"))
             .unwrap();
         assert_eq!(mock.revealed_views(), vec![VIEW_ID.to_string()]);
+        let deps = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
+        let html = match deps.body {
+            Body::Html(html) => html,
+            other => panic!("expected dependency html, got {other:?}"),
+        };
+        assert!(
+            html.contains("st-load"),
+            "cache miss renders the skeleton first"
+        );
+        fire_dep_load_timer(&mut m, &mock);
         let deps = m.render(VIEW_ID, None, &mock.invocation()).unwrap();
         let html = match deps.body {
             Body::Html(html) => html,

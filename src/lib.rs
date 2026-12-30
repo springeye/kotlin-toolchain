@@ -172,6 +172,10 @@ mod mcp;
 // 与既有 `kt-show-*` 日志 tab 薄转发命令共存，见 src/showview.rs。
 mod showview;
 
+// 右侧工具窗后台预热（window-focused / editor-focused 触发，Settings 两
+// 开关控制；Dependencies 页签骨架屏后台加载的定时器接线也在此分派）。
+mod warmup;
+
 // rename-policy provider（API 1.27）：rename-policy-provider 导出的
 // veto/validate 判定（parity #6，宿主 #13628）。
 #[allow(dead_code)]
@@ -1895,7 +1899,7 @@ impl openidea_plugin::file_actions::FileActions for Main {
 /// （Windows 原生反斜杠、可能带尾分隔符），SDK `Project::root()` 返回
 /// IPC 形式（wit_host.rs:1141：paths reach plugins in IPC form `/` on
 /// Windows）——精确比较永不相等，必须先归一化再比。
-fn norm_root(p: &str) -> String {
+pub(crate) fn norm_root(p: &str) -> String {
     let mut s = p.replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') {
         s.pop();
@@ -1943,9 +1947,21 @@ impl views::Views for Main {
         ctx: &Invocation,
     ) -> Result<View, Error> {
         if view == depview::VIEW_ID {
+            // 「已打开页签」代理：宿主只在显示该页签时拉取渲染，记录
+            // (root, view) 供配置保存后的自动重跑判定（warmup 模块注释）。
+            if let Some(project) = ctx.project()
+                && let Ok(root) = project.root()
+            {
+                warmup::note_render(view, &root);
+            }
             return Ok(depview::render_view(ctx));
         }
         if view == showview::VIEW_ID {
+            if let Some(project) = ctx.project()
+                && let Ok(root) = project.root()
+            {
+                warmup::note_render(view, &root);
+            }
             return Ok(showview::render_view(ctx));
         }
         if view != moduletree::VIEW_ID {
@@ -2332,6 +2348,12 @@ impl Plugin for Main {
         // plugin.toml declares `on-event:editor-focused` so the event reaches
         // the plugin before first activation after a restart (events.wit:29-31).
         let _ = host::subscribe(EventKind::EditorFocused);
+        // 右侧工具窗后台预热：window-focused（窗口聚焦/打开/切工程，订阅
+        // 时宿主对当前窗口补发一次，API 1.26）触发 per-root 去抖预热；
+        // editor-focused（上方已有订阅）在 handle_events 里走同一条预热
+        // 管线。settings-changed（API 1.4）用于取消已调度未执行的预热。
+        let _ = host::subscribe(EventKind::WindowFocused);
+        let _ = host::subscribe(EventKind::SettingsChanged);
         // P2①：控制台 ERROR/WARN 着色 + file:line:col 链接规则。best-effort：
         // 规则被拒绝（如宿主不支持）不应阻断 activate 其余初始化。
         let _ = console_view::install();
@@ -2383,6 +2405,9 @@ impl Plugin for Main {
                             {
                                 eprintln!("[kc-run] refresh run configurations failed: {e}");
                             }
+                            // 配置保存后自动重跑（Settings ②，warmup::rerun
+                            // 2 秒去抖后只对已打开页签后台重跑 CLI）。
+                            warmup::note_config_change(&root);
                         }
                     }
                 }
@@ -2393,6 +2418,10 @@ impl Plugin for Main {
                     if let Err(e) = host::schedule(STRUCT_SAVE_TIMER_ID, STRUCT_SAVE_DEBOUNCE_MS) {
                         eprintln!("[kc-structure] schedule debounce failed: {e}");
                     }
+                    // 配置保存后自动重跑（Settings ②）：与 FilesChanged 同一
+                    // 去抖管线（file-saved 与 files-changed 可能都触发，同一
+                    // root 在待办集合里去重）。
+                    warmup::note_config_change_for_path(path);
                     // F6: coalesce save bursts by re-arming the same timer id.
                     if let Err(e) = host::schedule(DIAG_FORWARD_TIMER_ID, DIAG_DEBOUNCE_MS) {
                         eprintln!("[kc-diag] schedule debounce failed: {e}");
@@ -2420,6 +2449,10 @@ impl Plugin for Main {
                     }
                     self.arm_outdated_check(path);
                     self.arm_cli_update_check(path);
+                    // 后台预热（Settings ①）：聚焦的文件所属工程根进入去抖
+                    // 预热队列（window-focused 已覆盖窗口切换；这里补编辑器
+                    // 内切文件的路径反查入口）。
+                    warmup::request_for_path(path);
                 }
                 Event::EditorFocused(Some(path)) => {
                     // Sync status bar item: same open/focus refresh as
@@ -2435,6 +2468,8 @@ impl Plugin for Main {
                     }
                     self.arm_outdated_check(path);
                     self.arm_cli_update_check(path);
+                    // 后台预热（Settings ①）：与 file-opened 同一入口。
+                    warmup::request_for_path(path);
                 }
                 Event::Timer(id) if id == cliupdate::CLI_UPDATE_TIMER_ID => {
                     for project in host::projects().unwrap_or_default() {
@@ -2458,6 +2493,43 @@ impl Plugin for Main {
                     // Kotlin Show 视图后台加载：render 缓存未命中时调度，
                     // 这里跑当前报表的 CLI 并刷新视图（渲染永不阻塞）。
                     showview::load_current_tab(ctx);
+                }
+                Event::Timer(id) if id == depview::DEP_LOAD_TIMER_ID => {
+                    // Kotlin Dependencies 视图后台加载：render 缓存未命中
+                    // 时调度（骨架屏），这里跑记忆查询的 CLI 并刷新视图。
+                    depview::load_pending(ctx);
+                }
+                Event::Timer(id) if id == warmup::WARMUP_TIMER_ID => {
+                    // 工具窗后台预热：跑去抖窗口内累积的全部 (root, view)
+                    // 待办（Settings ① 开关，见 warmup 模块注释）。
+                    warmup::run();
+                }
+                Event::Timer(id) if id == warmup::RERUN_TIMER_ID => {
+                    // 配置保存后自动重跑（Settings ②）：只对已打开页签
+                    // （render 代理）失效缓存并后台重跑。
+                    warmup::rerun();
+                }
+                Event::Other { kind, .. } if kind == "window-focused" => {
+                    // 窗口聚焦/打开/切工程（订阅时宿主补发当前窗口）：该
+                    // 窗口工程根的工具窗预热请求（去抖去重后等效单次）。
+                    let roots: Vec<String> = ctx
+                        .project()
+                        .and_then(|p| p.root().ok())
+                        .map(|r| vec![r])
+                        .unwrap_or_else(|| {
+                            host::projects()
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|p| p.root().ok())
+                                .collect()
+                        });
+                    warmup::request_roots(&roots);
+                }
+                Event::Other { kind, .. } if kind == "settings-changed" => {
+                    // Settings 变更：取消已调度未执行的预热（check-at-step
+                    // 双保险，见 warmup 模块注释）；自动重跑的待办不清（其
+                    // 开关在 rerun 执行时再查）。
+                    warmup::on_settings_changed();
                 }
                 Event::Timer(id) if id == STRUCT_OPEN_TIMER_ID => {
                     // One-time apply per project (roots not yet synced).
@@ -3655,9 +3727,9 @@ mod tests {
             Some(&DIAG_DEBOUNCE_MS)
         );
         // Second save before the timer fires re-arms the same timer ids
-        // (diag + structure auto-sync), nothing new is scheduled.
+        // (diag + structure auto-sync + panel rerun), nothing new is scheduled.
         m.handle_events(&[save], &mock.invocation());
-        assert_eq!(mock.timers().len(), 2);
+        assert_eq!(mock.timers().len(), 3);
         assert!(
             mock.process_runs().is_empty(),
             "debounced until timer fires"
@@ -7463,9 +7535,14 @@ mod ignore_module_tests {
             mock.timers().get(STRUCT_SAVE_TIMER_ID),
             Some(&STRUCT_SAVE_DEBOUNCE_MS)
         );
-        // A burst of saves re-arms the same single timer id (coalescing).
+        // A burst of saves re-arms the same single timer id (coalescing);
+        // the panel-rerun timer (Settings ②) rides along with its own id.
         m.handle_events(std::slice::from_ref(&save), &mock.invocation());
-        assert_eq!(mock.timers().len(), 2, "structure timer + diag timer");
+        assert_eq!(
+            mock.timers().len(),
+            3,
+            "structure timer + diag timer + panel rerun timer"
+        );
         // Fire it: applied once. No sdks registered → module jdk unset.
         let ev = mock.fire_timer(STRUCT_SAVE_TIMER_ID).unwrap();
         m.handle_events(std::slice::from_ref(&ev), &mock.invocation());

@@ -41,7 +41,17 @@ wasm = "dist/plugin.wasm"
 # 这里声明本插件用到的事件种类。`editor-focused` 负责宿主重启后恢复已打开配置
 # 文件页签时触发首次结构同步（恢复不产生 file-opened）；其余三项让原有的
 # file-opened / 保存防抖 / 配置变更刷新在重启后同样不必等首次命令激活。
-activation = ["on-event:editor-focused", "on-event:file-opened", "on-event:file-saved", "on-event:files-changed"]
+# `window-focused`（API 1.26，需 engines ^1.26+）：窗口聚焦/打开/切工程时
+# 触发右侧工具窗后台预热（订阅时宿主对当前窗口补发一次）；`settings-changed`
+# 用于取消已调度未执行的预热任务（见 src/warmup.rs）。
+activation = ["on-event:editor-focused", "on-event:file-opened", "on-event:file-saved", "on-event:files-changed", "on-event:settings-changed", "on-event:window-focused"]
+
+# 设置页（Settings › Plugins › Kotlin Toolchain）：两个独立开关，控制右侧
+# 工具窗的后台预热行为；插件侧用 host::setting_bool 读取（未存储时取
+# schema 默认值）。键与读取封装见 src/warmup.rs。
+[contributes.settings]
+title = "Kotlin Toolchain"
+schema = "settings.schema.json"
 
 # What the code may do. The user approves these when installing.
 # Rationale for each entry is in README.md ("能力说明").

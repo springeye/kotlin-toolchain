@@ -1,0 +1,16 @@
+{
+  "properties": {
+    "warmupOnProjectOpen": {
+      "type": "boolean",
+      "title": "Warm up tool-window panels when a project opens",
+      "description": "Run the remembered kotlin show commands in the background when a project window opens or gains focus, so the Dependencies and Show tabs render instantly. / 打开或聚焦工程窗口时后台预热记忆的 kotlin show 命令，Dependencies 与 Show 页签秒开。",
+      "default": true
+    },
+    "rerunAfterConfigSave": {
+      "type": "boolean",
+      "title": "Re-run open panels after config files are saved",
+      "description": "Two seconds after project.yaml / module.yaml is saved, refresh the already-open Dependencies and Show tabs in the background. Closed tabs only drop their cache. / 保存 project.yaml / module.yaml 两秒后，后台重跑已打开的 Dependencies 与 Show 页签；未打开的页签只失效缓存。",
+      "default": true
+    }
+  }
+}
