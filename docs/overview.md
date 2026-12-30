@@ -6,7 +6,7 @@ projects using the declarative build (`project.yaml` / `module.yaml` /
 `libs.versions.toml`). A thin CLI wrapper: compilation, tests and build
 diagnostics come from the Kotlin Toolchain CLI (`kotlin`) subprocess.
 
-Requires an OpenIDEA host with plugin API `^1.26` (v0.1.63+); OpenIDEA
+Requires an OpenIDEA host with plugin API `^1.27` (v0.1.64+); OpenIDEA
 v0.1.62 and older disables the plugin. Plugin id: `springeye.kotlin-toolchain`.
 
 ## Highlights
