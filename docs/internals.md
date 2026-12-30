@@ -144,10 +144,13 @@ One optional capability is also declared:
 4. **Multi-project set_context global key**: `kotlinToolchain.active` is a
    global context key; with multiple project windows the last refresher
    wins (Toolchain + Gradle dual-project scenario untested).
-5. **The test-tree parser is sensitive to teamcity format drift in future
-   CLI versions**: anchored to fixtures captured from 0.14.1
-   (commit f53674b) at `docs/fixtures/kotlin-test/`; a CLI upgrade changing
-   the teamcity event format requires a parser update.
+5. **The test-tree parser can still miss tests if future CLI versions change
+   the teamcity format**: the primary contract is anchored to fixtures
+   captured from 0.14.1 (commit f53674b) at `docs/fixtures/kotlin-test/`.
+   Malformed or drifted lines and orphaned events are tolerated: recoverable
+   tests are kept and a warning node (`Test output parsing warning - results
+   may be incomplete`) lists what could not be parsed, but new output shapes
+   still need a parser update for full accuracy.
 6. **The test tree depends on `kotlin.bat` via cmd; when the host process
    PATH is too long the wrapper fails to detect the distribution**: cmd's
    command-line limit is 8191 characters; a host PATH beyond that makes the

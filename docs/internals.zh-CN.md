@@ -55,7 +55,7 @@ OpenIDEA 插件：复刻 JetBrains IntelliJ 平台 **Kotlin Toolchain plugin（3
    - `kotlin show problems` 子命令在 0.14.1 **不存在**（实测 no such subcommand），诊断源改为解析 `kotlin build` 的 boxed 输出（Task 7 裁定）。
    - `select_tests` 生成的 `['test','--include-classes=<FQN>']` **不含 `-m`**，依赖配置 cwd 定位模块——集成期未实跑验证（移交 lead 冒烟）。
 4. **多项目 set_context 全局键**：`kotlinToolchain.active` 是全局 context key，多项目窗口焦点切换时最后刷新者为准（Toolchain + Gradle 双项目场景未实测）。
-5. **测试树 parser 对 CLI 未来版本 teamcity 格式漂移敏感**：解析器按 0.14.1（commit f53674b）真实采集的 fixture（`docs/fixtures/kotlin-test/sample-fail-teamcity.txt`）锚定；CLI 升级若改 teamcity 事件格式需同步 parser。
+5. **CLI 未来版本若改动 teamcity 格式，测试树仍可能漏掉部分用例**：主契约按 0.14.1（commit f53674b）真实采集的 fixture（`docs/fixtures/kotlin-test/sample-fail-teamcity.txt`）锚定。解析器现在能容错畸变或漂移的行与孤立事件：可恢复的用例会保留，并在测试树中显示一个警告节点（`Test output parsing warning - results may be incomplete`）列出无法解析的内容；但新输出格式仍需更新解析器才能完整识别。
 6. **测试树依赖 `kotlin.bat` 经 cmd 调用，宿主进程 PATH 过长时 wrapper 检测发行版失败**：cmd 的命令行长度上限为 8191 字符，宿主进程 PATH 超过该长度时 `kotlin.bat` wrapper 检测发行版失败，报 `failed to detect the distribution version`（真机 dsm_mobile 实证：PATH 14595 字符触发）。非插件缺陷，宿主需缩短 PATH（如从 PATH 中移除冗余条目）。
 7. **`.kt` 语义跳转为单文件降级**：definition 只在当前打开的 `.kt` 文件内解析（Task 13 自研索引边），跨文件跳转需安装 kotlin-lsp，本插件不提供。
 
