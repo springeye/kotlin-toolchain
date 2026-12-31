@@ -8,6 +8,8 @@ The Chinese version of this file lives in
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-31
+
 ### Added
 
 - **More hover documentation in config files.** Hovering a `//module` reference shows that module's name, type and description; enum values show their official descriptions; catalog references include the catalog definition line; and `plugin.yaml` keys get their own documentation.
